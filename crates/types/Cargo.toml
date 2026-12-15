@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -21,7 +22,7 @@ tokio-util = { workspace = true }
 bytes = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
-bifrost-types-macros = { path = "../types-macros" }
+bifrost-types-macros = { workspace = true }
 # `RetryHint::Until` holds a deadline in tokio's clock domain, the clock every
 # hold and sleep in the workspace is enforced on (paused in tests).
 tokio = { workspace = true, features = ["time"] }

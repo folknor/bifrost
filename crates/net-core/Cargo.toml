@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -23,8 +24,8 @@ metrics = ["dep:metrics"]
 # compile an HTTP stack. `http` supplies only the status and header vocabulary
 # the transport error carries. scripts/check_http_free.py enforces it.
 [dependencies]
-bifrost-sasl = { path = "../sasl" }
-bifrost-types = { path = "../types" }
+bifrost-sasl = { workspace = true }
+bifrost-types = { workspace = true }
 http = { workspace = true }
 bytes = { workspace = true }
 # Decodes the `claims` value of a Bearer `insufficient_claims` challenge.

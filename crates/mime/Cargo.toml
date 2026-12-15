@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -15,7 +16,7 @@ doctest = false
 workspace = true
 
 [dependencies]
-bifrost-types = { path = "../types" }
+bifrost-types = { workspace = true }
 base64 = { workspace = true }
 encoding_rs = { workspace = true }
 email-encoding = "0.4"

@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -21,8 +22,8 @@ metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 
 [dependencies]
 metrics = { workspace = true, optional = true }
-bifrost-types = { path = "../types" }
-bifrost-net-core = { path = "../net-core" }
+bifrost-types = { workspace = true }
+bifrost-net-core = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["rt"] }
 futures = { workspace = true }

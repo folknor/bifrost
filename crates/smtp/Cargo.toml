@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 repository.workspace = true
+include = ["src/**", "examples/**"]
 authors.workspace = true
 keywords = ["email", "smtp", "mailer", "message"]
 categories = ["email", "network-programming"]
@@ -22,10 +23,10 @@ nom = { workspace = true }
 futures = { workspace = true }
 idna = "1"
 
-bifrost-types = { path = "../types" }
-bifrost-mime = { path = "../mime" }
-bifrost-sasl = { path = "../sasl" }
-bifrost-net-core = { path = "../net-core" }
+bifrost-types = { workspace = true }
+bifrost-mime = { workspace = true }
+bifrost-sasl = { workspace = true }
+bifrost-net-core = { workspace = true }
 getrandom = { workspace = true }
 
 tracing = { workspace = true, features = ["std"], optional = true }

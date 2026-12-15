@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -16,8 +17,8 @@ workspace = true
 
 [dependencies]
 base64 = { workspace = true }
-bifrost-net = { path = "../net" }
-bifrost-types = { path = "../types" }
+bifrost-net = { workspace = true }
+bifrost-types = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 quick-xml = "0.42.0"

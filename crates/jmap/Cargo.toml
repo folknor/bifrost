@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**", "examples/**"]
 authors.workspace = true
 keywords = ["jmap", "email", "mail", "e-mail"]
 categories = ["email"]
@@ -19,9 +20,9 @@ workspace = true
 [dependencies]
 async-stream = { workspace = true }
 base64 = { workspace = true }
-bifrost-mime = { path = "../mime", optional = true }
-bifrost-net = { path = "../net" }
-bifrost-types = { path = "../types", optional = true }
+bifrost-mime = { workspace = true, optional = true }
+bifrost-net = { workspace = true }
+bifrost-types = { workspace = true, optional = true }
 bytes = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }

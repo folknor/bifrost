@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**"]
 authors.workspace = true
 
 [lib]
@@ -25,9 +26,9 @@ test-support = []
 metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 
 [dependencies]
-bifrost-net-core = { path = "../net-core" }
-bifrost-sasl = { path = "../sasl" }
-bifrost-types = { path = "../types" }
+bifrost-net-core = { workspace = true }
+bifrost-sasl = { workspace = true }
+bifrost-types = { workspace = true }
 reqwest = { workspace = true, features = ["native-tls", "stream", "json", "http2"] }
 native-tls = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net", "io-util"] }

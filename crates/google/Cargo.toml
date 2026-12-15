@@ -7,6 +7,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+include = ["src/**", "examples/**"]
 keywords = ["email", "gmail", "google", "contacts", "mail"]
 categories = ["email", "network-programming", "asynchronous"]
 
@@ -19,9 +20,9 @@ workspace = true
 [dependencies]
 async-stream = { workspace = true }
 base64 = { workspace = true }
-bifrost-mime = { path = "../mime" }
-bifrost-net = { path = "../net" }
-bifrost-types = { path = "../types" }
+bifrost-mime = { workspace = true }
+bifrost-net = { workspace = true }
+bifrost-types = { workspace = true }
 bytes = { workspace = true }
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 futures = { workspace = true }
