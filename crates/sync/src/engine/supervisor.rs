@@ -683,10 +683,24 @@ async fn run_listener(reopen_ctx: SlotContext, mut reopen_rx: mpsc::Receiver<Sup
             &mut reopen_rx,
             &mut queued,
             || reopen_ctx.deferred_schema_reset.completed(),
-            dispatch(&reopen_ctx, req, observed).boxed(),
+            dispatch_boxed(&reopen_ctx, req, observed),
         )
         .await;
     }
+}
+
+/// Proving `dispatch`'s state machine `Send` needs more than the default
+/// trait-solver depth. Keeping the coercion in a non-generic, never-inlined
+/// function confines that proof to this crate, under its raised
+/// `recursion_limit`, instead of every downstream crate that instantiates the
+/// listener.
+#[inline(never)]
+fn dispatch_boxed(
+    reopen_ctx: &SlotContext,
+    req: SupervisorRequest,
+    observed: ResetCount,
+) -> futures::future::BoxFuture<'_, ()> {
+    dispatch(reopen_ctx, req, observed).boxed()
 }
 
 /// Keep receiving while a repair awaits provider work. A schema clear can

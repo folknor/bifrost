@@ -16,6 +16,10 @@
 //! The engine uses `bifrost-net-core` for shared bandwidth controls.
 
 #![forbid(unsafe_code)]
+// The supervisor boxes `dispatch` into a `dyn Future + Send`, and proving the
+// nested reopen and re-establishment state machines `Send` exceeds the default
+// trait-solver depth of 128.
+#![recursion_limit = "256"]
 
 pub mod backfill;
 mod backoff;
