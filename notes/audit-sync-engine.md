@@ -341,7 +341,7 @@ buggy provider cannot trigger account wipes.
 
 ### Is it fine?
 
-Partly. The classification is consistent and well argued. Three things are not:
+Partly. The classification is consistent and well argued. Two things are not:
 
 **(a) P2: Downgrade wipes everything, and the code says so.** `attach.rs`:
 "Corruption and downgrade take the same path, conservatively: those signals cannot
@@ -357,20 +357,6 @@ call: a newer row should refuse to attach with a distinct, typed error
 (`Error::WrittenByNewerEngine { found, supported }`) so the application can tell
 the user "update the app" instead of silently destroying state a newer binary
 could still use. Older-than-window should keep auto-healing.
-
-**(b) P2: the ledger envelope has no healing path at all, in either direction.**
-`restore_proof_order` (`engine/writer/mod.rs`) calls `store.get_ledger` and
-propagates the error with `?`; `attach` propagates that. A consumer store that
-decodes a ledger newer than `LEDGER_ENVELOPE_VERSION` (or below
-`MIN_MIGRATABLE_LEDGER = 3`) returns `Error::SchemaIncompatible`, and the account
-**fails to attach, every time, forever**. Nothing in the engine clears it, and
-`clear_account_checkpoints` deliberately preserves the ledger (it takes "the
-account's existing ledger with retired debt folded in"), so even the cursor
-schema clear cannot reach it - and in a downgrade it would need to read the ledger
-it cannot read. `ledger_envelope.rs` says a consumer's "healing path can key on"
-the error, i.e. healing was pushed to the consumer without any engine API to do it.
-Given the ledger bumps far more often than the cursor envelope (24 vs 1), this is
-the version mismatch a user will actually hit on a downgrade.
 
 **(c) P3: the "migration story" is nominal.** The plan's reason for the envelope
 was "format changed, throw away the cursor means a 20-hour re-sync". The outer

@@ -443,6 +443,10 @@ impl SyncEngine {
         )
         .await
         {
+            // This arm is the only healing path for a ledger row from a newer
+            // build (an app rollback): without it every attach of the account
+            // fails forever. Pinned by
+            // `an_unreadable_ledger_row_is_discarded_and_the_account_resyncs`.
             Err(Error::LedgerUnreadable(fault)) => {
                 tracing::warn!(
                     target: "bifrost.sync.attach",
