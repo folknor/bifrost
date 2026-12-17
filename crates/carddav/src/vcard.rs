@@ -16,10 +16,11 @@ use bifrost_types::{
     ContactProvenance, FieldConstraint, FieldViolation, PayloadField, ProtocolKind,
 };
 use caldata::LineReader;
+use std::borrow::Cow;
 
-/// Projection failed because the resource body could not be unfolded into
-/// content lines (invalid UTF-8 inside a folded run). The caller degrades a
-/// single bad `.vcf` to a per-resource skip routed through `failed_hrefs`
+/// Projection failed because the resource body contains a malformed
+/// content line. The caller degrades a single bad `.vcf` to a per-resource
+/// skip routed through `failed_hrefs`
 /// rather than failing the whole sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VCardParseError(pub(crate) String);
@@ -284,7 +285,7 @@ pub(crate) fn vcard_from_patch(
     let mut insert_at = None;
     let mut saw_fn = false;
     for group in logical_line_groups(source) {
-        let head = group.logical_head();
+        let head = group.logical.as_ref();
         let property = property_name(head);
         if property.as_deref() == Some("END") {
             insert_at = Some(preserved.len());
@@ -293,8 +294,7 @@ pub(crate) fn vcard_from_patch(
             saw_fn = true;
         }
         let replace_photo = (patch.photo_url.is_some() || patch.photo.is_some())
-            && (property.as_deref() == Some("PHOTO")
-                || (group.physical.len() > 1 && !head.contains([';', ':'])))
+            && property.as_deref() == Some("PHOTO")
             && should_replace_photo(&group, patch);
         if replace_photo || should_replace_property(property.as_deref(), patch) {
             if let Some(prefix) = line_group_prefix(head) {
@@ -406,7 +406,7 @@ enum VCardVersion {
 
 fn detect_version(source: &str) -> VCardVersion {
     for group in logical_line_groups(source) {
-        let head = group.logical_head();
+        let head = group.logical.as_ref();
         if property_name(head).as_deref() == Some("VERSION") {
             let value = head.split_once(':').map(|(_, value)| value).unwrap_or("");
             if value.trim().starts_with("3.") {
@@ -871,11 +871,7 @@ fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool
 }
 
 fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
-    let mut unfolded = group.logical_head().to_string();
-    for continuation in group.physical.iter().skip(1) {
-        unfolded.push_str(&continuation[1..]);
-    }
-    let Ok(content) = split_content_line(&unfolded) else {
+    let Ok(content) = split_content_line(&group.logical) else {
         return false;
     };
     if content.name != "PHOTO" {
@@ -945,22 +941,36 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
     let mut phone_preferences = Vec::new();
     let mut address_preferences = Vec::new();
 
-    // caldata's LineReader unfolds physical lines into logical content lines,
-    // deleting exactly one leading WSP per RFC 6350 sec 3.2 (the old
-    // hand-rolled unfolder ate the whole leading run). Param/value splitting is
-    // done by `split_content_line`, which honors quoted parameter values that
-    // legally contain `:`/`;`/`,` - the mis-split the old `split_once(':')`
-    // path had - and keeps every TYPE value rather than the first.
-    for line in LineReader::from_slice(data.as_bytes()) {
-        let line = line.map_err(|error| VCardParseError(error.to_string()))?;
-        let content = split_content_line(line.as_str()).map_err(VCardParseError)?;
+    // Use the same soft-break grouping as the patch writer when a physical
+    // line can end in a soft break. The usual path keeps caldata unfolding.
+    let might_have_soft_break = data.contains("=\r\n") || data.contains("=\n");
+    let ordinary = (!might_have_soft_break)
+        .then(|| LineReader::from_slice(data.as_bytes()))
+        .into_iter()
+        .flatten()
+        .map(|line| {
+            line.map(|line| line.inner)
+                .map_err(|error| VCardParseError(error.to_string()))
+        });
+    let legacy = might_have_soft_break
+        .then(|| logical_line_groups(data))
+        .into_iter()
+        .flatten()
+        .map(|group| Ok(group.logical));
+    for line in ordinary.chain(legacy) {
+        let line = line?;
+        let line = line.as_ref();
+        if line.is_empty() {
+            continue;
+        }
+        let content = split_content_line(line).map_err(VCardParseError)?;
         let name = content.name.as_str();
         let raw_value = content.value.as_str();
-        let value = unescape_text(raw_value);
+        let value = content.text(raw_value);
         match name {
             "FN" if !value.is_empty() => parsed.display_name = Some(value),
             "N" if !raw_value.is_empty() => {
-                structured_name = Some(display_name_from_n(raw_value));
+                structured_name = Some(display_name_from_n(&split_components(&content)));
             }
             "EMAIL" if !value.is_empty() && (!directory || !value.trim().is_empty()) => {
                 parsed.emails.push(ContactEmail {
@@ -983,8 +993,8 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                 if value.is_empty() {
                     continue;
                 }
-                let components = split_components(raw_value);
-                let org_group = line_group_prefix(line.as_str()).map(str::to_owned);
+                let components = split_components(&content);
+                let org_group = line_group_prefix(line).map(str::to_owned);
                 current_org = Some((parsed.organizations.len(), org_group));
                 parsed.organizations.push(ContactOrganization {
                     // Preserve the ORG `;`-structure: join non-empty components
@@ -1004,7 +1014,7 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                 if directory && parsed.first_title.is_none() {
                     parsed.first_title = Some(value.clone());
                 }
-                let title_group = line_group_prefix(line.as_str());
+                let title_group = line_group_prefix(line);
                 if let Some((index, org_group)) = &current_org
                     && parsed.organizations[*index].title.is_none()
                     && match (org_group.as_deref(), title_group) {
@@ -1027,7 +1037,7 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
             }
             "ADR" if !raw_value.is_empty() => {
                 parsed.addresses.push(address_from_adr(
-                    raw_value,
+                    &split_components(&content),
                     &content.params,
                     has_type_primary(&content.params),
                 ));
@@ -1076,6 +1086,56 @@ struct ContentLine {
     name: String,
     params: Vec<(String, Vec<String>)>,
     value: String,
+}
+
+impl ContentLine {
+    fn param(&self, key: &str) -> impl Iterator<Item = &str> {
+        self.params
+            .iter()
+            .filter(move |(name, _)| name == key)
+            .flat_map(|(_, values)| values.iter().map(String::as_str))
+    }
+
+    fn is_quoted_printable(&self) -> bool {
+        self.param("ENCODING")
+            .any(|value| value.eq_ignore_ascii_case("quoted-printable"))
+    }
+
+    fn text(&self, value: &str) -> String {
+        if self.is_quoted_printable() {
+            let bytes = decode_quoted_printable(value);
+            let charset = self.param("CHARSET").next().unwrap_or_default();
+            if charset.eq_ignore_ascii_case("iso-8859-1") {
+                return unescape_text(&bytes.into_iter().map(char::from).collect::<String>());
+            }
+            // Keep the field readable if the declared charset is unusable.
+            // Importers also emit UTF-8 without declaring a charset.
+            if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                return unescape_text(decoded);
+            }
+        }
+        unescape_text(value)
+    }
+}
+
+fn decode_quoted_printable(value: &str) -> Vec<u8> {
+    let mut bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if byte == b'='
+            && let Some(hex) = rest.get(..2)
+            && hex.iter().all(u8::is_ascii_hexdigit)
+            && let Ok(hex) = std::str::from_utf8(hex)
+            && let Ok(octet) = u8::from_str_radix(hex, 16)
+        {
+            decoded.push(octet);
+            bytes = &rest[2..];
+        } else {
+            decoded.push(byte);
+            bytes = rest;
+        }
+    }
+    decoded
 }
 
 /// Split an unfolded logical line into name, parameters, and value.
@@ -1164,11 +1224,10 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
 }
 
 fn address_from_adr(
-    value: &str,
+    parts: &[String],
     params: &[(String, Vec<String>)],
     is_primary: bool,
 ) -> ContactAddress {
-    let parts = split_components(value);
     // Components 0/1 are po-box and extended-address. The shared model has no
     // dedicated slots, so rather than silently merging them into the street (or
     // dropping them as the old code did), carry any non-empty po-box/extended
@@ -1196,8 +1255,7 @@ fn non_empty_part(value: Option<&String>) -> Option<String> {
     value.filter(|value| !value.is_empty()).cloned()
 }
 
-fn display_name_from_n(value: &str) -> String {
-    let parts = split_components(value);
+fn display_name_from_n(parts: &[String]) -> String {
     let family = parts.first().map(String::as_str).unwrap_or_default();
     let given = parts.get(1).map(String::as_str).unwrap_or_default();
     let additional = parts.get(2).map(String::as_str).unwrap_or_default();
@@ -1210,43 +1268,30 @@ fn display_name_from_n(value: &str) -> String {
         .join(" ")
 }
 
-fn split_components(value: &str) -> Vec<String> {
+fn split_components(content: &ContentLine) -> Vec<String> {
     let mut components = Vec::new();
-    let mut current = String::new();
+    let mut start = 0;
     let mut escaped = false;
-    for ch in value.chars() {
-        if escaped {
-            current.push('\\');
-            current.push(ch);
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == ';' {
-            components.push(unescape_text(&current));
-            current.clear();
-        } else {
-            current.push(ch);
+    // Only wire separators divide components. A decoded =3B stays in the
+    // component so an imported street or company name keeps its punctuation.
+    for (index, ch) in content.value.char_indices() {
+        if ch == ';' && !escaped {
+            components.push(content.text(&content.value[start..index]));
+            start = index + 1;
         }
+        escaped = ch == '\\' && !escaped;
     }
-    if escaped {
-        current.push('\\');
-    }
-    components.push(unescape_text(&current));
+    components.push(content.text(&content.value[start..]));
     components
 }
 
-/// One logical content line as a run of physical lines: the head plus any
-/// folded continuation lines (those starting with SPACE or TAB). Carries its
-/// own physical shape so it can be re-emitted verbatim on the patch path.
+/// One logical content line and the physical lines the patch path re-emits.
 struct LineGroup<'a> {
+    logical: Cow<'a, str>,
     physical: Vec<&'a str>,
 }
 
-impl<'a> LineGroup<'a> {
-    fn logical_head(&self) -> &'a str {
-        self.physical.first().copied().unwrap_or_default()
-    }
-
+impl LineGroup<'_> {
     fn push_verbatim(&self, out: &mut String) {
         for line in &self.physical {
             out.push_str(line);
@@ -1255,25 +1300,40 @@ impl<'a> LineGroup<'a> {
     }
 }
 
-/// Group `source` into logical lines without unfolding their content, so
-/// preserved lines can be re-emitted byte for byte. CR is trimmed from each
-/// physical line and re-added on emit; folding markers (leading WSP) stay
-/// attached to the continuation lines they belong to.
-fn logical_line_groups(source: &str) -> Vec<LineGroup<'_>> {
-    let mut groups: Vec<LineGroup<'_>> = Vec::new();
-    for raw in source.lines() {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if (line.starts_with(' ') || line.starts_with('\t'))
-            && let Some(last) = groups.last_mut()
-        {
-            last.physical.push(line);
-        } else {
-            groups.push(LineGroup {
-                physical: vec![line],
-            });
+/// Unfold exactly one leading space or tab on an ordinary fold. A quoted-
+/// printable soft break ends in '=' and may continue without indentation.
+fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
+    let mut lines = source.lines().peekable();
+    std::iter::from_fn(move || {
+        let head = lines.next()?;
+        let mut logical = Cow::Borrowed(head);
+        let mut physical = vec![head];
+        let mut quoted_printable = None;
+        while let Some(&next) = lines.peek() {
+            let soft_break = !next.is_empty()
+                && logical.ends_with('=')
+                && *quoted_printable.get_or_insert_with(|| {
+                    split_content_line(&logical).is_ok_and(|line| line.is_quoted_printable())
+                });
+            if soft_break {
+                logical.to_mut().pop();
+                logical.to_mut().push_str(next);
+            } else if let Some(fold) = next.strip_prefix([' ', '\t']) {
+                if logical.is_empty() {
+                    logical = Cow::Borrowed(next);
+                } else {
+                    logical.to_mut().push_str(fold);
+                }
+                // An ordinary fold may complete an encoding parameter.
+                quoted_printable = None;
+            } else if !next.is_empty() {
+                break;
+            }
+            physical.push(next);
+            lines.next();
         }
-    }
-    groups
+        Some(LineGroup { logical, physical })
+    })
 }
 
 fn type_param(
@@ -1618,6 +1678,63 @@ mod tests {
             Some("https://example.test/a.jpg")
         );
         assert_eq!(contact.photo, ContactPhotoState::Absent);
+    }
+
+    #[test]
+    fn quoted_printable_projects_personal_and_directory_text() {
+        let source = concat!(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\n",
+            "FN;encoding=\"quoted-printable\":=4Aane=20J=C3=B6=\r\n",
+            "rg\r\n",
+            "EMAIL;WORK;ENCODING=QUOTED-PRINTABLE:jane=40example.test\r\n",
+            "ORG;ENCODING=QUOTED-PRINTABLE:Field=3BOffice;Res=65arch\r\n",
+            "TITLE;ENCODING=QUOTED-PRINTABLE:Anal=79st\r\n",
+            "ADR;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:;;Rue=3B=20d'=E9t=E9;Paris;;;;\r\n",
+            "NOTE;ENCODING=QUOTED-PRINTABLE:First=0D=0A=\r\n",
+            "  Second=3D=ZZ\r\nEND:VCARD\r\n",
+        );
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        assert_eq!(contact.display_name.as_deref(), Some("Jane J\u{f6}rg"));
+        assert_eq!(contact.emails[0].value, "jane@example.test");
+        assert_eq!(contact.emails[0].kind.as_deref(), Some("work"));
+        assert_eq!(contact.addresses[0].street, ["Rue; d'\u{e9}t\u{e9}"]);
+        assert_eq!(contact.addresses[0].locality.as_deref(), Some("Paris"));
+        assert_eq!(contact.notes.as_deref(), Some("First\r\n  Second==ZZ"));
+
+        let directory = directory_from_vcard(source).unwrap().unwrap();
+        assert_eq!(directory.display_name, contact.display_name);
+        assert_eq!(directory.email, "jane@example.test");
+        assert_eq!(directory.company.as_deref(), Some("Field;Office"));
+        assert_eq!(directory.department.as_deref(), Some("Research"));
+        assert_eq!(directory.title.as_deref(), Some("Analyst"));
+    }
+
+    #[test]
+    fn quoted_printable_patch_removes_only_the_replaced_value_and_its_wrap() {
+        let name = "N;ENCODING=QUOTED-PRINTABLE:Doe;=4Aane;;;\r\n";
+        let note = "NOTE;ENCODING=QUOTED-PRINTABLE:Old=\r\nTEL:old note content\r\n";
+        let source = format!(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\n{name}{note}EMAIL:jane=40example.test\r\nEND:VCARD\r\n"
+        );
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        assert_eq!(current.display_name.as_deref(), Some("Jane Doe"));
+        assert_eq!(current.emails[0].value, "jane=40example.test");
+
+        let preserve = vcard_from_patch(&current, &source, &ContactPatch::default());
+        assert!(preserve.contains(note));
+        let updated = vcard_from_patch(
+            &current,
+            &source,
+            &ContactPatch {
+                notes: Some(Some("New".to_string())),
+                ..Default::default()
+            },
+        );
+        assert!(updated.contains(name));
+        assert!(!updated.contains("TEL:"));
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
+        assert_eq!(contact.notes.as_deref(), Some("New"));
+        assert!(contact.phones.is_empty());
     }
 
     /// A TITLE with no ORG above it used to be dropped on read, which also

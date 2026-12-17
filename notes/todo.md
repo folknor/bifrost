@@ -315,11 +315,6 @@ Narrow edge cases, audits with no known defect, and design work.
   (`range_walk` in `crates/caldav/src/account.rs` binds the plan, not the
   lane). The PROPFIND fallback of `list_event_hrefs_filtered` can admit an
   untyped VTODO that a later filtered REPORT reports `Destroyed`.
-- **Legacy quoted-printable vCard values are projected undecoded.**
-  `parse_vcard_for` (`crates/carddav/src/vcard.rs`) runs `unescape_text` but
-  never decodes `ENCODING=QUOTED-PRINTABLE` (vCard 2.1), so such a card shows
-  and matches `=4Aane` instead of `Jane`. Outside CardDAV's required vCard
-  3.0 support, but real address books still hold 2.1 imports.
 - **`match_limit_exceeded` and `filter_unsupported` match their condition by
   body substring.** `crates/dav-core/src/error.rs` lowercases the body and
   looks for `number-of-matches-within-limits`, not for the `DAV:` element

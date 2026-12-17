@@ -271,14 +271,24 @@ Parsing uses caldata's `LineReader` for RFC 6350 unfolding (exactly one
 leading WSP), then `split_content_line`, which handles quoted parameter values
 with `:`, `;` and `,` and keeps every TYPE value (caldata's `get_param` keeps
 only the first). vCard 3.0 bare-parameter shorthand (`EMAIL;WORK:`) reads as a
-TYPE value. A malformed body (unterminated quote, missing value, invalid
-UTF-8 in a folded run) is a `VCardParseError`: on `failed_ids` in bulk lanes,
+TYPE value. A malformed content line such as an unterminated parameter quote
+or missing value delimiter is a `VCardParseError`: on `failed_ids` in bulk lanes,
 `parse_error` on single reads. A present-but-empty value is indistinguishable
 from absent.
 
+For legacy imports, personal and directory text projection honors
+`ENCODING=QUOTED-PRINTABLE` (vCard 2.1 sections 2.1.3 and 2.1.5). The reader
+joins soft-wrapped lines before decoding, and splits structured values at
+wire separators so an encoded semicolon stays inside its component. Decoded
+bytes read as UTF-8 or as Latin-1 for `CHARSET=ISO-8859-1`. Invalid hex
+escapes stay literal, and a value whose decoded bytes cannot be read keeps
+its wire text so the rest of the imported contact stays available.
+
 The writer splices: preserved lines are re-emitted byte for byte on their
 physical line groups, and only new lines are folded (the 75-octet budget
-reserves the continuation space). The VERSION line picks the emitted forms:
+reserves the continuation space). A quoted-printable soft continuation
+belongs to the same group, so replacing its field also removes that
+continuation. The VERSION line picks the emitted forms:
 
 | Field | vCard 4.0 | vCard 3.0 |
 |---|---|---|
