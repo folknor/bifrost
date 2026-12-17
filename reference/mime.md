@@ -109,7 +109,8 @@ length.
 
 `HeaderMap::message_ids` extracts nonempty structural angle-delimited
 identifiers across all occurrences of a header, preserving order and ignoring
-angle brackets inside quoted strings and nested comments. The free function
+angle brackets inside quoted strings, nested comments and no-fold domain
+literals in strict IDs. The free function
 `first_message_id(raw)` borrows its result from the raw value, uses the same
 scanner and retains a trimmed bare-value fallback when there is no structural
 opening angle bracket. Empty or unfinished structural brackets do not become
@@ -216,9 +217,11 @@ header (on a send, `SendRequest::origination_date` resolved through
 bodies with a `multipart/mixed` wrapper for inline attachments, and a
 sender-domain `Message-ID` (never a machine hostname), unless the send
 carries a caller-chosen `SendRequest::message_id`, which
-`send_request_to_rfc5322` validates (`message_id::validate_message_id`: one
-plain `left@right` id with no whitespace, control, bracket, comment, quote or
-backslash) and writes verbatim in one bracket pair instead.
+`send_request_to_rfc5322` validates and writes verbatim in one bracket pair.
+`message_id::validate_message_id` applies RFC 5322 section 3.6.4's non-obsolete
+grammar with the UTF-8 extension from RFC 6532 section 3.2. Supply a dot-atom
+before `@` and a dot-atom or no-fold literal after it. The send journal uses
+that spelling to find the message after an ambiguous send.
 
 `References` is written by `write_references`: each entry as exactly one
 `<id>` (a bare `a@b` is bracketed, `reference_id` strips one matched pair from

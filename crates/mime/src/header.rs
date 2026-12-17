@@ -474,7 +474,8 @@ pub fn first_message_id(raw: &str) -> Option<&str> {
 /// Finds non-empty `<...>` tokens outside quoted strings and comments.
 ///
 /// RFC 5322 Section 3.6.4 uses angle brackets as the structural `msg-id`
-/// delimiters. Quoted strings and comments may contain literal brackets.
+/// delimiters. Quoted strings, comments and domain literals may contain
+/// literal angle brackets.
 fn structural_angle_tokens(raw: &str) -> impl Iterator<Item = &str> {
     let mut offset = 0;
     std::iter::from_fn(move || {
@@ -530,6 +531,18 @@ fn find_structural_angle(raw: &str, start: usize, target: u8) -> Option<usize> {
         match byte {
             b'"' => in_quotes = true,
             b'(' => comment_depth = 1,
+            b'[' if target == b'>' && idx > start && bytes[idx - 1] == b'@' => {
+                // A caller-chosen no-fold literal can contain '>', quotes
+                // and parentheses as data. Keep the whole id for correlation.
+                if let Some(end) = raw[idx + 1..].find(['[', ']']) {
+                    let end = idx + 1 + end;
+                    if bytes.get(end..end + 2) == Some(b"]>")
+                        && bifrost_types::message_id::message_id_fault(&raw[start..=end]).is_none()
+                    {
+                        return Some(end + 1);
+                    }
+                }
+            }
             _ if byte == target => return Some(idx),
             _ => {}
         }

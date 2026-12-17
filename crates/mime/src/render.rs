@@ -106,7 +106,7 @@ pub struct RenderedMessage {
 ///   requested `Date` instant is out of range (see
 ///   [`SendRequest::resolve_origination_date`]).
 /// - `Request(InvalidArgument)` naming `message_id` when
-///   `request.message_id` is not one `left@right` id (see
+///   `request.message_id` fails the caller-chosen ID grammar (see
 ///   [`bifrost_types::message_id::validate_message_id`]). A valid one is
 ///   emitted verbatim in place of a minted id.
 pub fn send_request_to_rfc5322(
@@ -794,25 +794,33 @@ mod tests {
     #[test]
     fn a_caller_message_id_is_written_verbatim_into_both_bodies() {
         let default_from = addr(None, "me@sender.test");
-        for given in ["journal.42@client.test", "<journal.42@client.test>"] {
+        for (given, expected) in [
+            ("journal.42@client.test", "journal.42@client.test"),
+            ("<journal.42@client.test>", "journal.42@client.test"),
+            ("<journal.42@[x@>\"(y]>", "journal.42@[x@>\"(y]"),
+        ] {
             let request = send_request(|r| {
                 r.to = vec![addr(None, "a@example.com")];
                 r.bcc = vec![addr(None, "b@example.com")];
                 r.message_id = Some(given.to_owned());
             });
             let rendered = send_request_to_rfc5322(&request, &default_from).expect("renders");
-            assert_eq!(rendered.message_id, "journal.42@client.test");
+            assert_eq!(rendered.message_id, expected);
             for body in [&rendered.raw, rendered.sent_copy.as_ref().unwrap()] {
                 let headers = crate::split_header_block(body).header;
                 assert_eq!(
                     crate::HeaderMap::parse(headers).message_ids("message-id"),
-                    ["journal.42@client.test"]
+                    [expected]
+                );
+                assert_eq!(
+                    crate::HeaderMap::parse(headers).submission_message_id(),
+                    Ok(Some(expected))
                 );
             }
         }
         let request = send_request(|r| {
             r.to = vec![addr(None, "a@example.com")];
-            r.message_id = Some("no-at-sign".to_owned());
+            r.message_id = Some("a:b@c".to_owned());
         });
         let err = send_request_to_rfc5322(&request, &default_from).unwrap_err();
         assert_eq!(

@@ -284,14 +284,13 @@ fn is_atext(c: char) -> bool {
     }
 }
 
+fn dot_atom(text: &str) -> bool {
+    text.split('.')
+        .all(|atom| !atom.is_empty() && atom.chars().all(is_atext))
+}
+
 /// A bare `dot-atom-text "@" dot-atom-text`.
 fn bare_id(word: &str) -> bool {
-    let dot_atom = |text: &str| {
-        !text.is_empty()
-            && text
-                .split('.')
-                .all(|label| !label.is_empty() && label.chars().all(is_atext))
-    };
     word.split_once('@')
         .is_some_and(|(left, right)| dot_atom(left) && dot_atom(right))
 }
@@ -384,17 +383,17 @@ fn skip_cfws(chars: &[char], mut i: usize) -> Option<usize> {
     }
 }
 
-/// The plain-id subset a caller-chosen Message-ID is held to: not empty, no
-/// whitespace or control, and no bracket, comment, quote or backslash inside
-/// the id (a lone bracket on one side included).
-fn plain_id_fault(entry: &str) -> Option<&'static str> {
-    let id = reference_id(entry);
-    (id.is_empty()
-        || entry.chars().any(|c| c.is_whitespace() || c.is_control())
-        || id
-            .chars()
-            .any(|c| matches!(c, '<' | '>' | '(' | ')' | '"' | '\\')))
-    .then_some("not a plain message id")
+/// RFC 5322 sections 3.4.1 and 3.6.4, with non-obsolete `dtext` and the
+/// same RFC 6532 UTF-8 allowance as atoms.
+fn no_fold_literal(text: &str) -> bool {
+    text.strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+        .is_some_and(|text| {
+            text.chars().all(|c| match c {
+                '!'..='Z' | '^'..='~' => true,
+                c => !c.is_ascii() && !c.is_whitespace() && !c.is_control(),
+            })
+        })
 }
 
 /// The id inside an entry: one matched `<...>` pair removed, nothing else;
@@ -441,23 +440,18 @@ pub fn validate_references(
 }
 
 /// Why `id` cannot be written as a caller-chosen `Message-ID`
-/// (`SendRequest::message_id`), or `None` when it can. The id must have no
-/// whitespace, control, bracket, comment, quote or backslash (the obsolete
-/// spellings [`reference_entry_fault`] accepts on a received id are never
-/// minted), and the RFC 5322 `id-left "@" id-right` shape, since a JMAP
-/// server or a strict reader refuses an id without one, and a journal
-/// holding it would match nothing.
+/// (`SendRequest::message_id`), or `None` when it can. Require the
+/// non-obsolete `dot-atom-text "@" (dot-atom-text / no-fold-literal)`
+/// grammar, optionally wrapped in one pair of angle brackets. UTF-8 text
+/// is accepted without whitespace or controls. Send journals need an id
+/// that a strict server can store and return with the caller's spelling.
 #[must_use]
 pub fn message_id_fault(id: &str) -> Option<&'static str> {
-    if plain_id_fault(id).is_some() {
-        return Some("a Message-ID must be one message id");
-    }
-    match reference_id(id).split_once('@') {
-        Some((left, right)) if !left.is_empty() && !right.is_empty() && !right.contains('@') => {
-            None
-        }
-        _ => Some("a Message-ID must have the form left@right"),
-    }
+    let valid = reference_id(id)
+        .split_once('@')
+        .is_some_and(|(left, right)| dot_atom(left) && (dot_atom(right) || no_fold_literal(right)));
+    (!valid)
+        .then_some("a Message-ID must have a dot-atom before @ and a dot-atom or literal after it")
 }
 
 /// Validate a caller-chosen `Message-ID` and return it without its angle
@@ -495,11 +489,48 @@ mod tests {
 
     #[test]
     fn a_caller_message_id_is_one_left_at_right_id() {
-        for ok in ["<a@b>", "a@b", "<a.1@b.example>", "<\u{e9}@b>"] {
+        for ok in [
+            "<a@b>",
+            "a@b",
+            "<a.1@b.example>",
+            "<\u{e9}@b>",
+            "a@[1.2.3.4]",
+            "<a@[IPv6:2001:db8::1]>",
+            "a@[]",
+            "a@[x@>\"(y]",
+            "a@[\u{e9}]",
+        ] {
             assert_eq!(message_id_fault(ok), None, "{ok:?}");
         }
         for bad in [
-            "", "<>", "a", "<a>", "@b", "a@", "<a@>", "a@b@c", "<a b@c>", "<a@b",
+            "a..b@c",
+            ".a@c",
+            "a.@c",
+            "a:b@c",
+            "a@.b",
+            "a@b.",
+            "a@b..c",
+            "a@b:c",
+            "",
+            "<>",
+            "a",
+            "<a>",
+            "@b",
+            "a@",
+            "<a@>",
+            "a@b@c",
+            "<a b@c>",
+            "<a@b",
+            "a@[x y]",
+            "a@[x\\y]",
+            "a@[x[y]",
+            "a@[x",
+            "a@[x]y",
+            "a@[x\u{1}]",
+            "\"a\"@b",
+            "a(comment)@b",
+            " a@b",
+            "<<a@b>>",
         ] {
             assert!(message_id_fault(bad).is_some(), "{bad:?}");
         }
@@ -509,7 +540,7 @@ mod tests {
             Some("a@b")
         );
         assert_eq!(validate_message_id(None, Protocol::Imap, op).unwrap(), None);
-        let err = validate_message_id(Some("a"), Protocol::Imap, op).unwrap_err();
+        let err = validate_message_id(Some("a..b@c"), Protocol::Jmap, op).unwrap_err();
         assert!(matches!(
             err.chain().outermost(),
             crate::Cause::Request(crate::RequestCause::InvalidArgument {

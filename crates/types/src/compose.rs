@@ -443,9 +443,9 @@ pub struct SendRequest {
     /// message that does not exist.
     ///
     /// Validated by [`crate::message_id::validate_message_id`] before any
-    /// provider I/O. It accepts one `left@right` id holding no whitespace,
-    /// control character, or `<>()"\` inside its brackets. A bad id is
-    /// refused as `Request(Malformed)`, with an `InvalidArgument` cause
+    /// provider I/O. It accepts a dot-atom before `@` and a dot-atom or
+    /// no-fold literal after it. A bad id is refused as `Request(Malformed)`,
+    /// with an `InvalidArgument` cause
     /// naming `message_id`. The caller owns the id's uniqueness. Reusing
     /// one across distinct messages merges them in every reader's
     /// threading.
