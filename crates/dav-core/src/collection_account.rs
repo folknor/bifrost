@@ -848,13 +848,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
         let total = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
         let slice = candidates.slice_after(watermark, page_size);
         let fetched = fetch(slice.items).await?;
-        let skipped_scopes = Self::skipped_scope(
-            collection,
-            crate::collection::worse_recovery_option(
-                candidates.degraded().cloned(),
-                fetched.degraded,
-            ),
-        );
+        let skipped_scopes = Self::skipped_scope(collection, fetched.degraded);
         failed_hrefs.extend(fetched.report.failed_hrefs());
         let mut items = Vec::new();
         let mut materialized = HashSet::new();

@@ -68,7 +68,7 @@ pub use multistatus::{
     parse_collection_property_in_namespace, parse_multistatus,
 };
 pub use query::{
-    FilteredHrefs, HrefQuery, NeedleSpaces, PageCandidates, server_text_needle,
+    FilteredHrefs, HrefQuery, NeedleSpaces, PageCandidates, listing_may_answer, server_text_needle,
     sorted_candidate_hrefs,
 };
 pub use snapshot::{

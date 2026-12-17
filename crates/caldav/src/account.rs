@@ -59,8 +59,11 @@ const EVENT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
 /// The text-search prefilter's shape, bound into every search cursor: three
 /// text-match legs sent the query's inert run, an ATTENDEE presence leg, and a
-/// result limit (top-level or inside the 207) degrading to the listing.
-const SEARCH_PLAN: &str = "text3-inert-run-attendee-presence-limit207";
+/// result limit (top-level or inside the 207) degrading to the listing, as
+/// does a failed leg the listing may answer for (`listing_may_answer`): a
+/// candidate set missing a leg is never sliced. Cursors minted before that
+/// last rule may sit past a match the missing leg held, so they restart.
+const SEARCH_PLAN: &str = "text3-inert-run-attendee-presence-limit207-complete-legs";
 
 /// The range walk's candidate shape, bound into every range cursor. A cursor
 /// minted while an in-207 result limit was still served as the whole answer
@@ -691,7 +694,7 @@ impl Account for CalDavAccount {
                 // A walk the listing started stays on the listing: its pages
                 // were judged by the listing's guard, and re-probing the
                 // REPORT could only switch it (and restart it) again.
-                _ if cursor_lane == Some(RangeLane::Listing) => FilteredHrefs::FilterUnsupported,
+                _ if cursor_lane == Some(RangeLane::Listing) => FilteredHrefs::ListInstead,
                 Some((range_start, range_end, timezone)) => {
                     client
                         .query_event_hrefs_in_range(
@@ -706,7 +709,7 @@ impl Account for CalDavAccount {
                 // a time-range (RFC 4791 needs end after start), but its
                 // all-day rows still belong to it: the listing and the guard
                 // find them by label.
-                None => FilteredHrefs::FilterUnsupported,
+                None => FilteredHrefs::ListInstead,
             };
             let (candidates, lane) = match filtered {
                 FilteredHrefs::Matched(query) => (query, RangeLane::Report),
@@ -719,7 +722,7 @@ impl Account for CalDavAccount {
                 // lets the consumer replace the partial view; the restarted
                 // walk then probes afresh and stays on whichever lane serves
                 // its first page.
-                FilteredHrefs::FilterUnsupported if cursor_lane == Some(RangeLane::Report) => {
+                FilteredHrefs::ListInstead if cursor_lane == Some(RangeLane::Report) => {
                     return Err(AccountError::invalid_page_cursor(
                         operation,
                         bifrost_types::Protocol::CalDav,
@@ -730,7 +733,7 @@ impl Account for CalDavAccount {
                 // A server that will not run the filter must not fail the
                 // call. Listing the collection is the degrade: it costs one
                 // depth-1 PROPFIND and still hydrates only the page.
-                FilteredHrefs::FilterUnsupported => (
+                FilteredHrefs::ListInstead => (
                     listing_candidates(&client, &calendar_url, operation).await?,
                     RangeLane::Listing,
                 ),
@@ -1253,8 +1256,8 @@ async fn listing_candidates(
 }
 
 /// The text-search lane's candidate hrefs: the server-side prefilter for a
-/// real query, the depth-1 listing for a match-all or a server that will not
-/// run the filter. Both lanes page the same way afterwards, which is what
+/// real query, the depth-1 listing for a match-all, a server that will not
+/// run the filter, or a lost leg the listing may answer for. Both lanes page the same way afterwards, which is what
 /// keeps one cursor valid across a mid-walk degrade. Both can lose individual
 /// resources inside their 207, so both feed `failed_ids`.
 async fn search_candidates(
@@ -1267,7 +1270,7 @@ async fn search_candidates(
     }
     match client.query_event_hrefs_text(calendar_url, query).await? {
         FilteredHrefs::Matched(candidates) => Ok(candidates),
-        FilteredHrefs::FilterUnsupported => {
+        FilteredHrefs::ListInstead => {
             listing_candidates(client, calendar_url, AccountOperation::EventSearch).await
         }
     }
@@ -3952,6 +3955,104 @@ mod tests {
             "four legs, then the listing and the page"
         );
         assert_eq!(requests[4].method.as_str(), "PROPFIND");
+    }
+
+    fn status_response(status: StatusCode) -> DavResponse {
+        DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body: String::new(),
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/cal/")
+                .expect("test DAV URL"),
+        }
+    }
+
+    /// A text leg that fails outright is never served around: slicing the
+    /// other legs' union would put the page's watermark past `a`, a match only
+    /// the failed DESCRIPTION leg names, and no later page of the walk would
+    /// go back for it. The listing answers instead, so `a` is on page one and
+    /// the page is complete.
+    #[tokio::test]
+    async fn a_failed_text_leg_lists_rather_than_slicing_past_its_matches() {
+        let others = wrap(&[queried("b"), queried("c")]);
+        let script = dav_script([
+            cal_multistatus(others.clone()),
+            // An unparseable 207: a 5xx would be replayed by the transport
+            // first, which is not what this test is about.
+            cal_multistatus("<D:multistatus".to_string()),
+            cal_multistatus(others.clone()),
+            cal_multistatus(others),
+            cal_multistatus(wrap(&[queried("a"), queried("b"), queried("c")])),
+            cal_multistatus(wrap(&[hydrated("a"), hydrated("b")])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let page = account
+            .event_search(EventSearchRequest {
+                query: "plan".to_string(),
+                calendar_id: None,
+                limit: Some(2),
+                page_cursor: None,
+                include_cancelled: false,
+            })
+            .await
+            .expect("a failed leg the listing may answer for degrades");
+
+        assert_eq!(
+            event_ids(&page),
+            vec![
+                "https://dav.example.test/cal/a.ics".to_string(),
+                "https://dav.example.test/cal/b.ics".to_string(),
+            ]
+        );
+        assert!(page.skipped_scopes.is_empty(), "the listing is complete");
+        let requests = transcripts(&script);
+        let methods: Vec<_> = requests.iter().map(|r| r.method.as_str()).collect();
+        assert_eq!(
+            methods.len(),
+            6,
+            "four legs, the listing, the page: {methods:?}"
+        );
+        assert_eq!(
+            methods.iter().filter(|m| **m == "PROPFIND").count(),
+            1,
+            "{methods:?}"
+        );
+    }
+
+    /// An access refusal on one leg is the answer, even beside a leg that
+    /// refused the filter: a PROPFIND that lists names proves nothing about
+    /// reading the bodies, and an Outlook user refused a calendar expects to
+    /// be told rather than shown a partial search.
+    #[tokio::test]
+    async fn an_access_refused_leg_fails_the_search_without_listing() {
+        let others = wrap(&[queried("b")]);
+        let script = dav_script([
+            status_response(StatusCode::FORBIDDEN),
+            status_response(StatusCode::BAD_REQUEST),
+            cal_multistatus(others.clone()),
+            cal_multistatus(others),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let error = account
+            .event_search(EventSearchRequest::new("plan".to_string()))
+            .await
+            .expect_err("the refusal is the answer");
+
+        assert!(
+            matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::NoPermission { .. }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(transcripts(&script).len(), 4, "no listing was sent");
     }
 
     fn collection(href: &str) -> crate::parse::CalendarCollection {

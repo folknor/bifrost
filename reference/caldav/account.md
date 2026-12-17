@@ -174,7 +174,11 @@ An empty search lists the collection (match-all), as does a server refusing
 the text filter or cutting a leg short at its result limit (a top-level `403`
 or `507` naming `DAV:number-of-matches-within-limits`, or a 207 whose
 request-URI response carries `507`); that condition degrades only in the
-shared href-query leg, where a listing fallback exists. The range lane
+shared href-query leg, where a listing fallback exists. A text leg that
+fails outright lists too when the listing may answer for it, and otherwise
+fails the search, so a page is never sliced from a candidate set missing a
+leg ([dav-core/collection.md](../dav-core/collection.md#filtered-queries-and-the-degrade)).
+The range lane
 degrades the same way, and its cursors bind `RANGE_PLAN` so a cursor minted
 from a truncated candidate set restarts. Rebaseline repair cannot list
 instead (the PROPFIND names tasks too), so a result limit there is

@@ -173,6 +173,22 @@ narrow a search with no signal. The degrade lane, the filtered lane and an
 empty search produce the same `HrefQuery`, which is what keeps one cursor
 valid across a mid-walk degrade.
 
+A text search's candidate set is served only complete. The watermark slices
+a page out of the candidates and no later page looks behind it, so a set
+missing one leg's matches would strand them for the rest of the walk, even
+once the leg recovers, and re-issuing the page does not repair it (the
+recovered leg moves the page's upper bound too). So `query_text` answers
+`FilteredHrefs::ListInstead` for a leg that failed in a way the listing may
+answer for (`listing_may_answer`: an unhinted, unscoped transport failure or
+5xx, an unparseable 207, a 413), exactly as for a refused filter. Any other
+leg failure is the call's `Err`, even beside a refused leg, and no listing
+is sent: cancellation, lost or proxy authentication, access and policy
+refusals (a PROPFIND that lists names proves nothing about reading the
+bodies), a retry carrying a server wait or throttle scope, a 404 or other
+generic refusal, and local faults. The most severe failure speaks, carrying
+the others' throttle holds (`displaced_throttle`). Per-resource failures
+inside an answered 207 are not leg failures; they stay on `failed_ids`.
+
 The candidate leg's 207 classifies through `classify_207`
 ([multistatus.md](multistatus.md#whole-body-classification)): a wholly
 refused query is an `Err` with that status's recovery, and a partly refused
@@ -181,7 +197,8 @@ one serves the page with the refused hrefs on `failed_ids`.
 ## Multiget and settlement
 
 Multiget is chunked and text search runs one REPORT per property, each leg
-classified on its own. Legs run concurrently, bounded to
+classified on its own (a failed text leg is settled as above, never into a
+skipped scope). Legs run concurrently, bounded to
 `MULTIGET_LEG_CONCURRENCY` per call and dispatched in order, so the merged
 report and the surviving error do not depend on completion order. That bound
 is a per-call policy for one input-sized fan-out; no account-wide DAV bound

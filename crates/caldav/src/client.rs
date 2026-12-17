@@ -358,7 +358,7 @@ impl CalDavClient {
             }
             // A refused filter and a result limit both leave the listing as
             // the only complete source.
-            _ => Ok(FilteredHrefs::FilterUnsupported),
+            _ => Ok(FilteredHrefs::ListInstead),
         }
     }
 
@@ -391,7 +391,8 @@ impl CalDavClient {
     /// A leg that reports the filter unsupported degrades the WHOLE lane rather
     /// than the one property: answering out of the three properties a server
     /// happened to accept would narrow the search with no signal to the
-    /// consumer.
+    /// consumer. A leg that fails outright is settled by `query_text` the same
+    /// way or fails the search; it never narrows the candidates.
     pub(crate) async fn query_event_hrefs_text(
         &self,
         calendar_url: &str,
@@ -400,7 +401,7 @@ impl CalDavClient {
         let Some(needle) =
             bifrost_dav_core::server_text_needle(query, bifrost_dav_core::NeedleSpaces::Inert)
         else {
-            return Ok(FilteredHrefs::FilterUnsupported);
+            return Ok(FilteredHrefs::ListInstead);
         };
         let bodies = [
             calendar_text_query_body("SUMMARY", &needle),
@@ -3190,7 +3191,7 @@ mod tests {
                 )
                 .await
                 .expect("a refused filter is a degrade, not a failure");
-            assert!(matches!(answer, FilteredHrefs::FilterUnsupported));
+            assert!(matches!(answer, FilteredHrefs::ListInstead));
         }
     }
 

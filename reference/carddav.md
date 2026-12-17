@@ -245,7 +245,10 @@ local match can accept a spelling the server never matched. An Outlook user
 searching for a number or street expects the contact who has it. The price
 is that every card with a phone or address is a candidate, so pages can be
 sparse or empty before a match. A result limit, at the top level or inside
-the 207, degrades like a refused filter. `estimated_total` is the candidate
+the 207, degrades like a refused filter, as does a failed leg the listing
+may answer for; any other leg failure fails the search
+([dav-core/collection.md](dav-core/collection.md#filtered-queries-and-the-degrade)).
+`estimated_total` is the candidate
 count. The degrade lane, and an empty query, is the depth-1 listing
 `contacts_list` takes. The href is also the `native_id`, so a mid-walk
 degrade neither re-serves nor skips. The walk criteria are the operation and

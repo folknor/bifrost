@@ -18,27 +18,32 @@ use crate::DavHrefKey;
 pub enum FilteredHrefs {
     /// The server ran the filter and named these resources.
     Matched(HrefQuery),
-    /// The server will not run this filter. Both specs leave the filter grammar
-    /// a server must support largely open, and plenty support none of it, so a
-    /// refusal is a capability answer rather than a failure: the caller degrades
-    /// to listing the collection and matching locally over the page, which is
-    /// what these lanes did unconditionally before the filter was pushed to the
-    /// server.
-    FilterUnsupported,
+    /// The filter produced no complete answer, so the caller lists the
+    /// collection and matches locally over the page, which is what these lanes
+    /// did unconditionally before the filter was pushed to the server. Reached
+    /// when the server will not run the filter (both specs leave the grammar a
+    /// server must support largely open, and plenty support none of it), when
+    /// it hit a result limit, when a text leg failed in a way the listing may
+    /// answer instead ([`listing_may_answer`]), and when a needle-less query
+    /// has nothing to send.
+    ListInstead,
 }
 
-/// The candidate hrefs one filtered query produced, plus the per-resource and
-/// whole-leg failures its 207 carried.
+/// The candidate hrefs one filtered query produced, plus the per-resource
+/// failures its 207 carried.
+///
+/// There is no whole-leg failure lane: a candidate set is only ever served
+/// complete. A watermark cursor slices the page out of the candidates and
+/// never revisits what sorts before it, so a set missing one leg's matches
+/// would strand them behind the watermark for the rest of the walk, even
+/// after the leg recovers, with no repair a consumer could run (re-issuing
+/// the page lets the recovered leg move the page's upper bound too).
 #[derive(Clone, Default)]
 pub struct HrefQuery {
     pub hrefs: Vec<String>,
     /// Resources the server named but refused inside the 207. They feed
     /// `Page::failed_ids` even though nothing was hydrated for them.
     pub failed_hrefs: Vec<String>,
-    /// The worst classified failure of a leg that did not answer, kept so a
-    /// partially-refused walk reaches the consumer as a skipped scope rather
-    /// than as a silently short result.
-    pub degraded: Option<AccountError>,
 }
 
 impl HrefQuery {
@@ -50,21 +55,38 @@ impl HrefQuery {
         self.hrefs.extend(hrefs);
         self.failed_hrefs.extend(failed_hrefs);
     }
+}
 
-    /// Same rule as the multiget lanes: a query whose every leg failed and which
-    /// observed nothing at all is still a failed call, while a leg that failed
-    /// beside legs that answered keeps its classification in `degraded` and lets
-    /// the page be served.
-    ///
-    /// # Errors
-    ///
-    /// The degraded classification, when nothing was observed anywhere.
-    pub fn settle(self) -> Result<Self, AccountError> {
-        let no_observations = self.hrefs.is_empty() && self.failed_hrefs.is_empty();
-        match self.degraded {
-            Some(error) if no_observations => Err(error),
-            degraded => Ok(Self { degraded, ..self }),
+/// Whether a text leg's failure may be answered by listing the collection
+/// instead, rather than failing the search.
+///
+/// Only failures that say nothing about the caller or the server's pacing
+/// qualify: an unhinted, unscoped transport failure or 5xx, an unparseable
+/// 207 (the listing must pass its own parser before it supplies anything),
+/// and a 413 on the REPORT payload (the PROPFIND is a different request).
+/// Everything else is answered by the failure itself: cancellation, lost or
+/// proxy authentication, access and policy refusals (a PROPFIND that lists
+/// names proves nothing about reading the bodies, and an Outlook user refused
+/// a calendar expects to be told, not shown an empty or partial search), any
+/// retry carrying a server wait or a throttle scope (an immediate PROPFIND
+/// would defeat the wait), a 404 or other generic refusal, and local faults.
+#[must_use]
+pub fn listing_may_answer(error: &AccountError) -> bool {
+    use bifrost_types::{AccountErrorKind, RecoveryClass, RequestErrorKind, RetryReason};
+    match error.recovery() {
+        RecoveryClass::Retry(advice) => {
+            matches!(
+                advice.reason,
+                RetryReason::Transport | RetryReason::ServerUnavailable
+            ) && advice.retry_hint.is_none()
+                && advice.throttle_scope.is_none()
         }
+        RecoveryClass::ProviderContractViolation => true,
+        RecoveryClass::ProviderRefused => matches!(
+            error.kind(),
+            AccountErrorKind::Request(RequestErrorKind::PayloadTooLarge)
+        ),
+        _ => false,
     }
 }
 
@@ -169,13 +191,12 @@ fn keyed_candidates(hrefs: Vec<String>) -> Vec<(DavHrefKey, String)> {
 /// walking batches until it holds enough matches) borrows this per page
 /// instead of re-keying and re-sorting every candidate for every batch; a page
 /// is then a binary search for the watermark plus a copy of the page's own
-/// hrefs. The per-resource and whole-leg failure evidence rides along, since
-/// every page reports it.
+/// hrefs. The per-resource failure evidence rides along, since every page
+/// reports it.
 #[derive(Clone, Default)]
 pub struct PageCandidates {
     keyed: Vec<(DavHrefKey, String)>,
     failed_hrefs: Vec<String>,
-    degraded: Option<AccountError>,
 }
 
 impl From<HrefQuery> for PageCandidates {
@@ -183,7 +204,6 @@ impl From<HrefQuery> for PageCandidates {
         Self {
             keyed: keyed_candidates(query.hrefs),
             failed_hrefs: query.failed_hrefs,
-            degraded: query.degraded,
         }
     }
 }
@@ -204,12 +224,6 @@ impl PageCandidates {
     #[must_use]
     pub fn failed_hrefs(&self) -> &[String] {
         &self.failed_hrefs
-    }
-
-    /// The worst classified failure of a candidate leg that did not answer.
-    #[must_use]
-    pub fn degraded(&self) -> Option<&AccountError> {
-        self.degraded.as_ref()
     }
 
     /// The page after `watermark`, under the same rule as
@@ -354,31 +368,45 @@ mod tests {
         );
     }
 
-    /// A leg that failed beside legs that answered must not throw their answers
-    /// away; a lane that observed nothing at all is still a failure.
+    /// Only a failure that says nothing about the caller or the server's
+    /// pacing lets a listing answer for a failed text leg.
     #[test]
-    fn a_failed_leg_beside_an_answering_one_still_serves_the_page() {
-        let mut query = HrefQuery {
-            degraded: Some(failure()),
-            ..HrefQuery::default()
+    fn only_unhinted_server_and_wire_faults_let_the_listing_answer() {
+        let status = |code: u16, hint: Option<bifrost_types::RetryHint>| {
+            crate::status_error(
+                hint,
+                AccountOperation::EventSearch,
+                reqwest::StatusCode::from_u16(code).expect("valid status"),
+                String::new(),
+                DavProtocol::CalDav,
+            )
         };
-        query.extend(["a".to_string()], []);
-        let settled = query.settle().expect("an observed href survives a bad leg");
-        assert!(settled.degraded.is_some());
-
-        let empty = HrefQuery {
-            degraded: Some(failure()),
-            ..HrefQuery::default()
-        };
-        assert!(empty.settle().is_err());
-
-        // A leg that observed only a REFUSED resource has still answered for
-        // it, so the caller is not sent back to re-walk it.
-        let mut only_failed = HrefQuery {
-            degraded: Some(failure()),
-            ..HrefQuery::default()
-        };
-        only_failed.extend([], ["a".to_string()]);
-        assert!(only_failed.settle().is_ok());
+        let hint = bifrost_types::RetryHint::After(std::time::Duration::from_secs(30));
+        for (code, listable) in [
+            (500, true),
+            (502, true),
+            (413, true),
+            (401, false),
+            (403, false),
+            (404, false),
+            (409, false),
+            (429, false),
+        ] {
+            assert_eq!(
+                listing_may_answer(&status(code, None)),
+                listable,
+                "HTTP {code}"
+            );
+        }
+        assert!(
+            !listing_may_answer(&status(503, Some(hint))),
+            "a server wait is honoured, not answered with an immediate PROPFIND"
+        );
+        assert!(listing_may_answer(&crate::parse_error(
+            AccountOperation::EventSearch,
+            "query: truncated body",
+            DavProtocol::CalDav,
+        )));
+        assert!(!listing_may_answer(&failure()), "a local fault is ours");
     }
 }

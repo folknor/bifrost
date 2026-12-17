@@ -299,16 +299,6 @@ Narrow edge cases, audits with no known defect, and design work.
   published code, unverified against a live server. If confirmed, the only
   client-side answer is listing plus local match for that server, chosen by
   a probe or a quirk flag.
-- **A DAV text-search walk does not recover a leg that failed on an earlier
-  page.** `DavCollectionClient::query_text` (`crates/dav-core/src/collection.rs`)
-  serves `Matched` from the legs that answered when another leg errors, with
-  the failure as a skipped scope. If the DESCRIPTION leg fails on page one
-  and a SUMMARY hit advances the watermark past `a`, a description-only match
-  at `a` stays behind the watermark when the leg recovers on page two (or the
-  walk degrades to the listing). The page did carry a skipped scope, so the
-  loss is signalled, but a walk continued from that cursor never revisits it.
-  Binding the set of answering legs into the search cursor, so a recovered
-  leg restarts paging, is one answer.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no

@@ -427,7 +427,7 @@ impl CardDavClient {
             server_text_needle(query, NeedleSpaces::Inert),
             server_text_needle(query, NeedleSpaces::Structural),
         ) else {
-            return Ok(FilteredHrefs::FilterUnsupported);
+            return Ok(FilteredHrefs::ListInstead);
         };
         let bodies = [
             addressbook_text_query_body("FN", &needle),

@@ -66,8 +66,11 @@ const CONTACT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 /// The text-search prefilter's shape, bound into every search cursor: six
 /// text-match legs sent the query's inert run (`N` without spaces), `TEL` and
 /// `ADR` presence legs, and a result limit (top-level or inside the 207)
-/// degrading to the listing.
-const CONTACT_SEARCH_PLAN: &str = "text6-inert-run-tel-adr-presence-limit207";
+/// degrading to the listing, as does a failed leg the listing may answer for
+/// (`listing_may_answer`): a candidate set missing a leg is never sliced.
+/// Cursors minted before that last rule may sit past a match the missing leg
+/// held, so they restart.
+const CONTACT_SEARCH_PLAN: &str = "text6-inert-run-tel-adr-presence-limit207-complete-legs";
 
 /// The principal every test-built account runs as.
 #[cfg(test)]
@@ -423,7 +426,8 @@ impl CardDavAccount {
 
     /// A text search's candidate hrefs: the server-side text-match for a real
     /// query, the depth-1 listing for a match-all or a server that will not
-    /// run the filter (or cut its answer short at a result limit).
+    /// run the filter (or cut its answer short at a result limit, or lost a
+    /// leg the listing may answer for).
     async fn search_candidates(
         client: &CardDavClient,
         addressbook: &str,
@@ -435,7 +439,7 @@ impl CardDavAccount {
         }
         match client.query_vcard_hrefs_text(addressbook, query).await? {
             FilteredHrefs::Matched(candidates) => Ok(candidates),
-            FilteredHrefs::FilterUnsupported => {
+            FilteredHrefs::ListInstead => {
                 Self::listing_candidates(client, addressbook, operation).await
             }
         }

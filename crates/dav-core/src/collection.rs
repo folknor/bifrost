@@ -220,6 +220,32 @@ pub fn complete_failure_error<D: Dialect>(
     }
 }
 
+/// One failure speaking for several failed legs: the most severe
+/// (`worse_recovery`, earliest leg among equals), carrying every other leg's
+/// throttle holds. Severity alone would let lost authorization or a 409 erase a
+/// sibling 429's wait, and the engine paces only from the error it is handed.
+fn promoted_failure(failures: Vec<AccountError>) -> Option<AccountError> {
+    let mut promoted: Option<(usize, AccountError)> = None;
+    for (index, error) in failures.iter().enumerate() {
+        let wins = promoted
+            .as_ref()
+            .is_none_or(|(_, current)| error.recovery().severity() > current.recovery().severity());
+        if wins {
+            promoted = Some((index, error.clone()));
+        }
+    }
+    let (index, primary) = promoted?;
+    let mut builder = primary.into_builder();
+    for (_, sibling) in failures.iter().enumerate().filter(|(at, _)| *at != index) {
+        builder = builder.displaced_throttle(sibling);
+    }
+    Some(
+        builder
+            .try_build()
+            .expect("valid promoted text-leg failure"),
+    )
+}
+
 /// A borrowed collection view retains the dispatcher's credential gate and any
 /// per-hop directory guard. No operation opens a second transport path.
 pub struct DavCollectionClient<'a, D: Dialect> {
@@ -331,6 +357,15 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         Ok(HrefQueryLeg::Listed(listing))
     }
 
+    /// The text search's candidate set: one filtered REPORT per property, their
+    /// union served only when every leg answered. Otherwise the caller lists
+    /// ([`FilteredHrefs::ListInstead`]), or the call fails with a leg failure
+    /// [`crate::listing_may_answer`] refuses to paper over.
+    ///
+    /// # Errors
+    ///
+    /// The most severe such failure, carrying the other failures' throttle
+    /// holds.
     pub async fn query_text(
         &self,
         url: &str,
@@ -343,20 +378,29 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             .collect();
         let mut legs = stream::iter(pending).buffered(MULTIGET_LEG_CONCURRENCY);
         let mut merged = HrefQuery::default();
-        let mut unsupported = false;
+        let mut incomplete = false;
+        let mut vetoes = Vec::new();
         while let Some(leg) = legs.next().await {
             match leg {
                 Ok(HrefQueryLeg::Listed(listing)) => listing.extend_candidates(&mut merged),
-                Ok(HrefQueryLeg::FilterRefused | HrefQueryLeg::MatchLimited) => unsupported = true,
-                Err(error) => merged.degraded = worse_recovery(merged.degraded.take(), error),
+                Ok(HrefQueryLeg::FilterRefused | HrefQueryLeg::MatchLimited) => incomplete = true,
+                Err(error) if crate::listing_may_answer(&error) => incomplete = true,
+                Err(error) => vetoes.push(error),
             }
         }
-        // One refused property makes the entire prefilter incomplete. Enterprise
-        // search must fall back to a wide listing, never silently lose matches.
-        if unsupported {
-            return Ok(FilteredHrefs::FilterUnsupported);
+        // A failure the listing must not paper over wins even beside a refused
+        // leg: no PROPFIND is sent behind an access refusal or a server wait.
+        if let Some(error) = promoted_failure(vetoes) {
+            return Err(error);
         }
-        merged.settle().map(FilteredHrefs::Matched)
+        // One missing property makes the entire prefilter incomplete, and an
+        // incomplete set must never be sliced: the watermark would strand the
+        // missing leg's matches behind it for the rest of the walk. Enterprise
+        // search falls back to a wide listing, never silently loses matches.
+        if incomplete {
+            return Ok(FilteredHrefs::ListInstead);
+        }
+        Ok(FilteredHrefs::Matched(merged))
     }
 
     pub async fn get(
