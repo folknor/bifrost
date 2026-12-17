@@ -481,12 +481,15 @@ The mapping is many to one in both directions:
 - `dedupe_by_ews_folder` collapses the union to one entry per
   `ews_folder_id` before the Subscribe body, since whether EWS accepts a
   repeated `<t:FolderId>` is unknown.
-- `unique_scopes_for_folder` routes a notification to every distinct scope
-  registered against the folder, since each scope owns its own cursor; equal
-  scopes collapse, because each repeat costs a full `changes_stream` run.
-- Routing is an exact byte match on ids received from Graph; a miss still
-  degrades to `HintPayload::Unknown` (account-wide re-check) rather than
-  dropping the notification.
+- `unique_scopes_for_folders` matches folder ids byte for byte and emits one
+  hint per distinct registered cursor scope. Each repeat would cost another
+  `changes_stream` run over the same cursor.
+- For a `MovedEvent`, routing checks both `ParentFolderId` (destination) and
+  `OldParentFolderId` (source). Outlook users expect the message to appear in
+  the destination and disappear from the source. If neither endpoint matches
+  a registered scope, routing emits one `HintPayload::Unknown` for an
+  account-wide re-check. Other events use only `ParentFolderId` with the same
+  fallback when no scope matches.
 
 The translation call follows three rules:
 

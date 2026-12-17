@@ -229,15 +229,15 @@ impl EwsRegistry {
                 .filter(|s| !withdrawn.contains(&s.scope)),
         )
     }
-    async fn scopes_for_folder(&self, folder: &str) -> Vec<CursorScope> {
+    async fn scopes_for_folders(&self, folder_ids: &[Option<&str>]) -> Vec<CursorScope> {
         let states = self.registrations.read().await;
         let withdrawn = self.withdrawn.lock().expect("EWS withdrawn scopes lock");
-        unique_scopes_for_folder(
+        unique_scopes_for_folders(
             states
                 .values()
                 .flat_map(|s| s.scopes.iter())
                 .filter(|s| !withdrawn.contains(&s.scope)),
-            folder,
+            folder_ids,
         )
     }
     /// Record a subscription id a Subscribe returned, unless the ledger
@@ -894,25 +894,25 @@ async fn streaming_hints(
 ) -> Vec<InvalidationHint> {
     let mut hints = Vec::new();
     for notification in notifications {
-        let payloads = match notification.parent_folder_id.as_deref() {
-            Some(folder_id) => {
-                let scopes = scopes_for_folder(account, folder_id).await;
-                if scopes.is_empty() {
-                    vec![HintPayload::Unknown]
-                } else {
-                    scopes
-                        .into_iter()
-                        .map(HintPayload::SpecificCursorScope)
-                        .collect()
-                }
-            }
-            None => vec![HintPayload::Unknown],
-        };
-        for payload in payloads {
+        // Outlook users expect a move to show up in the destination and
+        // disappear from the source. Check both against the same registrations.
+        let scopes = account
+            .ews
+            .scopes_for_folders(&[
+                notification.parent_folder_id.as_deref(),
+                notification.old_parent_folder_id.as_deref(),
+            ])
+            .await;
+        if scopes.is_empty() {
             hints.push(InvalidationHint {
                 source: PushSource::EwsStreaming,
-                payload,
+                payload: HintPayload::Unknown,
             });
+        } else {
+            hints.extend(scopes.into_iter().map(|scope| InvalidationHint {
+                source: PushSource::EwsStreaming,
+                payload: HintPayload::SpecificCursorScope(scope),
+            }));
         }
     }
     hints
@@ -952,11 +952,7 @@ fn dedupe_by_ews_folder<'a>(
     deduped
 }
 
-async fn scopes_for_folder(account: &GraphAccount, folder_id: &str) -> Vec<CursorScope> {
-    account.ews.scopes_for_folder(folder_id).await
-}
-
-/// Every DISTINCT cursor scope registered against `folder_id`, in
+/// Every DISTINCT cursor scope registered against the given folders, in
 /// first-seen order.
 ///
 /// Fan-out is per scope, not per registration: one EWS folder can back
@@ -970,14 +966,14 @@ async fn scopes_for_folder(account: &GraphAccount, folder_id: &str) -> Vec<Curso
 ///
 /// Pure over the scope registrations so the routing rule is pinnable
 /// without a live client.
-fn unique_scopes_for_folder<'a>(
+fn unique_scopes_for_folders<'a>(
     scopes: impl Iterator<Item = &'a EwsSubscriptionScope>,
-    folder_id: &str,
+    folder_ids: &[Option<&str>],
 ) -> Vec<CursorScope> {
     let mut seen: HashSet<&CursorScope> = HashSet::new();
     let mut routed = Vec::new();
     for scope in scopes {
-        if scope.ews_folder_id == folder_id && seen.insert(&scope.scope) {
+        if folder_ids.contains(&Some(scope.ews_folder_id.as_str())) && seen.insert(&scope.scope) {
             routed.push(scope.scope.clone());
         }
     }

@@ -26,6 +26,7 @@ pub(crate) struct EwsStreamingNotification {
     pub(crate) item_change_key: Option<String>,
     pub(crate) parent_folder_id: Option<String>,
     pub(crate) parent_folder_change_key: Option<String>,
+    pub(crate) old_parent_folder_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -36,6 +37,27 @@ struct NotificationBuilder {
     item_change_key: Option<String>,
     parent_folder_id: Option<String>,
     parent_folder_change_key: Option<String>,
+    old_parent_folder_id: Option<String>,
+}
+
+impl NotificationBuilder {
+    fn read_ids(&mut self, event: &BytesStart<'_>, local: &str) -> Result<(), String> {
+        match local {
+            "ItemId" => {
+                self.item_id = attr(event, "Id")?;
+                self.item_change_key = attr(event, "ChangeKey")?;
+            }
+            "ParentFolderId" => {
+                self.parent_folder_id = attr(event, "Id")?;
+                self.parent_folder_change_key = attr(event, "ChangeKey")?;
+            }
+            "OldParentFolderId" if self.event_type == Some(EwsStreamingEventType::Moved) => {
+                self.old_parent_folder_id = attr(event, "Id")?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn parse_streaming_notifications(
@@ -64,26 +86,15 @@ pub(crate) fn parse_streaming_notifications(
                         ..NotificationBuilder::default()
                     };
                 }
-                if in_event && local == "ItemId" {
-                    current.item_id = attr(event, "Id")?;
-                    current.item_change_key = attr(event, "ChangeKey")?;
-                }
-                if in_event && local == "ParentFolderId" {
-                    current.parent_folder_id = attr(event, "Id")?;
-                    current.parent_folder_change_key = attr(event, "ChangeKey")?;
+                if in_event {
+                    current.read_ids(event, &local)?;
                 }
                 current_tag = local;
                 buf.clear();
             }
             Ok(Event::Empty(ref event)) => {
-                let local = local_name(event.name().as_ref()).to_string();
-                if in_event && local == "ItemId" {
-                    current.item_id = attr(event, "Id")?;
-                    current.item_change_key = attr(event, "ChangeKey")?;
-                }
-                if in_event && local == "ParentFolderId" {
-                    current.parent_folder_id = attr(event, "Id")?;
-                    current.parent_folder_change_key = attr(event, "ChangeKey")?;
+                if in_event {
+                    current.read_ids(event, local_name(event.name().as_ref()))?;
                 }
             }
             Ok(Event::Text(ref event)) => push_text(event, &mut buf)?,
@@ -362,6 +373,7 @@ fn finish_notification(builder: &NotificationBuilder) -> Option<EwsStreamingNoti
         item_change_key: builder.item_change_key.clone(),
         parent_folder_id: builder.parent_folder_id.clone(),
         parent_folder_change_key: builder.parent_folder_change_key.clone(),
+        old_parent_folder_id: builder.old_parent_folder_id.clone(),
     })
 }
 

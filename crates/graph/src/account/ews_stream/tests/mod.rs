@@ -173,7 +173,9 @@ async fn active_scopes_deduplicate_ews_folder_ids_but_routing_keeps_every_scope(
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].ews_folder_id, "ews-shared");
 
-    let mut routed = scopes_for_folder(&account, "ews-shared")
+    let mut routed = account
+        .ews
+        .scopes_for_folders(&[Some("ews-shared")])
         .await
         .into_iter()
         .map(|scope| match scope {
@@ -210,12 +212,12 @@ fn routing_collapses_repeated_scopes_but_keeps_distinct_ones() {
         mail.clone(),
     ];
 
-    let routed = unique_scopes_for_folder(registrations.iter(), "ews-shared");
+    let routed = unique_scopes_for_folders(registrations.iter(), &[Some("ews-shared")]);
     assert_eq!(routed, vec![mail.scope.clone(), contacts.scope]);
 
     // A folder nothing registered routes nowhere; the caller turns the
     // empty result into an account-wide `Unknown` hint.
-    assert!(unique_scopes_for_folder(registrations.iter(), "ews-absent").is_empty());
+    assert!(unique_scopes_for_folders(registrations.iter(), &[Some("ews-absent")]).is_empty());
 }
 
 /// The Subscribe body must name each EWS folder once even though the

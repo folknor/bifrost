@@ -33,13 +33,19 @@ async fn withdrawing_ews_scope_filters_registration_and_notification_routing() {
     let active = account.ews.active_scopes().await;
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].scope, second.scope);
-    assert!(account.ews.scopes_for_folder("folder-1").await.is_empty());
+    assert!(
+        account
+            .ews
+            .scopes_for_folders(&[Some("folder-1")])
+            .await
+            .is_empty()
+    );
 
     account.push_restore_scope(&first.scope);
     assert!(topology.has_changed().unwrap());
     assert_eq!(account.ews.active_scopes().await.len(), 2);
     assert_eq!(
-        account.ews.scopes_for_folder("folder-1").await,
+        account.ews.scopes_for_folders(&[Some("folder-1")]).await,
         vec![first.scope]
     );
 }
@@ -218,6 +224,63 @@ async fn a_notification_under_an_alien_namespace_prefix_still_invalidates() {
     }
     assert!(matches!(session.next().await, Some(E::Healthy)));
 }
+#[tokio::test]
+async fn a_move_invalidates_each_registered_endpoint_once() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        ("folder-1", "folder-2", &["rest-a", "rest-b"]),
+        ("folder-1", "folder-1", &["rest-a"]),
+        ("folder-1", "outside", &["rest-a"]),
+        ("outside", "folder-2", &["rest-b"]),
+        ("outside", "elsewhere", &[]),
+    ];
+    for &(destination, source, expected) in cases {
+        let frame = format!(
+            r#"<m:GetStreamingEventsResponseMessage ResponseClass="Success">
+<m:Notifications><t:Notification><t:SubscriptionId>sub-1</t:SubscriptionId>
+<t:MovedEvent><t:ItemId Id="new-item"/><t:ParentFolderId Id="{destination}"/>
+<t:OldItemId Id="old-item"/><t:OldParentFolderId Id="{source}"/>
+</t:MovedEvent></t:Notification></m:Notifications>
+</m:GetStreamingEventsResponseMessage>"#
+        );
+        let (account, mut session, _) = setup(vec![
+            ScriptStep::Respond(subscribe_response_xml("sub-1")),
+            ScriptStep::Respond(frame),
+            ScriptStep::Hang,
+        ])
+        .await;
+        register(
+            &account,
+            "h2",
+            vec![
+                ews_scope("rest-a", "folder-1"),
+                ews_scope("rest-b", "folder-2"),
+            ],
+        )
+        .await;
+        assert!(matches!(session.next().await, Some(E::Established)));
+
+        let mut scopes = std::collections::HashSet::new();
+        let mut unknown = 0;
+        loop {
+            match session.next().await {
+                Some(E::Healthy) => break,
+                Some(E::Invalidated(hint)) => match hint.payload {
+                    HintPayload::SpecificCursorScope(scope) => assert!(scopes.insert(scope)),
+                    HintPayload::Unknown => unknown += 1,
+                    other => panic!("unexpected hint payload {other:?}"),
+                },
+                other => panic!("unexpected session event {other:?}"),
+            }
+        }
+        assert_eq!(
+            scopes,
+            expected.iter().map(|id| email_scope(id)).collect(),
+            "move from {source} to {destination}"
+        );
+        assert_eq!(unknown, usize::from(expected.is_empty()));
+    }
+}
+
 #[tokio::test]
 async fn a_session_with_no_registrations_parks() {
     let account = GraphAccount::new_for_tests(GraphClient::new("token"), PushMode::EwsStreaming);
