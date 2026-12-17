@@ -9,6 +9,7 @@ use bifrost_dav_core::content_line::{
 use bifrost_dav_core::content_line::escape_param;
 
 use base64::Engine;
+use bifrost_mime::media_type::{MediaType, is_token};
 use bifrost_types::{
     AddressBookId, ContactAddress, ContactCard, ContactCorpus, ContactCreate, ContactEmail,
     ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto, ContactPhotoState,
@@ -540,6 +541,16 @@ fn append_notes(lines: &mut Vec<String>, notes: Option<&str>) -> Result<(), VCar
 
 fn append_photo(lines: &mut Vec<String>, photo_url: Option<&str>) -> Result<(), VCardWriteError> {
     if let Some(photo_url) = photo_url {
+        // A data: URI is inline bytes to every reader, this crate's included,
+        // so written here it would land in the inline lane: it could
+        // supersede the inline photo on read, and a later photo_url clear
+        // would leave it behind. Inline bytes go through `photo`.
+        if data_uri_rest(&unescape_text(photo_url)).is_some() {
+            return Err(VCardWriteError {
+                field: "photo url",
+                reason: DATA_URI_PHOTO_URL,
+            });
+        }
         lines.push(format!(
             "PHOTO;VALUE=URI:{}",
             uri_value("photo url", photo_url)?
@@ -563,6 +574,23 @@ fn append_inline_photo(
         .filter(|value| !value.is_empty());
     let media = media.map(photo_media).transpose()?;
     match (version, media) {
+        // A parameterised type goes out as a data: URI on both versions: a
+        // 3.0 TYPE hint has no room for parameters, and the data: form
+        // carries them percent-encoded, which the reader undoes.
+        (
+            _,
+            Some(PhotoMedia::Full {
+                top,
+                subtype,
+                params,
+            }),
+        ) if !params.is_empty() => {
+            let meta = data_uri_meta(top, subtype, &params);
+            lines.push(match version {
+                VCardVersion::V3 => format!("PHOTO;VALUE=URI:data:{meta};base64,{data}"),
+                VCardVersion::V4 => format!("PHOTO:data:{meta};base64,{data}"),
+            });
+        }
         // 3.0 binary form: ENCODING=b with a bare image-format TYPE hint. It
         // carries an image hint (`PNG`) or a plain `image/<subtype>`, which
         // the contract treats as the same value.
@@ -573,7 +601,7 @@ fn append_inline_photo(
                 hint.to_uppercase()
             ));
         }
-        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype }))
+        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype, .. }))
             if top.eq_ignore_ascii_case("image") =>
         {
             lines.push(format!(
@@ -587,7 +615,7 @@ fn append_inline_photo(
         // data: URI carries the media type verbatim - the form servers
         // themselves serve on 3.0 cards. A user who re-saves a photo expects
         // the server to keep what it gave us, not a relabeled file.
-        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype })) => {
+        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype, .. })) => {
             lines.push(format!(
                 "PHOTO;VALUE=URI:data:{top}/{subtype};base64,{data}"
             ));
@@ -598,7 +626,7 @@ fn append_inline_photo(
             let media_type = match media {
                 None => "application/octet-stream".to_string(),
                 Some(PhotoMedia::Hint(hint)) => format!("image/{}", hint.to_ascii_lowercase()),
-                Some(PhotoMedia::Full { top, subtype }) => format!("{top}/{subtype}"),
+                Some(PhotoMedia::Full { top, subtype, .. }) => format!("{top}/{subtype}"),
             };
             lines.push(format!("PHOTO:data:{media_type};base64,{data}"));
         }
@@ -610,20 +638,38 @@ fn append_inline_photo(
 enum PhotoMedia<'a> {
     /// A bare image-format hint (`PNG`).
     Hint(&'a str),
-    /// A `type/subtype` media type.
-    Full { top: &'a str, subtype: &'a str },
+    /// A `type/subtype` media type with its RFC 2045 parameters, each value
+    /// with quoting and quoted-pairs resolved.
+    Full {
+        top: &'a str,
+        subtype: &'a str,
+        params: Vec<(String, String)>,
+    },
 }
 
-const UNREPRESENTABLE_MEDIA_TYPE: &str =
-    "is not a parameterless type/subtype or image hint of URI-safe token characters";
+const UNREPRESENTABLE_MEDIA_TYPE: &str = "is not a type/subtype or image hint of URI-safe token characters with well-formed ASCII parameters";
 
-/// Validate a photo media type. Both forms end up in a data: URI or a TYPE
-/// parameter, where neither has an escape the readers undo, so only RFC 6838
-/// restricted-name characters that are also literal in a URI are accepted
-/// (no `#`, which starts a fragment, and no `%`, which reads as an escape).
-/// Media type parameters are refused rather than written: no reader keeps
-/// them, so writing one would silently drop what the caller supplied, and a
-/// comma inside one breaks the data: URI outright.
+const DATA_URI_PHOTO_URL: &str = "is a data: URI; inline photo bytes are written through photo";
+
+/// Bytes a data: URI component carries literally; every other byte is
+/// percent-encoded. The same set bounds a media type essence, so the essence
+/// needs no encoding at all.
+fn is_data_uri_literal(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!$&-_.+".contains(&byte)
+}
+
+/// Validate a photo media type. This is the single rule for both directions:
+/// the writer refuses what it rejects, and a reader keeps a media type only
+/// when it passes, so every media type a read reports can be written back.
+///
+/// The essence goes into a data: URI or a 3.0 TYPE parameter unencoded, so
+/// it is held to RFC 6838 restricted-name characters that are also literal
+/// in a URI (no `#`, which starts a fragment, and no `%`, which reads as an
+/// escape). Parameters follow strict RFC 2045 (ASCII, quoted strings
+/// allowed); they travel only in the data: form, where each name and
+/// decoded value is percent-encoded on its own. RFC 2231 extended or
+/// sectioned names (`*`) are refused, since the data: form has its own
+/// encoding, and so are empty values, which RFC 2397 has no spelling for.
 fn photo_media(value: &str) -> Result<PhotoMedia<'_>, VCardWriteError> {
     if value.chars().any(|ch| ch.is_ascii_control()) {
         return Err(VCardWriteError {
@@ -631,22 +677,96 @@ fn photo_media(value: &str) -> Result<PhotoMedia<'_>, VCardWriteError> {
             reason: CONTROL_CHARACTER,
         });
     }
-    let token = |part: &str| {
-        !part.is_empty()
-            && part
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || "!$&-_.+".contains(ch))
-    };
-    let media = match value.split_once('/') {
-        None => token(value).then_some(PhotoMedia::Hint(value)),
-        Some((top, subtype)) => {
-            (token(top) && token(subtype)).then_some(PhotoMedia::Full { top, subtype })
-        }
-    };
-    media.ok_or(VCardWriteError {
+    let refused = || VCardWriteError {
         field: "photo media type",
         reason: UNREPRESENTABLE_MEDIA_TYPE,
+    };
+    let token = |part: &str| !part.is_empty() && part.bytes().all(is_data_uri_literal);
+    let (essence, has_params) = match value.split_once(';') {
+        Some((essence, _)) => (essence.trim_end_matches([' ', '\t']), true),
+        None => (value, false),
+    };
+    let Some((top, subtype)) = essence.split_once('/') else {
+        // A bare hint is a 3.0 TYPE value and cannot carry parameters.
+        return (!has_params && token(value))
+            .then_some(PhotoMedia::Hint(value))
+            .ok_or_else(refused);
+    };
+    if !(token(top) && token(subtype)) {
+        return Err(refused());
+    }
+    let mut params = Vec::new();
+    if has_params {
+        let parsed = MediaType::parse(value).map_err(|_| refused())?;
+        for param in parsed.params() {
+            if param.name().contains('*') || param.value().is_empty() {
+                return Err(refused());
+            }
+            params.push((param.name().to_string(), param.value().to_string()));
+        }
+    }
+    Ok(PhotoMedia::Full {
+        top,
+        subtype,
+        params,
     })
+}
+
+/// The `type/subtype;name=value...` part of a data: URI, each parameter name
+/// and value percent-encoded on its own so a `;`, `=` or `,` inside a value
+/// cannot read as structure.
+fn data_uri_meta(top: &str, subtype: &str, params: &[(String, String)]) -> String {
+    let mut meta = format!("{top}/{subtype}");
+    for (name, value) in params {
+        meta.push(';');
+        percent_encode_into(&mut meta, name);
+        meta.push('=');
+        percent_encode_into(&mut meta, value);
+    }
+    meta
+}
+
+fn percent_encode_into(out: &mut String, value: &str) {
+    for byte in value.bytes() {
+        if is_data_uri_literal(byte) {
+            out.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+}
+
+/// Undo RFC 3986 percent-encoding; `None` on a malformed escape.
+fn percent_decode(value: &str) -> Option<Vec<u8>> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The text after a `data:` scheme, matched ASCII case-insensitively as RFC
+/// 3986 requires of every scheme.
+fn data_uri_rest(value: &str) -> Option<&str> {
+    strip_scheme(value, "data:")
+}
+
+fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
+    let head = value.get(..scheme.len())?;
+    head.eq_ignore_ascii_case(scheme)
+        .then(|| &value[scheme.len()..])
 }
 
 fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool {
@@ -674,11 +794,15 @@ fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
     }
     // Updating one photo field should leave the other representation's
     // original lines intact, including their parameters and folding.
+    // The lanes are classified on the same unescaped value the reader
+    // projects from, so a malformed `DATA:` line still belongs to the inline
+    // lane: an inline clear removes it and a URL patch leaves it.
     if photo_url(&content.value, &content.params).is_some() {
         patch.photo_url.is_some()
     } else {
         patch.photo.is_some()
-            && (content.value.starts_with("data:") || has_inline_photo_encoding(&content.params))
+            && (data_uri_rest(&unescape_text(&content.value)).is_some()
+                || has_inline_photo_encoding(&content.params))
     }
 }
 
@@ -1166,10 +1290,14 @@ fn photo_url(value: &str, params: &[(String, Vec<String>)]) -> Option<String> {
     // wild. Unescaping is lossless for a valid URI: a literal backslash is not
     // a URI character and must appear percent-encoded.
     let unescaped = unescape_text(value);
-    if unescaped.starts_with("data:") {
+    // Schemes are case-insensitive (RFC 3986), so another producer's
+    // `DATA:` is inline data and `HTTPS:` a URL, like their lowercase forms.
+    if data_uri_rest(&unescaped).is_some() {
         return None;
     }
-    if unescaped.starts_with("http://") || unescaped.starts_with("https://") {
+    if strip_scheme(&unescaped, "http://").is_some()
+        || strip_scheme(&unescaped, "https://").is_some()
+    {
         return Some(unescaped);
     }
     if is_uri_value && !unescaped.is_empty() {
@@ -1179,19 +1307,34 @@ fn photo_url(value: &str, params: &[(String, Vec<String>)]) -> Option<String> {
 }
 
 fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<ContactPhoto> {
-    // 4.0 inline form: PHOTO:data:image/png;base64,<...>
-    if let Some(rest) = value.strip_prefix("data:") {
+    // data: URI form (RFC 2397), the 4.0 inline form and the 3.0 URI-valued
+    // one: PHOTO:data:image/png;base64,<...>. Read from the same unescaped
+    // value `photo_url` classifies, which is lossless here: neither base64
+    // nor a percent-encoded URI holds a backslash.
+    let unescaped = unescape_text(value);
+    if let Some(rest) = data_uri_rest(&unescaped) {
         let (meta, payload) = rest.split_once(',')?;
-        let compact = payload.split_whitespace().collect::<String>();
-        let data = base64::engine::general_purpose::STANDARD
-            .decode(compact.as_bytes())
-            .ok()?;
-        let media_type = meta
-            .split(';')
-            .next()
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
-        return Some(ContactPhoto { data, media_type });
+        let mut parts = meta.split(';').collect::<Vec<_>>();
+        // The marker is one final bare `base64`, before any decoding; a
+        // `base64=x` is an ordinary parameter.
+        let base64 = parts.len() > 1
+            && parts
+                .last()
+                .is_some_and(|part| part.eq_ignore_ascii_case("base64"));
+        if base64 {
+            parts.pop();
+        }
+        let mut data = percent_decode(payload)?;
+        if base64 {
+            data.retain(|byte| !byte.is_ascii_whitespace());
+            data = base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .ok()?;
+        }
+        return Some(ContactPhoto {
+            data,
+            media_type: data_uri_media_type(&parts),
+        });
     }
     // 3.0 inline form: PHOTO;ENCODING=b;TYPE=PNG:<base64>
     if !has_inline_photo_encoding(params) {
@@ -1216,13 +1359,70 @@ fn has_inline_photo_encoding(params: &[(String, Vec<String>)]) -> bool {
     })
 }
 
+/// The media type of a data: URI, from its `;`-split metadata with the
+/// base64 marker removed. Each component is percent-decoded once, after the
+/// split, so an encoded `;` or `=` stays inside its value. The result is kept
+/// only when `photo_media` accepts it, so it can be written back; malformed
+/// or unwritable metadata reports no media type while the bytes survive.
+fn data_uri_media_type(parts: &[&str]) -> Option<String> {
+    let decode = |part: &str| String::from_utf8(percent_decode(part)?).ok();
+    let (essence, params) = parts.split_first()?;
+    let mut media_type = if essence.is_empty() {
+        // RFC 2397: an omitted essence with parameters is text/plain; with
+        // none at all the producer declared nothing.
+        if params.is_empty() {
+            return None;
+        }
+        "text/plain".to_string()
+    } else {
+        decode(essence)?
+    };
+    if !media_type.contains('/') {
+        return None;
+    }
+    for param in params {
+        let (name, value) = param.split_once('=')?;
+        let (name, value) = (decode(name)?, decode(value)?);
+        // Validated as a field before composing, so a decoded `name=x;y`
+        // cannot read back as two parameters.
+        if !is_token(&name) || name.contains(['*', '\'', '%']) {
+            return None;
+        }
+        media_type.push(';');
+        media_type.push_str(&name);
+        media_type.push('=');
+        if is_token(&value) {
+            media_type.push_str(&value);
+        } else {
+            media_type.push('"');
+            for ch in value.chars() {
+                if matches!(ch, '"' | '\\') {
+                    media_type.push('\\');
+                }
+                media_type.push(ch);
+            }
+            media_type.push('"');
+        }
+    }
+    matches!(photo_media(&media_type), Ok(PhotoMedia::Full { .. })).then_some(media_type)
+}
+
+/// The media type of a 3.0 binary PHOTO. A `MEDIATYPE` (a 4.0 parameter some
+/// producers put on 3.0 cards) wins when it is a writable full type;
+/// otherwise the RFC 2426 `TYPE` hint, when writable. Neither leaves the
+/// bytes with no media type rather than one an explicit re-save refuses.
 fn photo_media_type(params: &[(String, Vec<String>)]) -> Option<String> {
-    params.iter().find_map(|(key, values)| {
-        (key == "MEDIATYPE" || key == "TYPE")
-            .then(|| values.first().cloned())
-            .flatten()
+    let first = |name: &str| {
+        params
+            .iter()
+            .find(|(key, _)| key == name)
+            .and_then(|(_, values)| values.first())
             .filter(|value| !value.is_empty())
-    })
+    };
+    first("MEDIATYPE")
+        .filter(|value| matches!(photo_media(value), Ok(PhotoMedia::Full { .. })))
+        .or_else(|| first("TYPE").filter(|value| photo_media(value).is_ok()))
+        .cloned()
 }
 
 #[cfg(test)]
@@ -1968,9 +2168,14 @@ mod tests {
     fn unrepresentable_photo_media_types_are_refused() {
         for version in [VCardVersion::V3, VCardVersion::V4] {
             for media_type in [
-                "image/png;profile=x",
-                "application/octet-stream;name=\"a,b\"",
                 "PNG;profile=x",
+                "image/png;profile",
+                "image/png;",
+                "image/png;name=\"a",
+                "image/png;name=\"\"",
+                "image/png;name*=utf-8''a",
+                "image/png;name=\"a\tb\"",
+                "image/png;name=\"caf\u{e9}\"",
                 "application/x#y",
                 "application/x%2Fy",
                 "application/",
@@ -2000,6 +2205,172 @@ mod tests {
         )
         .expect("plain image type");
         assert_eq!(lines[0], "PHOTO;ENCODING=b;TYPE=SVG+XML:AQ==");
+    }
+
+    /// An independently authored data: URI with an uppercase scheme and
+    /// marker, a percent-encoded payload and a parameter value whose decoded
+    /// form holds `;`, `=`, `,` and `"` reads as one parameter, survives an
+    /// explicit photo re-save on both versions, and leaves the external URL
+    /// PHOTO alone.
+    #[test]
+    fn parameterised_data_uri_photo_round_trips() {
+        let url_line = "PHOTO;VALUE=URI:https://example.test/a.png\r\n";
+        for (version, prefix) in [("3.0", "PHOTO;VALUE=URI:"), ("4.0", "PHOTO:")] {
+            let source = format!(
+                "BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{url_line}{prefix}DATA:image/png;name=a%3Bb%3Dc%2C%22;BASE64,AQ%3D%3D\r\nEND:VCARD\r\n"
+            );
+            let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(
+                current.photo_url.as_deref(),
+                Some("https://example.test/a.png")
+            );
+            let ContactPhotoState::Present(photo) = &current.photo else {
+                panic!("inline photo read: {:?}", current.photo);
+            };
+            assert_eq!(photo.data, vec![1]);
+            let media_type = photo.media_type.clone().expect("media type");
+            assert_eq!(media_type, "image/png;name=\"a;b=c,\\\"\"");
+            let parsed = MediaType::parse(&media_type).expect("valid media type");
+            assert_eq!(parsed.params().count(), 1);
+            assert_eq!(parsed.param("name"), Some("a;b=c,\""));
+
+            let updated = vcard_from_patch(
+                &current,
+                &source,
+                &ContactPatch {
+                    photo: Some(Some(ContactPhoto {
+                        data: vec![1, 2, 3, 4],
+                        media_type: Some(media_type.clone()),
+                    })),
+                    ..ContactPatch::default()
+                },
+            );
+            assert!(updated.contains(url_line), "{updated}");
+            assert!(!updated.contains("DATA:"), "{updated}");
+            assert!(
+                updated.contains(&format!(
+                    "{prefix}data:image/png;name=a%3Bb%3Dc%2C%22;base64,AQIDBA=="
+                )),
+                "{updated}"
+            );
+            let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
+            let ContactPhotoState::Present(photo) = &reread.photo else {
+                panic!("inline photo reread: {:?}", reread.photo);
+            };
+            assert_eq!(photo.data, vec![1, 2, 3, 4]);
+            assert_eq!(photo.media_type.as_deref(), Some(media_type.as_str()));
+        }
+    }
+
+    /// A 3.0 binary PHOTO carrying a parameterised MEDIATYPE reads it in
+    /// preference to the TYPE hint, and an explicit re-save writes it as a
+    /// data: URI instead of refusing it.
+    #[test]
+    fn v3_binary_parameterised_mediatype_round_trips() {
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nPHOTO;ENCODING=b;TYPE=PNG;MEDIATYPE=\"image/png;profile=x\":AQ==\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let photo = current.photo.photo().expect("inline photo").clone();
+        assert_eq!(photo.media_type.as_deref(), Some("image/png;profile=x"));
+        let updated = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo: Some(Some(photo.clone())),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(
+            updated.contains("PHOTO;VALUE=URI:data:image/png;profile=x;base64,AQ=="),
+            "{updated}"
+        );
+        let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
+        assert_eq!(reread.photo.photo(), Some(&photo));
+    }
+
+    /// Unusable metadata never yields a media type an explicit re-save would
+    /// refuse: a bad MEDIATYPE falls back to a usable TYPE, and malformed
+    /// data: metadata keeps the bytes with no media type.
+    #[test]
+    fn unusable_photo_metadata_keeps_the_bytes_without_a_media_type() {
+        let read = |line: &str| {
+            let source = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n{line}\r\nEND:VCARD\r\n");
+            parse_contact("/ab/1.vcf".to_string(), None, None, &source)
+                .photo
+                .photo()
+                .cloned()
+                .expect("inline photo")
+        };
+        let photo = read("PHOTO;ENCODING=b;MEDIATYPE=garbage;TYPE=PNG:AQ==");
+        assert_eq!(photo.media_type.as_deref(), Some("PNG"));
+        let photo = read("PHOTO;ENCODING=b;TYPE=\"bad hint\":AQ==");
+        assert_eq!(photo.media_type, None);
+        for line in [
+            "PHOTO;VALUE=URI:data:image/png;name%3Dx%3Bprofile=y;base64,AQ==",
+            "PHOTO;VALUE=URI:data:image/png;base64;base64,AQ==",
+            "PHOTO;VALUE=URI:data:image/png;name=%FF;base64,AQ==",
+            "PHOTO;VALUE=URI:data:image/x%23y;base64,AQ==",
+            "PHOTO;VALUE=URI:data:;base64,AQ==",
+        ] {
+            let photo = read(line);
+            assert_eq!(photo.data, vec![1], "{line}");
+            assert_eq!(photo.media_type, None, "{line}");
+        }
+        // RFC 2397: parameters with no essence mean text/plain.
+        let photo = read("PHOTO;VALUE=URI:data:;charset=US-ASCII;base64,QQ==");
+        assert_eq!(
+            photo.media_type.as_deref(),
+            Some("text/plain;charset=US-ASCII")
+        );
+    }
+
+    /// Without the base64 marker the payload is the percent-decoded bytes
+    /// themselves, not base64 text.
+    #[test]
+    fn data_uri_photo_without_base64_marker_is_literal_bytes() {
+        let source =
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nPHOTO:data:image/png,AAAA%01\r\nEND:VCARD\r\n";
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let photo = contact.photo.photo().expect("inline photo");
+        assert_eq!(photo.data, b"AAAA\x01".to_vec());
+    }
+
+    /// Schemes are case-insensitive: an uppercase `HTTPS:` is a photo URL, a
+    /// malformed uppercase `DATA:` line is in the inline lane (an inline clear
+    /// removes it, a URL clear keeps it), and `photo_url` refuses a data: URI.
+    #[test]
+    fn photo_schemes_match_case_insensitively() {
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nPHOTO:HTTPS://example.test/a.png\r\nPHOTO;VALUE=URI:DATA:image/png;base64,!\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        assert_eq!(
+            current.photo_url.as_deref(),
+            Some("HTTPS://example.test/a.png")
+        );
+        assert!(matches!(current.photo, ContactPhotoState::Unavailable));
+        let cleared = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo: Some(None),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(!cleared.contains("DATA:"), "{cleared}");
+        assert!(cleared.contains("HTTPS://example.test/a.png"), "{cleared}");
+        let url_cleared = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo_url: Some(None),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(url_cleared.contains("DATA:"), "{url_cleared}");
+        assert!(!url_cleared.contains("HTTPS:"), "{url_cleared}");
+
+        for url in ["DATA:image/png;base64,AQ==", "data:image/png;base64,AQ=="] {
+            let error = append_photo(&mut Vec::new(), Some(url)).expect_err(url);
+            assert_eq!(error.field, "photo url");
+        }
     }
 
     #[test]

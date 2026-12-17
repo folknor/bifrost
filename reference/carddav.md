@@ -6,7 +6,8 @@ discovers a principal's address books and directory gateways, and an
 search, and cursor-based sync of each address book. It sits on
 `bifrost-dav-core`, which owns the dispatcher, credentials, the 207 reader,
 write outcomes and the collection kernel; read [dav-core.md](dav-core.md) for
-those. This page covers what is CardDAV's own.
+those. It borrows `bifrost-mime`'s strict RFC 2045 media type parser for photo
+media type parameters. This page covers what is CardDAV's own.
 
 ## Public surface
 
@@ -265,7 +266,7 @@ reserves the continuation space). The VERSION line picks the emitted forms:
 | Field | vCard 4.0 | vCard 3.0 |
 |---|---|---|
 | Preferred | `PREF=1` | `TYPE=PREF` |
-| Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image type |
+| Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image or parameterised type |
 
 Field rules:
 
@@ -294,16 +295,33 @@ Field rules:
   parameters and folding. Reads report `ContactPhotoState`: `Absent` when no
   PHOTO holds inline data (a URI-only PHOTO is `photo_url`), `Present` for the
   last decodable one, `Unavailable` when a PHOTO was neither a URL nor
-  decodable and none was.
-- **Photo media type**: a bare hint (`PNG`) or a plain `image/<subtype>` goes
-  out on 3.0 as the `TYPE` hint, the two being equivalent. Any other
-  `type/subtype` goes out on 3.0 as a `data:` URI, because a reader expands a
-  bare hint to `image/<hint>` and `application/octet-stream` would come back
-  relabeled; a user re-saving a photo expects the server to keep the type it
-  served. A media type with parameters, or with a character outside the RFC
-  6838 restricted-name set that is not literal in a URI (`#`, `%`), is refused
-  on both versions: no reader keeps parameters, so writing one would drop it
-  silently.
+  decodable and none was. The two lanes are external URI and inline bytes, and
+  both can be URI-valued lines: a `data:` URI is inline. Schemes (`data:`,
+  `http://`, `https://`) match ASCII case-insensitively, on the same
+  TEXT-unescaped value for projection and for deciding which patch replaces a
+  line, so a malformed `DATA:` line belongs to the inline lane. A `photo_url`
+  that is a `data:` URI is refused, since it would land in the inline lane.
+- **Reading a `data:` URI** (RFC 2397): the metadata ends at the first literal
+  comma; one final bare `base64` component is the marker, and only with it is
+  the percent-decoded payload base64-decoded. Each metadata component is
+  percent-decoded once, after the `;` split, so an encoded `;` or `=` stays in
+  its value. Parameters with no essence mean `text/plain`; no metadata at all
+  means no media type. On a 3.0 binary PHOTO a `MEDIATYPE` that is a writable
+  full type wins over the `TYPE` hint. A media type is reported only when the
+  writer would accept it, so every one a read returns can be written back;
+  unusable metadata leaves the bytes with no media type.
+- **Photo media type** on write: a bare hint (`PNG`) or a plain
+  `image/<subtype>` goes out on 3.0 as the `TYPE` hint, the two being
+  equivalent. Any other `type/subtype` goes out on 3.0 as a `data:` URI,
+  because a reader expands a bare hint to `image/<hint>` and
+  `application/octet-stream` would come back relabeled; a user re-saving a
+  photo expects the server to keep the type it served. A type with parameters
+  goes out as a `data:` URI on both versions, each parameter name and decoded
+  value percent-encoded on its own. Refused on both versions: an essence
+  character outside the RFC 6838 restricted-name set that is literal in a URI
+  (`#`, `%`), parameters on a bare hint, parameters strict RFC 2045 rejects
+  (non-ASCII, a trailing `;`, no `=`, a duplicate), RFC 2231 `*` names, and
+  empty values, which RFC 2397 cannot spell.
 
 Value encoding follows the shared content-line rules
 ([dav-core/multistatus.md](dav-core/multistatus.md#content-lines)): TEXT (FN,
@@ -311,8 +329,8 @@ N, UID, EMAIL, TEL, ORG, TITLE, ADR components, NOTE) through `text_value`,
 TYPE parameters through `param_value`. URI values have no escape form: the
 PHOTO URI goes out verbatim through `uri_value` (a comma or semicolon stays
 bare, as RFC 6350 requires) and refuses every ASCII control, line breaks
-included; the inline photo media type is validated as above instead. The reader still unescapes a PHOTO URI, which is
-lossless because a valid URI has a backslash only percent-encoded.
+included; the inline photo media type is validated as above instead. The
+reader still unescapes a PHOTO URI, which is lossless because a valid URI has a backslash only percent-encoded.
 `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError` naming
 the field, which `write_error` maps to a local `Request(Malformed)`.
 
