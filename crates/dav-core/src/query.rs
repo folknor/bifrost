@@ -66,6 +66,70 @@ impl HrefQuery {
     }
 }
 
+/// Whether a space counts as an inert character for one text leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NeedleSpaces {
+    /// The local projection of this property never inserts a space.
+    Inert,
+    /// The local projection joins the raw value's components with spaces
+    /// (CardDAV's display name built from a structured `N`), so a needle
+    /// spanning a space may span a component boundary the raw value does not
+    /// have.
+    Structural,
+}
+
+/// The needle one server-side `text-match` leg is sent: the longest run of the
+/// user's query made only of characters no projection step can rewrite, or
+/// `None` when there is no such run and the lane must fall back to listing.
+///
+/// The server-side filter is a PREFILTER and the local match over the hydrated
+/// page is the authority, which is only sound while every resource the local
+/// match accepts is among the candidates. Sending the query as typed does not
+/// guarantee that: the server compares the property value it stores, while the
+/// local match reads TEXT unescaped (`\,` `\;` `\\` `\n`), structured values
+/// split or re-joined, and case folded by Rust's full Unicode lowercasing,
+/// which no server collation promises to reproduce. A query spanning any of
+/// those seams found a resource locally that the server never named.
+///
+/// The inert characters are ASCII letters and digits, ASCII punctuation other
+/// than the TEXT escape and separator characters (backslash, `;`, `,`, `:`),
+/// and, where [`NeedleSpaces::Inert`], the space. A local match of the query
+/// inside a projected field contains every inert run of the query, and an
+/// inert run is never produced by unescaping and never spans a component
+/// boundary, so it occurs contiguously in the stored value too. Its case is
+/// folded identically by every collation (Rust's lowercasing maps only ASCII
+/// letters, KELVIN SIGN and LATIN CAPITAL I WITH DOT onto ASCII, and
+/// `i;unicode-casemap` folds those two to the same letters). So against a
+/// server applying RFC 5051 `i;unicode-casemap` substring matching to the
+/// property value it hydrates, the run's candidates cover every local match. A
+/// non-ASCII query keeps its ASCII stretches ("Odegard" spelled with an o-slash
+/// is sent as "degard"): a looser prefilter, still complete. A query with no
+/// inert character at all (all non-ASCII, or only separators) returns `None`.
+///
+/// Not covered, because no client-side spelling can cover it: a server whose
+/// `text-match` is not a substring test, or which hydrates a property in a
+/// different spelling from the one it matched (a vCard 4.0 `TEL` URI returned
+/// as vCard 3.0 text). The second is why CardDAV's `TEL` and `ADR` legs are
+/// presence tests, as CalDAV's `ATTENDEE` leg is.
+#[must_use]
+pub fn server_text_needle(query: &str, spaces: NeedleSpaces) -> Option<String> {
+    let inert = |ch: char| {
+        ch.is_ascii_alphanumeric()
+            || (ch.is_ascii_punctuation() && !matches!(ch, '\\' | ';' | ',' | ':'))
+            || (ch == ' ' && spaces == NeedleSpaces::Inert)
+    };
+    query
+        .split(|ch: char| !inert(ch))
+        .map(|run| run.trim_matches(' '))
+        .fold(None::<&str>, |best, run| match best {
+            Some(best) if best.len() >= run.len() => Some(best),
+            _ if run.is_empty() => best,
+            _ => Some(run),
+        })
+        .map(str::to_owned)
+}
+
 /// Put candidate hrefs into the one order the page cursor is valid in.
 ///
 /// The sort is the load-bearing half of the cursor contract: the cursor is
@@ -110,6 +174,41 @@ mod tests {
         assert!(crate::same_dav_url(&hrefs[0], "https://dav.test/c/a"));
         assert!(crate::same_dav_url(&hrefs[1], "https://dav.test/c/b"));
         assert_eq!(hrefs, sorted_candidate_hrefs(hrefs.clone()));
+    }
+
+    #[test]
+    fn the_server_needle_is_the_longest_run_no_projection_rewrites() {
+        let needle = |query, spaces| server_text_needle(query, spaces);
+        assert_eq!(
+            needle("Plan review", NeedleSpaces::Inert).as_deref(),
+            Some("Plan review")
+        );
+        // A space may span the components a structured N is joined from.
+        assert_eq!(
+            needle("john doe", NeedleSpaces::Structural).as_deref(),
+            Some("john")
+        );
+        // Escapes and separators split the needle; the longer side is sent.
+        assert_eq!(
+            needle("Oslo, Norway", NeedleSpaces::Inert).as_deref(),
+            Some("Norway")
+        );
+        assert_eq!(
+            needle("a;bc\\d", NeedleSpaces::Inert).as_deref(),
+            Some("bc")
+        );
+        // Non-ASCII is never sent; its ASCII stretches are.
+        assert_eq!(
+            needle("\u{d8}degard", NeedleSpaces::Inert).as_deref(),
+            Some("degard")
+        );
+        assert_eq!(
+            needle("a.b@example.test", NeedleSpaces::Inert).as_deref(),
+            Some("a.b@example.test")
+        );
+        // Nothing inert left: the lane must list.
+        assert_eq!(needle("\u{65e5}\u{672c}", NeedleSpaces::Inert), None);
+        assert_eq!(needle(" ; , ", NeedleSpaces::Inert), None);
     }
 
     #[test]

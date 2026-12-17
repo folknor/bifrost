@@ -159,7 +159,8 @@ refusals (400, 405, 501, or 403 naming a filter precondition) return
 `Unsupported`; other refusals classify normally. There is no
 enumerate-and-match fallback and no local match.
 
-A response-level 507 for the request URI inside the 207 is consumed before
+A response-level 507 for the request URI inside the 207 (the shared
+`ResponseParts::is_result_limit_marker` reading) is consumed before
 per-resource classification, with or without
 `DAV:number-of-matches-within-limits`: rows survive and `Page::truncated` is
 true, never `QuotaExhausted`. A resource-level 507 classifies normally. Local
@@ -226,18 +227,34 @@ error is returned.
 
 ### Contact search
 
-Non-empty `contact_search` and `contact_autocomplete` run `addressbook-query`
-text-match REPORTs over eight vCard fields, ADR included, asking for
-`QUERY_HREF_PROPS` (no `address-data`), under the shared filtered-query rules
+Non-empty `contact_search` and `contact_autocomplete` run eight
+`addressbook-query` REPORTs asking for `QUERY_HREF_PROPS` (no
+`address-data`), under the shared filtered-query rules
 ([dav-core/collection.md](dav-core/collection.md#filtered-queries-and-the-degrade)).
 The query uses `Depth: 1`. `contact_matches` over the hydrated page is the
 authority, through `hydrated_contacts_page`: it reads projected fields and
 folds case with Unicode lowercasing, where `i;unicode-casemap` sees raw vCard
-properties. `estimated_total` is the candidate count. The degrade lane, and an empty query, is the
-depth-1 listing `contacts_list` takes. The href is also the `native_id`, so a
-mid-walk degrade neither re-serves nor skips. The walk criteria are the
-operation and book for `contacts_list`, and the book and query as sent for
-search. A zero limit is answered after the cursor checks and before any
+properties. So FN, EMAIL, ORG, TITLE and NOTE are text-matched against the
+query's inert run, N against its run without spaces (with no FN the display
+name is the N components re-ordered and space-joined, so "john doe" matches
+`N:Doe;John`), and a query with no inert run lists the book. TEL and ADR are
+presence tests: the multiget asks for the default vCard 3.0, and a server
+storing vCard 4.0 may convert their spelling on the way out (a `tel:` URI
+losing its separators, an RFC 9554 structured street re-ordered), so the
+local match can accept a spelling the server never matched. An Outlook user
+searching for a number or street expects the contact who has it. The price
+is that every card with a phone or address is a candidate, so pages can be
+sparse or empty before a match. A result limit, at the top level or inside
+the 207, degrades like a refused filter. `estimated_total` is the candidate
+count. The degrade lane, and an empty query, is the depth-1 listing
+`contacts_list` takes. The href is also the `native_id`, so a mid-walk
+degrade neither re-serves nor skips. The walk criteria are the operation and
+book for `contacts_list`, and the prefilter's shape (`CONTACT_SEARCH_PLAN`),
+the book and the query for search; a new prefilter shape restarts old
+cursors. `contact_autocomplete` enumerates the candidates once and hydrates
+batches until it holds `limit` local matches or the candidates run out,
+rather than returning the first page, which the presence legs can leave
+empty. A zero limit is answered after the cursor checks and before any
 request, with no `estimated_total` and no discovery failures. This searches
 the personal corpus only; directories are searched only by
 `directory_search`.

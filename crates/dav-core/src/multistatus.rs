@@ -338,6 +338,34 @@ impl<P: PropSet> ResponseParts<P> {
             .is_some_and(|status| !status.is_success())
     }
 
+    /// Is this the result-limit marker of a filtered REPORT: the response for
+    /// the request URI itself, carrying exactly one readable response-level
+    /// `507`?
+    ///
+    /// RFC 6352 section 8.6.2 (and RFC 5323 section 2.3.1, whose shape CalDAV
+    /// servers reuse for RFC 4791 section 7.8) report a truncated result as a
+    /// 207 whose request-URI response carries 507, with or without
+    /// `DAV:number-of-matches-within-limits`. The hits beside it are a partial
+    /// answer. Only a response-level status counts: a 507 on one propstat is a
+    /// failed property lookup, and a response carrying several statuses has no
+    /// single verdict to trust. A missing or empty href is malformed, never the
+    /// marker, even though resolving it would yield the request URL. A 507 on
+    /// any other href is a per-member failure. The comparison is
+    /// [`crate::same_dav_url`], the one href identity the candidate sets
+    /// themselves are keyed on.
+    pub fn is_result_limit_marker(
+        &self,
+        request_url: &str,
+        resolve: impl Fn(&str, &str) -> String,
+    ) -> bool {
+        self.response_status_count == 1
+            && self.response_status() == Some(507)
+            && self.href.as_deref().is_some_and(|href| {
+                !href.trim().is_empty()
+                    && crate::same_dav_url(request_url, &resolve(request_url, href))
+            })
+    }
+
     /// A collection whose type could not be observed may be a sync scope.
     pub fn discovery_failure(&self, observed_type: bool) -> Option<FailedResource> {
         if observed_type && self.href.is_some() && !self.response_refused() {

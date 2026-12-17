@@ -99,6 +99,23 @@ into hrefs. The server filter is a prefilter that may be generous; the local
 match over the hydrated page is the authority, because narrowing locally only
 loses false positives while the reverse direction drops matches silently.
 
+That holds only while every resource the local match accepts is a candidate,
+and sending the query as typed does not ensure it: the server compares the
+value it stores, the local match reads it unescaped, split or re-joined, and
+folded by Rust's lowercasing. So a text leg is sent `server_text_needle`'s
+longest inert run of the query (ASCII letters, digits and punctuation other
+than backslash, `;`, `,` and `:`, plus the space unless the leg's projection
+joins components with spaces), and a query with no inert run lists the
+collection instead. A local match contains every inert run, and an inert run
+survives unescaping, structure and case folding unchanged, so the candidates
+are complete against any server applying RFC 5051 `i;unicode-casemap`
+substring matching to the value it hydrates. Two cases stay outside that
+guarantee, because no spelling of the query covers them: a server whose
+`text-match` is not a substring test, and a property the server hydrates in a
+different spelling from the one it matched. A leg for the second kind is a
+presence test (`calendar_presence_query_body`,
+`addressbook_presence_query_body`).
+
 `filter_unsupported` decides when to degrade to an unfiltered depth-1 listing
 instead of failing:
 
@@ -112,12 +129,24 @@ instead of failing:
 - **401**: never degraded; a stale credential must reach the consumer as a
   reauthorize signal.
 
-The href-query leg also degrades on `match_limit_exceeded`: a 403 or 507
-naming `DAV:number-of-matches-within-limits` (RFC 4791 section 7.8), the server
-declining a result set larger than its limit, which a generous prefilter can
-hit for a selective query. It stays out of `filter_unsupported`, whose other
-caller (CardDAV directory search) has no listing to fall back to. A bare 507,
-or one naming a storage condition, keeps its classification.
+`href_query_leg` answers a `HrefQueryLeg`: `Listed`, `FilterRefused` (the
+rules above) or `MatchLimited`, the server's result limit. A result limit
+arrives two ways. One is a top-level 403 or 507 naming
+`DAV:number-of-matches-within-limits` (RFC 4791 section 7.8; read before
+`filter_unsupported`). The other is a 207 whose request-URI response carries
+one response-level 507 (RFC 6352 section 8.6.2, the RFC 5323 shape), with or
+without the condition element. `ResponseParts::is_result_limit_marker` is
+the one reading of that marker, shared with CardDAV directory search. Only a
+207 query REPORT reads it, never a PROPFIND. It needs a non-empty href equal
+under `same_dav_url` to the effective request URL. A 507 on a propstat, on
+another href or beside a second status stays an ordinary failure. A truncated
+207 is discarded whole: its hits are a partial set, and serving them as the
+answer loses the rest silently. A generous prefilter makes a limit likelier.
+Lanes with a listing to fall back to treat `MatchLimited` as `FilterRefused`;
+a lane that must certify complete coverage refuses (CalDAV rebaseline
+repair). The condition stays out of `filter_unsupported`, whose other caller
+(CardDAV directory search) has no listing to fall back to. A bare top-level
+507, or one naming a storage condition, keeps its classification.
 
 A leg reporting the filter unsupported degrades the whole query, not one
 property: answering from the properties a server happened to accept would

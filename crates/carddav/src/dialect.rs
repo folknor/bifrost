@@ -35,6 +35,13 @@ impl Dialect for CardDavDialect {
         crate::parse::parse_propfind_contacts(body)
     }
 
+    fn parse_query_listing(
+        body: &str,
+        request_url: &str,
+    ) -> Result<(ResourceListing, bool), MultistatusError> {
+        crate::parse::parse_query_contacts(body, request_url)
+    }
+
     fn parse_multiget(body: &str) -> Result<MultigetReport, MultistatusError> {
         crate::parse::parse_multiget_report(body)
     }

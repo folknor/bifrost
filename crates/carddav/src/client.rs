@@ -397,6 +397,23 @@ impl CardDavClient {
     /// narrowing locally is the safe direction; the reverse would silently drop
     /// matches. Twin of `bifrost-caldav::query_event_hrefs_text`.
     ///
+    /// Each text leg is sent `server_text_needle`'s inert run of the query
+    /// rather than the query as typed, so every card the local match accepts
+    /// holds the run in its stored value whatever escapes, structure or case
+    /// folding sit between the two. The `N` leg's run stops at spaces: with no
+    /// `FN`, the display name is the `N` components re-ordered and joined with
+    /// spaces, so "john doe" matches a card stored as `N:Doe;John`. A query
+    /// with no inert run lists the book instead.
+    ///
+    /// `TEL` and `ADR` are presence tests, not text-matches. The multiget asks
+    /// for the server's default vCard 3.0 representation, and a server storing
+    /// vCard 4.0 converts on the way out: `TEL;VALUE=uri:tel:+1-212-555-0100`
+    /// can come back as `TEL:+12125550100`, and an RFC 9554 structured street
+    /// as a re-ordered `123 Main Street`. The local match reads the converted
+    /// spelling, the server matched the stored one, and no spelling of the
+    /// query covers both. An Outlook user searching for a number or a street
+    /// expects the contact who has it, whatever the server stored.
+    ///
     /// A leg that reports the filter unsupported degrades the WHOLE lane rather
     /// than the one property: answering out of the properties a server happened
     /// to accept would narrow the search with no signal to the consumer.
@@ -405,8 +422,23 @@ impl CardDavClient {
         addressbook_url: &str,
         query: &str,
     ) -> Result<FilteredHrefs, AccountError> {
-        let bodies = ["FN", "N", "EMAIL", "TEL", "ADR", "ORG", "TITLE", "NOTE"]
-            .map(|property| addressbook_text_query_body(property, query));
+        use bifrost_dav_core::{NeedleSpaces, server_text_needle};
+        let (Some(needle), Some(name_needle)) = (
+            server_text_needle(query, NeedleSpaces::Inert),
+            server_text_needle(query, NeedleSpaces::Structural),
+        ) else {
+            return Ok(FilteredHrefs::FilterUnsupported);
+        };
+        let bodies = [
+            addressbook_text_query_body("FN", &needle),
+            addressbook_text_query_body("N", &name_needle),
+            addressbook_text_query_body("EMAIL", &needle),
+            addressbook_presence_query_body("TEL"),
+            addressbook_presence_query_body("ADR"),
+            addressbook_text_query_body("ORG", &needle),
+            addressbook_text_query_body("TITLE", &needle),
+            addressbook_text_query_body("NOTE", &needle),
+        ];
         DavCollectionClient::<CardDavDialect>::new(&self.dav)
             .query_text(addressbook_url, &bodies, AccountOperation::ContactSearch)
             .await
@@ -594,6 +626,20 @@ fn addressbook_text_query_body(property: &str, query: &str) -> String {
 </C:addressbook-query>",
         property,
         escape_xml(query)
+    )
+}
+
+/// An `addressbook-query` naming every card that carries `property` at all:
+/// the empty `prop-filter` is RFC 6352 section 10.5.1's presence test.
+fn addressbook_presence_query_body(property: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<C:addressbook-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\n\
+{QUERY_HREF_PROPS}\
+  <C:filter>\n\
+    <C:prop-filter name=\"{property}\"/>\n\
+  </C:filter>\n\
+</C:addressbook-query>"
     )
 }
 

@@ -44,6 +44,15 @@ pub trait Dialect: Clone + Send + Sync + 'static {
     fn skipped_scope(collection: &str) -> ErrorScope;
     fn resolve_href(base: &str, href: &str) -> String;
     fn parse_listing(body: &str) -> Result<ResourceListing, MultistatusError>;
+    /// A filtered REPORT's 207: the listing, and whether the request URI's own
+    /// response carried the result-limit marker
+    /// ([`crate::ResponseParts::is_result_limit_marker`]), which is consumed
+    /// rather than filed as a failed member. Only the query lane reads the
+    /// marker; a PROPFIND keeps [`Self::parse_listing`]'s failure path.
+    fn parse_query_listing(
+        body: &str,
+        request_url: &str,
+    ) -> Result<(ResourceListing, bool), MultistatusError>;
     fn parse_multiget(body: &str) -> Result<MultigetReport, MultistatusError>;
     /// Calendar writes can send scheduling messages even without a precondition.
     fn put_replay(condition: &PutCondition) -> ReplayPolicy;
@@ -98,6 +107,23 @@ impl ResourceListing {
         let failed = self.failed_hrefs();
         query.extend(self.entries.into_iter().map(|entry| entry.uri), failed);
     }
+}
+
+/// What one filtered REPORT leg answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HrefQueryLeg {
+    /// The server ran the filter and named every match.
+    Listed(ResourceListing),
+    /// The server will not run this filter (`filter_unsupported`).
+    FilterRefused,
+    /// The server ran the filter but its result limit cut the answer short:
+    /// a top-level 403 or 507 naming `DAV:number-of-matches-within-limits`,
+    /// or a 207 whose request-URI response carries 507. Either way the hits
+    /// are not the whole answer and are not served; a caller with a listing
+    /// to fall back to degrades exactly as for [`Self::FilterRefused`], and a
+    /// caller that must certify complete coverage refuses.
+    MatchLimited,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,21 +280,26 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         Ok(parsed)
     }
 
+    /// One filtered REPORT naming hrefs, told apart into the three answers a
+    /// caller acts on differently. See [`HrefQueryLeg`].
     pub async fn href_query_leg(
         &self,
         url: &str,
         body: &str,
         operation: AccountOperation,
-    ) -> Result<Option<ResourceListing>, AccountError> {
+    ) -> Result<HrefQueryLeg, AccountError> {
         let response = self
             .dispatch
             .report_raw_response(url, Depth::One, body, operation)
             .await?;
         if !response.status.is_success() {
-            if filter_unsupported(response.status, &response.body)
-                || match_limit_exceeded(response.status, &response.body)
-            {
-                return Ok(None);
+            // The result limit is read first, so a body naming both conditions
+            // reaches the caller as the more specific one.
+            if match_limit_exceeded(response.status, &response.body) {
+                return Ok(HrefQueryLeg::MatchLimited);
+            }
+            if filter_unsupported(response.status, &response.body) {
+                return Ok(HrefQueryLeg::FilterRefused);
             }
             return Err(status_error(
                 response.retry_after,
@@ -278,13 +309,26 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
                 D::DAV,
             ));
         }
-        let mut listing = D::parse_listing(&response.body)
-            .map_err(|error| parse_error(operation, format!("query: {error}"), D::DAV))?;
+        // Only a 207 carries per-resource responses, so only a 207 can carry
+        // the in-body result-limit marker. Any other success is parsed as a
+        // plain listing.
+        let (mut listing, match_limited) = if response.status == StatusCode::MULTI_STATUS {
+            D::parse_query_listing(&response.body, &response.url)
+        } else {
+            D::parse_listing(&response.body).map(|listing| (listing, false))
+        }
+        .map_err(|error| parse_error(operation, format!("query: {error}"), D::DAV))?;
+        // A truncated answer is discarded whole, before any classification:
+        // its hits are a partial set and its failures are about that partial
+        // set, so neither may be served as the query's answer.
+        if match_limited {
+            return Ok(HrefQueryLeg::MatchLimited);
+        }
         listing.resolve_hrefs_with(&response.url, D::resolve_href);
         if let Some(error) = listing.failure::<D>(operation) {
             return Err(error);
         }
-        Ok(Some(listing))
+        Ok(HrefQueryLeg::Listed(listing))
     }
 
     pub async fn query_text(
@@ -302,8 +346,8 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
         let mut unsupported = false;
         while let Some(leg) = legs.next().await {
             match leg {
-                Ok(Some(listing)) => listing.extend_candidates(&mut merged),
-                Ok(None) => unsupported = true,
+                Ok(HrefQueryLeg::Listed(listing)) => listing.extend_candidates(&mut merged),
+                Ok(HrefQueryLeg::FilterRefused | HrefQueryLeg::MatchLimited) => unsupported = true,
                 Err(error) => merged.degraded = worse_recovery(merged.degraded.take(), error),
             }
         }

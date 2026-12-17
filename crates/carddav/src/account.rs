@@ -63,6 +63,12 @@ use crate::vcard::{
 /// only as the default.
 const CONTACT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
+/// The text-search prefilter's shape, bound into every search cursor: six
+/// text-match legs sent the query's inert run (`N` without spaces), `TEL` and
+/// `ADR` presence legs, and a result limit (top-level or inside the 207)
+/// degrading to the listing.
+const CONTACT_SEARCH_PLAN: &str = "text6-inert-run-tel-adr-presence-limit207";
+
 /// The principal every test-built account runs as.
 #[cfg(test)]
 pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/test/";
@@ -413,6 +419,26 @@ impl CardDavAccount {
         let mut candidates = HrefQuery::default();
         extend_candidates(&mut candidates, listing);
         Ok(candidates)
+    }
+
+    /// A text search's candidate hrefs: the server-side text-match for a real
+    /// query, the depth-1 listing for a match-all or a server that will not
+    /// run the filter (or cut its answer short at a result limit).
+    async fn search_candidates(
+        client: &CardDavClient,
+        addressbook: &str,
+        query: &str,
+        operation: AccountOperation,
+    ) -> Result<HrefQuery, AccountError> {
+        if query.is_empty() {
+            return Self::listing_candidates(client, addressbook, operation).await;
+        }
+        match client.query_vcard_hrefs_text(addressbook, query).await? {
+            FilteredHrefs::Matched(candidates) => Ok(candidates),
+            FilteredHrefs::FilterUnsupported => {
+                Self::listing_candidates(client, addressbook, operation).await
+            }
+        }
     }
 
     /// Slice the page that follows `watermark` out of the candidate hrefs,
@@ -1036,19 +1062,8 @@ impl Account for CardDavAccount {
             // real query, the depth-1 listing for a match-all or a server that
             // will not run the filter - which is what keeps one cursor valid
             // across a mid-walk degrade.
-            let candidates = if needle.is_empty() {
-                Self::listing_candidates(&client, &addressbook, operation).await?
-            } else {
-                match client
-                    .query_vcard_hrefs_text(&addressbook, &request.query)
-                    .await?
-                {
-                    FilteredHrefs::Matched(query) => query,
-                    FilteredHrefs::FilterUnsupported => {
-                        Self::listing_candidates(&client, &addressbook, operation).await?
-                    }
-                }
-            };
+            let candidates =
+                Self::search_candidates(&client, &addressbook, &request.query, operation).await?;
             Self::hydrated_contacts_page(
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
@@ -1065,6 +1080,80 @@ impl Account for CardDavAccount {
                 |contact| needle.is_empty() || contact_matches(contact, &needle),
             )
             .await
+        })
+    }
+
+    /// Suggestions for `query`, up to `limit`, from the default address book.
+    ///
+    /// The search lane's prefilter is generous (every card with a phone or an
+    /// address is a candidate, and a refused or result-limited filter lists
+    /// the whole book), so its first page can hold no local match while a
+    /// later one does. The shared default returns only the first page; this
+    /// walks the candidate set, enumerated ONCE, hydrating batches until
+    /// `limit` suggestions are found or the candidates run out. An Outlook user
+    /// typing a name expects the colleague to be suggested, not an empty list
+    /// because unrelated cards sorted first. Partial-result evidence
+    /// (`failed_ids`, `skipped_scopes`) is dropped, as the default drops it.
+    /// Twin of CalDAV's `event_autocomplete_provider`.
+    fn contact_autocomplete_provider(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> AccountFuture<Result<Vec<ContactCard>, AccountError>> {
+        let client = Arc::clone(&self.client);
+        let default_addressbook_url = self.default_addressbook_url.clone();
+        let page_owner = self.page_owner.clone();
+        Box::pin(async move {
+            let operation = AccountOperation::ContactSearch;
+            let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
+            if wanted == 0 {
+                return Ok(Vec::new());
+            }
+            let addressbook = Self::addressbook_url(
+                &client,
+                default_addressbook_url.as_deref(),
+                None,
+                operation,
+            )?;
+            client.refuse_directory_access(&addressbook, operation)?;
+            let criteria = contact_search_criteria(&page_owner, &addressbook, &query);
+            let needle = query.to_lowercase();
+            let candidates =
+                Self::search_candidates(&client, &addressbook, &query, operation).await?;
+            let mut suggestions = Vec::new();
+            let mut watermark: Option<String> = None;
+            loop {
+                let page = Self::hydrated_contacts_page(
+                    &client,
+                    bifrost_dav_core::collection_account::PageRequest {
+                        collection: &addressbook,
+                        candidates: candidates.clone(),
+                        watermark: watermark.as_deref(),
+                        criteria: &criteria,
+                        // A bounded hydration batch, however large `limit`.
+                        page_size: CONTACT_PAGE_SIZE,
+                    },
+                    operation,
+                    |contact| needle.is_empty() || contact_matches(contact, &needle),
+                )
+                .await?;
+                suggestions.extend(page.items);
+                if suggestions.len() >= wanted {
+                    break;
+                }
+                // The kernel's next watermark is strictly past this batch's
+                // last candidate href, and the candidate set is fixed for the
+                // call, so the walk advances and ends.
+                let Some(cursor) = page.next_cursor else {
+                    break;
+                };
+                watermark = Kernel::decode_page_cursor(Some(cursor), &criteria, operation)?;
+                if watermark.is_none() {
+                    break;
+                }
+            }
+            suggestions.truncate(wanted);
+            Ok(suggestions)
         })
     }
 
@@ -1487,11 +1576,16 @@ fn contacts_list_criteria(owner: &str, addressbook: &str) -> String {
 /// the query as sent to the server's text-match. An Outlook user who edits the
 /// search text expects the results to reload, so another query restarts paging.
 /// `owner` binds it to the principal the account runs as.
+/// The digest a `contact_search` page cursor is bound to: the candidate plan,
+/// the book and the query. [`CONTACT_SEARCH_PLAN`] names the prefilter's
+/// shape; a cursor minted under another shape was sliced from another
+/// candidate set, and continuing it would skip the hrefs the new shape admits
+/// below its watermark.
 fn contact_search_criteria(owner: &str, addressbook: &str, query: &str) -> String {
     bifrost_dav_core::walk_criteria(
         owner,
         AccountOperation::ContactSearch,
-        &[addressbook, query],
+        &[CONTACT_SEARCH_PLAN, addressbook, query],
     )
 }
 
@@ -2045,8 +2139,11 @@ mod tests {
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 9, "eight query legs and one multiget");
         for request in &requests[..8] {
+            // TEL and ADR are presence legs; the other six carry the needle.
+            let presence = request.body.contains("<C:prop-filter name=\"TEL\"/>")
+                || request.body.contains("<C:prop-filter name=\"ADR\"/>");
             assert!(
-                request.body.contains("<C:text-match"),
+                presence || request.body.contains(">plan</C:text-match>"),
                 "the filter must reach the server: {}",
                 request.body
             );
@@ -2060,6 +2157,149 @@ mod tests {
             !requests[8].body.contains("/books/c.vcf"),
             "the multiget must not hydrate a member this page does not serve: {}",
             requests[8].body
+        );
+    }
+
+    /// The legs are sent the needle no projection can split: `N`, whose local
+    /// projection re-joins components with spaces, gets the run without
+    /// spaces, and `TEL` and `ADR` are presence tests because a server may
+    /// convert their spelling between the stored card and the hydrated one.
+    #[tokio::test]
+    async fn each_text_leg_is_sent_a_needle_its_projection_cannot_split() {
+        let script = dav_script(vec![book_multistatus(book_document(&[])); 8]);
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account =
+            CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
+
+        account
+            .contact_search(text_search("John Doe", 5))
+            .await
+            .expect("search");
+
+        let requests = transcripts(&script);
+        let leg = |property: &str| {
+            requests
+                .iter()
+                .find(|request| {
+                    request
+                        .body
+                        .contains(&format!("<C:prop-filter name=\"{property}\""))
+                })
+                .map(|request| request.body.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            leg("FN").contains(">John Doe</C:text-match>"),
+            "{}",
+            leg("FN")
+        );
+        assert!(leg("N").contains(">John</C:text-match>"), "{}", leg("N"));
+        assert!(leg("TEL").contains("<C:prop-filter name=\"TEL\"/>"));
+        assert!(leg("ADR").contains("<C:prop-filter name=\"ADR\"/>"));
+    }
+
+    /// A result limit reported inside the 207 makes the search list the book:
+    /// the hits beside the marker are partial, and serving them would lose `b`
+    /// without a trace.
+    #[tokio::test]
+    async fn a_result_limit_inside_the_207_degrades_the_search_to_the_listing() {
+        let truncated = book_document(&[
+            listed_vcard("a"),
+            "<D:response><D:href>/books/</D:href>\
+<D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"
+                .to_string(),
+        ]);
+        let mut responses = vec![book_multistatus(book_document(&[listed_vcard("a")])); 7];
+        responses.push(book_multistatus(truncated));
+        responses.push(book_multistatus(book_document(&[
+            listed_vcard("a"),
+            listed_vcard("b"),
+        ])));
+        responses.push(book_multistatus(book_document(&[
+            hydrated_vcard_named("a", "plan a"),
+            hydrated_vcard_named("b", "plan b"),
+        ])));
+        let script = dav_script(responses);
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account =
+            CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
+
+        let page = account
+            .contact_search(text_search("plan", 5))
+            .await
+            .expect("an in-207 result limit degrades rather than failing");
+
+        assert_eq!(card_ids(&page).len(), 2);
+        assert!(
+            page.failed_ids.is_empty(),
+            "the marker is not a failed item"
+        );
+        assert_eq!(transcripts(&script)[8].method.as_str(), "PROPFIND");
+    }
+
+    /// Autocomplete walks the candidates until it has `limit` matches. The
+    /// presence legs make the first batch easy to fill with cards that only
+    /// had a phone; returning that batch's (empty) match set would hide the
+    /// colleague the user is typing.
+    #[tokio::test]
+    async fn autocomplete_walks_past_a_batch_with_no_match() {
+        const MEMBERS: usize = 300;
+        let names = (0..MEMBERS)
+            .map(|index| format!("c{index:03}"))
+            .collect::<Vec<_>>();
+        let hit = &names[MEMBERS - 1];
+        let listed = book_document(
+            &names
+                .iter()
+                .map(|name| listed_vcard(name))
+                .collect::<Vec<_>>(),
+        );
+        let mut responses = vec![book_multistatus(book_document(&[])); 8];
+        responses[3] = book_multistatus(listed);
+        for chunk in names[..CONTACT_PAGE_SIZE].chunks(50) {
+            responses.push(book_multistatus(book_document(
+                &chunk
+                    .iter()
+                    .map(|name| hydrated_vcard_named(name, "someone else"))
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        responses.push(book_multistatus(book_document(
+            &names[CONTACT_PAGE_SIZE..]
+                .iter()
+                .map(|name| {
+                    if name == hit {
+                        hydrated_vcard_named(name, "plan person")
+                    } else {
+                        hydrated_vcard_named(name, "someone else")
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )));
+        let script = dav_script(responses);
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account =
+            CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
+
+        let suggestions = account
+            .contact_autocomplete_provider("plan".to_string(), 1)
+            .await
+            .expect("autocomplete");
+
+        assert_eq!(
+            suggestions
+                .iter()
+                .map(|card| card.native_id.clone())
+                .collect::<Vec<_>>(),
+            vec![format!("https://dav.example.test/books/{hit}.vcf")]
+        );
+        assert_eq!(
+            transcripts(&script).len(),
+            8 + 5 + 1,
+            "eight legs once, five chunks for the first batch, one for the second"
         );
     }
 

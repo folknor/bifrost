@@ -489,6 +489,10 @@ pub(crate) fn parse_calendar_discovery(
 #[derive(Default)]
 struct EventListingSink {
     listing: CalDavEventListing,
+    /// Set only for a filtered REPORT's 207, where the request URI's own
+    /// result-limit marker is read; `None` for a PROPFIND.
+    query_request_url: Option<String>,
+    match_limited: bool,
 }
 
 impl MultiStatusSink for EventListingSink {
@@ -528,6 +532,14 @@ impl MultiStatusSink for EventListingSink {
     }
 
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>) {
+        if self
+            .query_request_url
+            .as_deref()
+            .is_some_and(|url| parts.is_result_limit_marker(url, resolve_href))
+        {
+            self.match_limited = true;
+            return;
+        }
         if let Some(href) = parts.entry_href() {
             // The degrade lane: this listing runs only when the server refused
             // the VEVENT `comp-filter`, so the content type is the one piece of
@@ -549,6 +561,20 @@ pub(crate) fn parse_propfind_events(xml: &str) -> Result<CalDavEventListing, Mul
     let mut sink = EventListingSink::default();
     parse_multistatus(xml, &mut sink)?;
     Ok(sink.listing)
+}
+
+/// A filtered `calendar-query` 207, reading the request URI's result-limit
+/// marker (see `ResponseParts::is_result_limit_marker`).
+pub(crate) fn parse_query_events(
+    xml: &str,
+    request_url: &str,
+) -> Result<(CalDavEventListing, bool), MultistatusError> {
+    let mut sink = EventListingSink {
+        query_request_url: Some(request_url.to_owned()),
+        ..EventListingSink::default()
+    };
+    parse_multistatus(xml, &mut sink)?;
+    Ok((sink.listing, sink.match_limited))
 }
 
 #[derive(Default)]
@@ -943,6 +969,58 @@ mod tests {
             }]
         );
         assert!(listing.failed.is_empty());
+    }
+
+    /// The result-limit marker is the request URI's own response with one
+    /// response-level 507, and nothing else: a 507 on a member, on a propstat,
+    /// beside a second status or on an empty href stays an ordinary failure,
+    /// and a PROPFIND never reads the marker at all.
+    #[test]
+    fn only_the_request_uri_response_level_507_marks_a_query_truncated() {
+        let request = "https://dav.example.test/cal/";
+        let member = r#"<D:response><D:href>/cal/a.ics</D:href><D:propstat><D:prop>
+          <D:getetag>"a"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status>
+          </D:propstat></D:response>"#;
+        let body = |extra: &str| {
+            format!(r#"<D:multistatus xmlns:D="DAV:">{member}{extra}</D:multistatus>"#)
+        };
+        let marked = |extra: &str| {
+            parse_query_events(&body(extra), request)
+                .expect("valid XML")
+                .1
+        };
+
+        let marker = r#"<D:response><D:href>/cal</D:href>
+          <D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"#;
+        assert!(marked(marker));
+        let (listing, _) = parse_query_events(&body(marker), request).expect("valid XML");
+        assert!(listing.failed.is_empty(), "the marker is consumed");
+        assert_eq!(listing.entries.len(), 1);
+        assert!(marked(
+            r#"<D:response><D:href>https://dav.example.test/cal/</D:href>
+          <D:status>HTTP/1.1 507 Insufficient Storage</D:status>
+          <D:error><D:number-of-matches-within-limits/></D:error></D:response>"#
+        ));
+
+        for not_a_marker in [
+            r#"<D:response><D:href>/cal/b.ics</D:href>
+              <D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"#,
+            r#"<D:response><D:href>/cal/</D:href><D:propstat><D:prop><D:getetag/>
+              </D:prop><D:status>HTTP/1.1 507 Insufficient Storage</D:status>
+              </D:propstat></D:response>"#,
+            r#"<D:response><D:href>/cal/</D:href>
+              <D:status>HTTP/1.1 200 OK</D:status>
+              <D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"#,
+            r#"<D:response><D:href></D:href>
+              <D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response>"#,
+            r#"<D:response><D:href>/cal/</D:href>
+              <D:status>HTTP/1.1 403 Forbidden</D:status></D:response>"#,
+        ] {
+            assert!(!marked(not_a_marker), "{not_a_marker}");
+        }
+
+        let listing = parse_propfind_events(&body(marker)).expect("valid XML");
+        assert_eq!(listing.failed.len(), 1, "a PROPFIND keeps the failure");
     }
 
     #[test]

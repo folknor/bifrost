@@ -151,7 +151,11 @@ REPORTs asking for `QUERY_HREF_PROPS`: text-matches over summary, description
 and location, and an ATTENDEE presence test (an empty `prop-filter`). Their
 union is the prefilter; `event_matches` over the hydrated page is the
 authority. The local match reads projected fields and folds case with full
-Unicode rules where `i;unicode-casemap` sees raw properties. The attendee leg
+Unicode rules where `i;unicode-casemap` sees raw properties, so the three
+text legs are sent the query's inert run rather than the query as typed, and
+a query with none lists the calendar
+([dav-core/collection.md](../dav-core/collection.md#filtered-queries-and-the-degrade)
+states the rule and the servers it is complete against). The attendee leg
 carries no text because the local match reads a `mailto:` attendee
 percent-decoded while the server sees the URI as stored, and a producer may
 encode any byte of it, so no query spelling covers every server; a user
@@ -160,9 +164,14 @@ cost is that every event with an attendee is a candidate, so search pages can
 be sparse or empty before a match.
 
 An empty search lists the collection (match-all), as does a server refusing
-the text filter or refusing a leg with `DAV:number-of-matches-within-limits`
-(`403` or `507`); that condition degrades only in the shared href-query leg,
-where a listing fallback exists.
+the text filter or cutting a leg short at its result limit (a top-level `403`
+or `507` naming `DAV:number-of-matches-within-limits`, or a 207 whose
+request-URI response carries `507`); that condition degrades only in the
+shared href-query leg, where a listing fallback exists. The range lane
+degrades the same way, and its cursors bind `RANGE_PLAN` so a cursor minted
+from a truncated candidate set restarts. Rebaseline repair cannot list
+instead (the PROPFIND names tasks too), so a result limit there is
+`Unsupported`.
 
 `event_autocomplete` enumerates the candidates once and hydrates batches until
 it holds `limit` local matches or the candidates run out, rather than returning

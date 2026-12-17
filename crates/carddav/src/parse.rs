@@ -255,6 +255,10 @@ pub(crate) fn parse_addressbook_discovery(
 #[derive(Default)]
 struct ContactListingSink {
     listing: CardDavContactListing,
+    /// Set only for a filtered REPORT's 207, where the request URI's own
+    /// result-limit marker is read; `None` for a PROPFIND.
+    query_request_url: Option<String>,
+    match_limited: bool,
 }
 
 impl MultiStatusSink for ContactListingSink {
@@ -288,6 +292,14 @@ impl MultiStatusSink for ContactListingSink {
     }
 
     fn finish_response(&mut self, parts: &ResponseParts<Self::Props>) {
+        if self
+            .query_request_url
+            .as_deref()
+            .is_some_and(|url| parts.is_result_limit_marker(url, resolve_href))
+        {
+            self.match_limited = true;
+            return;
+        }
         if let Some(href) = parts.entry_href() {
             self.listing.entries.push(CardDavContactEntry {
                 uri: href.to_string(),
@@ -305,6 +317,20 @@ pub(crate) fn parse_propfind_contacts(
     let mut sink = ContactListingSink::default();
     parse_multistatus(xml, &mut sink)?;
     Ok(sink.listing)
+}
+
+/// A filtered `addressbook-query` 207, reading the request URI's result-limit
+/// marker (see `ResponseParts::is_result_limit_marker`).
+pub(crate) fn parse_query_contacts(
+    xml: &str,
+    request_url: &str,
+) -> Result<(CardDavContactListing, bool), MultistatusError> {
+    let mut sink = ContactListingSink {
+        query_request_url: Some(request_url.to_owned()),
+        ..ContactListingSink::default()
+    };
+    parse_multistatus(xml, &mut sink)?;
+    Ok((sink.listing, sink.match_limited))
 }
 
 #[derive(Default)]
@@ -348,12 +374,11 @@ impl MultiStatusSink for MultigetSink {
         // RFC 6352 section 8.6.2: a response-level 507 for the request-URI
         // is truncation, whether or not number-of-matches-within-limits appears.
         // Consume it before ordinary per-resource quota/error classification.
-        if let (Some(base), Some(href), Some(status)) = (
-            self.directory_request_url.as_deref(),
-            parts.href(),
-            parts.response_status(),
-        ) && status == 507
-            && bifrost_dav_core::same_dav_url(base, &resolve_href(base, href))
+        // The same marker rule the filtered href-query lanes read.
+        if self
+            .directory_request_url
+            .as_deref()
+            .is_some_and(|base| parts.is_result_limit_marker(base, resolve_href))
         {
             self.truncated = true;
             return;

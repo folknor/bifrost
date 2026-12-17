@@ -66,7 +66,9 @@ pub use multistatus::{
     extract_href_property, extract_href_property_in_namespace, parse_collection_property,
     parse_collection_property_in_namespace, parse_multistatus,
 };
-pub use query::{FilteredHrefs, HrefQuery, sorted_candidate_hrefs};
+pub use query::{
+    FilteredHrefs, HrefQuery, NeedleSpaces, server_text_needle, sorted_candidate_hrefs,
+};
 pub use snapshot::{
     DecodedSnapshot, PageSlice, SnapshotDecodeError, SnapshotDecodeErrorKind, SnapshotEntry,
     decode_snapshot, decode_watermark_cursor, diff_snapshots, encode_snapshot,

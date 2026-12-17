@@ -58,8 +58,15 @@ const SYNC_TRUNCATION_ROUNDS: usize = 16;
 const EVENT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
 /// The text-search prefilter's shape, bound into every search cursor: three
-/// text-match legs and an ATTENDEE presence leg.
-const SEARCH_PLAN: &str = "text3-attendee-presence";
+/// text-match legs sent the query's inert run, an ATTENDEE presence leg, and a
+/// result limit (top-level or inside the 207) degrading to the listing.
+const SEARCH_PLAN: &str = "text3-inert-run-attendee-presence-limit207";
+
+/// The range walk's candidate shape, bound into every range cursor. A cursor
+/// minted while an in-207 result limit was still served as the whole answer
+/// was sliced from a partial candidate set, and resuming it under the full one
+/// would skip the events the limit had hidden below its watermark.
+const RANGE_PLAN: &str = "range-limit207";
 
 /// The principal every test-built account runs as.
 #[cfg(test)]
@@ -1830,7 +1837,8 @@ fn caldav_query_range(window: &bifrost_types::calendar::RangeWindow) -> Option<(
 /// instants and dates, the viewer zone and the timezone rules sent. A cursor
 /// reused under another week or another viewer zone restarts paging rather
 /// than skipping the events that sort before its href in the new walk, which
-/// is what an Outlook user flipping weeks expects. The lane is not bound (a
+/// is what an Outlook user flipping weeks expects. [`RANGE_PLAN`] binds the
+/// candidate shape. The lane is not bound (a
 /// refused REPORT degrades to the listing under the same cursor), nor is the
 /// page size. `owner` binds it to the principal the account runs as.
 fn range_walk(
@@ -1851,6 +1859,7 @@ fn range_walk(
         owner,
         AccountOperation::EventsInRange,
         &[
+            RANGE_PLAN,
             calendar_url,
             &window.start().to_string(),
             &window.end().to_string(),
@@ -3656,6 +3665,82 @@ mod tests {
         assert_eq!(event_ids(&page).len(), 2);
         let requests = transcripts(&script);
         assert_eq!(requests[4].method.as_str(), "PROPFIND");
+    }
+
+    /// A result limit reported INSIDE the 207 (the request URI's own response
+    /// carrying 507) is the same answer as a top-level refusal: the hits beside
+    /// it are partial, so the search lists the calendar rather than serving
+    /// them as everything. Without it, `b` would silently never be found.
+    #[tokio::test]
+    async fn a_result_limit_inside_the_207_degrades_the_search_to_the_listing() {
+        let truncated = format!(
+            "{}<D:response><D:href>/cal/</D:href>\
+<D:status>HTTP/1.1 507 Insufficient Storage</D:status>\
+<D:error><D:number-of-matches-within-limits/></D:error></D:response>",
+            queried("a")
+        );
+        let script = dav_script([
+            cal_multistatus(wrap(&[queried("a")])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[truncated])),
+            cal_multistatus(wrap(&[queried("a"), queried("b")])),
+            cal_multistatus(wrap(&[hydrated("a"), hydrated("b")])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let page = account
+            .event_search(EventSearchRequest::new("plan".to_string()))
+            .await
+            .expect("an in-207 result limit degrades rather than failing");
+
+        assert_eq!(event_ids(&page).len(), 2);
+        assert!(
+            page.failed_ids.is_empty(),
+            "the marker is not a failed item"
+        );
+        let requests = transcripts(&script);
+        assert_eq!(requests[4].method.as_str(), "PROPFIND");
+    }
+
+    /// The text legs are sent the query's inert run, never a needle spanning a
+    /// TEXT escape the local match reads unescaped; a query with no inert run
+    /// lists the calendar without asking the server to filter.
+    #[tokio::test]
+    async fn the_text_legs_send_the_inert_run_and_a_query_without_one_lists() {
+        let script = dav_script([
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account
+            .event_search(EventSearchRequest::new("Oslo, Norway".to_string()))
+            .await
+            .expect("search");
+        let requests = transcripts(&script);
+        let summary = &requests[0].body;
+        assert!(
+            summary.contains("<C:text-match collation=\"i;unicode-casemap\">Norway</C:text-match>"),
+            "{summary}"
+        );
+
+        let script = dav_script([cal_multistatus(wrap(&[]))]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account
+            .event_search(EventSearchRequest::new("\u{65e5}\u{672c}".to_string()))
+            .await
+            .expect("search");
+        let requests = transcripts(&script);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method.as_str(), "PROPFIND");
     }
 
     /// One leg reporting an unsupported filter degrades the WHOLE lane. Serving

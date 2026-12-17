@@ -290,36 +290,46 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **A DAV href query truncated inside its 207 is served as complete.** RFC
-  5323 section 2.3.1 and RFC 6352 section 8.6.2 report a result limit as a 207
-  whose request-URI response carries 507
-  (`DAV:number-of-matches-within-limits`). `href_query_leg` in
-  `crates/dav-core/src/collection.rs` degrades to the listing only on a
-  top-level 403 or 507 naming that condition (`match_limit_exceeded`); the
-  in-207 shape reaches the parsers, which file the self-response as a
-  collection entry, so the partial candidate set is settled as the whole
-  answer and later matches are silently missing. CalDAV's ATTENDEE presence
-  leg (generous by design) makes hitting a limit likelier. The fix needs the
-  listing parsers (`crates/caldav/src/parse.rs`, and CardDAV's own) to expose
-  the request-URI 507 so the leg can discard the partial set and degrade;
-  CardDAV directory search keeps its own truncation path.
-- **CalDAV's three text legs are not provably a superset of the local
-  match.** SUMMARY, DESCRIPTION and LOCATION text-match the raw property
-  under `i;unicode-casemap` while `event_matches` reads unescaped projected
-  TEXT folded by Rust's `to_lowercase`. Servers differ: Zimbra's matcher is
-  whole-value equality, Radicale uses Python `lower()`, and a character whose
-  fold differs between the two rules (or a backslash escape spanning the
-  needle) can drop a candidate. Only the ATTENDEE leg was made
-  encoding-independent (bz bifrost#30).
-- **CardDAV's eight text legs have the same served-versus-projected gap.**
-  `query_vcard_hrefs_text` in `crates/carddav/src/client.rs` text-matches the
-  raw FN, N, EMAIL, TEL, ADR, ORG, TITLE and NOTE lines with the typed query,
-  while `contact_matches` in `crates/carddav/src/account.rs` reads projected,
-  unescaped fields folded by Rust's `to_lowercase`. A needle spanning a TEXT
-  escape (`\,`, `\n`), a structured N or ADR separator, or a TEL written as a
-  `tel:` URI, or a fold the server's collation does not share, can drop a
-  candidate that the local match would accept. Same class as the CalDAV text
-  legs entry above; not examined for CardDAV when that entry was written.
+- **DAV text search trusts that the server's `text-match` is a substring
+  test.** The text legs now send `server_text_needle`'s inert run
+  (`crates/dav-core/src/query.rs`), which is complete against any server
+  doing RFC 5051 `i;unicode-casemap` substring matching on the value it
+  hydrates. A server whose matcher is whole-value equality still drops
+  candidates silently. Zimbra's `TextMatch` was once read that way from its
+  published code, unverified against a live server. If confirmed, the only
+  client-side answer is listing plus local match for that server, chosen by
+  a probe or a quirk flag.
+- **`DavHrefKey` equates reserved characters with their percent-encoding.**
+  `decoded_path_segments` (`crates/dav-core/src/xml.rs`) decodes every
+  segment, so `/cal/a;b/` and `/cal/a%3Bb/` are one href, although RFC 3986
+  section 2.2 lets a server tell them apart. It keys candidate dedup, the
+  result-limit marker and the directory truncation marker. A member href that
+  differs from its collection only that way would be read as the
+  collection's own 507 and degrade the leg, or end a rebaseline repair as
+  `Unsupported`. No server is known to produce such hrefs.
+- **A CalDAV degrade switches lanes under one range watermark, and can admit
+  tasks into the event snapshot.** Pre-existing for a refused filter. Result
+  limits now take the same degrade, inside the 207 as well as at the top
+  level, so both happen more often. The REPORT and listing lanes apply
+  different recurrence and timezone admission under the same href watermark
+  (`range_walk` in `crates/caldav/src/account.rs` binds the plan, not the
+  lane). The PROPFIND fallback of `list_event_hrefs_filtered` can admit an
+  untyped VTODO that a later filtered REPORT reports `Destroyed`.
+- **Legacy quoted-printable vCard values are projected undecoded.**
+  `parse_vcard_for` (`crates/carddav/src/vcard.rs`) runs `unescape_text` but
+  never decodes `ENCODING=QUOTED-PRINTABLE` (vCard 2.1), so such a card shows
+  and matches `=4Aane` instead of `Jane`. Outside CardDAV's required vCard
+  3.0 support, but real address books still hold 2.1 imports.
+- **`match_limit_exceeded` and `filter_unsupported` match their condition by
+  body substring.** `crates/dav-core/src/error.rs` lowercases the body and
+  looks for `number-of-matches-within-limits`, not for the `DAV:` element
+  under `DAV:error`, so diagnostic text naming the term triggers the degrade.
+  The degrade is the safe direction, but the classification is loose.
+- **DAV autocomplete walks clone and re-sort the whole candidate set per
+  batch.** `event_autocomplete_provider` (caldav) and
+  `contact_autocomplete_provider` (carddav) pass `candidates.clone()` to
+  `hydrated_page` per batch, which re-runs `sorted_candidate_hrefs` over all
+  of them. Quadratic-ish over a large generous candidate set.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no

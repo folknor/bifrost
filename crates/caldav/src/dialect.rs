@@ -37,6 +37,13 @@ impl Dialect for CalDavDialect {
         crate::parse::parse_propfind_events(body)
     }
 
+    fn parse_query_listing(
+        body: &str,
+        request_url: &str,
+    ) -> Result<(ResourceListing, bool), MultistatusError> {
+        crate::parse::parse_query_events(body, request_url)
+    }
+
     fn parse_multiget(body: &str) -> Result<MultigetReport, MultistatusError> {
         crate::parse::parse_multiget_report(body)
     }

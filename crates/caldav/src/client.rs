@@ -2,7 +2,9 @@ use crate::dialect::CalDavDialect;
 #[cfg(test)]
 use crate::parse::CalDavMultigetReport;
 use bifrost_dav_core::collection::CollectionDiscovery;
-use bifrost_dav_core::collection::{DavCollectionClient, Dialect, MultigetFetch, QUERY_HREF_PROPS};
+use bifrost_dav_core::collection::{
+    DavCollectionClient, Dialect, HrefQueryLeg, MultigetFetch, QUERY_HREF_PROPS,
+};
 #[cfg(test)]
 use bifrost_types::{AccountErrorKind, SyncStateErrorKind};
 use std::fmt;
@@ -277,10 +279,12 @@ impl CalDavClient {
         operation: AccountOperation,
     ) -> Result<crate::parse::CalDavEventListing, AccountError> {
         let body = calendar_query_body(None, None);
-        match self.href_query_leg(calendar_url, &body, operation).await {
-            Ok(Some(listing)) => Ok(listing),
-            Ok(None) => self.list_events_listing(calendar_url, operation).await,
-            Err(error) => Err(error),
+        // A result limit degrades the same way: a truncated filtered listing
+        // would make the snapshot diff report every event it omitted as
+        // deleted, while the PROPFIND names the whole collection.
+        match self.href_query_leg(calendar_url, &body, operation).await? {
+            HrefQueryLeg::Listed(listing) => Ok(listing),
+            _ => self.list_events_listing(calendar_url, operation).await,
         }
     }
 
@@ -292,14 +296,14 @@ impl CalDavClient {
         let body = calendar_query_body(None, None);
         // An unfiltered listing can include tasks and journals, so it
         // cannot certify the membership of a calendar-event repair.
-        self.href_query_leg(calendar_url, &body, operation)
-            .await?
-            .ok_or_else(|| {
-                parse_error(
-                    operation,
-                    "calendar refused the event filter for repair".to_owned(),
-                )
-            })
+        match self.href_query_leg(calendar_url, &body, operation).await? {
+            HrefQueryLeg::Listed(listing) => Ok(listing),
+            HrefQueryLeg::MatchLimited => Err(result_limited_repair_error(operation)),
+            _ => Err(parse_error(
+                operation,
+                "calendar refused the event filter for repair".to_owned(),
+            )),
+        }
     }
 
     /// Cheap depth-0 PROPFIND used by snapshot polling to refresh the
@@ -339,15 +343,16 @@ impl CalDavClient {
         let body = calendar_range_query_body(start, end, timezone);
         match self
             .href_query_leg(calendar_url, &body, AccountOperation::EventsInRange)
-            .await
+            .await?
         {
-            Ok(Some(listing)) => {
+            HrefQueryLeg::Listed(listing) => {
                 let mut query = HrefQuery::default();
                 extend_candidates(&mut query, listing);
                 Ok(FilteredHrefs::Matched(query))
             }
-            Ok(None) => Ok(FilteredHrefs::FilterUnsupported),
-            Err(error) => Err(error),
+            // A refused filter and a result limit both leave the listing as
+            // the only complete source.
+            _ => Ok(FilteredHrefs::FilterUnsupported),
         }
     }
 
@@ -360,6 +365,12 @@ impl CalDavClient {
     /// Unicode rules) in ways `i;unicode-casemap` on four raw properties does
     /// not exactly reproduce. Widening the server side and narrowing locally is
     /// the safe direction; the reverse would silently drop matches.
+    ///
+    /// So the SUMMARY, DESCRIPTION and LOCATION legs are not sent the query as
+    /// typed but `server_text_needle`'s inert run of it, which every event the
+    /// local match accepts contains in its stored value whatever escapes or
+    /// case folding sit between the two. A query with no inert run lists the
+    /// calendar instead.
     ///
     /// The ATTENDEE leg is a presence test, not a text-match. The local match
     /// reads a `mailto:` attendee percent-DECODED (`ical::cal_address`), while a
@@ -380,10 +391,15 @@ impl CalDavClient {
         calendar_url: &str,
         query: &str,
     ) -> Result<FilteredHrefs, AccountError> {
+        let Some(needle) =
+            bifrost_dav_core::server_text_needle(query, bifrost_dav_core::NeedleSpaces::Inert)
+        else {
+            return Ok(FilteredHrefs::FilterUnsupported);
+        };
         let bodies = [
-            calendar_text_query_body("SUMMARY", query),
-            calendar_text_query_body("DESCRIPTION", query),
-            calendar_text_query_body("LOCATION", query),
+            calendar_text_query_body("SUMMARY", &needle),
+            calendar_text_query_body("DESCRIPTION", &needle),
+            calendar_text_query_body("LOCATION", &needle),
             calendar_presence_query_body("ATTENDEE"),
         ];
         DavCollectionClient::<CalDavDialect>::new(&self.dav)
@@ -403,7 +419,7 @@ impl CalDavClient {
         calendar_url: &str,
         body: &str,
         operation: AccountOperation,
-    ) -> Result<Option<crate::parse::CalDavEventListing>, AccountError> {
+    ) -> Result<HrefQueryLeg, AccountError> {
         DavCollectionClient::<CalDavDialect>::new(&self.dav)
             .href_query_leg(calendar_url, body, operation)
             .await
@@ -603,6 +619,22 @@ fn unconfirmed_reply(message: String) -> AccountError {
         .idempotency_override(false)
         .try_build()
         .expect("valid unconfirmed scheduling reply classification")
+}
+
+/// A rebaseline repair whose event listing the server cut short at its result
+/// limit. The repair has to certify the calendar's whole event membership, and
+/// the unfiltered PROPFIND cannot (it names tasks and journals too), so no
+/// fallback exists. Not a parse error: the server answered correctly, it just
+/// will not enumerate this calendar in one filtered read, which no retry
+/// changes. `Unsupported` with the server's answer recorded as acknowledged.
+fn result_limited_repair_error(operation: AccountOperation) -> AccountError {
+    unsupported_error(operation)
+        .into_builder()
+        .push_cause(Cause::Attempt(AttemptCause::new(
+            TransmissionState::Acknowledged,
+        )))
+        .try_build()
+        .expect("valid result-limited repair refusal")
 }
 
 fn calendar_query_body(start: Option<&str>, end: Option<&str>) -> String {
@@ -3251,6 +3283,38 @@ mod tests {
         assert!(!body.contains("text-match"), "{body}");
         assert!(body.contains("<D:getetag/>"));
         assert!(!body.contains("<C:calendar-data/>"));
+    }
+
+    /// A repair must certify the whole event membership, so a result-limited
+    /// listing is refused rather than trusted, and refused as `Unsupported`
+    /// (a valid server answer no retry changes), not as a malformed response.
+    #[tokio::test]
+    async fn a_result_limited_repair_listing_is_unsupported_not_malformed() {
+        let script = dav_script([DavResponse {
+            retry_after: None,
+            status: StatusCode::MULTI_STATUS,
+            headers: HeaderMap::new(),
+            body: "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/cal/a.ics</D:href>\
+<D:propstat><D:prop><D:getetag>\"a\"</D:getetag></D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\
+<D:response><D:href>/cal/</D:href>\
+<D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response></D:multistatus>"
+                .to_string(),
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/cal/")
+                .expect("test DAV URL"),
+        }]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+
+        let error = client
+            .list_event_hrefs_for_rebaseline("https://dav.example.test/cal/")
+            .await
+            .expect_err("a truncated listing cannot certify a repair");
+
+        assert_eq!(
+            *error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::SyncInventory)
+        );
     }
 
     #[tokio::test]
