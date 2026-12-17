@@ -299,32 +299,16 @@ Narrow edge cases, audits with no known defect, and design work.
   published code, unverified against a live server. If confirmed, the only
   client-side answer is listing plus local match for that server, chosen by
   a probe or a quirk flag.
-- **`DavHrefKey` equates reserved characters with their percent-encoding.**
-  `decoded_path_segments` (`crates/dav-core/src/xml.rs`) decodes every
-  segment, so `/cal/a;b/` and `/cal/a%3Bb/` are one href, although RFC 3986
-  section 2.2 lets a server tell them apart. It keys candidate dedup, the
-  result-limit marker and the directory truncation marker. A member href that
-  differs from its collection only that way would be read as the
-  collection's own 507 and degrade the leg, or end a rebaseline repair as
-  `Unsupported`. No server is known to produce such hrefs.
-- **A CalDAV degrade switches lanes under one range watermark, and can admit
-  tasks into the event snapshot.** Pre-existing for a refused filter. Result
-  limits now take the same degrade, inside the 207 as well as at the top
-  level, so both happen more often. The REPORT and listing lanes apply
-  different recurrence and timezone admission under the same href watermark
-  (`range_walk` in `crates/caldav/src/account.rs` binds the plan, not the
-  lane). The PROPFIND fallback of `list_event_hrefs_filtered` can admit an
-  untyped VTODO that a later filtered REPORT reports `Destroyed`.
-- **`match_limit_exceeded` and `filter_unsupported` match their condition by
-  body substring.** `crates/dav-core/src/error.rs` lowercases the body and
-  looks for `number-of-matches-within-limits`, not for the `DAV:` element
-  under `DAV:error`, so diagnostic text naming the term triggers the degrade.
-  The degrade is the safe direction, but the classification is loose.
-- **DAV autocomplete walks clone and re-sort the whole candidate set per
-  batch.** `event_autocomplete_provider` (caldav) and
-  `contact_autocomplete_provider` (carddav) pass `candidates.clone()` to
-  `hydrated_page` per batch, which re-runs `sorted_candidate_hrefs` over all
-  of them. Quadratic-ish over a large generous candidate set.
+- **A DAV text-search walk does not recover a leg that failed on an earlier
+  page.** `DavCollectionClient::query_text` (`crates/dav-core/src/collection.rs`)
+  serves `Matched` from the legs that answered when another leg errors, with
+  the failure as a skipped scope. If the DESCRIPTION leg fails on page one
+  and a SUMMARY hit advances the watermark past `a`, a description-only match
+  at `a` stays behind the watermark when the leg recovers on page two (or the
+  walk degrades to the listing). The page did carry a skipped scope, so the
+  loss is signalled, but a walk continued from that cursor never revisits it.
+  Binding the set of answering legs into the search cursor, so a recovered
+  leg restarts paging, is one answer.
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no

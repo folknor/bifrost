@@ -281,7 +281,13 @@ impl CalDavClient {
         let body = calendar_query_body(None, None);
         // A result limit degrades the same way: a truncated filtered listing
         // would make the snapshot diff report every event it omitted as
-        // deleted, while the PROPFIND names the whole collection.
+        // deleted, while the PROPFIND names the whole collection. Untyped
+        // tasks then enter the snapshot for as long as the calendar stays
+        // over the limit. Subtracting what a VTODO or VJOURNAL comp-filter
+        // names was rejected: a server ignoring that filter, or a task
+        // replacing an event at the same href between the two requests,
+        // would report a real meeting deleted, a worse harm to an Outlook
+        // user than a task row that hydrates to nothing.
         match self.href_query_leg(calendar_url, &body, operation).await? {
             HrefQueryLeg::Listed(listing) => Ok(listing),
             _ => self.list_events_listing(calendar_url, operation).await,
@@ -455,9 +461,16 @@ impl CalDavClient {
         let status = response.status;
         let effective_url = response.url;
         let body = response.body;
+        // RFC 6578 section 3.2: the condition is `DAV:valid-sync-token` inside
+        // the 403's `DAV:error` document. A 403 that is not such a document is
+        // a refusal, whatever its prose says.
         if status == StatusCode::GONE
             || (status == StatusCode::FORBIDDEN
-                && body.to_ascii_lowercase().contains("valid-sync-token"))
+                && bifrost_dav_core::names_dav_condition(
+                    &body,
+                    bifrost_dav_core::DAV_NAMESPACE,
+                    "valid-sync-token",
+                ))
         {
             return Err(cursor_invalid_error(calendar_url, status, body));
         }

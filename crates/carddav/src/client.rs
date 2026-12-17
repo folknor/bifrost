@@ -458,24 +458,26 @@ impl CardDavClient {
             .report_raw_response(url, bifrost_dav_core::Depth::One, &body, operation)
             .await?;
         if !response.status.is_success() {
-            return Err(if filter_unsupported(response.status, &response.body) {
-                unsupported_error(operation)
-                    .into_builder()
-                    .push_cause(bifrost_types::Cause::Attempt(
-                        bifrost_types::AttemptCause::new(
-                            bifrost_types::TransmissionState::Acknowledged,
-                        ),
-                    ))
-                    .try_build()
-                    .expect("valid answered filter refusal")
-            } else {
-                status_error(
-                    response.retry_after,
-                    operation,
-                    response.status,
-                    response.body,
-                )
-            });
+            return Err(
+                if filter_unsupported(response.status, &response.body, DAV) {
+                    unsupported_error(operation)
+                        .into_builder()
+                        .push_cause(bifrost_types::Cause::Attempt(
+                            bifrost_types::AttemptCause::new(
+                                bifrost_types::TransmissionState::Acknowledged,
+                            ),
+                        ))
+                        .try_build()
+                        .expect("valid answered filter refusal")
+                } else {
+                    status_error(
+                        response.retry_after,
+                        operation,
+                        response.status,
+                        response.body,
+                    )
+                },
+            );
         }
         let (report, truncated) =
             crate::parse::parse_directory_report(&response.body, &response.url)

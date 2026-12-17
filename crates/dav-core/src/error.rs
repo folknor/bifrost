@@ -64,6 +64,16 @@ impl DavProtocol {
         }
     }
 
+    /// The XML namespace the dialect defines its own elements and
+    /// preconditions in.
+    #[must_use]
+    pub fn namespace(self) -> &'static str {
+        match self {
+            Self::CalDav => crate::xml::CALDAV_NAMESPACE,
+            Self::CardDav => crate::xml::CARDDAV_NAMESPACE,
+        }
+    }
+
     /// The protocol's name as it appears in support-only diagnostics.
     #[must_use]
     pub fn label(self) -> &'static str {
@@ -410,19 +420,34 @@ pub fn worse_recovery(
     }
 }
 
-/// The DAV precondition elements a server names when it refuses to RUN a
-/// report's filter, as opposed to refusing the caller.
+/// The dialect precondition elements a server names when it refuses to RUN a
+/// report's filter, as opposed to refusing the caller. RFC 4791 section 7.8
+/// and RFC 6352 section 8.6 define them in the dialect's own namespace.
 ///
-/// Matched case-insensitively against the response body, which is the only
-/// place the precondition appears: RFC 4918 s16 carries it inside a
-/// `DAV:error` document, and the status alone (403) cannot tell "I do not
-/// implement that filter" apart from "you may not read this collection".
-const FILTER_PRECONDITIONS: [&str; 4] = [
-    "supported-filter",
-    "supported-collation",
-    "valid-filter",
-    "supported-report",
-];
+/// The status alone (403) cannot tell "I do not implement that filter" apart
+/// from "you may not read this collection", so the condition is read from the
+/// body's `DAV:error` document (RFC 4918 section 16) by structure: a direct
+/// child of the root, in the right namespace. Diagnostic text that merely
+/// spells a condition's name names nothing.
+const FILTER_PRECONDITIONS: [&str; 3] = ["supported-filter", "supported-collation", "valid-filter"];
+
+/// Does `body` name the condition `local` in the namespace `namespace`?
+///
+/// Besides a declared namespace, `XmlName::is` admits the undeclared `D:` and
+/// unprefixed spellings of `DAV:`. For a dialect condition the undeclared `C:`
+/// prefix is admitted too: servers emit it without a declaration as they do
+/// `D:`, and it is the conventional prefix of both dialects. No other
+/// undeclared prefix counts.
+#[must_use]
+pub fn names_dav_condition(body: &str, namespace: &str, local: &str) -> bool {
+    crate::xml::dav_error_conditions(body).iter().any(|name| {
+        name.is(namespace, local)
+            || (namespace != crate::xml::DAV_NAMESPACE
+                && name.local() == local
+                && name.namespace().is_none()
+                && name.prefix() == Some("C"))
+    })
+}
 
 /// Does this REPORT rejection mean "I will not run that filter" rather than
 /// "no"?
@@ -443,28 +468,29 @@ const FILTER_PRECONDITIONS: [&str; 4] = [
 ///   lanes from static-ish or proxy-fronted deployments. Degrading it matters
 ///   most for the cursor listing lane, whose alternative is failing a sync that
 ///   the unfiltered PROPFIND would have served.
-/// - `403` naming one of [`FILTER_PRECONDITIONS`]. A bare 403 is deliberately
-///   NOT degraded: it is far more often a permission refusal, and swallowing it
-///   into a whole-collection walk would replace a classified `NoPermission`
-///   with whatever the listing happens to answer.
+/// - `403` whose `DAV:error` names one of [`FILTER_PRECONDITIONS`] in the
+///   dialect's namespace, or `DAV:supported-report` (RFC 3253 section 3.6). A
+///   bare 403 is deliberately NOT degraded: it is far more often a permission
+///   refusal, and swallowing it into a whole-collection walk would replace a
+///   classified `NoPermission` with whatever the listing happens to answer. A
+///   403 whose body is not a `DAV:error` document is bare, whatever its text
+///   says.
 ///
 /// `401` is never here. A stale credential must reach the consumer as a
 /// reauthorize signal, not as a quietly narrower search.
 #[must_use]
-pub fn filter_unsupported(status: StatusCode, body: &str) -> bool {
+pub fn filter_unsupported(status: StatusCode, body: &str, dav: DavProtocol) -> bool {
     if status == StatusCode::BAD_REQUEST
         || status == StatusCode::NOT_IMPLEMENTED
         || status == StatusCode::METHOD_NOT_ALLOWED
     {
         return true;
     }
-    if status != StatusCode::FORBIDDEN {
-        return false;
-    }
-    let body = body.to_ascii_lowercase();
-    FILTER_PRECONDITIONS
-        .iter()
-        .any(|precondition| body.contains(precondition))
+    status == StatusCode::FORBIDDEN
+        && (names_dav_condition(body, crate::xml::DAV_NAMESPACE, "supported-report")
+            || FILTER_PRECONDITIONS
+                .iter()
+                .any(|condition| names_dav_condition(body, dav.namespace(), condition)))
 }
 
 /// Did the server refuse a filtered REPORT because its result set exceeds the
@@ -478,15 +504,18 @@ pub fn filter_unsupported(status: StatusCode, body: &str) -> bool {
 /// the limit for a selective user query, and shrinking the page cannot help,
 /// since the REPORT runs before slicing.
 ///
-/// Only `403` and `507` naming the condition count. A bare `507`, or one naming
-/// a storage condition (`quota-not-exceeded`, `sufficient-disk-space`), keeps
-/// its own classification.
+/// Only `403` and `507` whose `DAV:error` names the `DAV:` condition count
+/// ([`names_dav_condition`]). A bare `507`, one naming a storage condition
+/// (`quota-not-exceeded`, `sufficient-disk-space`), or one whose diagnostic
+/// text merely mentions the limit keeps its own classification.
 #[must_use]
 pub fn match_limit_exceeded(status: StatusCode, body: &str) -> bool {
     (status == StatusCode::FORBIDDEN || status == StatusCode::INSUFFICIENT_STORAGE)
-        && body
-            .to_ascii_lowercase()
-            .contains("number-of-matches-within-limits")
+        && names_dav_condition(
+            body,
+            crate::xml::DAV_NAMESPACE,
+            "number-of-matches-within-limits",
+        )
 }
 
 /// Does this well-known PROBE failure mean "this is not a discovery endpoint"?
@@ -900,25 +929,64 @@ mod tests {
 
     #[test]
     fn a_refused_filter_is_told_apart_from_a_refused_caller() {
-        assert!(filter_unsupported(StatusCode::BAD_REQUEST, ""));
-        assert!(filter_unsupported(StatusCode::NOT_IMPLEMENTED, ""));
+        let cal = DavProtocol::CalDav;
+        assert!(filter_unsupported(StatusCode::BAD_REQUEST, "", cal));
+        assert!(filter_unsupported(StatusCode::NOT_IMPLEMENTED, "", cal));
         // A server that refuses REPORT outright will not run the filter either.
-        assert!(filter_unsupported(StatusCode::METHOD_NOT_ALLOWED, ""));
+        assert!(filter_unsupported(StatusCode::METHOD_NOT_ALLOWED, "", cal));
         assert!(filter_unsupported(
             StatusCode::FORBIDDEN,
-            "<D:error xmlns:D=\"DAV:\"><C:supported-filter/></D:error>"
+            "<D:error xmlns:D=\"DAV:\"><C:supported-filter/></D:error>",
+            cal
         ));
         assert!(filter_unsupported(
             StatusCode::FORBIDDEN,
-            "<D:error><C:SUPPORTED-COLLATION/></D:error>"
+            "<D:error><C:supported-collation/></D:error>",
+            cal
         ));
-        // A bare permission refusal keeps its classification.
-        assert!(!filter_unsupported(StatusCode::FORBIDDEN, "go away"));
+        assert!(filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "<error xmlns=\"DAV:\"><valid-filter \
+             xmlns=\"urn:ietf:params:xml:ns:caldav\"/></error>",
+            cal
+        ));
+        assert!(filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "<D:error xmlns:D=\"DAV:\"><D:supported-report/></D:error>",
+            DavProtocol::CardDav
+        ));
+        // A dialect condition counts only in the requesting dialect.
+        assert!(!filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "<D:error xmlns:D=\"DAV:\" xmlns:R=\"urn:ietf:params:xml:ns:carddav\">\
+             <R:supported-filter/></D:error>",
+            cal
+        ));
+        // A bare permission refusal keeps its classification, including one
+        // whose prose, or whose nested element, spells a condition's name.
+        assert!(!filter_unsupported(StatusCode::FORBIDDEN, "go away", cal));
+        assert!(!filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "access denied; supported-filter is not the issue",
+            cal
+        ));
+        assert!(!filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "<D:error xmlns:D=\"DAV:\"><D:need-privileges>\
+             <C:supported-filter/></D:need-privileges></D:error>",
+            cal
+        ));
+        assert!(!filter_unsupported(
+            StatusCode::FORBIDDEN,
+            "<D:error xmlns:D=\"DAV:\"><X:supported-filter/></D:error>",
+            cal
+        ));
         // A stale credential must stay a reauthorize signal.
-        assert!(!filter_unsupported(StatusCode::UNAUTHORIZED, ""));
+        assert!(!filter_unsupported(StatusCode::UNAUTHORIZED, "", cal));
         assert!(!filter_unsupported(
             StatusCode::SERVICE_UNAVAILABLE,
-            "supported-filter"
+            "<D:error><C:supported-filter/></D:error>",
+            cal
         ));
     }
 
@@ -941,9 +1009,29 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             limit
         ));
+        // Diagnostic text naming the condition, or the condition in a foreign
+        // namespace, is not the condition.
+        assert!(!match_limit_exceeded(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "disk full (not a number-of-matches-within-limits case)"
+        ));
+        assert!(!match_limit_exceeded(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "<D:error xmlns:D=\"DAV:\"><D:responsedescription>\
+             number-of-matches-within-limits</D:responsedescription></D:error>"
+        ));
+        assert!(!match_limit_exceeded(
+            StatusCode::FORBIDDEN,
+            "<D:error xmlns:D=\"DAV:\" xmlns:x=\"urn:x\">\
+             <x:number-of-matches-within-limits/></D:error>"
+        ));
         // The generic classifier, which a lane with no fallback reads, does
         // not absorb it.
-        assert!(!filter_unsupported(StatusCode::FORBIDDEN, limit));
+        assert!(!filter_unsupported(
+            StatusCode::FORBIDDEN,
+            limit,
+            DavProtocol::CalDav
+        ));
     }
 
     /// The two dialects differ in exactly the three values `DavProtocol`

@@ -758,7 +758,7 @@ impl Account for CardDavAccount {
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
                     collection: &addressbook,
-                    candidates,
+                    candidates: &candidates.into(),
                     watermark: watermark.as_deref(),
                     criteria: &criteria,
                     page_size: CONTACT_PAGE_SIZE,
@@ -1068,7 +1068,7 @@ impl Account for CardDavAccount {
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
                     collection: &addressbook,
-                    candidates,
+                    candidates: &candidates.into(),
                     watermark: watermark.as_deref(),
                     criteria: &criteria,
                     page_size,
@@ -1118,8 +1118,10 @@ impl Account for CardDavAccount {
             client.refuse_directory_access(&addressbook, operation)?;
             let criteria = contact_search_criteria(&page_owner, &addressbook, &query);
             let needle = query.to_lowercase();
-            let candidates =
-                Self::search_candidates(&client, &addressbook, &query, operation).await?;
+            // Sorted once; every batch borrows it.
+            let candidates = bifrost_dav_core::PageCandidates::from(
+                Self::search_candidates(&client, &addressbook, &query, operation).await?,
+            );
             let mut suggestions = Vec::new();
             let mut watermark: Option<String> = None;
             loop {
@@ -1127,7 +1129,7 @@ impl Account for CardDavAccount {
                     &client,
                     bifrost_dav_core::collection_account::PageRequest {
                         collection: &addressbook,
-                        candidates: candidates.clone(),
+                        candidates: &candidates,
                         watermark: watermark.as_deref(),
                         criteria: &criteria,
                         // A bounded hydration batch, however large `limit`.

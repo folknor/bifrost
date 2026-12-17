@@ -48,6 +48,12 @@ impl XmlName {
     pub fn local(&self) -> &str {
         &self.local
     }
+
+    /// The lexical prefix, kept only when it resolved to no namespace.
+    #[must_use]
+    pub fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref()
+    }
 }
 
 pub(crate) fn resolved_xml_name(resolved: ResolveResult<'_>, full_name: &str) -> XmlName {
@@ -72,6 +78,55 @@ pub(crate) fn resolved_xml_name(resolved: ResolveResult<'_>, full_name: &str) ->
         namespace,
         prefix,
         local: local_name(full_name),
+    }
+}
+
+/// The condition elements a `DAV:error` response body names (RFC 4918
+/// section 16): the direct children of a `DAV:error` root, in document order.
+///
+/// Empty for anything else - a body that is not XML, whose root is not
+/// `DAV:error`, or that breaks off before its root closes - so a status
+/// classifier reading conditions from here can only be told one by the
+/// document's structure, never by diagnostic text that happens to spell a
+/// condition's name. Text and grandchildren are ignored.
+#[must_use]
+pub fn dav_error_conditions(body: &str) -> Vec<XmlName> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::reader::NsReader::from_str(body);
+    let mut conditions = Vec::new();
+    let mut depth = 0_usize;
+    loop {
+        let Ok((resolved, event)) = reader.read_resolved_event() else {
+            return Vec::new();
+        };
+        let empty = matches!(event, Event::Empty(_));
+        match &event {
+            Event::Start(element) | Event::Empty(element) if depth <= 1 => {
+                let name = resolved_xml_name(resolved, element.name().as_ref());
+                if depth == 0 {
+                    if !name.is(DAV_NAMESPACE, "error") {
+                        return Vec::new();
+                    }
+                    if empty {
+                        return conditions;
+                    }
+                } else {
+                    conditions.push(name);
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    return conditions;
+                }
+            }
+            Event::Eof => return Vec::new(),
+            _ => {}
+        }
     }
 }
 
@@ -192,7 +247,8 @@ pub fn trimmed(text: &str) -> Option<String> {
 /// compared verbatim and a fragment is ignored because it is not sent to the
 /// server. Anything that will not parse as an absolute URL falls back to the
 /// old slash-trimmed byte comparison. Decoded path segments remain bytes so
-/// distinct invalid UTF-8 octets cannot collapse to the same resource key.
+/// distinct invalid UTF-8 octets cannot collapse to the same resource key, and
+/// `%3B` alone stays encoded (see `percent_decode`).
 #[must_use]
 pub fn dav_href_key(href: &str) -> DavHrefKey {
     href_key(Url::parse(href).ok().as_ref(), href)
@@ -230,6 +286,21 @@ fn decoded_path_segments(path: &str) -> Vec<Vec<u8>> {
     segments
 }
 
+/// Decode one path segment into its identity bytes.
+///
+/// Every escape decodes except `%3B`, which stays an escape: a literal `;`
+/// opens a path parameter on some servers (Tomcat strips `;b` from `/a;b/`
+/// before decoding and routes to `a`, while `/a%3Bb/` names `a;b`), so the two
+/// spellings can reach different resources and must stay two keys. Every other
+/// reserved character keeps decoding, because deployed servers map the fully
+/// decoded path and do mix spellings of one resource: an email-named home
+/// served as `user%40x` and configured as `user@x` must stay one collection,
+/// or a restated calendar id reads as a move onto itself.
+///
+/// A retained escape needs a representation no decoded byte can produce, so a
+/// `%` byte in the key only ever opens an escape: a decoded `%25`, and a raw
+/// `%` that starts no valid escape, are both written as `%25`. Without that,
+/// `%253B` (the text "%3B") would collide with `%3B` (a semicolon).
 fn percent_decode(segment: &str) -> Vec<u8> {
     let raw = segment.as_bytes();
     let mut out = Vec::with_capacity(raw.len());
@@ -239,8 +310,15 @@ fn percent_decode(segment: &str) -> Vec<u8> {
             && index + 2 < raw.len()
             && let Some(byte) = hex_pair(raw[index + 1], raw[index + 2])
         {
-            out.push(byte);
+            match byte {
+                b';' => out.extend_from_slice(b"%3B"),
+                b'%' => out.extend_from_slice(b"%25"),
+                byte => out.push(byte),
+            }
             index += 3;
+        } else if raw[index] == b'%' {
+            out.extend_from_slice(b"%25");
+            index += 1;
         } else {
             out.push(raw[index]);
             index += 1;
@@ -369,6 +447,24 @@ mod tests {
         assert!(!same_dav_url(
             "https://dav.example.test/cal/one",
             "https://dav.example.test/cal/two"
+        ));
+    }
+
+    /// A literal `;` can open a path parameter, so it and `%3B` stay two
+    /// resources; the escape's hex case does not matter, and the text "%3B"
+    /// in a name is neither of them. `@` and `%40` stay one.
+    #[test]
+    fn same_dav_url_keeps_an_escaped_semicolon_apart_from_a_literal_one() {
+        let base = "https://dav.example.test/cal/";
+        let key = |path: &str| dav_href_key(&format!("{base}{path}"));
+        assert_ne!(key("a;b.ics"), key("a%3Bb.ics"));
+        assert_eq!(key("a%3bb.ics"), key("a%3Bb.ics"));
+        assert_ne!(key("a%253Bb.ics"), key("a%3Bb.ics"));
+        assert_ne!(key("a%253Bb.ics"), key("a;b.ics"));
+        assert_eq!(key("a%25zz.ics"), key("a%zz.ics"));
+        assert!(same_dav_url(
+            "https://dav.example.test/calendars/user%40example.test/",
+            "https://dav.example.test/calendars/user@example.test/"
         ));
     }
 

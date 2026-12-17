@@ -83,9 +83,16 @@ The walk criteria bound into the cursor:
 - **Range**: the resolved calendar URL, the planned window's instants and
   dates, the viewer zone and the rendered `CALDAV:timezone` (`range_walk`,
   rendered once so the bytes sent are the bytes bound; a skipped-date plan
-  binds none). An Outlook user flipping weeks expects the view to reload,
-  never to miss events. A tzdb or renderer change between pages restarts
-  paging, the accepted cost.
+  binds none), and the lane that served the page (`RangeCriteria`). An
+  Outlook user flipping weeks expects the view to reload, never to miss
+  events. A tzdb or renderer change between pages restarts paging, the
+  accepted cost. The lane binds because the two lanes admit a resource by
+  different instants (below) and the slice precedes the judgement: a walk
+  that switched lanes could leave behind its watermark a meeting the new lane
+  would serve. A listing cursor continues on the listing without re-probing
+  the REPORT; a REPORT cursor whose filter now degrades restarts paging. The
+  search lane binds no lane: its local match is the same on both, and its
+  prefilter is complete against it.
 - **Search**: the prefilter's shape (`SEARCH_PLAN`), the calendar, the query
   as sent and `include_cancelled`.
 
@@ -297,10 +304,18 @@ token polls is reported once as a created or updated event that hydrates to
 nothing and then sits in the snapshot; the leak is bounded to resources
 touched during a token-backed poll. The degrade lane has the matching cost
 there: a transient 405 lists the tasks as `Created`, and the next filtered
-REPORT reports them `Destroyed`. That flap is the price of a degrade that must
-not drop real events. The rejected alternatives: a filter query after the sync
-report cannot tell "not a VEVENT" from "created after the query"; a
-listing-plus-filter pair costs two round trips per creating poll.
+REPORT reports them `Destroyed`. A filtered listing cut short by the server's
+result limit (`MatchLimited`) takes the same degrade and the same admission,
+for as long as the calendar stays over the limit. That cost is the price of a
+degrade that must not drop real events. The rejected alternatives: a filter
+query after the sync report cannot tell "not a VEVENT" from "created after
+the query"; a listing-plus-filter pair costs two round trips per creating
+poll; and subtracting what a VTODO or VJOURNAL `comp-filter` names from the
+degrade listing can drop a real event (a server ignoring the filter, or a
+task replacing an event at the same href between the two requests), and can
+empty a listing into the empty-against-populated guard. A task shown as an
+event that hydrates to nothing is a smaller harm to an Outlook user than a
+meeting reported deleted.
 
 ### Establishment and polling
 
@@ -341,7 +356,10 @@ next poll retries the missing ground. A successful report omitting its
 required token emits a warning and keeps the previous token (replay and
 dedupe stay correct).
 
-An expired token, reported as 403 with `DAV:valid-sync-token` or as 410, is
+An expired token, reported as 403 whose `DAV:error` document names
+`DAV:valid-sync-token` (read structurally, see
+[dav-core/collection.md](../dav-core/collection.md#filtered-queries-and-the-degrade);
+a 403 merely mentioning it in prose is a refusal) or as 410, is
 `SyncState(CursorInvalid)` scoped to the same
 `CursorScope::FolderType { folder, ty: CalendarEvent }` discovery returns,
 because the engine matches restart scopes exactly; an enterprise user's

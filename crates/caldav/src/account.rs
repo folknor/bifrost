@@ -656,8 +656,27 @@ impl Account for CalDavAccount {
             range.end = crate::ical::resolve_bound(range.end);
             let window = range_window(&range)?;
             let (plan, criteria) = range_walk(&page_owner, &calendar_url, &window);
-            let watermark =
-                Kernel::decode_page_cursor(range.page_cursor.clone(), &criteria, operation)?;
+            // Decoded before any request: a cursor neither lane minted fails
+            // without touching the network, and the one that matches says
+            // which lane the walk is on.
+            let (watermark, cursor_lane) = match range.page_cursor.clone() {
+                None => (None, None),
+                Some(cursor) => match Kernel::decode_page_cursor(
+                    Some(cursor.clone()),
+                    criteria.digest(RangeLane::Report),
+                    operation,
+                ) {
+                    Ok(watermark) => (watermark, Some(RangeLane::Report)),
+                    Err(_) => (
+                        Kernel::decode_page_cursor(
+                            Some(cursor),
+                            criteria.digest(RangeLane::Listing),
+                            operation,
+                        )?,
+                        Some(RangeLane::Listing),
+                    ),
+                },
+            };
             // An omitted `limit` means `EVENT_PAGE_SIZE`; an explicit one is
             // honoured as given (a `u32` that does not fit `usize` saturates,
             // which truncates nothing).
@@ -669,6 +688,10 @@ impl Account for CalDavAccount {
             // floating times and dates on the viewer's zone, which the query
             // carries as its CALDAV:timezone.
             let filtered = match &plan {
+                // A walk the listing started stays on the listing: its pages
+                // were judged by the listing's guard, and re-probing the
+                // REPORT could only switch it (and restart it) again.
+                _ if cursor_lane == Some(RangeLane::Listing) => FilteredHrefs::FilterUnsupported,
                 Some((range_start, range_end, timezone)) => {
                     client
                         .query_event_hrefs_in_range(
@@ -687,10 +710,26 @@ impl Account for CalDavAccount {
             };
             let (candidates, lane) = match filtered {
                 FilteredHrefs::Matched(query) => (query, RangeLane::Report),
+                // The two lanes judge a resource by different instants, and
+                // the slice precedes the judgement: a REPORT walk continued on
+                // the listing would leave behind its watermark every resource
+                // the listing admits but the server's filter did not (and an
+                // earlier listing page rejected what a REPORT would keep). So
+                // a REPORT walk whose filter degrades mid-walk restarts, which
+                // lets the consumer replace the partial view; the restarted
+                // walk then probes afresh and stays on whichever lane serves
+                // its first page.
+                FilteredHrefs::FilterUnsupported if cursor_lane == Some(RangeLane::Report) => {
+                    return Err(AccountError::invalid_page_cursor(
+                        operation,
+                        bifrost_types::Protocol::CalDav,
+                        "CalDAV range page cursor was minted by the time-range REPORT, \
+                         which the server no longer runs",
+                    ));
+                }
                 // A server that will not run the filter must not fail the
                 // call. Listing the collection is the degrade: it costs one
-                // depth-1 PROPFIND, still hydrates only the page, and returns
-                // the same events for the same cursor.
+                // depth-1 PROPFIND and still hydrates only the page.
                 FilteredHrefs::FilterUnsupported => (
                     listing_candidates(&client, &calendar_url, operation).await?,
                     RangeLane::Listing,
@@ -700,9 +739,9 @@ impl Account for CalDavAccount {
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
                     collection: &calendar_url,
-                    candidates,
+                    candidates: &candidates.into(),
                     watermark: watermark.as_deref(),
-                    criteria: &criteria,
+                    criteria: criteria.digest(lane),
                     page_size,
                 },
                 operation,
@@ -1080,7 +1119,7 @@ impl Account for CalDavAccount {
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
                     collection: &calendar_url,
-                    candidates,
+                    candidates: &candidates.into(),
                     watermark: watermark.as_deref(),
                     criteria: &criteria,
                     page_size,
@@ -1123,7 +1162,10 @@ impl Account for CalDavAccount {
                 return Ok(Vec::new());
             }
             let criteria = search_criteria(&page_owner, &calendar_url, &query, false);
-            let candidates = search_candidates(&client, &calendar_url, &query).await?;
+            // Sorted once; every batch borrows it.
+            let candidates = bifrost_dav_core::PageCandidates::from(
+                search_candidates(&client, &calendar_url, &query).await?,
+            );
             let mut suggestions = Vec::new();
             let mut watermark: Option<String> = None;
             loop {
@@ -1131,7 +1173,7 @@ impl Account for CalDavAccount {
                     &client,
                     bifrost_dav_core::collection_account::PageRequest {
                         collection: &calendar_url,
-                        candidates: candidates.clone(),
+                        candidates: &candidates,
                         watermark: watermark.as_deref(),
                         criteria: &criteria,
                         // A bounded hydration batch, however large `limit`.
@@ -1838,14 +1880,17 @@ fn caldav_query_range(window: &bifrost_types::calendar::RangeWindow) -> Option<(
 /// reused under another week or another viewer zone restarts paging rather
 /// than skipping the events that sort before its href in the new walk, which
 /// is what an Outlook user flipping weeks expects. [`RANGE_PLAN`] binds the
-/// candidate shape. The lane is not bound (a
-/// refused REPORT degrades to the listing under the same cursor), nor is the
-/// page size. `owner` binds it to the principal the account runs as.
+/// candidate shape, and the lane binds too, one digest per lane
+/// ([`RangeCriteria`]): the REPORT and listing lanes admit a resource by
+/// different instants (`select_range_resource`), so a walk that switched
+/// lanes mid-way could leave a meeting behind its watermark that the new lane
+/// would have served. The page size is not bound. `owner` binds it to the
+/// principal the account runs as.
 fn range_walk(
     owner: &str,
     calendar_url: &str,
     window: &bifrost_types::calendar::RangeWindow,
-) -> (Option<(String, String, String)>, String) {
+) -> (Option<(String, String, String)>, RangeCriteria) {
     let plan = caldav_query_range(window).map(|(range_start, range_end)| {
         let until = window
             .end()
@@ -1855,22 +1900,48 @@ fn range_walk(
         (range_start, range_end, timezone)
     });
     let (first_date, last_date) = window.dates();
-    let criteria = bifrost_dav_core::walk_criteria(
-        owner,
-        AccountOperation::EventsInRange,
-        &[
-            RANGE_PLAN,
-            calendar_url,
-            &window.start().to_string(),
-            &window.end().to_string(),
-            &first_date.to_string(),
-            &last_date.to_string(),
-            window.zone().name(),
-            plan.as_ref()
-                .map_or("", |(_, _, timezone)| timezone.as_str()),
-        ],
-    );
+    let start = window.start().to_string();
+    let end = window.end().to_string();
+    let first_date = first_date.to_string();
+    let last_date = last_date.to_string();
+    let digest = |lane: &str| {
+        bifrost_dav_core::walk_criteria(
+            owner,
+            AccountOperation::EventsInRange,
+            &[
+                RANGE_PLAN,
+                lane,
+                calendar_url,
+                &start,
+                &end,
+                &first_date,
+                &last_date,
+                window.zone().name(),
+                plan.as_ref()
+                    .map_or("", |(_, _, timezone)| timezone.as_str()),
+            ],
+        )
+    };
+    let criteria = RangeCriteria {
+        report: digest("report"),
+        listing: digest("listing"),
+    };
     (plan, criteria)
+}
+
+/// A range walk's cursor digests, one per [`RangeLane`].
+struct RangeCriteria {
+    report: String,
+    listing: String,
+}
+
+impl RangeCriteria {
+    fn digest(&self, lane: RangeLane) -> &str {
+        match lane {
+            RangeLane::Report => &self.report,
+            RangeLane::Listing => &self.listing,
+        }
+    }
 }
 
 /// The digest an `event_search` page cursor is bound to: the candidate plan,
@@ -2891,14 +2962,27 @@ mod tests {
         page.items.iter().map(|event| event.id.0.clone()).collect()
     }
 
-    /// The cursor `events_in_range` mints for `range` after serving `href`.
+    /// The cursor `events_in_range` mints for `range` after serving `href` off
+    /// the time-range REPORT.
     fn range_cursor(range: &EventRange, href: &str) -> bifrost_types::PageCursor {
+        range_cursor_on(range, RangeLane::Report, href)
+    }
+
+    /// The cursor `events_in_range` mints for `range` after serving `href` off
+    /// `lane`.
+    fn range_cursor_on(
+        range: &EventRange,
+        lane: RangeLane,
+        href: &str,
+    ) -> bifrost_types::PageCursor {
         let mut range = range.clone();
         range.start = crate::ical::resolve_bound(range.start);
         range.end = crate::ical::resolve_bound(range.end);
         let window = range_window(&range).expect("valid range");
         encode_watermark_cursor(
-            &range_walk(TEST_PAGE_OWNER, &range.calendar_id.0, &window).1,
+            range_walk(TEST_PAGE_OWNER, &range.calendar_id.0, &window)
+                .1
+                .digest(lane),
             href,
         )
     }
@@ -3346,12 +3430,12 @@ mod tests {
         );
         assert_eq!(
             page.next_cursor,
-            Some(range_cursor(
+            Some(range_cursor_on(
                 &range_over_2026(),
+                RangeLane::Listing,
                 "https://dav.example.test/cal/b.ics"
             )),
-            "the degrade lane keys the cursor on the href and binds the same \
-             plan, so a mid-walk degrade neither re-serves, skips nor refuses"
+            "the degrade lane keys the cursor on the href and binds the lane"
         );
 
         let requests = transcripts(&script);
@@ -3363,6 +3447,79 @@ mod tests {
             "the degrade lane still hydrates only the page: {}",
             requests[2].body
         );
+    }
+
+    /// The lanes judge a resource by different instants and the slice comes
+    /// before the judgement, so a REPORT walk must not continue on the
+    /// listing: a resource the listing admits but the server's filter did not
+    /// would sit behind the watermark, never served. The degrade restarts.
+    #[tokio::test]
+    async fn a_report_walk_whose_filter_degrades_mid_walk_restarts() {
+        let refusal = DavResponse {
+            retry_after: None,
+            status: StatusCode::FORBIDDEN,
+            headers: HeaderMap::new(),
+            body: "<D:error xmlns:D=\"DAV:\"><C:supported-filter/></D:error>".to_string(),
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/cal/")
+                .expect("test DAV URL"),
+        };
+        let script = dav_script([refusal]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        let mut range = range_over_2026();
+        range.page_cursor = Some(range_cursor(
+            &range_over_2026(),
+            "https://dav.example.test/cal/b.ics",
+        ));
+
+        let error = account
+            .events_in_range(range)
+            .await
+            .expect_err("a lane switch restarts the walk");
+
+        assert!(
+            error.chain().iter().any(|cause| matches!(
+                cause,
+                bifrost_types::Cause::Request(bifrost_types::RequestCause::InvalidArgument {
+                    field: Some("page_cursor"),
+                    ..
+                })
+            )),
+            "{error:?}"
+        );
+        assert_eq!(transcripts(&script).len(), 1, "no listing was fetched");
+    }
+
+    /// A walk the listing started continues on the listing without probing
+    /// the REPORT, so a filter that recovers cannot switch it either.
+    #[tokio::test]
+    async fn a_listing_walk_continues_on_the_listing_without_reprobing() {
+        let listing = wrap(&[queried("a"), queried("b"), queried("c")]);
+        let page = wrap(&[hydrated("c")]);
+        let script = dav_script([cal_multistatus(listing), cal_multistatus(page)]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        let mut range = range_over_2026();
+        range.page_cursor = Some(range_cursor_on(
+            &range_over_2026(),
+            RangeLane::Listing,
+            "https://dav.example.test/cal/b.ics",
+        ));
+
+        let page = account
+            .events_in_range(range)
+            .await
+            .expect("listing continuation");
+
+        assert_eq!(
+            event_ids(&page),
+            vec!["https://dav.example.test/cal/c.ics".to_string()]
+        );
+        let requests = transcripts(&script);
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method.as_str(), "PROPFIND");
     }
 
     /// A candidate 207 in which EVERY response failed is a complete failure,

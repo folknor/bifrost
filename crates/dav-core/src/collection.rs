@@ -298,7 +298,7 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             if match_limit_exceeded(response.status, &response.body) {
                 return Ok(HrefQueryLeg::MatchLimited);
             }
-            if filter_unsupported(response.status, &response.body) {
+            if filter_unsupported(response.status, &response.body, D::DAV) {
                 return Ok(HrefQueryLeg::FilterRefused);
             }
             return Err(status_error(

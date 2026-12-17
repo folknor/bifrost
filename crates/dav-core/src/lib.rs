@@ -54,8 +54,9 @@ pub use dispatch::{
 
 pub use error::{
     DavProtocol, changed_elsewhere_error, filter_unsupported, item_status_error, local_error,
-    match_limit_exceeded, missing_field_error, not_found_error, parse_error, response_read_error,
-    should_fallback_discovery, status_error, transport_error, unsupported_error, worse_recovery,
+    match_limit_exceeded, missing_field_error, names_dav_condition, not_found_error, parse_error,
+    response_read_error, should_fallback_discovery, status_error, transport_error,
+    unsupported_error, worse_recovery,
 };
 pub use etag::{
     EntityTag, PutCondition, StrongTag, normalize_http_etag, prepare_if_match, response_etag,
@@ -67,7 +68,8 @@ pub use multistatus::{
     parse_collection_property_in_namespace, parse_multistatus,
 };
 pub use query::{
-    FilteredHrefs, HrefQuery, NeedleSpaces, server_text_needle, sorted_candidate_hrefs,
+    FilteredHrefs, HrefQuery, NeedleSpaces, PageCandidates, server_text_needle,
+    sorted_candidate_hrefs,
 };
 pub use snapshot::{
     DecodedSnapshot, PageSlice, SnapshotDecodeError, SnapshotDecodeErrorKind, SnapshotEntry,
@@ -81,8 +83,8 @@ pub use transport::{
 pub use url::DavHref;
 pub use xml::{
     APPLE_CALENDAR_NAMESPACE, CALDAV_NAMESPACE, CALENDAR_SERVER_NAMESPACE, CARDDAV_NAMESPACE,
-    DAV_NAMESPACE, DavHrefKey, XmlName, append_path, dav_href_key, escape_xml, local_name,
-    normalize_etag, push_text, resolve_href, same_dav_url, trimmed,
+    DAV_NAMESPACE, DavHrefKey, XmlName, append_path, dav_error_conditions, dav_href_key,
+    escape_xml, local_name, normalize_etag, push_text, resolve_href, same_dav_url, trimmed,
 };
 
 /// DAV request depth, including the recursive capability used by DAV servers.

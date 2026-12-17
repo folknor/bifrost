@@ -810,7 +810,9 @@ pub fn resource_file_name(url: &str, fallback: impl FnOnce() -> String) -> Strin
 /// Candidate resources and the watermark for one hydration page.
 pub struct PageRequest<'a> {
     pub collection: &'a str,
-    pub candidates: crate::HrefQuery,
+    /// Borrowed, so a walk hydrating several pages of one candidate set sorts
+    /// it once.
+    pub candidates: &'a crate::PageCandidates,
     pub watermark: Option<&'a str>,
     /// The walk digest (`walk_criteria`) the continuation is bound to; the
     /// one the incoming watermark was decoded against.
@@ -842,18 +844,16 @@ impl<D: Dialect> DavCollectionAccount<D> {
             criteria,
             page_size,
         } = request;
-        let crate::HrefQuery {
-            hrefs,
-            mut failed_hrefs,
-            degraded,
-        } = candidates;
-        let hrefs = crate::sorted_candidate_hrefs(hrefs);
-        let total = u64::try_from(hrefs.len()).unwrap_or(u64::MAX);
-        let slice = crate::slice_after_watermark(hrefs, watermark, page_size, String::as_str);
+        let mut failed_hrefs = candidates.failed_hrefs().to_vec();
+        let total = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
+        let slice = candidates.slice_after(watermark, page_size);
         let fetched = fetch(slice.items).await?;
         let skipped_scopes = Self::skipped_scope(
             collection,
-            crate::collection::worse_recovery_option(degraded, fetched.degraded),
+            crate::collection::worse_recovery_option(
+                candidates.degraded().cloned(),
+                fetched.degraded,
+            ),
         );
         failed_hrefs.extend(fetched.report.failed_hrefs());
         let mut items = Vec::new();

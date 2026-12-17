@@ -38,7 +38,13 @@ changes.
 are compared by: host case, a redundant default port, query identity,
 trailing-slash handling, and path segments compared as percent-decoded bytes.
 Encoded valid UTF-8 matches its literal spelling, and distinct invalid UTF-8
-octets stay distinct. Keys index comparisons only; cursors, hydration and
+octets stay distinct. One escape is kept: `%3B` stays apart from a literal
+`;`, which some servers (Tomcat) read as a path-parameter delimiter, so the
+two spellings can route to different resources. Every other reserved
+character still decodes, because servers that map the decoded path do mix
+spellings of one resource (an email-named home as `user%40x` and `user@x`),
+and splitting those would turn a restated collection id into a move onto
+itself. Keys index comparisons only; cursors, hydration and
 inventory keep the native spelling. Within one identity bucket, exact
 spelling matches pair first, so previously published aliases keep their own
 ETags; the raw-string comparison is only that tie-break.
@@ -46,7 +52,10 @@ ETags; the raw-string comparison is only that tie-break.
 ## Paging
 
 Range, search and list lanes page hrefs before hydrating. Candidates are
-sorted and deduplicated by `DavHrefKey` (`sorted_candidate_hrefs`), because
+keyed, sorted and deduplicated by `DavHrefKey` once per walk
+(`PageCandidates`, which `PageRequest` borrows, so a walk hydrating several
+batches of one candidate set sorts it once and slices each page by binary
+search), because
 the cursor is local, every page re-runs the remote request, and DAV
 guarantees no multistatus order: slicing raw order let an unchanged result
 set come back permuted, skipping some resources and serving others twice. One
@@ -58,7 +67,8 @@ by key, so a spelling change between requests cannot repeat or skip a
 resource. A resource filed before the watermark between pages cannot displace
 the unserved remainder; one filed after it is served later. An absent cursor
 is the start; an empty payload is corrupt and refused, not read as a restart.
-`slice_after_watermark` holds the two edge rules: a zero page size is an
+The page-taking rule, shared by `slice_after_watermark` and
+`PageCandidates::slice_after`, holds the two edge rules: a zero page size is an
 exhausted page with no continuation (never one naming its own watermark,
 which loops a cursor-following consumer), and a watermark past every key is
 an empty final page that spends no multiget. An explicit limit is honoured
@@ -72,9 +82,9 @@ account, the operation and the walk's inputs) beside the href. A continuation
 under other criteria, an unversioned or retired `dav-page-1:` cursor, or
 bytes that fail the UTF-8, prefix, digest, separator or nonempty-watermark
 checks is refused (the watermark itself is not authenticated) with `AccountError::invalid_page_cursor`, the
-restart-paging signal. The lane and page size are not bound, so a mid-walk
-degrade keeps the cursor. Without the binding a cursor reused under other
-inputs continued a different walk from a foreign href.
+restart-paging signal. The page size is not bound. Whether the lane is bound
+is the dialect's call, stated on its page. Without the binding a cursor reused
+under other inputs continued a different walk from a foreign href.
 
 The owning account is the absolute `current-user-principal` URL discovery
 resolved at open (`page_owner`), hashed first. Two principals can share a
@@ -122,10 +132,19 @@ instead of failing:
 - **400, 501**: degrade.
 - **405**: the server refuses the REPORT method itself; failing would refuse
   a sync the unfiltered PROPFIND would serve.
-- **403 naming** `supported-filter`, `supported-collation`, `valid-filter` or
-  `supported-report`: degrade.
+- **403 naming** `supported-filter`, `supported-collation` or `valid-filter`
+  in the dialect's namespace, or `DAV:supported-report`: degrade.
 - **Bare 403**: not degraded, being far more often a permission refusal whose
   `NoPermission` must survive.
+
+A 403 or 507 names a condition only through its `DAV:error` document
+(`dav_error_conditions`, `names_dav_condition`): a direct child of a
+`DAV:error` root, in the condition's namespace, besides the undeclared `D:`
+and unprefixed spellings of `DAV:` and the undeclared `C:` prefix for a
+dialect condition. A body that is not such a document, or prose or a nested
+element spelling a condition's name, names nothing. This reading also serves
+`DAV:number-of-matches-within-limits` below and CalDAV's
+`DAV:valid-sync-token`.
 - **401**: never degraded; a stale credential must reach the consumer as a
   reauthorize signal.
 

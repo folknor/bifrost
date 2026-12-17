@@ -12,6 +12,8 @@
 
 use bifrost_types::AccountError;
 
+use crate::DavHrefKey;
+
 /// What a filtered, href-only query answered.
 pub enum FilteredHrefs {
     /// The server ran the filter and named these resources.
@@ -140,13 +142,94 @@ pub fn server_text_needle(query: &str, spaces: NeedleSpaces) -> Option<String> {
 /// moved past. The dedup matters for the text lanes, whose per-property REPORTs
 /// name the same resource once per property it matched.
 #[must_use]
-pub fn sorted_candidate_hrefs(mut hrefs: Vec<String>) -> Vec<String> {
+pub fn sorted_candidate_hrefs(hrefs: Vec<String>) -> Vec<String> {
+    keyed_candidates(hrefs)
+        .into_iter()
+        .map(|(_, href)| href)
+        .collect()
+}
+
+/// The candidate hrefs keyed once, in identity order, one per resource.
+fn keyed_candidates(hrefs: Vec<String>) -> Vec<(DavHrefKey, String)> {
+    let mut keyed: Vec<_> = hrefs
+        .into_iter()
+        .map(|href| (crate::dav_href_key(&href), href))
+        .collect();
     // Outlook users expect one row per resource, including when REPORT legs
-    // disagree only on URL spelling. Keep a deterministic native spelling.
-    hrefs.sort_unstable();
-    hrefs.sort_by_cached_key(|href| crate::dav_href_key(href));
-    hrefs.dedup_by(|left, right| crate::same_dav_url(left, right));
-    hrefs
+    // disagree only on URL spelling. Ordering ties by the native spelling
+    // keeps a deterministic one: the lexically first.
+    keyed.sort_unstable();
+    keyed.dedup_by(|right, left| left.0 == right.0);
+    keyed
+}
+
+/// One walk's candidates, put into cursor order ONCE.
+///
+/// A walk that hydrates several pages of the same candidate set (autocomplete
+/// walking batches until it holds enough matches) borrows this per page
+/// instead of re-keying and re-sorting every candidate for every batch; a page
+/// is then a binary search for the watermark plus a copy of the page's own
+/// hrefs. The per-resource and whole-leg failure evidence rides along, since
+/// every page reports it.
+#[derive(Clone, Default)]
+pub struct PageCandidates {
+    keyed: Vec<(DavHrefKey, String)>,
+    failed_hrefs: Vec<String>,
+    degraded: Option<AccountError>,
+}
+
+impl From<HrefQuery> for PageCandidates {
+    fn from(query: HrefQuery) -> Self {
+        Self {
+            keyed: keyed_candidates(query.hrefs),
+            failed_hrefs: query.failed_hrefs,
+            degraded: query.degraded,
+        }
+    }
+}
+
+impl PageCandidates {
+    /// The number of distinct candidate resources.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.keyed.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.keyed.is_empty()
+    }
+
+    /// Hrefs the candidate legs refused inside their 207.
+    #[must_use]
+    pub fn failed_hrefs(&self) -> &[String] {
+        &self.failed_hrefs
+    }
+
+    /// The worst classified failure of a candidate leg that did not answer.
+    #[must_use]
+    pub fn degraded(&self) -> Option<&AccountError> {
+        self.degraded.as_ref()
+    }
+
+    /// The page after `watermark`, under the same rule as
+    /// [`crate::slice_after_watermark`].
+    #[must_use]
+    pub fn slice_after(
+        &self,
+        watermark: Option<&str>,
+        page_size: usize,
+    ) -> crate::PageSlice<String> {
+        let start = watermark.map_or(0, |mark| {
+            let mark = crate::dav_href_key(mark);
+            self.keyed.partition_point(|(key, _)| *key <= mark)
+        });
+        crate::snapshot::page_from(
+            self.keyed[start..].iter().map(|(_, href)| href.clone()),
+            page_size,
+            String::as_str,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -220,6 +303,55 @@ mod tests {
             "c".to_string(),
         ]);
         assert_eq!(hrefs, vec!["a", "b", "c"]);
+    }
+
+    /// Paging a set sorted once walks the same pages, with the same
+    /// continuations and the same native spelling, as re-sorting it for every
+    /// page through `slice_after_watermark`, including across an alias and
+    /// when the watermark is a spelling the set does not hold.
+    #[test]
+    fn candidates_sorted_once_page_like_the_per_page_sort() {
+        let hrefs: Vec<String> = [
+            "https://dav.test/c/d",
+            "https://dav.test/c/b",
+            "https://DAV.test/c/%61",
+            "https://dav.test/c/a",
+            "https://dav.test/c/c",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let candidates = PageCandidates::from(HrefQuery {
+            hrefs: hrefs.clone(),
+            ..HrefQuery::default()
+        });
+        assert_eq!(candidates.len(), 4);
+        for watermark in [
+            None,
+            Some("https://dav.test/c/a"),
+            Some("https://dav.test/c/%62"),
+            Some("https://dav.test/c/bb"),
+            Some("https://dav.test/c/d"),
+        ] {
+            for page_size in [0, 1, 2, 4, 9] {
+                let expected = crate::slice_after_watermark(
+                    sorted_candidate_hrefs(hrefs.clone()),
+                    watermark,
+                    page_size,
+                    String::as_str,
+                );
+                assert_eq!(
+                    candidates.slice_after(watermark, page_size),
+                    expected,
+                    "{watermark:?} {page_size}"
+                );
+            }
+        }
+        assert_eq!(
+            candidates.slice_after(None, 1).items,
+            vec!["https://DAV.test/c/%61"],
+            "the lexically first spelling of an alias is the one served"
+        );
     }
 
     /// A leg that failed beside legs that answered must not throw their answers

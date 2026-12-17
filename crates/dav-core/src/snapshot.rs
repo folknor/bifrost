@@ -652,13 +652,12 @@ pub fn slice_after_watermark<T>(
     key: impl Fn(&T) -> &str,
 ) -> PageSlice<T> {
     if page_size == 0 {
-        return PageSlice {
-            items: Vec::new(),
-            next_watermark: None,
-        };
+        return page_from(std::iter::empty(), 0, key);
     }
     // Page identity and ordering must agree with the query candidate order.
     // A continuation may observe a different spelling of the same href.
+    // Among equivalent spellings the first in input order is kept (the sort
+    // is stable); `PageCandidates` orders ties by spelling instead.
     let mut keyed: Vec<_> = items
         .into_iter()
         .map(|item| (dav_href_key(key(&item)), item))
@@ -666,20 +665,42 @@ pub fn slice_after_watermark<T>(
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
     keyed.dedup_by(|left, right| left.0 == right.0);
     let watermark = watermark.map(dav_href_key);
-    let mut remaining: Vec<_> = keyed
-        .into_iter()
-        .filter(|(identity, _)| watermark.as_ref().is_none_or(|mark| identity > mark))
-        .map(|(_, item)| item)
-        .collect();
-    let more = remaining.len() > page_size;
-    remaining.truncate(page_size);
+    page_from(
+        keyed
+            .into_iter()
+            .filter(|(identity, _)| watermark.as_ref().is_none_or(|mark| identity > mark))
+            .map(|(_, item)| item),
+        page_size,
+        key,
+    )
+}
+
+/// The page-taking half of the watermark rule, shared by
+/// [`slice_after_watermark`] and `PageCandidates::slice_after`: `remaining`
+/// is already in identity order and past the watermark. The continuation is
+/// the last item taken, and only when another follows it; a zero page size is
+/// an exhausted page.
+pub(crate) fn page_from<T>(
+    remaining: impl Iterator<Item = T>,
+    page_size: usize,
+    key: impl Fn(&T) -> &str,
+) -> PageSlice<T> {
+    if page_size == 0 {
+        return PageSlice {
+            items: Vec::new(),
+            next_watermark: None,
+        };
+    }
+    let mut items: Vec<T> = remaining.take(page_size.saturating_add(1)).collect();
+    let more = items.len() > page_size;
+    items.truncate(page_size);
     let next_watermark = if more {
-        remaining.last().map(|item| key(item).to_string())
+        items.last().map(|item| key(item).to_string())
     } else {
         None
     };
     PageSlice {
-        items: remaining,
+        items,
         next_watermark,
     }
 }
