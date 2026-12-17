@@ -1,0 +1,2 @@
+# Keep checked-out text byte-stable even when core.autocrlf is enabled.
+* text=auto eol=lf
