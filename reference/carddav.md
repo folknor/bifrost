@@ -265,7 +265,7 @@ reserves the continuation space). The VERSION line picks the emitted forms:
 | Field | vCard 4.0 | vCard 3.0 |
 |---|---|---|
 | Preferred | `PREF=1` | `TYPE=PREF` |
-| Inline photo | `PHOTO:data:image/<t>;base64,...` | `PHOTO;ENCODING=b;TYPE=...` |
+| Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image type |
 
 Field rules:
 
@@ -295,15 +295,23 @@ Field rules:
   PHOTO holds inline data (a URI-only PHOTO is `photo_url`), `Present` for the
   last decodable one, `Unavailable` when a PHOTO was neither a URL nor
   decodable and none was.
+- **Photo media type**: a bare hint (`PNG`) or a plain `image/<subtype>` goes
+  out on 3.0 as the `TYPE` hint, the two being equivalent. Any other
+  `type/subtype` goes out on 3.0 as a `data:` URI, because a reader expands a
+  bare hint to `image/<hint>` and `application/octet-stream` would come back
+  relabeled; a user re-saving a photo expects the server to keep the type it
+  served. A media type with parameters, or with a character outside the RFC
+  6838 restricted-name set that is not literal in a URI (`#`, `%`), is refused
+  on both versions: no reader keeps parameters, so writing one would drop it
+  silently.
 
 Value encoding follows the shared content-line rules
 ([dav-core/multistatus.md](dav-core/multistatus.md#content-lines)): TEXT (FN,
 N, UID, EMAIL, TEL, ORG, TITLE, ADR components, NOTE) through `text_value`,
-TYPE parameters and the 3.0 PHOTO TYPE hint through `param_value`. URI values
-have no escape form: the PHOTO URI goes out verbatim through `uri_value` (a
-comma or semicolon stays bare, as RFC 6350 requires), and the 4.0 inline
-media type sits unescaped in the `data:` URI; both refuse every ASCII control,
-line breaks included. The reader still unescapes a PHOTO URI, which is
+TYPE parameters through `param_value`. URI values have no escape form: the
+PHOTO URI goes out verbatim through `uri_value` (a comma or semicolon stays
+bare, as RFC 6350 requires) and refuses every ASCII control, line breaks
+included; the inline photo media type is validated as above instead. The reader still unescapes a PHOTO URI, which is
 lossless because a valid URI has a backslash only percent-encoded.
 `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError` naming
 the field, which `write_error` maps to a local `Request(Malformed)`.

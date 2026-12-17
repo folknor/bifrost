@@ -311,6 +311,18 @@ Narrow edge cases, audits with no known defect, and design work.
   blind 28-hour widening can turn a short query into a limit error. Needs
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
+- **CardDAV photo media type parameters are not carried.** The vCard
+  writer now refuses a photo media type with parameters on both versions
+  (`photo_media` in `crates/carddav/src/vcard.rs`), because `inline_photo`
+  keeps only the text before the first `;` of a `data:` URI, and a comma in a
+  parameter breaks the URI. The binary 3.0 reader, however, copies a quoted
+  `MEDIATYPE="image/png;profile=x"` verbatim, so a read-then-explicit-photo
+  write of such a card is refused rather than round-tripped. Carrying them
+  needs percent-encoding on write and a reader that keeps parameters
+  (dropping the trailing `;base64`) and decodes them, for 4.0 and 3.0 alike.
+  Separately, `photo_url` and `should_replace_photo` match the `data:` scheme
+  case-sensitively, so another producer's `VALUE=URI:DATA:...` is read as a
+  photo URL, not inline data.
 
 ## Coverage gaps from the October 2026 hunt
 

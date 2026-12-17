@@ -561,59 +561,92 @@ fn append_inline_photo(
         .media_type
         .as_deref()
         .filter(|value| !value.is_empty());
-    match version {
-        VCardVersion::V4 => {
-            // 4.0 inline form is a data: URI value; the media type is a full
-            // `image/<subtype>` so map a bare subtype hint (PNG/JPEG) into one.
-            let media_type = media.map_or_else(
-                || "application/octet-stream".to_string(),
-                media_type_for_data_uri,
-            );
-            // The data: URI is a URI value with no escape form, so a control
-            // character (a line break included) cannot be carried at all.
-            if media_type.chars().any(|ch| ch.is_ascii_control()) {
-                return Err(VCardWriteError {
-                    field: "photo media type",
-                    reason: CONTROL_CHARACTER,
-                });
-            }
-            lines.push(format!("PHOTO:data:{media_type};base64,{data}"));
+    let media = media.map(photo_media).transpose()?;
+    match (version, media) {
+        // 3.0 binary form: ENCODING=b with a bare image-format TYPE hint. It
+        // carries an image hint (`PNG`) or a plain `image/<subtype>`, which
+        // the contract treats as the same value.
+        (VCardVersion::V3, None) => lines.push(format!("PHOTO;ENCODING=b:{data}")),
+        (VCardVersion::V3, Some(PhotoMedia::Hint(hint))) => {
+            lines.push(format!(
+                "PHOTO;ENCODING=b;TYPE={}:{data}",
+                hint.to_uppercase()
+            ));
         }
-        VCardVersion::V3 => {
-            // 3.0 inline form uses ENCODING=b and a bare image-type TYPE hint.
-            let mut line = String::from("PHOTO;ENCODING=b");
-            if let Some(media_type) = media {
-                line.push_str(";TYPE=");
-                line.push_str(&param_value(
-                    "photo media type",
-                    &image_subtype(media_type).to_uppercase(),
-                )?);
-            }
-            line.push(':');
-            line.push_str(&data);
-            lines.push(line);
+        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype }))
+            if top.eq_ignore_ascii_case("image") =>
+        {
+            lines.push(format!(
+                "PHOTO;ENCODING=b;TYPE={}:{data}",
+                subtype.to_uppercase()
+            ));
+        }
+        // Any other full type cannot be a 3.0 TYPE hint: a reader expands a
+        // bare hint to image/<hint>, so application/octet-stream would come
+        // back as image/octet-stream. 3.0 allows a URI-valued PHOTO, and a
+        // data: URI carries the media type verbatim - the form servers
+        // themselves serve on 3.0 cards. A user who re-saves a photo expects
+        // the server to keep what it gave us, not a relabeled file.
+        (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype })) => {
+            lines.push(format!(
+                "PHOTO;VALUE=URI:data:{top}/{subtype};base64,{data}"
+            ));
+        }
+        // 4.0 inline form is a data: URI value; a bare hint maps to
+        // image/<hint>, and an absent type to application/octet-stream.
+        (VCardVersion::V4, media) => {
+            let media_type = match media {
+                None => "application/octet-stream".to_string(),
+                Some(PhotoMedia::Hint(hint)) => format!("image/{}", hint.to_ascii_lowercase()),
+                Some(PhotoMedia::Full { top, subtype }) => format!("{top}/{subtype}"),
+            };
+            lines.push(format!("PHOTO:data:{media_type};base64,{data}"));
         }
     }
     Ok(())
 }
 
-/// Build a `image/<subtype>` media type for a 4.0 data: URI from either a bare
-/// subtype hint (`PNG`) or an already-qualified type (`image/png`).
-fn media_type_for_data_uri(hint: &str) -> String {
-    if hint.contains('/') {
-        hint.to_string()
-    } else {
-        format!("image/{}", hint.to_ascii_lowercase())
-    }
+/// A photo media type the writer can carry without changing it.
+enum PhotoMedia<'a> {
+    /// A bare image-format hint (`PNG`).
+    Hint(&'a str),
+    /// A `type/subtype` media type.
+    Full { top: &'a str, subtype: &'a str },
 }
 
-/// Reduce a media type to its image subtype hint (`image/png` -> `png`),
-/// leaving a bare hint untouched.
-fn image_subtype(media_type: &str) -> &str {
-    media_type
-        .rsplit_once('/')
-        .map(|(_, subtype)| subtype)
-        .unwrap_or(media_type)
+const UNREPRESENTABLE_MEDIA_TYPE: &str =
+    "is not a parameterless type/subtype or image hint of URI-safe token characters";
+
+/// Validate a photo media type. Both forms end up in a data: URI or a TYPE
+/// parameter, where neither has an escape the readers undo, so only RFC 6838
+/// restricted-name characters that are also literal in a URI are accepted
+/// (no `#`, which starts a fragment, and no `%`, which reads as an escape).
+/// Media type parameters are refused rather than written: no reader keeps
+/// them, so writing one would silently drop what the caller supplied, and a
+/// comma inside one breaks the data: URI outright.
+fn photo_media(value: &str) -> Result<PhotoMedia<'_>, VCardWriteError> {
+    if value.chars().any(|ch| ch.is_ascii_control()) {
+        return Err(VCardWriteError {
+            field: "photo media type",
+            reason: CONTROL_CHARACTER,
+        });
+    }
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || "!$&-_.+".contains(ch))
+    };
+    let media = match value.split_once('/') {
+        None => token(value).then_some(PhotoMedia::Hint(value)),
+        Some((top, subtype)) => {
+            (token(top) && token(subtype)).then_some(PhotoMedia::Full { top, subtype })
+        }
+    };
+    media.ok_or(VCardWriteError {
+        field: "photo media type",
+        reason: UNREPRESENTABLE_MEDIA_TYPE,
+    })
 }
 
 fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool {
@@ -1885,6 +1918,88 @@ mod tests {
         assert!(updated.contains("PHOTO;ENCODING=b;TYPE=PNG:AQIDBA=="));
         assert!(!updated.contains("data:image"));
         assert!(updated.contains("VERSION:3.0"));
+    }
+
+    /// A non-image media type read from a server-served 3.0 data: URI is
+    /// written back as a data: URI, not relabeled as an image TYPE hint, and
+    /// reads back with the same type and the new bytes.
+    #[test]
+    fn v3_photo_patch_keeps_a_non_image_media_type() {
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nPHOTO;VALUE=URI:data:application/octet-stream;base64,AQI=\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let ContactPhotoState::Present(photo) = &current.photo else {
+            panic!("inline photo read: {:?}", current.photo);
+        };
+        assert_eq!(
+            photo.media_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        let updated = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo: Some(Some(ContactPhoto {
+                    data: vec![1, 2, 3, 4],
+                    media_type: photo.media_type.clone(),
+                })),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(
+            updated.contains("PHOTO;VALUE=URI:data:application/octet-stream;base64,AQIDBA=="),
+            "{updated}"
+        );
+        assert!(!updated.contains("TYPE=OCTET-STREAM"));
+        let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
+        assert_eq!(reread.photo_url, None);
+        let ContactPhotoState::Present(photo) = &reread.photo else {
+            panic!("inline photo reread: {:?}", reread.photo);
+        };
+        assert_eq!(photo.data, vec![1, 2, 3, 4]);
+        assert_eq!(
+            photo.media_type.as_deref(),
+            Some("application/octet-stream")
+        );
+    }
+
+    /// Media types a data: URI or a TYPE hint cannot carry unchanged are
+    /// refused before any PUT, on both versions.
+    #[test]
+    fn unrepresentable_photo_media_types_are_refused() {
+        for version in [VCardVersion::V3, VCardVersion::V4] {
+            for media_type in [
+                "image/png;profile=x",
+                "application/octet-stream;name=\"a,b\"",
+                "PNG;profile=x",
+                "application/x#y",
+                "application/x%2Fy",
+                "application/",
+                "/png",
+                "image/svg xml",
+            ] {
+                let error = append_inline_photo(
+                    &mut Vec::new(),
+                    Some(&ContactPhoto {
+                        data: vec![1],
+                        media_type: Some(media_type.to_string()),
+                    }),
+                    version,
+                )
+                .expect_err(media_type);
+                assert_eq!(error.field, "photo media type", "{media_type}");
+            }
+        }
+        let mut lines = Vec::new();
+        append_inline_photo(
+            &mut lines,
+            Some(&ContactPhoto {
+                data: vec![1],
+                media_type: Some("image/svg+xml".to_string()),
+            }),
+            VCardVersion::V3,
+        )
+        .expect("plain image type");
+        assert_eq!(lines[0], "PHOTO;ENCODING=b;TYPE=SVG+XML:AQ==");
     }
 
     #[test]
