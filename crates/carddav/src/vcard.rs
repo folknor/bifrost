@@ -881,20 +881,11 @@ fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
     if content.name != "PHOTO" {
         return false;
     }
-    // Updating one photo field should leave the other representation's
-    // original lines intact, including their parameters and folding.
-    // The lanes are classified on the same unescaped value the reader
-    // projects from, so a malformed `DATA:` line still belongs to the inline
-    // lane: an inline clear removes it and a URL patch leaves it.
-    if matches!(
-        photo_lane(&content.value, &content.params),
-        PhotoLane::Url(_)
-    ) {
-        patch.photo_url.is_some()
-    } else {
-        patch.photo.is_some()
-            && (data_uri_rest(&unescape_text(&content.value)).is_some()
-                || has_inline_photo_encoding(&content.params))
+    match photo_lane(&content.value, &content.params) {
+        PhotoLane::Url(_) => patch.photo_url.is_some(),
+        // A user clearing or replacing a picture expects the old PHOTO
+        // line to go away even when its bytes cannot be identified or read.
+        PhotoLane::Other => patch.photo.is_some(),
     }
 }
 
@@ -1383,7 +1374,7 @@ enum PhotoLane {
     /// empty link is no photo, so it contributes nothing to a read, but a URL
     /// clear or replacement still removes it.
     Url(String),
-    /// Anything else: inline bytes, decodable or not.
+    /// Inline data or an opaque value. An inline patch owns both.
     Other,
 }
 
@@ -2890,6 +2881,51 @@ mod tests {
             },
         );
         assert!(!cleared.contains("PHOTO;ENCODING=b;TYPE=JPEG"));
+    }
+
+    #[test]
+    fn opaque_photo_can_be_cleared_or_replaced_by_inline_patch() {
+        let opaque = "item1.PHOTO;TYPE=PNG:AQID\r\n BA==\r\n";
+        let url = "PHOTO:https://example.test/old.png\r\n";
+        for version in ["3.0", "4.0"] {
+            let source =
+                format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{opaque}{url}END:VCARD\r\n");
+            let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(current.photo, ContactPhotoState::Unavailable);
+
+            for patch in [
+                ContactPatch {
+                    notes: Some(Some("Updated note".into())),
+                    ..ContactPatch::default()
+                },
+                ContactPatch {
+                    photo_url: Some(None),
+                    ..ContactPatch::default()
+                },
+            ] {
+                let written = vcard_from_patch(&current, &source, &patch);
+                assert!(written.contains(opaque), "{written}");
+            }
+
+            let replacement = ContactPhoto {
+                data: vec![5, 6, 7],
+                media_type: Some("application/octet-stream".into()),
+            };
+            for photo in [None, Some(replacement)] {
+                let patch = ContactPatch {
+                    photo: Some(photo.clone()),
+                    ..ContactPatch::default()
+                };
+                let written = vcard_from_patch(&current, &source, &patch);
+                assert!(!written.contains(opaque), "{written}");
+                assert!(written.contains(url), "{written}");
+                let reparsed = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+                assert_eq!(
+                    reparsed.photo,
+                    photo.map_or(ContactPhotoState::Absent, ContactPhotoState::Present)
+                );
+            }
+        }
     }
 
     #[test]

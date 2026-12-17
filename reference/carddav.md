@@ -308,7 +308,11 @@ Field rules:
   `PHOTO:ftp://...` shows as the link it is rather than a photo that failed
   to load. Schemes match ASCII case-insensitively, on the same
   TEXT-unescaped value for projection and for deciding which patch replaces a
-  line, so a malformed `DATA:` line belongs to the inline lane. An empty
+  line, so a malformed `DATA:` line belongs to the inline lane. A value that
+  reaches the end of this classification is opaque, even if it looks like
+  base64. It can report `Unavailable`. An inline clear or replacement removes
+  it because a user changing the picture expects the old PHOTO line to go
+  away even when the client cannot read it. A URL patch preserves it. An empty
   `VALUE=URI` line is in the URL lane but reads as nothing: it neither hides
   an earlier URL nor makes the inline photo `Unavailable`, and a URL clear
   removes it. An empty inline payload does not replace an earlier photo. A
