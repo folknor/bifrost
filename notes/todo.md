@@ -290,6 +290,44 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **The Page doc says skipped scopes are not visited, but IMAP search can
+  return hits and a skip for the same folder.** Since commit 88c3750e, an
+  ESEARCH answer that may omit matches keeps its decoded hits and also records
+  the folder as a skipped scope. The doc on `skipped_scopes` in
+  `crates/types/src/page.rs` still reads as if a skipped scope yielded nothing.
+  The rule is stated in `reference/imap/search.md`; the type's doc should say
+  that a scope can be both searched and skipped.
+- **Gmail system label ids render as label:ID outside labelIds.** STARRED,
+  UNREAD, IMPORTANT and `CATEGORY_*` reach `q` as `label:<ID>` wherever they
+  are not sent as `labelIds` (under Or or Not, in mixed thread searches, in
+  saved filters), while Gmail documents `is:starred`-style and `category:`
+  operators for them. It is the same unverified question as bifrost#17's
+  residue, but here a documented operator exists, so the rendering can move to
+  it without a live probe. Site: `container_query` in
+  `crates/google/src/account/query.rs`.
+
+- **A DAV href query truncated inside its 207 is served as complete.** RFC
+  5323 section 2.3.1 and RFC 6352 section 8.6.2 report a result limit as a 207
+  whose request-URI response carries 507
+  (`DAV:number-of-matches-within-limits`). `href_query_leg` in
+  `crates/dav-core/src/collection.rs` degrades to the listing only on a
+  top-level 403 or 507 naming that condition (`match_limit_exceeded`); the
+  in-207 shape reaches the parsers, which file the self-response as a
+  collection entry, so the partial candidate set is settled as the whole
+  answer and later matches are silently missing. CalDAV's ATTENDEE presence
+  leg (generous by design) makes hitting a limit likelier. The fix needs the
+  listing parsers (`crates/caldav/src/parse.rs`, and CardDAV's own) to expose
+  the request-URI 507 so the leg can discard the partial set and degrade;
+  CardDAV directory search keeps its own truncation path.
+- **CalDAV's three text legs are not provably a superset of the local
+  match.** SUMMARY, DESCRIPTION and LOCATION text-match the raw property
+  under `i;unicode-casemap` while `event_matches` reads unescaped projected
+  TEXT folded by Rust's `to_lowercase`. Servers differ: Zimbra's matcher is
+  whole-value equality, Radicale uses Python `lower()`, and a character whose
+  fold differs between the two rules (or a backslash escape spanning the
+  needle) can drop a candidate. Only the ATTENDEE leg was made
+  encoding-independent (bz bifrost#30).
+
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
@@ -311,26 +349,30 @@ Narrow edge cases, audits with no known defect, and design work.
   blind 28-hour widening can turn a short query into a limit error. Needs
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
-- **CardDAV photo media type parameters are not carried.** The vCard
-  writer now refuses a photo media type with parameters on both versions
-  (`photo_media` in `crates/carddav/src/vcard.rs`), because `inline_photo`
-  keeps only the text before the first `;` of a `data:` URI, and a comma in a
-  parameter breaks the URI. The binary 3.0 reader, however, copies a quoted
-  `MEDIATYPE="image/png;profile=x"` verbatim, so a read-then-explicit-photo
-  write of such a card is refused rather than round-tripped. Carrying them
-  needs percent-encoding on write and a reader that keeps parameters
-  (dropping the trailing `;base64`) and decodes them, for 4.0 and 3.0 alike.
-  Separately, `photo_url` and `should_replace_photo` match the `data:` scheme
-  case-sensitively, so another producer's `VALUE=URI:DATA:...` is read as a
-  photo URL, not inline data.
-- **A caller-chosen Message-ID is not checked against id grammar.**
-  `message_id_fault` (`crates/types/src/message_id.rs`) refuses whitespace,
-  controls, brackets, comments, quotes and backslashes and needs one `@`, but
-  accepts `a..b@c`, `.a@c` and `a:b@c`, which are not `dot-atom-text`, so a
-  strict JMAP server may refuse or rewrite the id a journal then cannot match.
-  Proposal: hold it to `dot-atom-text "@" (dot-atom-text / no-fold-literal)`.
-  Surfaced while reworking the References rule (bifrost#27), kept out of that
-  change so it had one acceptance contract.
+- **CardDAV can write a `photo_url` it cannot read back or clear.**
+  `append_photo` in `crates/carddav/src/vcard.rs` accepts `Some("")`, which
+  emits `PHOTO;VALUE=URI:` and rereads as `Unavailable` (a later URL clear
+  leaves it), and a value holding a literal backslash-n, which the reader
+  TEXT-unescapes to a newline that the writer then refuses on re-save. The
+  write domain should be what rereads unchanged and a URL clear removes.
+- **CardDAV blames the caller for a fetched card it cannot re-render.**
+  `vcard_from_patch` synthesizes FN from `current.display_name` when the card
+  has none; a control character decoded from the server's N fails
+  `append_fn` after the GET and `write_error` reports it as the caller's
+  `Request(Malformed)`. A move-only patch hits it too, though
+  `contact_update` then discards the rendered body. A move-only patch should
+  skip rendering, and a source-caused refusal belongs on the provider side.
+- **CardDAV reports every unwritable photo media type as malformed.**
+  `photo_media` refuses well-formed MIME it chooses not to represent
+  (`image/png;name=""`, RFC 2231 `*` names) and `write_error` maps that to
+  `Request(Malformed)` (`ClientBug`), the same as a genuinely malformed type.
+  A representation limit is arguably `Unsupported` with a `Photo`
+  violation, which needs a `FieldConstraint` for it; the `ContactPatch`
+  type-level doc promises `field_violations` for what cannot be stored.
+- **A PHOTO with both `VALUE=URI` and a binary marker reads as a URL.**
+  `photo_url` lets `VALUE=URI` win, so `PHOTO;ENCODING=b;VALUE=URI:YWJj`
+  publishes `YWJj` as a URL and an inline clear leaves decodable bytes behind.
+  The conflict needs a ruled precedence.
 
 ## Coverage gaps from the October 2026 hunt
 
