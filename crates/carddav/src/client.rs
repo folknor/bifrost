@@ -890,8 +890,12 @@ mod tests {
             ContactPatch {
                 photo: Some(Some(bifrost_types::ContactPhoto {
                     data: vec![1, 2, 3],
-                    media_type: Some("image/png;name=\"\"".into()),
+                    media_type: Some("image/".into()),
                 })),
+                ..ContactPatch::default()
+            },
+            ContactPatch {
+                photo_url: Some(Some(String::new())),
                 ..ContactPatch::default()
             },
             ContactPatch {
@@ -911,6 +915,33 @@ mod tests {
                 AccountErrorKind::Request(RequestErrorKind::Malformed)
             );
         }
+        // A well-formed media type the vCard writer cannot carry unchanged is
+        // the destination's limit: a typed Photo violation, merged with the
+        // other unstorable fields, still before the GET.
+        let media_error = account
+            .contact_update(
+                ContactId("https://dav.example.test/book/one.vcf".into()),
+                ContactPatch {
+                    photo: Some(Some(bifrost_types::ContactPhoto {
+                        data: vec![1, 2, 3],
+                        media_type: Some("image/png;name=\"\"".into()),
+                    })),
+                    ..ContactPatch::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            *media_error.kind(),
+            AccountErrorKind::Unsupported(AccountOperation::ContactUpdate)
+        );
+        assert_eq!(
+            media_error.field_violations(),
+            &[FieldViolation::field(
+                PayloadField::Photo,
+                FieldConstraint::MediaTypeUnsupported,
+            )]
+        );
 
         for (operation, error) in [
             (AccountOperation::ContactCreate, create_error),

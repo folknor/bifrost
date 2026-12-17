@@ -155,6 +155,7 @@ pub(crate) fn contact_field_violations(
     emails: &[ContactEmail],
     phones: &[ContactPhone],
     addresses: &[ContactAddress],
+    photo: Option<&ContactPhoto>,
 ) -> Vec<FieldViolation> {
     let mut violations = Vec::new();
     for (field, indices) in [
@@ -194,7 +195,31 @@ pub(crate) fn contact_field_violations(
             FieldConstraint::FormattedUnsupported,
         ));
     }
+    if photo
+        .and_then(|photo| photo.media_type.as_deref())
+        .is_some_and(media_type_unrepresentable)
+    {
+        violations.push(FieldViolation::field(
+            PayloadField::Photo,
+            FieldConstraint::MediaTypeUnsupported,
+        ));
+    }
     violations
+}
+
+/// A well-formed media type `photo_media` still refuses: valid RFC 2045
+/// (`image/png;name=""`, an RFC 2231 `*` name, a tab before a parameter, an
+/// essence character a data: URI cannot carry literally) but not something
+/// the vCard writer can carry unchanged. That is the destination's limit, not
+/// the caller's mistake, so it is a `Photo` violation rather than the
+/// `Request(Malformed)` the writer's own refusal maps to. A value
+/// `MediaType::parse` rejects, or a bare hint that is not a token, stays
+/// malformed. Empty is absent here as in the writer.
+fn media_type_unrepresentable(value: &str) -> bool {
+    !value.is_empty()
+        && photo_media(value).is_err()
+        && value.contains('/')
+        && MediaType::parse(value).is_ok()
 }
 
 fn unsupported_labels<'a>(labels: impl Iterator<Item = Option<&'a str>>) -> Vec<usize> {
@@ -287,7 +312,17 @@ pub(crate) fn vcard_from_patch(
 
     let mut replacement = Vec::new();
     if patch.display_name.is_none() && !saw_fn {
-        append_fn(&mut replacement, current.display_name.as_deref())?;
+        // vCard requires FN, so one is synthesized from the name the server's
+        // card projects (its N). That name is the server's data, not the
+        // caller's, so a control character in it must not fail the caller's
+        // edit: the derived FN drops exactly the controls TEXT cannot carry,
+        // and the N line itself is preserved verbatim.
+        let derived = current.display_name.as_deref().map(|name| {
+            name.chars()
+                .filter(|ch| !ch.is_ascii_control() || matches!(ch, '\t' | '\r' | '\n'))
+                .collect::<String>()
+        });
+        append_fn(&mut replacement, derived.as_deref())?;
     }
     append_patch_lines(
         &mut replacement,
@@ -582,6 +617,25 @@ fn append_photo(lines: &mut Vec<String>, photo_url: Option<&str>) -> Result<(), 
                 reason: DATA_URI_PHOTO_URL,
             });
         }
+        // The write domain is what rereads unchanged and a URL clear removes.
+        // An empty link reads as no photo, so it would be acknowledged and
+        // then vanish; `Some(None)` is the clear. A backslash is not a URI
+        // character (RFC 3986 percent-encodes it), and the reader undoes
+        // TEXT escapes older writers left on URI values, so `\n` written here
+        // would read back as a line break. Every TEXT escape starts with a
+        // backslash, so refusing it makes every accepted value reread intact.
+        if photo_url.is_empty() {
+            return Err(VCardWriteError {
+                field: "photo url",
+                reason: EMPTY_PHOTO_URL,
+            });
+        }
+        if photo_url.contains('\\') {
+            return Err(VCardWriteError {
+                field: "photo url",
+                reason: BACKSLASH_PHOTO_URL,
+            });
+        }
         lines.push(format!(
             "PHOTO;VALUE=URI:{}",
             uri_value("photo url", photo_url)?
@@ -681,6 +735,10 @@ enum PhotoMedia<'a> {
 const UNREPRESENTABLE_MEDIA_TYPE: &str = "is not a type/subtype or image hint of URI-safe token characters with well-formed ASCII parameters";
 
 const DATA_URI_PHOTO_URL: &str = "is a data: URI; inline photo bytes are written through photo";
+
+const EMPTY_PHOTO_URL: &str = "is empty; a photo url is cleared with None";
+
+const BACKSLASH_PHOTO_URL: &str = "contains a backslash, which a URI must percent-encode";
 
 /// Bytes a data: URI component carries literally; every other byte is
 /// percent-encoded. The same set bounds a media type essence, so the essence
@@ -828,7 +886,10 @@ fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
     // The lanes are classified on the same unescaped value the reader
     // projects from, so a malformed `DATA:` line still belongs to the inline
     // lane: an inline clear removes it and a URL patch leaves it.
-    if photo_url(&content.value, &content.params).is_some() {
+    if matches!(
+        photo_lane(&content.value, &content.params),
+        PhotoLane::Url(_)
+    ) {
         patch.photo_url.is_some()
     } else {
         patch.photo.is_some()
@@ -983,8 +1044,12 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
             }
             "NOTE" if !value.is_empty() => parsed.notes = Some(value),
             "PHOTO" => {
-                if let Some(url) = photo_url(raw_value, &content.params) {
-                    parsed.photo_url = Some(url);
+                if let PhotoLane::Url(url) = photo_lane(raw_value, &content.params) {
+                    // An empty link is no photo: it neither hides an earlier
+                    // URL nor marks the inline photo unavailable.
+                    if !url.is_empty() {
+                        parsed.photo_url = Some(url);
+                    }
                 } else if let Some(photo) = inline_photo(raw_value, &content.params) {
                     // Users expect a usable picture to survive a malformed duplicate.
                     parsed.photo = ContactPhotoState::Present(photo);
@@ -1310,9 +1375,19 @@ fn mark_lowest_preference_primary<T>(
     }
 }
 
-/// Extract a photo URL from a PHOTO value. A 4.0 `data:` URI is inline binary,
-/// not a remote URL, so it is excluded here and handled by `inline_photo`.
-fn photo_url(value: &str, params: &[(String, Vec<String>)]) -> Option<String> {
+/// Which representation a PHOTO line belongs to. The reader projects from it
+/// and a patch replaces by it, so a line a URL clear removes is exactly a
+/// line the reader treats as a URL.
+enum PhotoLane {
+    /// A link. Empty for an explicit `VALUE=URI` line with no value: an
+    /// empty link is no photo, so it contributes nothing to a read, but a URL
+    /// clear or replacement still removes it.
+    Url(String),
+    /// Anything else: inline bytes, decodable or not.
+    Other,
+}
+
+fn photo_lane(value: &str, params: &[(String, Vec<String>)]) -> PhotoLane {
     let is_uri_value = params.iter().any(|(key, values)| {
         key == "VALUE" && values.iter().any(|v| v.eq_ignore_ascii_case("uri"))
     });
@@ -1323,24 +1398,36 @@ fn photo_url(value: &str, params: &[(String, Vec<String>)]) -> Option<String> {
     let unescaped = unescape_text(value);
     // Schemes are case-insensitive (RFC 3986), so another producer's
     // `DATA:` is inline data and `HTTPS:` a URL, like their lowercase forms.
-    // Precedence: a data: URI is inline; an explicit VALUE=URI is a URL; an
-    // explicit binary marker is inline; then the value's own scheme decides.
+    // Precedence: a data: URI is inline. When VALUE=URI and a binary marker
+    // both appear, the markers contradict each other and the value decides:
+    // base64 holds no colon, so a value with one is a link (a one-letter
+    // scheme included) and any other is inline bytes, which an inline clear
+    // removes. Otherwise an explicit VALUE=URI is a URL; an explicit binary
+    // marker is inline; then the value's own scheme decides.
     if data_uri_rest(&unescaped).is_some() {
-        return None;
+        return PhotoLane::Other;
     }
-    if is_uri_value && !unescaped.is_empty() {
-        return Some(unescaped);
+    let binary = has_inline_photo_encoding(params);
+    if is_uri_value && binary {
+        return if unescaped.contains(':') {
+            PhotoLane::Url(unescaped)
+        } else {
+            PhotoLane::Other
+        };
     }
-    if has_inline_photo_encoding(params) {
-        return None;
+    if is_uri_value {
+        return PhotoLane::Url(unescaped);
+    }
+    if binary {
+        return PhotoLane::Other;
     }
     if strip_scheme(&unescaped, "http://").is_some()
         || strip_scheme(&unescaped, "https://").is_some()
         || is_bare_uri(&unescaped)
     {
-        return Some(unescaped);
+        return PhotoLane::Url(unescaped);
     }
-    None
+    PhotoLane::Other
 }
 
 /// A PHOTO value with no VALUE parameter that still reads as a URI. RFC 6350
@@ -1403,7 +1490,10 @@ fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<Contact
     let compact = value.split_whitespace().collect::<String>();
     let data = base64::engine::general_purpose::STANDARD
         .decode(compact.as_bytes())
-        .ok()?;
+        .ok()
+        // An empty payload is no picture: it must not replace a usable photo
+        // an earlier PHOTO line carried.
+        .filter(|data| !data.is_empty())?;
     Some(ContactPhoto {
         data,
         media_type: photo_media_type(params),
@@ -1411,11 +1501,14 @@ fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<Contact
 }
 
 fn has_inline_photo_encoding(params: &[(String, Vec<String>)]) -> bool {
+    // Every value counts, so `VALUE=URI,BINARY` and `VALUE=BINARY,URI` are the
+    // same conflicting line rather than two lanes picked by parameter order.
     params.iter().any(|(key, values)| {
-        let first = values.first().map(String::as_str).unwrap_or_default();
-        (key == "ENCODING"
-            && (first.eq_ignore_ascii_case("b") || first.eq_ignore_ascii_case("BASE64")))
-            || (key == "VALUE" && first.eq_ignore_ascii_case("BINARY"))
+        values.iter().any(|value| {
+            (key == "ENCODING"
+                && (value.eq_ignore_ascii_case("b") || value.eq_ignore_ascii_case("BASE64")))
+                || (key == "VALUE" && value.eq_ignore_ascii_case("BINARY"))
+        })
     })
 }
 
@@ -2036,6 +2129,150 @@ mod tests {
             .expect_err("a line break in a URI is refused");
         assert_eq!(error.field, "photo url");
         assert!(lines.is_empty());
+    }
+
+    /// The photo_url write domain is what rereads unchanged: an empty link
+    /// reads as no photo, and a backslash comes back TEXT-unescaped.
+    #[test]
+    fn photo_url_refuses_what_would_not_read_back() {
+        for url in ["", "https://x.test/a\\nb.png", "https://x.test/a\\b"] {
+            let error = append_photo(&mut Vec::new(), Some(url)).expect_err(url);
+            assert_eq!(error.field, "photo url", "{url}");
+        }
+    }
+
+    /// An empty `VALUE=URI` line is in the URL lane: a URL clear or
+    /// replacement removes it, and on read it neither hides an earlier URL
+    /// nor marks the inline photo unavailable.
+    #[test]
+    fn empty_uri_photo_is_a_url_lane_line_that_reads_as_nothing() {
+        let source = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nPHOTO:https://x.test/a.png\r\nPHOTO;VALUE=URI:\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        assert_eq!(current.photo_url.as_deref(), Some("https://x.test/a.png"));
+        assert_eq!(current.photo, ContactPhotoState::Absent);
+        let cleared = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo_url: Some(None),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(!cleared.contains("PHOTO"), "{cleared}");
+    }
+
+    /// VALUE=URI with a binary marker contradicts itself, so the value
+    /// decides: a colon cannot occur in base64. Parameter order and value
+    /// position do not change the lane, and an empty conflicting payload does
+    /// not replace an earlier photo.
+    #[test]
+    fn conflicting_photo_markers_are_settled_by_the_value() {
+        let card = |photo: &str| {
+            format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\n{photo}\r\nEND:VCARD\r\n")
+        };
+        for line in [
+            "PHOTO;ENCODING=b;VALUE=URI:YWJj",
+            "PHOTO;VALUE=URI,BINARY:YWJj",
+            "PHOTO;VALUE=BINARY,URI:YWJj",
+        ] {
+            let source = card(line);
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.photo_url, None, "{line}");
+            assert!(
+                matches!(&contact.photo, ContactPhotoState::Present(p) if p.data == b"abc"),
+                "{line}"
+            );
+            let cleared = vcard_from_patch(
+                &contact,
+                &source,
+                &ContactPatch {
+                    photo: Some(None),
+                    ..ContactPatch::default()
+                },
+            );
+            assert!(!cleared.contains("PHOTO"), "{line}: {cleared}");
+        }
+        for (line, url) in [
+            ("PHOTO;ENCODING=b;VALUE=URI:x:portrait", "x:portrait"),
+            (
+                "PHOTO;VALUE=URI;ENCODING=b:https://x.test/a.png",
+                "https://x.test/a.png",
+            ),
+        ] {
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &card(line));
+            assert_eq!(contact.photo_url.as_deref(), Some(url), "{line}");
+        }
+        let line = "PHOTO;VALUE=URI;ENCODING=b:DATA:image/png;base64,AQ==";
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &card(line));
+        assert_eq!(contact.photo_url, None);
+        assert!(matches!(contact.photo, ContactPhotoState::Present(_)));
+
+        let source = card("PHOTO;ENCODING=b;TYPE=PNG:AQ==\r\nPHOTO;VALUE=URI,BINARY:");
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        assert!(matches!(&contact.photo, ContactPhotoState::Present(p) if p.data == [1]));
+    }
+
+    /// A FN synthesized from the server's N is the server's data: a control
+    /// character in it is dropped rather than failing the caller's edit.
+    #[test]
+    fn synthesized_fn_drops_controls_from_the_servers_name() {
+        let source = "BEGIN:VCARD\r\nVERSION:4.0\r\nN:Smith;Ada\u{b}Marie;;;\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let written = super::vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                notes: Some(Some("hi".into())),
+                ..ContactPatch::default()
+            },
+        )
+        .expect("a server-sourced name does not fail the edit");
+        assert!(written.contains("FN:AdaMarie Smith"), "{written}");
+        assert!(written.contains("N:Smith;Ada\u{b}Marie;;;"), "{written}");
+    }
+
+    /// A well-formed media type the writer cannot carry is a `Photo`
+    /// violation; a malformed one is left to the writer's Malformed refusal.
+    #[test]
+    fn unrepresentable_photo_media_type_is_a_photo_violation() {
+        let violations = |media_type: &str| {
+            contact_field_violations(
+                &[],
+                &[],
+                &[],
+                Some(&ContactPhoto {
+                    data: vec![1],
+                    media_type: Some(media_type.into()),
+                }),
+            )
+        };
+        for media_type in [
+            "image/png;name=\"\"",
+            "image/png;name*=utf-8''a",
+            "image/png;\tprofile=x",
+        ] {
+            assert_eq!(
+                violations(media_type),
+                vec![FieldViolation::field(
+                    PayloadField::Photo,
+                    FieldConstraint::MediaTypeUnsupported
+                )],
+                "{media_type}"
+            );
+            assert!(
+                check_patch(&ContactPatch {
+                    photo: Some(Some(ContactPhoto {
+                        data: vec![1],
+                        media_type: Some(media_type.into()),
+                    })),
+                    ..ContactPatch::default()
+                })
+                .is_err()
+            );
+        }
+        for media_type in ["image/png", "PNG", "", "image/", "P#G", "image/png\u{0}"] {
+            assert!(violations(media_type).is_empty(), "{media_type}");
+        }
     }
 
     #[test]

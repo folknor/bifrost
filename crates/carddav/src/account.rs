@@ -275,7 +275,7 @@ impl CardDavAccount {
         client.refuse_directory_access(&addressbook, AccountOperation::ContactCreate)?;
         refuse_unstorable_contact_fields(
             AccountOperation::ContactCreate,
-            contact_field_violations(&contact.emails, &contact.phones, &contact.addresses),
+            contact_field_violations(&contact.emails, &contact.phones, &contact.addresses, None),
         )?;
         // Keep contact identity independent of the resource filename, as
         // CalDAV does: users expect the same contact after a rename or move.
@@ -866,6 +866,7 @@ impl Account for CardDavAccount {
                     patch.emails.as_deref().unwrap_or_default(),
                     patch.phones.as_deref().unwrap_or_default(),
                     patch.addresses.as_deref().unwrap_or_default(),
+                    patch.photo.as_ref().and_then(Option::as_ref),
                 ),
             )?;
             check_patch(&patch)
@@ -880,10 +881,16 @@ impl Account for CardDavAccount {
                 &raw.data,
             )
             .map_err(|error| project_error(AccountOperation::ContactUpdate, &error))?;
-            let data = vcard_from_patch(&current, &raw.data, &patch)
-                .map_err(|error| write_error(AccountOperation::ContactUpdate, error))?;
+            // A body is rendered only when it will be written: a move-only
+            // patch writes none, so the server's card cannot fail a render
+            // nobody needs.
+            let render = || {
+                vcard_from_patch(&current, &raw.data, &patch)
+                    .map_err(|error| write_error(AccountOperation::ContactUpdate, error))
+            };
             let url = client.resolve_url(&contact.0);
             let Some(target_addressbook) = relocation else {
+                let data = render()?;
                 return client
                     .put_vcard(
                         &url,
@@ -910,7 +917,11 @@ impl Account for CardDavAccount {
             // A content patch riding along with the move needs a write of its
             // own; a move-only patch does not, and must not be charged a
             // partial-failure verdict for a leg it never needed.
-            let content = patch_changes_content(&patch).then_some(data);
+            let content = if patch_changes_content(&patch) {
+                Some(render()?)
+            } else {
+                None
+            };
             let source = RelocationSource {
                 url: &url,
                 etag: current

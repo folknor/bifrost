@@ -43,6 +43,10 @@ pub enum FieldConstraint {
     ClearUnsupported,
     /// The value must be of this media type.
     MediaType(&'static str),
+    /// The value's media type is well-formed, but the destination has no
+    /// form that carries it unchanged. Unlike `MediaType`, there is no single
+    /// accepted type to name.
+    MediaTypeUnsupported,
     /// The value must not exceed this many bytes.
     MaxBytes(u64),
     /// More values than the destination holds. `slot` names the

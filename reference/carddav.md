@@ -297,17 +297,25 @@ Field rules:
   last decodable one, `Unavailable` when a PHOTO was neither a URL nor
   decodable and none was. The two lanes are external URI and inline bytes, and
   both can be URI-valued lines: a `data:` URI is inline. A line is classified
-  in this order: a `data:` value is inline; `VALUE=URI` makes any non-empty
-  value a URL; a binary marker (`ENCODING=b`/`BASE64`, `VALUE=BINARY`) makes
-  it inline; otherwise `http://`, `https://`, or any value that reads as a URI
+  in this order: a `data:` value is inline; a line carrying both `VALUE=URI`
+  and a binary marker (`ENCODING=b`/`BASE64`, `VALUE=BINARY`, in any value
+  position) contradicts itself, so the value decides: one with a colon, which
+  base64 cannot hold, is a URL and any other is inline; `VALUE=URI` alone
+  makes the value a URL; a binary marker alone makes it inline; otherwise `http://`, `https://`, or any value that reads as a URI
   (a scheme of two or more characters, something after the colon, no
   whitespace or control) is a URL, on both versions. RFC 6350 makes PHOTO
   URI-valued by default, and a colon cannot occur in 3.0 base64, so a bare
   `PHOTO:ftp://...` shows as the link it is rather than a photo that failed
   to load. Schemes match ASCII case-insensitively, on the same
   TEXT-unescaped value for projection and for deciding which patch replaces a
-  line, so a malformed `DATA:` line belongs to the inline lane. A `photo_url`
-  that is a `data:` URI is refused, since it would land in the inline lane.
+  line, so a malformed `DATA:` line belongs to the inline lane. An empty
+  `VALUE=URI` line is in the URL lane but reads as nothing: it neither hides
+  an earlier URL nor makes the inline photo `Unavailable`, and a URL clear
+  removes it. An empty inline payload does not replace an earlier photo. A
+  `photo_url` is written only if it rereads unchanged: a `data:` URI is
+  refused, since it would land in the inline lane, and so are an empty value
+  (it reads as no photo; `Some(None)` is the clear) and any backslash (not a
+  URI character, and the reader undoes TEXT escapes).
 - **Reading a `data:` URI** (RFC 2397): the metadata ends at the first literal
   comma; one final bare `base64` component is the marker, and only with it is
   the percent-decoded payload base64-decoded. Each metadata component is
@@ -328,7 +336,13 @@ Field rules:
   character outside the RFC 6838 restricted-name set that is literal in a URI
   (`#`, `%`), parameters on a bare hint, parameters strict RFC 2045 rejects
   (non-ASCII, a trailing `;`, no `=`, a duplicate), RFC 2231 `*` names, and
-  empty values, which RFC 2397 cannot spell.
+  empty values, which RFC 2397 cannot spell. A refused type that strict RFC
+  2045 still parses (a `*` name, an empty value, a tab before a parameter, a
+  restricted-name essence character) is the destination's limit, not the
+  caller's mistake: the update refuses it before the GET as `Unsupported`
+  (`DataRepresentation`) with a `Photo` / `MediaTypeUnsupported` violation,
+  alongside any other unstorable fields. A type the parser rejects, or a
+  bare hint that is not a token, stays `Request(Malformed)`.
 
 Value encoding follows the shared content-line rules
 ([dav-core/multistatus.md](dav-core/multistatus.md#content-lines)): TEXT (FN,
@@ -342,8 +356,10 @@ reader still unescapes a PHOTO URI, which is lossless because a valid URI has a 
 the field, which `write_error` maps to a local `Request(Malformed)`. An
 update refuses before its GET: `check_patch` runs the same patch writers
 against no card, for both versions, since no encoder refusal depends on the
-card's version or group prefixes. Only the FN the writer synthesizes from a
-card that has none is checked after the GET.
+card's version or group prefixes. The FN the writer synthesizes for a card
+that has none comes from the server's N, not from the caller, so it drops the
+controls TEXT cannot carry instead of failing the edit; the N line is kept
+verbatim. A move whose patch changes no content renders no body at all.
 
 ## Address book sync
 
