@@ -112,6 +112,13 @@ instead of failing:
 - **401**: never degraded; a stale credential must reach the consumer as a
   reauthorize signal.
 
+The href-query leg also degrades on `match_limit_exceeded`: a 403 or 507
+naming `DAV:number-of-matches-within-limits` (RFC 4791 section 7.8), the server
+declining a result set larger than its limit, which a generous prefilter can
+hit for a selective query. It stays out of `filter_unsupported`, whose other
+caller (CardDAV directory search) has no listing to fall back to. A bare 507,
+or one naming a storage condition, keeps its classification.
+
 A leg reporting the filter unsupported degrades the whole query, not one
 property: answering from the properties a server happened to accept would
 narrow a search with no signal. The degrade lane, the filtered lane and an

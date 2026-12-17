@@ -57,6 +57,10 @@ const SYNC_TRUNCATION_ROUNDS: usize = 16;
 /// published method returns.
 const EVENT_PAGE_SIZE: usize = COLLECTION_PAGE_SIZE;
 
+/// The text-search prefilter's shape, bound into every search cursor: three
+/// text-match legs and an ATTENDEE presence leg.
+const SEARCH_PLAN: &str = "text3-attendee-presence";
+
 /// The principal every test-built account runs as.
 #[cfg(test)]
 pub(crate) const TEST_PAGE_OWNER: &str = "https://dav.example.test/principals/test/";
@@ -1060,34 +1064,12 @@ impl Account for CalDavAccount {
             if request.limit == Some(0) {
                 return Ok(Page::single(Vec::new(), Vec::new(), Vec::new()));
             }
-            let needle = request.query.to_lowercase();
             // Same bounded default as `events_in_range`.
             let page_size = request.limit.map_or(EVENT_PAGE_SIZE, |value| {
                 usize::try_from(value).unwrap_or(usize::MAX)
             });
-            let include_cancelled = request.include_cancelled;
-            // Both lanes below page the same way: get candidate hrefs, slice at
-            // the watermark, multiget only the page. They differ only in where
-            // the candidates come from - a server-side text-match for a real
-            // query, the depth-1 listing for a match-all or a server that will
-            // not run the filter - which is what keeps one cursor valid across
-            // a mid-walk degrade. Both legs can lose individual resources
-            // inside their 207, so both feed `failed_ids`.
-            let candidates = if needle.is_empty() {
-                listing_candidates(&client, &calendar_url, AccountOperation::EventSearch).await?
-            } else {
-                match client
-                    .query_event_hrefs_text(&calendar_url, &request.query)
-                    .await?
-                {
-                    FilteredHrefs::Matched(query) => query,
-                    FilteredHrefs::FilterUnsupported => {
-                        listing_candidates(&client, &calendar_url, AccountOperation::EventSearch)
-                            .await?
-                    }
-                }
-            };
-            hydrated_event_page(
+            let candidates = search_candidates(&client, &calendar_url, &request.query).await?;
+            search_page(
                 &client,
                 bifrost_dav_core::collection_account::PageRequest {
                     collection: &calendar_url,
@@ -1096,23 +1078,83 @@ impl Account for CalDavAccount {
                     criteria: &criteria,
                     page_size,
                 },
-                AccountOperation::EventSearch,
-                // The server-side text-match is a PREFILTER; the local match
-                // stays the authority over the page. An empty needle matches
-                // everything, which is the match-all lane. The cancelled filter
-                // is client-side for the same reason: a server-side status
-                // filter would be lost on the degrade lane anyway.
-                |events| {
-                    events
-                        .into_iter()
-                        .filter(|event| {
-                            (include_cancelled || event.status != EventStatus::Cancelled)
-                                && (needle.is_empty() || event_matches(event, &needle))
-                        })
-                        .collect()
-                },
+                &request.query,
+                request.include_cancelled,
             )
             .await
+        })
+    }
+
+    /// Suggestions for `query`, up to `limit`, from the default calendar.
+    ///
+    /// The search lane's prefilter is generous (every event with an attendee
+    /// is a candidate, and a refused filter lists the whole collection), so
+    /// its first page can hold no local match while a later one does. The
+    /// shared default returns only the first page; this walks the candidate
+    /// set, enumerated ONCE, hydrating batches until `limit` suggestions are
+    /// found or the candidates run out. An Outlook user typing a name expects
+    /// the meeting to be suggested, not an empty list because unrelated
+    /// meetings sorted first. Partial-result evidence (`failed_ids`,
+    /// `skipped_scopes`) is dropped, as the default drops it.
+    fn event_autocomplete_provider(
+        &self,
+        query: String,
+        limit: u32,
+    ) -> AccountFuture<Result<Vec<CalendarEvent>, AccountError>> {
+        let client = Arc::clone(&self.client);
+        let default_calendar_url = self.default_calendar_url.clone();
+        let page_owner = self.page_owner.clone();
+        Box::pin(async move {
+            let calendar_url = Self::calendar_url(
+                &client,
+                default_calendar_url.as_deref(),
+                None,
+                AccountOperation::EventSearch,
+            )?;
+            let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
+            if wanted == 0 {
+                return Ok(Vec::new());
+            }
+            let criteria = search_criteria(&page_owner, &calendar_url, &query, false);
+            let candidates = search_candidates(&client, &calendar_url, &query).await?;
+            let mut suggestions = Vec::new();
+            let mut watermark: Option<String> = None;
+            loop {
+                let page = search_page(
+                    &client,
+                    bifrost_dav_core::collection_account::PageRequest {
+                        collection: &calendar_url,
+                        candidates: candidates.clone(),
+                        watermark: watermark.as_deref(),
+                        criteria: &criteria,
+                        // A bounded hydration batch, however large `limit`.
+                        page_size: EVENT_PAGE_SIZE,
+                    },
+                    &query,
+                    false,
+                )
+                .await?;
+                suggestions.extend(page.items);
+                if suggestions.len() >= wanted {
+                    break;
+                }
+                // The kernel's next watermark is strictly past this batch's
+                // last candidate href, and the candidate set is fixed for the
+                // call, so the walk advances and ends.
+                let Some(cursor) = page.next_cursor else {
+                    break;
+                };
+                watermark = Kernel::decode_page_cursor(
+                    Some(cursor),
+                    &criteria,
+                    AccountOperation::EventSearch,
+                )?;
+                if watermark.is_none() {
+                    break;
+                }
+            }
+            suggestions.truncate(wanted);
+            Ok(suggestions)
         })
     }
 
@@ -1159,6 +1201,52 @@ async fn listing_candidates(
     let mut candidates = HrefQuery::default();
     extend_candidates(&mut candidates, listing);
     Ok(candidates)
+}
+
+/// The text-search lane's candidate hrefs: the server-side prefilter for a
+/// real query, the depth-1 listing for a match-all or a server that will not
+/// run the filter. Both lanes page the same way afterwards, which is what
+/// keeps one cursor valid across a mid-walk degrade. Both can lose individual
+/// resources inside their 207, so both feed `failed_ids`.
+async fn search_candidates(
+    client: &CalDavClient,
+    calendar_url: &str,
+    query: &str,
+) -> Result<HrefQuery, AccountError> {
+    if query.is_empty() {
+        return listing_candidates(client, calendar_url, AccountOperation::EventSearch).await;
+    }
+    match client.query_event_hrefs_text(calendar_url, query).await? {
+        FilteredHrefs::Matched(candidates) => Ok(candidates),
+        FilteredHrefs::FilterUnsupported => {
+            listing_candidates(client, calendar_url, AccountOperation::EventSearch).await
+        }
+    }
+}
+
+/// One hydrated text-search page over `request.candidates`.
+///
+/// The server-side prefilter is generous; the local match stays the authority
+/// over the page. An empty query matches everything, which is the match-all
+/// lane. The cancelled filter is client-side for the same reason: a
+/// server-side status filter would be lost on the degrade lane anyway.
+async fn search_page(
+    client: &CalDavClient,
+    request: bifrost_dav_core::collection_account::PageRequest<'_>,
+    query: &str,
+    include_cancelled: bool,
+) -> Result<Page<CalendarEvent>, AccountError> {
+    let needle = query.to_lowercase();
+    hydrated_event_page(client, request, AccountOperation::EventSearch, |events| {
+        events
+            .into_iter()
+            .filter(|event| {
+                (include_cancelled || event.status != EventStatus::Cancelled)
+                    && (needle.is_empty() || event_matches(event, &needle))
+            })
+            .collect()
+    })
+    .await
 }
 
 /// Whether a range keeps one resource's projected events, which then travel
@@ -1776,10 +1864,15 @@ fn range_walk(
     (plan, criteria)
 }
 
-/// The digest an `event_search` page cursor is bound to: the calendar, the
-/// query as sent to the server's text-match, and the cancelled filter. Another
-/// of any of them restarts paging instead of continuing from a foreign href.
-/// `owner` binds it to the principal the account runs as.
+/// The digest an `event_search` page cursor is bound to: the candidate plan,
+/// the calendar, the query as sent to the server's text-match, and the
+/// cancelled filter. Another of any of them restarts paging instead of
+/// continuing from a foreign href. `owner` binds it to the principal the
+/// account runs as.
+///
+/// [`SEARCH_PLAN`] names the prefilter's shape. A cursor minted under another
+/// shape was sliced from another candidate set, and continuing it would skip
+/// the hrefs the new shape admits below its watermark.
 fn search_criteria(
     owner: &str,
     calendar_url: &str,
@@ -1790,6 +1883,7 @@ fn search_criteria(
         owner,
         AccountOperation::EventSearch,
         &[
+            SEARCH_PLAN,
             calendar_url,
             query,
             if include_cancelled { "1" } else { "0" },
@@ -3378,12 +3472,21 @@ mod tests {
 
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5, "four query legs and one multiget");
-        for request in &requests[..4] {
+        for request in &requests[..3] {
             assert!(
                 request.body.contains("<C:text-match"),
                 "the filter must reach the server: {}",
                 request.body
             );
+        }
+        assert!(
+            requests[3]
+                .body
+                .contains("<C:prop-filter name=\"ATTENDEE\"/>"),
+            "the attendee leg is a presence test: {}",
+            requests[3].body
+        );
+        for request in &requests[..4] {
             assert!(
                 !request.body.contains("<C:calendar-data/>"),
                 "the filtered query must not hydrate: {}",
@@ -3395,6 +3498,164 @@ mod tests {
             "the multiget must not hydrate a member this page does not serve: {}",
             requests[4].body
         );
+    }
+
+    /// A resource whose only match is an attendee served percent-encoded.
+    fn hydrated_with_attendee(name: &str, attendee: &str) -> String {
+        format!(
+            "<D:response><D:href>/cal/{name}.ics</D:href><D:propstat><D:prop>\
+<D:getetag>\"{name}\"</D:getetag>\
+<C:calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{name}\nSUMMARY:sync\nDTSTART:20260101T090000Z\nDTEND:20260101T100000Z\nATTENDEE:{attendee}\nEND:VEVENT\nEND:VCALENDAR</C:calendar-data>\
+</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+        )
+    }
+
+    /// A served `mailto:a%2Bb@...` attendee is found by a search for the
+    /// decoded `a+b@...`: the ATTENDEE leg is a presence test, so the event is
+    /// a candidate whatever bytes the server stored, and the local match reads
+    /// the decoded mailbox.
+    #[tokio::test]
+    async fn a_search_finds_an_attendee_the_server_serves_percent_encoded() {
+        let empty = wrap(&[]);
+        let script = dav_script([
+            cal_multistatus(empty.clone()),
+            cal_multistatus(empty.clone()),
+            cal_multistatus(empty),
+            cal_multistatus(wrap(&[queried("a")])),
+            cal_multistatus(wrap(&[hydrated_with_attendee(
+                "a",
+                "mailto:ada%2Bwest@example.test",
+            )])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let page = account
+            .event_search(EventSearchRequest::new("Ada+West@example.test".to_string()))
+            .await
+            .expect("attendee search");
+
+        assert_eq!(
+            event_ids(&page),
+            vec!["https://dav.example.test/cal/a.ics".to_string()]
+        );
+        let requests = transcripts(&script);
+        assert!(
+            requests[3]
+                .body
+                .contains("<C:prop-filter name=\"ATTENDEE\"/>"),
+            "{}",
+            requests[3].body
+        );
+        assert!(
+            requests[..3]
+                .iter()
+                .all(|request| !request.body.contains("name=\"ATTENDEE\"")),
+            "the query must not reach the attendee property as text"
+        );
+    }
+
+    /// Autocomplete walks past a whole batch holding no local match. The
+    /// attendee leg names 300 meetings, only the last of which matches by
+    /// summary; the first batch of 250 hydrates none, and the suggestion comes
+    /// from the second. A first-page-only answer suggests nothing.
+    #[tokio::test]
+    async fn autocomplete_walks_past_a_batch_with_no_match() {
+        const MEMBERS: usize = 300;
+        let names = (0..MEMBERS)
+            .map(|index| format!("e{index:03}"))
+            .collect::<Vec<_>>();
+        let hit = &names[MEMBERS - 1];
+        let mut responses = vec![
+            cal_multistatus(wrap(&[queried(hit)])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(
+                &names.iter().map(|name| queried(name)).collect::<Vec<_>>(),
+            )),
+        ];
+        // One scripted answer per multiget chunk, each hydrating its own share,
+        // so the batch is the same set however dispatch pairs legs with answers.
+        for chunk in names[..EVENT_PAGE_SIZE].chunks(50) {
+            responses.push(cal_multistatus(wrap(
+                &chunk
+                    .iter()
+                    .map(|name| hydrated_with_attendee(name, "mailto:x@example.test"))
+                    .collect::<Vec<_>>(),
+            )));
+        }
+        responses.push(cal_multistatus(wrap(
+            &names[EVENT_PAGE_SIZE..]
+                .iter()
+                .map(|name| {
+                    if name == hit {
+                        hydrated(name)
+                    } else {
+                        hydrated_with_attendee(name, "mailto:x@example.test")
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )));
+        let script = dav_script(responses);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let suggestions = account
+            .event_autocomplete_provider("plan".to_string(), 1)
+            .await
+            .expect("autocomplete");
+
+        assert_eq!(
+            event_ids(&Page::single(suggestions, Vec::new(), Vec::new())),
+            vec![format!("https://dav.example.test/cal/{hit}.ics")]
+        );
+        let requests = transcripts(&script);
+        assert_eq!(
+            requests.len(),
+            4 + 5 + 1,
+            "four legs once, five chunks for the first batch, one for the second"
+        );
+        assert!(requests[9].body.contains(&format!("/cal/{hit}.ics")));
+    }
+
+    /// A REPORT refused for exceeding the server's match limit degrades the
+    /// lane to the listing like a refused filter, rather than failing a search
+    /// the generous attendee leg made large.
+    #[tokio::test]
+    async fn a_match_limit_refusal_degrades_the_search_to_the_listing() {
+        let refusal = DavResponse {
+            retry_after: None,
+            // 403, not 507: the transport retries a 507 before any lane reads
+            // it, which would spend the scripted listing on a second REPORT.
+            status: StatusCode::FORBIDDEN,
+            headers: HeaderMap::new(),
+            body: "<D:error xmlns:D=\"DAV:\"><D:number-of-matches-within-limits/></D:error>"
+                .to_string(),
+            url: bifrost_dav_core::DavHref::parse("https://dav.example.test/cal/")
+                .expect("test DAV URL"),
+        };
+        let script = dav_script([
+            cal_multistatus(wrap(&[queried("a")])),
+            cal_multistatus(wrap(&[])),
+            cal_multistatus(wrap(&[])),
+            refusal,
+            cal_multistatus(wrap(&[queried("a"), queried("b")])),
+            cal_multistatus(wrap(&[hydrated("a"), hydrated("b")])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+
+        let page = account
+            .event_search(EventSearchRequest::new("plan".to_string()))
+            .await
+            .expect("a match-limit refusal degrades rather than failing");
+
+        assert_eq!(event_ids(&page).len(), 2);
+        let requests = transcripts(&script);
+        assert_eq!(requests[4].method.as_str(), "PROPFIND");
     }
 
     /// One leg reporting an unsupported filter degrades the WHOLE lane. Serving

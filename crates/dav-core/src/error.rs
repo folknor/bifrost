@@ -467,6 +467,28 @@ pub fn filter_unsupported(status: StatusCode, body: &str) -> bool {
         .any(|precondition| body.contains(precondition))
 }
 
+/// Did the server refuse a filtered REPORT because its result set exceeds the
+/// server's limit (RFC 4791 section 7.8, `DAV:number-of-matches-within-limits`)?
+///
+/// Kept apart from [`filter_unsupported`] on purpose: it is a degrade signal
+/// only where a lane can fall back to listing the collection, which is the
+/// shared href-query leg. A caller with no fallback (CardDAV directory search
+/// turns `filter_unsupported` into `Unsupported`) must keep reading it as the
+/// error it is. A generous prefilter (CalDAV's ATTENDEE presence leg) can hit
+/// the limit for a selective user query, and shrinking the page cannot help,
+/// since the REPORT runs before slicing.
+///
+/// Only `403` and `507` naming the condition count. A bare `507`, or one naming
+/// a storage condition (`quota-not-exceeded`, `sufficient-disk-space`), keeps
+/// its own classification.
+#[must_use]
+pub fn match_limit_exceeded(status: StatusCode, body: &str) -> bool {
+    (status == StatusCode::FORBIDDEN || status == StatusCode::INSUFFICIENT_STORAGE)
+        && body
+            .to_ascii_lowercase()
+            .contains("number-of-matches-within-limits")
+}
+
 /// Does this well-known PROBE failure mean "this is not a discovery endpoint"?
 ///
 /// Applied to the `/.well-known/<dialect>` attempt ONLY, never to a request
@@ -898,6 +920,30 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "supported-filter"
         ));
+    }
+
+    #[test]
+    fn a_match_limit_refusal_is_told_apart_from_a_storage_failure() {
+        let limit = "<D:error xmlns:D=\"DAV:\"><D:number-of-matches-within-limits/></D:error>";
+        assert!(match_limit_exceeded(StatusCode::FORBIDDEN, limit));
+        assert!(match_limit_exceeded(
+            StatusCode::INSUFFICIENT_STORAGE,
+            limit
+        ));
+        // Storage conditions and a bare 507 keep their own classification.
+        assert!(!match_limit_exceeded(StatusCode::INSUFFICIENT_STORAGE, ""));
+        assert!(!match_limit_exceeded(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "<D:error xmlns:D=\"DAV:\"><D:quota-not-exceeded/></D:error>"
+        ));
+        assert!(!match_limit_exceeded(StatusCode::FORBIDDEN, "go away"));
+        assert!(!match_limit_exceeded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            limit
+        ));
+        // The generic classifier, which a lane with no fallback reads, does
+        // not absorb it.
+        assert!(!filter_unsupported(StatusCode::FORBIDDEN, limit));
     }
 
     /// The two dialects differ in exactly the three values `DavProtocol`

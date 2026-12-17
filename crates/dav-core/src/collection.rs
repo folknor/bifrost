@@ -13,7 +13,8 @@ use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
 use crate::{
     DavDispatch, DavProtocol, Depth, FailedResource, FilteredHrefs, HrefQuery, MultiStatusOutcome,
     MultistatusError, PutCondition, classify_207, escape_xml, filter_unsupported,
-    item_status_error, parse_error, prepare_if_match, response_etag, status_error, worse_recovery,
+    item_status_error, match_limit_exceeded, parse_error, prepare_if_match, response_etag,
+    status_error, worse_recovery,
 };
 
 pub const MULTIGET_BATCH_SIZE: usize = 50;
@@ -264,7 +265,9 @@ impl<'a, D: Dialect> DavCollectionClient<'a, D> {
             .report_raw_response(url, Depth::One, body, operation)
             .await?;
         if !response.status.is_success() {
-            if filter_unsupported(response.status, &response.body) {
+            if filter_unsupported(response.status, &response.body)
+                || match_limit_exceeded(response.status, &response.body)
+            {
                 return Ok(None);
             }
             return Err(status_error(

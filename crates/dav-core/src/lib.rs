@@ -54,7 +54,7 @@ pub use dispatch::{
 
 pub use error::{
     DavProtocol, changed_elsewhere_error, filter_unsupported, item_status_error, local_error,
-    missing_field_error, not_found_error, parse_error, response_read_error,
+    match_limit_exceeded, missing_field_error, not_found_error, parse_error, response_read_error,
     should_fallback_discovery, status_error, transport_error, unsupported_error, worse_recovery,
 };
 pub use etag::{

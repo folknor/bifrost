@@ -27,7 +27,7 @@ pub enum FilteredHrefs {
 
 /// The candidate hrefs one filtered query produced, plus the per-resource and
 /// whole-leg failures its 207 carried.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct HrefQuery {
     pub hrefs: Vec<String>,
     /// Resources the server named but refused inside the 207. They feed

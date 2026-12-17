@@ -86,7 +86,8 @@ The walk criteria bound into the cursor:
   binds none). An Outlook user flipping weeks expects the view to reload,
   never to miss events. A tzdb or renderer change between pages restarts
   paging, the accepted cost.
-- **Search**: the calendar, the query as sent and `include_cancelled`.
+- **Search**: the prefilter's shape (`SEARCH_PLAN`), the calendar, the query
+  as sent and `include_cancelled`.
 
 A zero `limit` on search is answered after the cursor checks and before any
 request, with no `estimated_total` and no discovery failures (see
@@ -145,13 +146,27 @@ Which instants the guard reads depends on the lane:
 
 ### Search
 
-Non-empty `event_search` and `event_autocomplete` run four text-match
-`calendar-query` REPORTs, over summary, description, location and attendee,
-asking for `QUERY_HREF_PROPS`. Their union is the prefilter; `event_matches` over the
-hydrated page is the authority. The local match reads projected fields and
-folds case with full Unicode rules where `i;unicode-casemap` sees raw
-properties. An empty search lists the collection (match-all), as does a
-server refusing the text filter.
+Non-empty `event_search` and `event_autocomplete` run four `calendar-query`
+REPORTs asking for `QUERY_HREF_PROPS`: text-matches over summary, description
+and location, and an ATTENDEE presence test (an empty `prop-filter`). Their
+union is the prefilter; `event_matches` over the hydrated page is the
+authority. The local match reads projected fields and folds case with full
+Unicode rules where `i;unicode-casemap` sees raw properties. The attendee leg
+carries no text because the local match reads a `mailto:` attendee
+percent-decoded while the server sees the URI as stored, and a producer may
+encode any byte of it, so no query spelling covers every server; a user
+searching for a colleague's address expects that colleague's meetings. The
+cost is that every event with an attendee is a candidate, so search pages can
+be sparse or empty before a match.
+
+An empty search lists the collection (match-all), as does a server refusing
+the text filter or refusing a leg with `DAV:number-of-matches-within-limits`
+(`403` or `507`); that condition degrades only in the shared href-query leg,
+where a listing fallback exists.
+
+`event_autocomplete` enumerates the candidates once and hydrates batches until
+it holds `limit` local matches or the candidates run out, rather than returning
+the first page, which a generous prefilter can leave empty.
 
 `include_cancelled` is honoured by a local filter: when `false` (the default)
 `Cancelled` events are dropped from the local match, since the server text

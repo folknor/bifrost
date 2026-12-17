@@ -361,6 +361,16 @@ impl CalDavClient {
     /// not exactly reproduce. Widening the server side and narrowing locally is
     /// the safe direction; the reverse would silently drop matches.
     ///
+    /// The ATTENDEE leg is a presence test, not a text-match. The local match
+    /// reads a `mailto:` attendee percent-DECODED (`ical::cal_address`), while a
+    /// server text-match sees the URI as served, and a producer may encode any
+    /// byte of it: `mailto:a%2Bb@x` holds no `a+b@x`, `mailto:%61da@x` holds no
+    /// `ada`, and an encoded non-ASCII letter can fold to ASCII only after
+    /// decoding. No spelling of the query sent to the server covers every
+    /// encoding, so the leg names every event with an attendee and the local
+    /// match decides. An Outlook user searching for a colleague's address
+    /// expects that colleague's meetings, whatever bytes the server stored.
+    ///
     /// A leg that reports the filter unsupported degrades the WHOLE lane rather
     /// than the one property: answering out of the three properties a server
     /// happened to accept would narrow the search with no signal to the
@@ -370,8 +380,12 @@ impl CalDavClient {
         calendar_url: &str,
         query: &str,
     ) -> Result<FilteredHrefs, AccountError> {
-        let bodies = ["SUMMARY", "DESCRIPTION", "LOCATION", "ATTENDEE"]
-            .map(|property| calendar_text_query_body(property, query));
+        let bodies = [
+            calendar_text_query_body("SUMMARY", query),
+            calendar_text_query_body("DESCRIPTION", query),
+            calendar_text_query_body("LOCATION", query),
+            calendar_presence_query_body("ATTENDEE"),
+        ];
         DavCollectionClient::<CalDavDialect>::new(&self.dav)
             .query_text(calendar_url, &bodies, AccountOperation::EventSearch)
             .await
@@ -648,6 +662,25 @@ fn calendar_text_query_body(property: &str, query: &str) -> String {
 </C:calendar-query>",
         escape_xml(property),
         escape_xml(query)
+    )
+}
+
+/// A `calendar-query` naming every VEVENT that carries `property` at all: the
+/// empty `prop-filter` is RFC 4791 section 9.7.2's presence test.
+fn calendar_presence_query_body(property: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<C:calendar-query xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n\
+{QUERY_HREF_PROPS}\
+  <C:filter>\n\
+    <C:comp-filter name=\"VCALENDAR\">\n\
+      <C:comp-filter name=\"VEVENT\">\n\
+        <C:prop-filter name=\"{}\"/>\n\
+      </C:comp-filter>\n\
+    </C:comp-filter>\n\
+  </C:filter>\n\
+</C:calendar-query>",
+        escape_xml(property)
     )
 }
 
@@ -3202,6 +3235,22 @@ mod tests {
         assert!(body.contains("<D:resourcetype/>"));
         assert!(body.contains("<C:text-match collation=\"i;unicode-casemap\">"));
         assert!(body.contains("plan &amp; meet"));
+    }
+
+    /// The attendee leg names every event with an attendee: the query never
+    /// reaches it, since a served `mailto:` may percent-encode any byte the
+    /// local match reads decoded.
+    #[test]
+    fn the_attendee_leg_is_a_presence_test() {
+        let body = calendar_presence_query_body("ATTENDEE");
+
+        assert!(
+            body.contains("<C:prop-filter name=\"ATTENDEE\"/>"),
+            "{body}"
+        );
+        assert!(!body.contains("text-match"), "{body}");
+        assert!(body.contains("<D:getetag/>"));
+        assert!(!body.contains("<C:calendar-data/>"));
     }
 
     #[tokio::test]
