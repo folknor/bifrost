@@ -58,15 +58,22 @@ pub(super) enum Surface {
 /// The exact set of matching UIDs in the selected folder. `observer` is the
 /// selected folder's wake evidence sink, `None` where nothing selected it
 /// for this search.
+///
+/// `window` guards the universe and every criteria leaf to one UID range
+/// (message search only), so the universe, and with it the BODYSTRUCTURE
+/// FETCH, is bounded by the window. Every leaf is still sent when the
+/// universe is empty, so a leaf the server refuses is refused here too.
 pub(super) async fn matching_uids(
     conn: &ImapConnection,
     surface: Surface,
     tree: &FilterNode,
     universe: &SearchCriteria,
+    window: Option<super::Window>,
     timeout: std::time::Duration,
     observer: Option<crate::account::wakes::Observer<'_>>,
 ) -> Result<Matches, crate::Error> {
-    let (mut universe_uids, mut may_omit) = criteria_uids(conn, surface, universe, timeout).await?;
+    let (mut universe_uids, mut may_omit) =
+        criteria_uids(conn, surface, universe, window, timeout).await?;
 
     let mut values = Vec::new();
     let mut criteria = Vec::new();
@@ -102,7 +109,8 @@ pub(super) async fn matching_uids(
         } else {
             Read::BestEffort
         };
-        let (uids, leaf_may_omit) = criteria_uids_as(conn, surface, leaf, read, timeout).await?;
+        let (uids, leaf_may_omit) =
+            criteria_uids_as(conn, surface, leaf, read, window, timeout).await?;
         may_omit |= leaf_may_omit;
         server_sets.insert(leaf.as_str().to_owned(), uids);
     }
@@ -203,29 +211,55 @@ async fn criteria_uids(
     conn: &ImapConnection,
     surface: Surface,
     criteria: &SearchCriteria,
+    window: Option<super::Window>,
     timeout: std::time::Duration,
 ) -> Result<(BTreeSet<u32>, bool), crate::Error> {
-    criteria_uids_as(conn, surface, criteria, Read::BestEffort, timeout).await
+    criteria_uids_as(conn, surface, criteria, Read::BestEffort, window, timeout).await
 }
 
 /// The criteria's matches, and whether the answer may omit some (only ever
-/// true for a best-effort read).
+/// true for a best-effort read). Under a `window`, an answer naming a UID
+/// outside it did not apply the guard: a best-effort read keeps the UIDs
+/// inside and may omit, a membership read fails, since the complement of an
+/// unestablished set would show mail the filter excludes.
 async fn criteria_uids_as(
     conn: &ImapConnection,
     surface: Surface,
     criteria: &SearchCriteria,
     read: Read,
+    window: Option<super::Window>,
     timeout: std::time::Duration,
 ) -> Result<(BTreeSet<u32>, bool), crate::Error> {
     match surface {
         Surface::Messages => {
-            let result = conn.uid_search(criteria.clone(), timeout).await?;
-            let (ids, may_omit) = match read {
+            let command = match window {
+                Some(window) => window.bound(None, criteria),
+                None => criteria.clone(),
+            };
+            let result = conn.uid_search(command, timeout).await?;
+            let (ids, mut may_omit) = match read {
                 Read::BestEffort => {
                     let observed = result.into_observed_ids();
                     (observed.ids, observed.may_omit)
                 }
                 Read::Membership => (result.into_membership()?, false),
+            };
+            let ids = match window {
+                Some(window) => {
+                    let (ids, outside) = window.keep(ids);
+                    if outside {
+                        if matches!(read, Read::Membership) {
+                            return Err(crate::Error::Provider(
+                                crate::error::ProviderFailure::Missing(
+                                    "UID SEARCH answered a UID outside its requested window".into(),
+                                ),
+                            ));
+                        }
+                        may_omit = true;
+                    }
+                    ids
+                }
+                None => ids,
             };
             Ok((ids.into_iter().filter(|uid| *uid != 0).collect(), may_omit))
         }

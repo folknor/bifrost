@@ -31,9 +31,9 @@ async fn search_messages_returns_the_boundary_survivor_after_an_earlier_expunge(
     .await;
     assert_eq!(first.items, ids(&[101, 102]));
 
-    // 101 is expunged before page two.
+    // 101 is expunged before page two, whose window starts above 102.
     let cursor = first.next_cursor.clone();
-    let second = search_page_against("* SEARCH 102 103 104", move |account| {
+    let second = search_page_against("* SEARCH 103 104", move |account| {
         crate::account::search::search_messages(account, request(cursor))
     })
     .await;
@@ -97,7 +97,7 @@ async fn search_messages_keeps_hits_and_discloses_an_answer_that_may_omit_matche
     // have omitted a match below the cursor: the gap stays.
     let cursor = first.next_cursor.clone();
     assert!(cursor.is_some());
-    let second = search_page_against("* SEARCH 101 102", move |account| {
+    let second = search_page_against("* SEARCH 102", move |account| {
         crate::account::search::search_messages(account, request(1, cursor))
     })
     .await;
@@ -333,4 +333,182 @@ async fn folder_search_missing_response_keeps_healthy_results() {
         );
         assert_eq!(skips[0].error.operation(), Some(op));
     }
+}
+
+/// Run one INBOX `search_messages` page against a server advertising `caps`
+/// whose EXAMINE reports `uid_next` (when given), then answers each expected
+/// command (`{tag}` in an answer is the command's tag) in order.
+async fn windowed_page(
+    caps: &str,
+    uid_next: Option<u32>,
+    limit: u32,
+    exchanges: Vec<(&'static str, &'static str)>,
+) -> bifrost_types::page::Page<bifrost_types::ids::ObjectId> {
+    use bifrost_types::{SearchFilter, SearchRequest};
+    let (conn, mut server) = driver_pair(&preauth_greeting(caps)).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.capabilities.pim_methods.search_messages = true;
+    let account = ImapAccount::new(parts);
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("EXAMINE \"INBOX\""), "{select}");
+        let uid_next = uid_next
+            .map(|next| format!("* OK [UIDNEXT {next}] ok\r\n"))
+            .unwrap_or_default();
+        respond(
+            &mut server,
+            &format!(
+                "* FLAGS (\\Seen)\r\n* 4 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] ok\r\n{uid_next}{} OK [READ-ONLY] done\r\n",
+                tag_of(&select)
+            ),
+        )
+        .await;
+        for (expected, answer) in exchanges {
+            let line = read_line(&mut server).await;
+            assert!(line.contains(expected), "expected {expected:?}, got {line}");
+            let tag = tag_of(&line).to_owned();
+            let answer = answer.replace("{tag}", &tag);
+            respond(&mut server, &format!("{answer}{tag} OK done\r\n")).await;
+        }
+        server
+    });
+    let mut request = SearchRequest::filter(SearchFilter::In(ContainerId("INBOX".to_owned())));
+    request.limit = Some(limit);
+    let page = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::account::search::search_messages(account, request),
+    )
+    .await
+    .expect("the search call must not hang")
+    .expect("the search page");
+    let _server = script.await.unwrap();
+    page
+}
+
+fn inbox_ids(uids: &[u32]) -> Vec<bifrost_types::ids::ObjectId> {
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    uids.iter()
+        .map(|uid| {
+            crate::account::encode_object_id(
+                &inbox,
+                crate::types::UidValidity::new(7).unwrap(),
+                crate::types::Uid::new(*uid).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Every message-search command is guarded to one window of at most 65,536
+/// UIDs, walked upward to UIDNEXT, so a page holds at most its items plus
+/// one window's answer however large the folder's result is. The walk stops
+/// once the page holds one item past its limit.
+#[tokio::test]
+async fn message_search_walks_bounded_uid_windows_up_to_uidnext() {
+    let page = windowed_page(
+        "IMAP4rev1",
+        Some(140_000),
+        2,
+        vec![
+            ("UID SEARCH UID 1:65536 (ALL)\r\n", "* SEARCH\r\n"),
+            (
+                "UID SEARCH UID 65537:131072 (ALL)\r\n",
+                "* SEARCH 70000\r\n",
+            ),
+            (
+                "UID SEARCH UID 131073:139999 (ALL)\r\n",
+                "* SEARCH 131073 131074\r\n",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(page.items, inbox_ids(&[70_000, 131_073]));
+    assert!(page.next_cursor.is_some());
+    assert!(page.skipped_scopes.is_empty());
+}
+
+/// With ESEARCH, a MIN probe jumps over empty space to the next match, so a
+/// selection without UIDNEXT can still be windowed up to the top of the UID
+/// space; a MIN-less answer ends the folder. A window that found mail is
+/// followed by the next window directly, an empty one by another probe.
+#[tokio::test]
+async fn message_search_probes_for_the_next_match_with_esearch() {
+    let page = windowed_page(
+        "IMAP4rev1 ESEARCH",
+        None,
+        10,
+        vec![
+            (
+                "UID SEARCH RETURN (MIN) UID 1:4294967295 (ALL)\r\n",
+                "* ESEARCH (TAG \"{tag}\") UID MIN 500000\r\n",
+            ),
+            (
+                "UID SEARCH UID 500000:565535 (ALL)\r\n",
+                "* SEARCH 500000 500001\r\n",
+            ),
+            ("UID SEARCH UID 565536:631071 (ALL)\r\n", "* SEARCH\r\n"),
+            (
+                "UID SEARCH RETURN (MIN) UID 631072:4294967295 (ALL)\r\n",
+                "* ESEARCH (TAG \"{tag}\") UID\r\n",
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(page.items, inbox_ids(&[500_000, 500_001]));
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(page.estimated_total, Some(2));
+}
+
+/// A UID outside the requested window shows the server did not apply the
+/// guard, so the window is not known to be covered: the hits inside stay and
+/// the folder is disclosed as not fully searched.
+#[tokio::test]
+async fn an_answer_outside_its_window_keeps_its_hits_and_discloses_the_folder() {
+    use bifrost_types::{AccountErrorKind, ProtocolErrorKind};
+    let page = windowed_page(
+        "IMAP4rev1",
+        Some(200),
+        10,
+        vec![("UID SEARCH UID 1:199 (ALL)\r\n", "* SEARCH 5 900\r\n")],
+    )
+    .await;
+    assert_eq!(page.items, inbox_ids(&[5]));
+    assert_eq!(page.estimated_total, None);
+    assert_eq!(page.skipped_scopes.len(), 1);
+    assert_eq!(
+        page.skipped_scopes[0].error.kind(),
+        &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField)
+    );
+}
+
+/// Without ESEARCH or UIDNEXT there is nothing to bound the windows with, so
+/// the folder takes one unguarded search.
+#[tokio::test]
+async fn message_search_without_a_ceiling_or_esearch_searches_unguarded() {
+    let page = windowed_page(
+        "IMAP4rev1",
+        None,
+        10,
+        vec![("UID SEARCH ALL\r\n", "* SEARCH 3 9\r\n")],
+    )
+    .await;
+    assert_eq!(page.items, inbox_ids(&[3, 9]));
+}
+
+/// An empty folder (UIDNEXT 1) still gets one command carrying the query,
+/// guarded to match nothing, so a query the server refuses is not answered
+/// with a clean empty page.
+#[tokio::test]
+async fn an_empty_interval_still_sends_the_query_guarded_to_nothing() {
+    let page = windowed_page(
+        "IMAP4rev1",
+        Some(1),
+        10,
+        vec![(
+            "UID SEARCH UID 4294967295 NOT (ALL) (ALL)\r\n",
+            "* SEARCH\r\n",
+        )],
+    )
+    .await;
+    assert!(page.items.is_empty());
+    assert_eq!(page.estimated_total, Some(0));
 }

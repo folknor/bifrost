@@ -70,9 +70,17 @@ async fn negated_has_complements_within_the_surviving_universe() {
         folder: &inbox,
         uidvalidity: None,
     };
-    let result = matching_uids(&conn, Surface::Messages, &not_has, &all, T, Some(observer))
-        .await
-        .unwrap();
+    let result = matching_uids(
+        &conn,
+        Surface::Messages,
+        &not_has,
+        &all,
+        None,
+        T,
+        Some(observer),
+    )
+    .await
+    .unwrap();
     let _server = script.await.unwrap();
     assert!(!result.may_omit);
     assert_eq!(result.uids.into_iter().collect::<Vec<_>>(), [2]);
@@ -108,6 +116,7 @@ async fn an_answered_uid_without_bodystructure_fails_rather_than_reads_as_no_att
         Surface::Messages,
         &not_has,
         &SearchCriteria::new().all(),
+        None,
         T,
         None,
     )
@@ -155,6 +164,7 @@ async fn run_with_flagged_leaf(tree: FilterNode) -> Result<super::Matches, crate
         Surface::Messages,
         &tree,
         &SearchCriteria::new().all(),
+        None,
         T,
         None,
     )
@@ -218,6 +228,53 @@ async fn a_leaf_negated_anywhere_is_read_strictly_for_every_occurrence() {
     ));
 }
 
+/// Under a window, the universe and every leaf are guarded to it; a negated
+/// leaf whose answer names a UID outside the window did not apply the guard,
+/// so its complement is not established and the folder fails.
+#[tokio::test]
+async fn a_windowed_negated_leaf_refuses_an_answer_outside_its_window() {
+    let (conn, mut server) = selected().await;
+    let script = tokio::spawn(async move {
+        let line = read_line(&mut server).await;
+        assert!(line.contains("UID SEARCH UID 1:9 (ALL)\r\n"), "{line}");
+        let tag = tag_of(&line).to_owned();
+        respond(&mut server, &format!("* SEARCH 1\r\n{tag} OK done\r\n")).await;
+        let line = read_line(&mut server).await;
+        assert!(line.contains("UID FETCH 1 (UID BODYSTRUCTURE)"), "{line}");
+        let tag = tag_of(&line).to_owned();
+        respond(
+            &mut server,
+            &format!("* 1 FETCH (UID 1 BODYSTRUCTURE {PLAIN})\r\n{tag} OK done\r\n"),
+        )
+        .await;
+        let line = read_line(&mut server).await;
+        assert!(line.contains("UID SEARCH UID 1:9 (FROM \"a\")"), "{line}");
+        let tag = tag_of(&line).to_owned();
+        respond(&mut server, &format!("* SEARCH 50\r\n{tag} OK done\r\n")).await;
+        server
+    });
+    let tree = FilterNode::Not(Box::new(FilterNode::And(vec![
+        from_a(),
+        FilterNode::Has(AttachmentFilter::Any),
+    ])));
+    let error = matching_uids(
+        &conn,
+        Surface::Messages,
+        &tree,
+        &SearchCriteria::new().all(),
+        Some(super::super::Window::Uids(1, 9)),
+        T,
+        None,
+    )
+    .await
+    .expect_err("an unguarded answer cannot establish a complement");
+    let _server = script.await.unwrap();
+    assert!(matches!(
+        error,
+        crate::Error::Provider(crate::error::ProviderFailure::Missing(_))
+    ));
+}
+
 #[tokio::test]
 async fn server_subtrees_are_searched_once_and_composed_with_has() {
     let (conn, mut server) = selected().await;
@@ -270,6 +327,7 @@ async fn server_subtrees_are_searched_once_and_composed_with_has() {
         Surface::Messages,
         &tree,
         &SearchCriteria::new().all(),
+        None,
         T,
         Some(observer),
     )

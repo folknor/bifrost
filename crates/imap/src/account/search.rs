@@ -56,9 +56,17 @@ pub(crate) fn search(
                 let uidvalidity = epoch.uidvalidity;
                 let timeout = account.command_timeout();
                 let (roots, matching) = match &plan.query {
-                    SearchQuery::Server(criteria) => (
+                    // Threads are keyed by their lowest member, and threading
+                    // a UID window would split conversations across windows,
+                    // so thread search reads the whole folder per page.
+                    SearchQuery::Server { charset, keys } => (
                         conn.connection()
-                            .uid_thread("REFERENCES", "UTF-8", criteria, timeout)
+                            .uid_thread(
+                                "REFERENCES",
+                                "UTF-8",
+                                full_criteria(charset.as_ref(), keys),
+                                timeout,
+                            )
                             .await
                             .map_err(err)?,
                         None,
@@ -80,6 +88,7 @@ pub(crate) fn search(
                             attachment::Surface::Threads,
                             tree,
                             universe,
+                            None,
                             timeout,
                             Some(account.observer(&folder, conn.connection())),
                         )
@@ -187,42 +196,99 @@ pub(crate) fn search_messages(
                     continue;
                 }
             };
-            pager.check_epoch(&folder, epoch)?;
+            let floor = pager.check_epoch(&folder, epoch)?;
             let outcome = async {
-                let (ids, may_omit): (Vec<u32>, bool) = match &plan.query {
-                    SearchQuery::Server(criteria) => {
-                        let observed = conn
-                            .connection()
-                            .uid_search(criteria, account.command_timeout())
-                            .await
-                            .map_err(err)?
-                            .into_observed_ids();
-                        (observed.ids, observed.may_omit)
-                    }
-                    SearchQuery::Attachment { tree, universe } => {
-                        let matches = attachment::matching_uids(
-                            conn.connection(),
-                            attachment::Surface::Messages,
-                            tree,
-                            universe,
-                            account.command_timeout(),
-                            Some(account.observer(&folder, conn.connection())),
+                let connection = conn.connection();
+                let timeout = account.command_timeout();
+                let mut may_omit = false;
+                let accept = |pager: &mut SearchPager<ObjectId>, ids: Vec<u32>| {
+                    let uids = ids.into_iter().map(|uid| (uid, uid)).collect();
+                    pager.accept(&folder, epoch, uids, |uid| {
+                        super::envelope::mint_object_id(
+                            &folder,
+                            epoch.held,
+                            epoch.view,
+                            epoch.uidvalidity,
+                            crate::types::Uid::new(uid).expect("wire UID is nonzero"),
                         )
-                        .await
-                        .map_err(err)?;
-                        (matches.uids.into_iter().collect(), matches.may_omit)
-                    }
+                    })
                 };
-                let uids = ids.into_iter().map(|uid| (uid, uid)).collect();
-                pager.accept(&folder, epoch, uids, |uid| {
-                    super::envelope::mint_object_id(
-                        &folder,
-                        epoch.held,
-                        epoch.view,
-                        epoch.uidvalidity,
-                        crate::types::Uid::new(uid).expect("wire UID is nonzero"),
-                    )
-                })?;
+                let esearch = connection
+                    .server_profile()
+                    .supports(crate::types::Capability::Esearch);
+                let Some(mut windows) = Windows::new(floor, epoch.uid_next, esearch) else {
+                    // No ceiling to window up to and no MIN probe to skip
+                    // the empty space with: one unbounded search, the walk's
+                    // shape before windows.
+                    let (ids, omit) = match &plan.query {
+                        SearchQuery::Server { charset, keys } => {
+                            let observed = connection
+                                .uid_search(full_criteria(charset.as_ref(), keys), timeout)
+                                .await
+                                .map_err(err)?
+                                .into_observed_ids();
+                            (observed.ids, observed.may_omit)
+                        }
+                        SearchQuery::Attachment { tree, universe } => {
+                            let matches = attachment::matching_uids(
+                                connection,
+                                attachment::Surface::Messages,
+                                tree,
+                                universe,
+                                None,
+                                timeout,
+                                Some(account.observer(&folder, connection)),
+                            )
+                            .await
+                            .map_err(err)?;
+                            (matches.uids.into_iter().collect(), matches.may_omit)
+                        }
+                    };
+                    accept(&mut pager, ids)?;
+                    return Ok(omit);
+                };
+                while let Some(window) = windows.next() {
+                    let (ids, omit) = match &plan.query {
+                        SearchQuery::Server { charset, keys } => {
+                            let window = match windows
+                                .probe(connection, window, charset.as_ref(), keys, timeout)
+                                .await
+                                .map_err(err)?
+                            {
+                                Some(window) => window,
+                                None => break,
+                            };
+                            let observed = connection
+                                .uid_search(window.bound(charset.as_ref(), keys), timeout)
+                                .await
+                                .map_err(err)?
+                                .into_observed_ids();
+                            let (ids, outside) = window.keep(observed.ids);
+                            windows.advance(window, !ids.is_empty());
+                            (ids, observed.may_omit || outside)
+                        }
+                        SearchQuery::Attachment { tree, universe } => {
+                            let matches = attachment::matching_uids(
+                                connection,
+                                attachment::Surface::Messages,
+                                tree,
+                                universe,
+                                Some(window),
+                                timeout,
+                                Some(account.observer(&folder, connection)),
+                            )
+                            .await
+                            .map_err(err)?;
+                            windows.advance(window, !matches.uids.is_empty());
+                            (matches.uids.into_iter().collect(), matches.may_omit)
+                        }
+                    };
+                    may_omit |= omit;
+                    accept(&mut pager, ids)?;
+                    if pager.is_full() {
+                        break;
+                    }
+                }
                 Ok(may_omit)
             }
             .await;
@@ -257,6 +323,188 @@ pub(crate) fn search_messages(
     })
 }
 
+/// Widest UID range one message-search command covers. A window can match at
+/// most this many UIDs, so one answer stays bounded however large the folder
+/// or its result, and well under the connection's 1,000,000-UID ESEARCH
+/// expansion cap. The same width as the UID poller's scan window.
+const SEARCH_WINDOW: u32 = 65_536;
+
+/// The UID range one message-search command is guarded to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    /// UIDs `lo..=hi`, finite and ascending: no `*`, so the `n:*` rule (a
+    /// range past the highest UID still matches the highest UID) cannot
+    /// return a UID below `lo`.
+    Uids(u32, u32),
+    /// Nothing is left above the cursor. The folder still gets one command
+    /// carrying the query, guarded to match nothing, so a query the server
+    /// refuses is refused here as it would be on a folder with mail.
+    Nothing,
+}
+
+impl Window {
+    fn contains(self, uid: u32) -> bool {
+        match self {
+            Self::Uids(lo, hi) => (lo..=hi).contains(&uid),
+            Self::Nothing => false,
+        }
+    }
+
+    /// `[charset] UID lo:hi (keys)`: the guard first and the query as one
+    /// group, so raw criteria missing an operand fails as BAD rather than
+    /// taking the guard as its operand.
+    fn bound(self, charset: Option<&SearchCriteria>, keys: &SearchCriteria) -> SearchCriteria {
+        let guard = match self {
+            Self::Uids(lo, hi) => SearchCriteria::new().uid(&format!("{lo}:{hi}")),
+            Self::Nothing => SearchCriteria::new()
+                .uid(&u32::MAX.to_string())
+                .map(|guard| guard.not(&SearchCriteria::new().all())),
+        }
+        .expect("a numeric UID range is a valid sequence set");
+        charset
+            .cloned()
+            .unwrap_or_default()
+            .and(guard)
+            .group(keys.clone())
+    }
+
+    /// The answer's UIDs inside the window, and whether any fell outside it.
+    /// A UID outside means the server did not apply the guard, so the window
+    /// is not known to be covered: the caller reports the folder as possibly
+    /// incomplete, as for an answer that may omit matches.
+    fn keep(self, mut ids: Vec<u32>) -> (Vec<u32>, bool) {
+        let before = ids.len();
+        ids.retain(|uid| self.contains(*uid));
+        let outside = ids.len() != before;
+        (ids, outside)
+    }
+}
+
+/// The ascending UID windows one folder's message search walks: from just
+/// above the cursor floor (or UID 1) to the selection's UIDNEXT minus one,
+/// or to the top of the UID space when the selection gave no UIDNEXT and
+/// ESEARCH can skip the empty space. Every window is guarded to at most
+/// `SEARCH_WINDOW` UIDs, so a page holds at most its own items plus one
+/// window's answer, whatever the folder's size. The ceiling is the one the
+/// selection observed: mail arriving after it is the next page's or walk's.
+#[derive(Debug)]
+struct Windows {
+    next: Option<Window>,
+    hi: u32,
+    esearch: bool,
+    /// Probe for the next match before the next window: true at the start
+    /// and after a window that found nothing.
+    probe: bool,
+}
+
+impl Windows {
+    /// `None` when there is neither a ceiling nor ESEARCH: windowing up to
+    /// the top of the UID space without MIN would walk tens of thousands of
+    /// empty windows, so that folder takes one unbounded search instead.
+    fn new(
+        floor: Option<crate::types::Uid>,
+        uid_next: Option<crate::types::Uid>,
+        esearch: bool,
+    ) -> Option<Self> {
+        let hi = match uid_next {
+            Some(next) => next.get() - 1,
+            None if esearch => u32::MAX,
+            None => return None,
+        };
+        let lo = floor.map_or(Some(1), |floor| floor.get().checked_add(1));
+        let next = match lo {
+            Some(lo) if lo <= hi => Window::Uids(lo, lo.saturating_add(SEARCH_WINDOW - 1).min(hi)),
+            _ => Window::Nothing,
+        };
+        Some(Self {
+            next: Some(next),
+            hi,
+            esearch,
+            probe: true,
+        })
+    }
+
+    fn next(&self) -> Option<Window> {
+        self.next
+    }
+
+    fn advance(&mut self, window: Window, found: bool) {
+        self.probe = !found;
+        self.next = match window {
+            Window::Uids(_, hi) if hi < self.hi => {
+                let lo = hi + 1;
+                Some(Window::Uids(
+                    lo,
+                    lo.saturating_add(SEARCH_WINDOW - 1).min(self.hi),
+                ))
+            }
+            _ => None,
+        };
+    }
+
+    /// With ESEARCH, ask for the lowest match left in the folder before
+    /// windowing over empty space: `None` when the answer establishes there
+    /// is none, else the window to search, starting at that match. An answer
+    /// that is not a clean UID-addressed MIN inside the range is discarded
+    /// and `window` searched as it is. The probe and the window are separate
+    /// commands: a message that starts matching below the probed MIN between
+    /// them is not returned, the same as one moved behind the cursor.
+    async fn probe(
+        &mut self,
+        connection: &crate::connection::ImapConnection,
+        window: Window,
+        charset: Option<&SearchCriteria>,
+        keys: &SearchCriteria,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Window>, crate::Error> {
+        let Window::Uids(lo, _) = window else {
+            return Ok(Some(window));
+        };
+        if !(self.esearch && self.probe) {
+            return Ok(Some(window));
+        }
+        let rest = Window::Uids(lo, self.hi);
+        let answer = match connection
+            .uid_search_esearch(rest.bound(charset, keys), &["MIN"], timeout)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) if !connection.is_reusable() => return Err(error),
+            // The window's own SEARCH reports whatever the server refused.
+            Err(_) => {
+                self.esearch = false;
+                return Ok(Some(window));
+            }
+        };
+        let crate::types::response::EsearchNumbers::Uids(data) = &answer.numbers else {
+            return Ok(Some(window));
+        };
+        if answer.skipped_options
+            || !data.all.is_empty()
+            || data.max.is_some()
+            || answer.count.is_some()
+        {
+            return Ok(Some(window));
+        }
+        match data.min.map(crate::types::Uid::get) {
+            None => {
+                self.next = None;
+                Ok(None)
+            }
+            Some(min) if rest.contains(min) => Ok(Some(Window::Uids(
+                min,
+                min.saturating_add(SEARCH_WINDOW - 1).min(self.hi),
+            ))),
+            Some(_) => Ok(Some(window)),
+        }
+    }
+}
+
+/// The query as one command's criteria, with no window guard.
+fn full_criteria(charset: Option<&SearchCriteria>, keys: &SearchCriteria) -> SearchCriteria {
+    charset.cloned().unwrap_or_default().and(keys.clone())
+}
+
 /// The selection one folder's results were minted in: a retained selection
 /// (`held`) for a folder whose UIDs are not sticky, else an ordinary one,
 /// which may itself report UIDNOTSTICKY when no retained selection could be
@@ -269,6 +517,10 @@ struct FolderEpoch {
     view: super::envelope::WireView,
     uidvalidity: crate::types::UidValidity,
     not_sticky: bool,
+    /// The selection's UIDNEXT, the ceiling of the UID windows a message
+    /// search walks. `None` for a retained selection (whose aging UIDNEXT is
+    /// withdrawn) and for a server that omitted it.
+    uid_next: Option<crate::types::Uid>,
 }
 
 /// An ordinary, sticky selection at `uidvalidity` in the Legacy view scripted
@@ -281,6 +533,7 @@ impl From<crate::types::UidValidity> for FolderEpoch {
             view: super::envelope::WireView::Legacy,
             uidvalidity,
             not_sticky: false,
+            uid_next: None,
         }
     }
 }
@@ -332,6 +585,7 @@ async fn open_for_search(
         view: account.wire_view(),
         uidvalidity,
         not_sticky: opened.selected.mailbox.uid_not_sticky,
+        uid_next: opened.selected.mailbox.uid_next,
     };
     Ok((opened.conn, epoch))
 }
@@ -392,8 +646,14 @@ impl FilterNode {
 /// How a request runs against one folder.
 #[derive(Debug)]
 enum SearchQuery {
-    /// One server command, as for any filter without `Has`.
-    Server(SearchCriteria),
+    /// One server query, as for any filter without `Has`. `charset` is a
+    /// leading `CHARSET <name>` a bare provider query carried: a
+    /// command-level prefix, kept outside the key group the UID window
+    /// guard wraps (`Window::bound`).
+    Server {
+        charset: Option<SearchCriteria>,
+        keys: SearchCriteria,
+    },
     /// Attachment-aware set evaluation (see `search/attachment.rs`):
     /// `universe` is the over-approximation conjoined with the provider
     /// query, and `tree` is evaluated exactly inside it.
@@ -413,7 +673,7 @@ struct SearchPlan {
 impl SearchPlan {
     fn criteria(&self) -> SearchCriteria {
         match &self.query {
-            SearchQuery::Server(criteria) => criteria.clone(),
+            SearchQuery::Server { charset, keys } => full_criteria(charset.as_ref(), keys),
             SearchQuery::Attachment { .. } => panic!("attachment plan has no single criteria"),
         }
     }
@@ -438,14 +698,28 @@ fn search_plan(
         FilterNode::Server(criteria) => (criteria, None),
         tree => (tree.over_approximation(), Some(tree)),
     };
+    let mut charset = None;
     if let Some(raw) = request
         .provider_query
         .as_deref()
         .filter(|raw| !raw.trim().is_empty())
     {
         validate_provider_query(raw, op)?;
-        if criteria == "ALL" {
+        if criteria == "ALL" && tree.is_some() {
             criteria = SearchCriteria::raw(raw.trim().to_owned(), Vec::new());
+        } else if criteria == "ALL" {
+            // A bare provider query replaces the whole key list, so it may
+            // lead with the command-level `CHARSET <name>` (a legacy session
+            // searching with an ASCII-only operand in another charset). It
+            // is split off so the UID window guard and its key group go
+            // after it, where the grammar puts search keys.
+            let (prefix, keys) = split_charset(raw.trim());
+            charset = prefix.map(|prefix| SearchCriteria::raw(prefix.to_owned(), Vec::new()));
+            criteria = if keys.is_empty() {
+                SearchCriteria::new().all()
+            } else {
+                SearchCriteria::raw(keys.to_owned(), Vec::new())
+            };
         } else {
             criteria = criteria.and(SearchCriteria::raw(raw.trim().to_owned(), Vec::new()));
         }
@@ -454,7 +728,10 @@ fn search_plan(
         criteria = SearchCriteria::new().all();
     }
     let query = match tree {
-        None => SearchQuery::Server(criteria),
+        None => SearchQuery::Server {
+            charset,
+            keys: criteria,
+        },
         Some(tree) => SearchQuery::Attachment {
             tree,
             universe: criteria,
@@ -474,7 +751,18 @@ fn search_plan(
 /// keeps every account caller's CRLF off the wire. (Connection-level raw
 /// `SearchCriteria` keeps caller-written literals; typed operands still go
 /// out as literals when the writer chooses one.)
+///
+/// A query leading with `RETURN` is refused too: the escape takes search
+/// keys, and the account surface reads UIDs it pages itself, so a caller's
+/// RETURN option can only lose matches (`PARTIAL`, a `COUNT`-only answer) or
+/// overwrite the session's saved result (`SAVE`).
 fn validate_provider_query(raw: &str, op: AccountOperation) -> Result<(), AccountError> {
+    if leading_keyword(raw.trim_start(), "RETURN").is_some() {
+        return Err(pim_malformed(
+            op,
+            "provider query must not carry SEARCH RETURN options",
+        ));
+    }
     let bytes = raw.as_bytes();
     let mut depth = 0usize;
     let mut quoted = false;
@@ -536,6 +824,49 @@ fn validate_provider_query(raw: &str, op: AccountOperation) -> Result<(), Accoun
         return Err(pim_malformed(op, "provider query has an unmatched '('"));
     }
     Ok(())
+}
+
+/// The text after `keyword` when `text` starts with it (ASCII
+/// case-insensitive) as a whole token.
+fn leading_keyword<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
+    let head = text.get(..keyword.len())?;
+    let rest = &text[keyword.len()..];
+    (head.eq_ignore_ascii_case(keyword)
+        && rest
+            .bytes()
+            .next()
+            .is_none_or(|byte| byte.is_ascii_whitespace() || byte == b'('))
+    .then_some(rest)
+}
+
+/// Split a bare provider query into its leading `CHARSET <astring>`, if any,
+/// and the search keys after it.
+fn split_charset(raw: &str) -> (Option<&str>, &str) {
+    let Some(rest) = leading_keyword(raw, "CHARSET") else {
+        return (None, raw);
+    };
+    let name = rest.trim_start();
+    let end = if name.starts_with('"') {
+        let mut escaped = false;
+        name.char_indices()
+            .skip(1)
+            .find_map(|(index, ch)| {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    return Some(index + 1);
+                }
+                None
+            })
+            .unwrap_or(name.len())
+    } else {
+        name.find(|ch: char| ch.is_ascii_whitespace())
+            .unwrap_or(name.len())
+    };
+    let split = raw.len() - name.len() + end;
+    (Some(&raw[..split]), raw[split..].trim_start())
 }
 
 #[derive(Debug)]

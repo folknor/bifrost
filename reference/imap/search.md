@@ -40,8 +40,13 @@ structured filter by IMAP implicit AND; a blank one is ignored. A
 `SearchFilter::ProviderQuery` leaf takes the same raw criteria under the same
 validation, trimmed and wrapped in one group so a multi-key operand stays one
 operand of the surrounding `OR` or `NOT`; a blank leaf is `Request(Malformed)`.
-The escape accepts IMAP SEARCH syntax, not Sieve, and keeps arbitrary
-extension grammar.
+The escape accepts IMAP SEARCH keys, not Sieve, and keeps arbitrary
+extension grammar. A query leading with `RETURN` is `Request(Malformed)` in
+either spelling: the account reads UIDs it pages itself, so a caller's
+RETURN option could only lose matches (`PARTIAL`, a `COUNT`-only answer) or
+overwrite the session's saved result (`SAVE`). A bare provider query (no
+structured filter) may lead with `CHARSET <name>`, which is kept ahead of the
+UID window guard ([UID windows](#uid-windows)).
 
 `validate_provider_query` refuses an unquoted `{n}` or `{n+}` marker (and so
 `~{n}`) as `Request(Malformed)`: a literal is the one place the encoder lets a
@@ -69,6 +74,49 @@ ascending (the message UID; for threads, the lowest member UID), and a
 continuation resumes strictly after the cursor's position. Folders
 before the cursor's are not searched again, and once one item past the page is
 known no later folder is searched. Page size can change during a walk.
+
+### UID windows
+
+Message search never asks a folder for its whole result. Each command is
+guarded to one window of at most 65,536 UIDs (`search::Windows`,
+`SEARCH_WINDOW`), walked upward from just above the cursor's UID in the
+cursor's folder (else UID 1) to the selection's UIDNEXT minus one, and the
+walk stops once the page holds one item past its limit. A page therefore
+holds at most its own items plus one window's answer, whatever the folder's
+size, so a consumer can page a large folder at any page size. The claim is
+about replies, not server work: how much a server evaluates for a guarded
+SEARCH is its own business, and the number of commands before a page
+returns depends on how the matches are spread.
+
+- The command is `[CHARSET name] UID lo:hi (keys)`: finite numeric bounds,
+  never `*`, and the query as one group after the guard, so raw criteria
+  missing an operand fail as BAD instead of taking the guard as the operand.
+- With ESEARCH, a `RETURN (MIN)` probe over the rest of the interval runs at
+  the start and after every window that found nothing: it jumps over empty
+  space, and a clean UID-addressed answer without MIN ends the folder. An
+  answer that is not clean (skipped options, other result data, a MIN outside
+  the range) is discarded and the window searched as it is. With ESEARCH the
+  interval runs to the top of the UID space when the selection has no
+  UIDNEXT (every retained selection).
+- An answer naming a UID outside its window did not apply the guard. Its hits
+  inside the window stay and the folder is a skipped scope, as for an answer
+  that may omit matches ([Gaps and skips](#gaps-and-skips)); an attachment
+  leaf read as membership fails the folder instead.
+- A folder with nothing above the cursor still gets one command, guarded to
+  match nothing (`UID 4294967295 NOT ALL (keys)`), so a query the server
+  refuses is refused there too rather than answered with a clean empty page.
+- Attachment search guards its universe and every criteria leaf to the same
+  window, so its BODYSTRUCTURE FETCH is bounded by the window's universe.
+- Not windowed: a folder whose selection has no UIDNEXT on a server without
+  ESEARCH takes one unguarded search, since windowing to the top of the UID
+  space without MIN would walk tens of thousands of empty windows. Thread
+  search reads the whole folder per page: a thread's key is its lowest member
+  UID, and threading a window would split conversations.
+
+The probe and the window after it are separate commands, so a message that
+starts matching below the probed MIN between them is not returned on that
+page, like an item moved behind the cursor. The ceiling is the one the
+selection observed; mail arriving later is the next page's or walk's.
 
 The cursor is an `imapsearch4:` envelope binding the structured filter, the
 provider query, the result surface (threads or messages) and the message view

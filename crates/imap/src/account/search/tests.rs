@@ -532,6 +532,130 @@ fn search_plan_rejects_structurally_unsafe_provider_queries() {
     );
 }
 
+/// The escape takes search keys: a caller's RETURN option could only lose
+/// matches the pager needs, so it is refused in either spelling of the
+/// escape, while a key that merely starts with the letters is not.
+#[test]
+fn a_provider_query_carrying_return_options_is_refused() {
+    let scopes = super::super::DavScopeIndex::default();
+    let op = AccountOperation::SearchMessages;
+    for raw in [
+        "RETURN (ALL) ALL",
+        " return (SAVE) UNSEEN",
+        "RETURN(MIN) ALL",
+    ] {
+        for request in [
+            SearchRequest::provider(raw),
+            SearchRequest::filter(SearchFilter::ProviderQuery(raw.to_owned())),
+        ] {
+            let err = search_plan(&scopes, &request, op).expect_err(raw);
+            assert_eq!(
+                *err.kind(),
+                AccountErrorKind::Request(RequestErrorKind::Malformed),
+                "{raw}"
+            );
+        }
+    }
+    search_plan(&scopes, &SearchRequest::provider("RETURNED"), op).expect("a keyword-like atom");
+}
+
+/// A bare provider query's leading CHARSET is a command-level prefix: it is
+/// split off so the UID window guard and the key group go after it.
+#[test]
+fn a_bare_provider_query_keeps_its_charset_ahead_of_the_window_guard() {
+    let scopes = super::super::DavScopeIndex::default();
+    let op = AccountOperation::SearchMessages;
+    for (raw, charset, keys) in [
+        (
+            "CHARSET UTF-7 SUBJECT \"+AOk-\"",
+            "CHARSET UTF-7",
+            "SUBJECT \"+AOk-\"",
+        ),
+        (
+            "charset \"US-ASCII\"  UNSEEN",
+            "charset \"US-ASCII\"",
+            "UNSEEN",
+        ),
+    ] {
+        let plan = search_plan(&scopes, &SearchRequest::provider(raw), op).expect(raw);
+        let SearchQuery::Server {
+            charset: Some(prefix),
+            keys: plan_keys,
+        } = &plan.query
+        else {
+            panic!("{raw}: expected a split charset, got {:?}", plan.query);
+        };
+        assert_eq!(prefix.as_str(), charset);
+        assert_eq!(plan_keys.as_str(), keys);
+        assert_eq!(
+            Window::Uids(3, 9).bound(Some(prefix), plan_keys).as_str(),
+            format!("{charset} UID 3:9 ({keys})")
+        );
+    }
+    let plan = search_plan(&scopes, &SearchRequest::provider("UNSEEN"), op).expect("plan");
+    assert!(matches!(
+        plan.query,
+        SearchQuery::Server { charset: None, .. }
+    ));
+}
+
+#[test]
+fn search_windows_cover_the_interval_above_the_floor() {
+    let uid = |value| crate::types::Uid::new(value);
+    // From UID 1 to UIDNEXT - 1, in windows of at most 65,536 UIDs.
+    let mut windows = Windows::new(None, uid(200_000), false).expect("ceiling");
+    let mut seen = Vec::new();
+    while let Some(window) = windows.next() {
+        seen.push(window);
+        windows.advance(window, false);
+    }
+    assert_eq!(
+        seen,
+        [
+            Window::Uids(1, 65_536),
+            Window::Uids(65_537, 131_072),
+            Window::Uids(131_073, 196_608),
+            Window::Uids(196_609, 199_999),
+        ]
+    );
+    // Strictly above the floor; a floor at or past the ceiling, or at the
+    // top of the UID space, leaves only the guard that matches nothing.
+    assert_eq!(
+        Windows::new(uid(10), uid(20), false).unwrap().next(),
+        Some(Window::Uids(11, 19))
+    );
+    for (floor, next) in [(19, Some(20)), (25, Some(20)), (u32::MAX, None)] {
+        let windows = Windows::new(uid(floor), next.and_then(uid), true).unwrap();
+        assert_eq!(windows.next(), Some(Window::Nothing), "{floor}");
+    }
+    // No ceiling: ESEARCH windows to the top of the UID space, else none.
+    assert_eq!(
+        Windows::new(None, None, true).unwrap().next(),
+        Some(Window::Uids(1, 65_536))
+    );
+    assert!(Windows::new(None, None, false).is_none());
+    // A window that does not reach the top of the space ends the walk once
+    // it reaches the ceiling, even without UIDNEXT.
+    let mut top = Windows::new(uid(u32::MAX - 10), None, true).unwrap();
+    let last = top.next().unwrap();
+    assert_eq!(last, Window::Uids(u32::MAX - 9, u32::MAX));
+    top.advance(last, true);
+    assert_eq!(top.next(), None);
+}
+
+#[test]
+fn a_window_keeps_only_its_own_uids() {
+    assert_eq!(Window::Uids(5, 9).keep(vec![4, 5, 9]), (vec![5, 9], true));
+    assert_eq!(Window::Uids(5, 9).keep(vec![5, 9]), (vec![5, 9], false));
+    assert_eq!(Window::Nothing.keep(vec![u32::MAX]), (vec![], true));
+    assert_eq!(
+        Window::Nothing
+            .bound(None, &SearchCriteria::new().all())
+            .as_str(),
+        "UID 4294967295 NOT ALL (ALL)"
+    );
+}
+
 #[test]
 fn and_and_or_combinators_produce_the_expected_criteria_shapes() {
     let and = combine_and(
