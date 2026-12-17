@@ -97,30 +97,24 @@ pub struct Page<T> {
     /// transient per-resource failure apart from a real remote
     /// deletion. Empty for primitives that have no such notion.
     pub failed_ids: Vec<String>,
-    /// Scopes a multi-scope walk quarantined instead of visiting - for
-    /// example a shared mailbox whose delegate access has been revoked
-    /// mid-walk. An entry means the walk did not search (or did not
-    /// finish searching) that scope, which is a different fact from
-    /// "no matches there": `items` (and every earlier page's items)
-    /// remain valid, but absence of results from a skipped scope is
-    /// not evidence of absence. Distinct from
-    /// `failed_ids`, which names RESOURCES in the item id namespace;
-    /// these name the scope that was skipped and carry the classified
-    /// failure that caused the skip. Empty for single-scope
-    /// primitives and for walks where every scope answered.
+    /// Scopes the walk could not cover completely due to a failure or an
+    /// incomplete response. An entry can accompany valid items from the same
+    /// scope on this page or earlier pages, even if the search targets only
+    /// that scope. Treat missing results from that scope as unknown.
+    /// Each entry names a scope and its classified error. `failed_ids`
+    /// names individual resources in the item ID namespace.
     pub skipped_scopes: Vec<SkippedScope>,
 }
 
-/// One scope a paginated walk skipped rather than visited.
+/// One scope with a coverage gap in a walk or account operation.
 ///
 /// Like `Page`, deliberately not `#[non_exhaustive]`: protocol Account
 /// impls construct it directly.
 #[derive(Debug, Clone)]
 pub struct SkippedScope {
-    /// Where the skip happened - e.g. `ErrorScope::Owner` for a
-    /// shared mailbox the account has lost delegate access to. Kept
-    /// mandatory and separate from `error`'s own optional scope: the
-    /// whole point of the entry is WHICH scope went unsearched.
+    /// The affected scope, such as `ErrorScope::Owner` for a shared mailbox
+    /// the account has lost delegate access to. Required independently of
+    /// the error's optional scope.
     pub scope: ErrorScope,
     /// The classified failure that caused the skip, carrying the full
     /// recovery classification and diagnostics (for a revoked shared

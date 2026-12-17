@@ -64,13 +64,12 @@ truncation flag:
 
 - **`failed_ids`**: resources (item-namespace native ids) the provider
   fetched but could not materialize.
-- **`skipped_scopes`**: scopes a multi-scope walk quarantined instead of
-  visiting. Each `SkippedScope` has a mandatory `ErrorScope` (which scope
-  went unsearched) and the classified `AccountError` that caused the skip
-  (for Graph, a shared mailbox whose delegate access was revoked: terminal
-  `NoPermission`). A skip is advisory, since the walk continued and `items`
-  stay valid, but absence of results from a skipped scope is not evidence of
-  absence.
+- **`skipped_scopes`**: scopes the walk could only cover partially or had to
+  omit. Each `SkippedScope` has a mandatory `ErrorScope` and a classified
+  `AccountError`. For example, a Graph shared mailbox with revoked delegate
+  access reports terminal `NoPermission`. A skip is advisory and can appear
+  alongside valid `items` from the same scope, even in a one-scope search.
+  Treat missing results from that scope as unknown.
 - **`truncated`**: false at every constructor; true when a provider result
   limit cut this page's results short with no continuation for the cut part,
   so a terminal page is not necessarily exhaustive. It can coexist with
@@ -93,10 +92,8 @@ exactly as `search_messages` returns it, `error` is a
 `Protocol(ContractViolation)` scoped to that message, and entries are
 deduplicated by message id in walk order.
 
-An unplaced hit is a known match a UI can show as a lone message. It is not
-a `skipped_scopes` entry (a skip means results there are unknown) and not a
-`failed_ids` entry (that lane is in the thread namespace). Failing the page
-instead would withhold its good threads and continuation, letting a server
+An unplaced hit is a known match a UI can show as a lone message. Failing the
+page would withhold its good threads and continuation, letting a server
 that keeps returning the hit block the rest of the walk. A page whose every
 hit is unplaced is a success with empty `items` and whatever continuation
 the walk earned. It is a separate envelope rather than a `Page` lane because
