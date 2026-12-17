@@ -286,32 +286,15 @@ pub(crate) fn vcard_from_patch(
     }
 
     let mut replacement = Vec::new();
-    if let Some(display_name) = &patch.display_name {
-        append_fn(&mut replacement, display_name.as_deref())?;
-    } else if !saw_fn {
+    if patch.display_name.is_none() && !saw_fn {
         append_fn(&mut replacement, current.display_name.as_deref())?;
     }
-    if let Some(emails) = &patch.emails {
-        append_emails(&mut replacement, emails, version, &email_groups)?;
-    }
-    if let Some(phones) = &patch.phones {
-        append_phones(&mut replacement, phones, version, &phone_groups)?;
-    }
-    if let Some(organizations) = &patch.organizations {
-        append_organizations(&mut replacement, organizations)?;
-    }
-    if let Some(addresses) = &patch.addresses {
-        append_addresses(&mut replacement, addresses, version, &address_groups)?;
-    }
-    if let Some(notes) = &patch.notes {
-        append_notes(&mut replacement, notes.as_deref())?;
-    }
-    if let Some(photo_url) = &patch.photo_url {
-        append_photo(&mut replacement, photo_url.as_deref())?;
-    }
-    if let Some(photo) = &patch.photo {
-        append_inline_photo(&mut replacement, photo.as_ref(), version)?;
-    }
+    append_patch_lines(
+        &mut replacement,
+        patch,
+        version,
+        [&email_groups, &phone_groups, &address_groups],
+    )?;
 
     // Re-emit preserved lines verbatim (including their original fold
     // continuations) and fold only the freshly emitted replacement lines, so a
@@ -328,6 +311,54 @@ pub(crate) fn vcard_from_patch(
         out.push_str(&fold_vcard_lines(replacement));
     }
     Ok(out)
+}
+
+/// Refuse, before the card is fetched, every patched value the writer cannot
+/// write. `ContactPatch` promises refusal before any I/O, and the splice in
+/// `vcard_from_patch` needs the fetched card. No encoder refusal depends on
+/// the card: the version only picks a line form and a carried group only
+/// prefixes a line. So the check is the writer itself, run against no card for
+/// both versions, and cannot drift from what the splice would refuse.
+pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
+    for version in [VCardVersion::V3, VCardVersion::V4] {
+        append_patch_lines(&mut Vec::new(), patch, version, [&[], &[], &[]])?;
+    }
+    Ok(())
+}
+
+/// The lines for every field `patch` sets, in card order. `groups` are the
+/// EMAIL, TEL and ADR group prefixes carried off the replaced lines.
+fn append_patch_lines(
+    lines: &mut Vec<String>,
+    patch: &ContactPatch,
+    version: VCardVersion,
+    [email_groups, phone_groups, address_groups]: [&[String]; 3],
+) -> Result<(), VCardWriteError> {
+    if let Some(display_name) = &patch.display_name {
+        append_fn(lines, display_name.as_deref())?;
+    }
+    if let Some(emails) = &patch.emails {
+        append_emails(lines, emails, version, email_groups)?;
+    }
+    if let Some(phones) = &patch.phones {
+        append_phones(lines, phones, version, phone_groups)?;
+    }
+    if let Some(organizations) = &patch.organizations {
+        append_organizations(lines, organizations)?;
+    }
+    if let Some(addresses) = &patch.addresses {
+        append_addresses(lines, addresses, version, address_groups)?;
+    }
+    if let Some(notes) = &patch.notes {
+        append_notes(lines, notes.as_deref())?;
+    }
+    if let Some(photo_url) = &patch.photo_url {
+        append_photo(lines, photo_url.as_deref())?;
+    }
+    if let Some(photo) = &patch.photo {
+        append_inline_photo(lines, photo.as_ref(), version)?;
+    }
+    Ok(())
 }
 
 /// vCard version the card declares, controlling the TYPE/PREF and inline PHOTO
@@ -567,12 +598,12 @@ fn append_inline_photo(
     let Some(photo) = photo else {
         return Ok(());
     };
-    let data = base64::engine::general_purpose::STANDARD.encode(&photo.data);
     let media = photo
         .media_type
         .as_deref()
         .filter(|value| !value.is_empty());
     let media = media.map(photo_media).transpose()?;
+    let data = base64::engine::general_purpose::STANDARD.encode(&photo.data);
     match (version, media) {
         // A parameterised type goes out as a data: URI on both versions: a
         // 3.0 TYPE hint has no room for parameters, and the data: form
@@ -1292,18 +1323,47 @@ fn photo_url(value: &str, params: &[(String, Vec<String>)]) -> Option<String> {
     let unescaped = unescape_text(value);
     // Schemes are case-insensitive (RFC 3986), so another producer's
     // `DATA:` is inline data and `HTTPS:` a URL, like their lowercase forms.
+    // Precedence: a data: URI is inline; an explicit VALUE=URI is a URL; an
+    // explicit binary marker is inline; then the value's own scheme decides.
     if data_uri_rest(&unescaped).is_some() {
         return None;
-    }
-    if strip_scheme(&unescaped, "http://").is_some()
-        || strip_scheme(&unescaped, "https://").is_some()
-    {
-        return Some(unescaped);
     }
     if is_uri_value && !unescaped.is_empty() {
         return Some(unescaped);
     }
+    if has_inline_photo_encoding(params) {
+        return None;
+    }
+    if strip_scheme(&unescaped, "http://").is_some()
+        || strip_scheme(&unescaped, "https://").is_some()
+        || is_bare_uri(&unescaped)
+    {
+        return Some(unescaped);
+    }
     None
+}
+
+/// A PHOTO value with no VALUE parameter that still reads as a URI. RFC 6350
+/// makes PHOTO URI-valued by default, so a 4.0 `PHOTO:ftp://...` or
+/// `PHOTO:content://...` is a link; 3.0 (RFC 2426) defaults to binary, but a
+/// colon cannot occur in base64, so a bare scheme-led value on a 3.0 card is
+/// a link too, and an Outlook user expects to see it as one rather than as a
+/// photo that failed to load. The rule needs an RFC 3986 scheme of two or more
+/// characters (a single letter is a Windows drive, `C:\...`), something after
+/// the colon, and no whitespace or control anywhere, which a URI cannot hold:
+/// `http: image unavailable` stays opaque.
+fn is_bare_uri(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    scheme.len() >= 2
+        && chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        && !rest.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
 fn inline_photo(value: &str, params: &[(String, Vec<String>)]) -> Option<ContactPhoto> {
@@ -1865,6 +1925,95 @@ mod tests {
 
         assert_eq!(contact.photo_url.as_deref(), Some("content://photos/1"));
         assert_eq!(contact.photo, ContactPhotoState::Absent);
+    }
+
+    #[test]
+    fn photo_without_value_param_is_a_url_when_it_reads_as_one() {
+        let read = |version: &str, photo: &str| {
+            parse_contact(
+                "/ab/1.vcf".to_string(),
+                None,
+                None,
+                &format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{photo}\r\nEND:VCARD\r\n"),
+            )
+        };
+        // RFC 6350 makes PHOTO URI-valued by default; a scheme-led 3.0 value
+        // cannot be base64 either.
+        for version in ["4.0", "3.0"] {
+            for (line, url) in [
+                ("PHOTO:ftp://example.test/a.png", "ftp://example.test/a.png"),
+                ("PHOTO:content://photos/1", "content://photos/1"),
+            ] {
+                let contact = read(version, line);
+                assert_eq!(contact.photo_url.as_deref(), Some(url), "{version} {line}");
+                assert_eq!(contact.photo, ContactPhotoState::Absent);
+            }
+            // Not URIs: a drive letter, whitespace, nothing after the colon,
+            // and a binary marker, which wins over the value's shape.
+            for line in [
+                "PHOTO:C:/Photos/ada.jpg",
+                "PHOTO:http: image unavailable",
+                "PHOTO:ftp:",
+                "PHOTO;ENCODING=b:https://x.test/a.png",
+            ] {
+                let contact = read(version, line);
+                assert_eq!(contact.photo_url, None, "{version} {line}");
+                assert_eq!(contact.photo, ContactPhotoState::Unavailable);
+            }
+        }
+    }
+
+    #[test]
+    fn bare_uri_photo_is_in_the_url_lane() {
+        let source =
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nPHOTO:ftp://x.test/a.png\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        let cleared = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo_url: Some(None),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(!cleared.contains("PHOTO"), "{cleared}");
+        let inline_cleared = vcard_from_patch(
+            &current,
+            source,
+            &ContactPatch {
+                photo: Some(None),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(inline_cleared.contains("PHOTO:ftp://x.test/a.png"));
+    }
+
+    #[test]
+    fn check_patch_refuses_what_the_splice_refuses() {
+        let photo = |media_type: &str| ContactPatch {
+            photo: Some(Some(ContactPhoto {
+                data: vec![1],
+                media_type: Some(media_type.into()),
+            })),
+            ..ContactPatch::default()
+        };
+        assert!(check_patch(&photo("image/png")).is_ok());
+        assert!(check_patch(&photo("application/octet-stream;a=b")).is_ok());
+        assert_eq!(
+            check_patch(&photo("image/png;name=\"\""))
+                .unwrap_err()
+                .field,
+            "photo media type"
+        );
+        assert_eq!(
+            check_patch(&ContactPatch {
+                photo_url: Some(Some("data:image/png;base64,AA==".into())),
+                ..ContactPatch::default()
+            })
+            .unwrap_err()
+            .field,
+            "photo url"
+        );
     }
 
     /// A PHOTO URI is a URI value, not TEXT: commas and semicolons go on the

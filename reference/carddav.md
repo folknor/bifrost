@@ -296,8 +296,15 @@ Field rules:
   PHOTO holds inline data (a URI-only PHOTO is `photo_url`), `Present` for the
   last decodable one, `Unavailable` when a PHOTO was neither a URL nor
   decodable and none was. The two lanes are external URI and inline bytes, and
-  both can be URI-valued lines: a `data:` URI is inline. Schemes (`data:`,
-  `http://`, `https://`) match ASCII case-insensitively, on the same
+  both can be URI-valued lines: a `data:` URI is inline. A line is classified
+  in this order: a `data:` value is inline; `VALUE=URI` makes any non-empty
+  value a URL; a binary marker (`ENCODING=b`/`BASE64`, `VALUE=BINARY`) makes
+  it inline; otherwise `http://`, `https://`, or any value that reads as a URI
+  (a scheme of two or more characters, something after the colon, no
+  whitespace or control) is a URL, on both versions. RFC 6350 makes PHOTO
+  URI-valued by default, and a colon cannot occur in 3.0 base64, so a bare
+  `PHOTO:ftp://...` shows as the link it is rather than a photo that failed
+  to load. Schemes match ASCII case-insensitively, on the same
   TEXT-unescaped value for projection and for deciding which patch replaces a
   line, so a malformed `DATA:` line belongs to the inline lane. A `photo_url`
   that is a `data:` URI is refused, since it would land in the inline lane.
@@ -332,7 +339,11 @@ bare, as RFC 6350 requires) and refuses every ASCII control, line breaks
 included; the inline photo media type is validated as above instead. The
 reader still unescapes a PHOTO URI, which is lossless because a valid URI has a backslash only percent-encoded.
 `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError` naming
-the field, which `write_error` maps to a local `Request(Malformed)`.
+the field, which `write_error` maps to a local `Request(Malformed)`. An
+update refuses before its GET: `check_patch` runs the same patch writers
+against no card, for both versions, since no encoder refusal depends on the
+card's version or group prefixes. Only the FN the writer synthesizes from a
+card that has none is checked after the GET.
 
 ## Address book sync
 

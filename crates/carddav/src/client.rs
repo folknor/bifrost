@@ -884,6 +884,33 @@ mod tests {
             )
             .await
             .unwrap_err();
+        // A patched value the writer cannot encode is refused before the GET
+        // the splice needs, not while splicing.
+        for patch in [
+            ContactPatch {
+                photo: Some(Some(bifrost_types::ContactPhoto {
+                    data: vec![1, 2, 3],
+                    media_type: Some("image/png;name=\"\"".into()),
+                })),
+                ..ContactPatch::default()
+            },
+            ContactPatch {
+                notes: Some(Some("a\u{1}b".into())),
+                ..ContactPatch::default()
+            },
+        ] {
+            let error = account
+                .contact_update(
+                    ContactId("https://dav.example.test/book/one.vcf".into()),
+                    patch,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                *error.kind(),
+                AccountErrorKind::Request(RequestErrorKind::Malformed)
+            );
+        }
 
         for (operation, error) in [
             (AccountOperation::ContactCreate, create_error),

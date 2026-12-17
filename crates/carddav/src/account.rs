@@ -50,7 +50,7 @@ use crate::parse::CardDavFetchedVCard;
 #[cfg(test)]
 use crate::parse::CardDavMultigetReport;
 use crate::vcard::{
-    VCardParseError, VCardWriteError, contact_field_violations, contact_from_vcard,
+    VCardParseError, VCardWriteError, check_patch, contact_field_violations, contact_from_vcard,
     vcard_from_create, vcard_from_patch,
 };
 
@@ -868,6 +868,8 @@ impl Account for CardDavAccount {
                     patch.addresses.as_deref().unwrap_or_default(),
                 ),
             )?;
+            check_patch(&patch)
+                .map_err(|error| write_error(AccountOperation::ContactUpdate, error))?;
             let raw =
                 Self::fetch_contact_resource(&client, &contact, AccountOperation::ContactUpdate)
                     .await?;
