@@ -305,14 +305,14 @@ All paginated surfaces use the shared opaque `PageCursor`.
 `account/page_cursor.rs` owns the one envelope, with lengths in bytes:
 
 ```text
-google-page-3:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}
+google-page-4:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}
 ```
 
 The tag is the stable `AccountOperation` ledger tag, the owner is the minting
 account, the criteria are the walk's binding (defined beside each walk), and
 the token is Google's. Thread and message search, contact list and search,
 directory search, and calendar range and search each reject the others'
-cursors. The `google-page-1` and `google-page-2` layouts, untagged bytes,
+cursors. Earlier `google-page-` layouts, untagged bytes,
 foreign tags and malformed UTF-8 are `AccountError::invalid_page_cursor` with
 the receiving operation and its protocol (`Gmail`, `GooglePeople` or
 `GoogleCalendar`). Every surface validates version, tag, owner and criteria

@@ -99,10 +99,11 @@ impl GmailApi {
     pub(crate) async fn list_threads(
         &self,
         query: Option<&str>,
+        label_ids: &[String],
         max_results: Option<u32>,
         page_token: Option<&str>,
     ) -> Result<(Vec<GmailThreadStub>, Option<String>)> {
-        let qs = mail_list_query(query, max_results, page_token);
+        let qs = mail_list_query(query, label_ids, max_results, page_token);
 
         let resp: ListThreadsResponse = self.get(&format!("/threads{qs}")).await?;
         Ok((resp.threads, resp.next_page_token))
@@ -111,10 +112,11 @@ impl GmailApi {
     pub(crate) async fn list_messages(
         &self,
         query: Option<&str>,
+        label_ids: &[String],
         max_results: Option<u32>,
         page_token: Option<&str>,
     ) -> Result<ListMessagesResponse> {
-        let qs = mail_list_query(query, max_results, page_token);
+        let qs = mail_list_query(query, label_ids, max_results, page_token);
         self.get(&format!("/messages{qs}")).await
     }
 
@@ -347,12 +349,21 @@ impl GmailApi {
 
 pub(crate) fn mail_list_query(
     query: Option<&str>,
+    label_ids: &[String],
     max_results: Option<u32>,
     page_token: Option<&str>,
 ) -> String {
     let mut params = vec!["includeSpamTrash=true".to_string()];
     if let Some(query) = query {
         params.push(format!("q={}", bifrost_net::url::encode_query_value(query)));
+    }
+    // Repeated, as Gmail's list calls take the parameter: a match carries
+    // every listed label.
+    for id in label_ids {
+        params.push(format!(
+            "labelIds={}",
+            bifrost_net::url::encode_query_value(id)
+        ));
     }
     if let Some(max_results) = max_results {
         params.push(format!("maxResults={max_results}"));
@@ -387,17 +398,29 @@ mod tests {
 
     #[test]
     fn every_mail_list_includes_spam_and_trash() {
-        assert_eq!(mail_list_query(None, None, None), "?includeSpamTrash=true");
         assert_eq!(
-            mail_list_query(Some("in:anywhere"), Some(500), Some("next+page")),
+            mail_list_query(None, &[], None, None),
+            "?includeSpamTrash=true"
+        );
+        assert_eq!(
+            mail_list_query(Some("in:anywhere"), &[], Some(500), Some("next+page")),
             "?includeSpamTrash=true&q=in%3Aanywhere&maxResults=500&pageToken=next%2Bpage"
+        );
+    }
+
+    #[test]
+    fn label_ids_are_repeated_encoded_parameters() {
+        let labels = ["Label_1".to_string(), "a b&c".to_string()];
+        assert_eq!(
+            mail_list_query(Some("x"), &labels, None, None),
+            "?includeSpamTrash=true&q=x&labelIds=Label_1&labelIds=a%20b%26c"
         );
     }
 
     #[test]
     fn dot_only_search_queries_remain_literal_query_values() {
         assert_eq!(
-            mail_list_query(Some(".."), None, None),
+            mail_list_query(Some(".."), &[], None, None),
             "?includeSpamTrash=true&q=.."
         );
     }
@@ -409,13 +432,13 @@ mod inventory_query_tests {
     #[test]
     fn inventory_lists_spam_and_trash_and_encodes_its_page_token() {
         assert_eq!(
-            format!("/messages{}", mail_list_query(None, Some(500), None)),
+            format!("/messages{}", mail_list_query(None, &[], Some(500), None)),
             "/messages?includeSpamTrash=true&maxResults=500"
         );
         assert_eq!(
             format!(
                 "/messages{}",
-                mail_list_query(None, Some(500), Some("next+page"))
+                mail_list_query(None, &[], Some(500), Some("next+page"))
             ),
             "/messages?includeSpamTrash=true&maxResults=500&pageToken=next%2Bpage"
         );

@@ -275,7 +275,7 @@ fn walk_inventory(
             let started = Instant::now();
             let page_result = tokio::select! {
                 () = shutdown.cancelled() => return,
-                result = client.list_messages(None, Some(LIST_PAGE_SIZE), page_token.as_deref()) => result,
+                result = client.list_messages(None, &[], Some(LIST_PAGE_SIZE), page_token.as_deref()) => result,
             };
             let page = match page_result {
                 Ok(page) => page,

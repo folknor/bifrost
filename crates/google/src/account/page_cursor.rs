@@ -1,7 +1,7 @@
 //! Caller-owned Google page walks, distinct from durable sync cursors.
 //!
 //! One layout serves every surface:
-//! `google-page-3:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}`,
+//! `google-page-4:{tag}:{owner_len}:{owner}{criteria_len}:{criteria}{token}`,
 //! lengths in bytes. `tag` is the AccountOperation ledger tag, `owner` the
 //! [`PageOwner`] of the account that minted it, and `criteria` the walk the
 //! token belongs to, which each surface defines beside its request. Earlier
@@ -11,7 +11,7 @@ use super::mailbox::MailboxAddress;
 use crate::client::GmailClient;
 use bifrost_types::{AccountError, AccountOperation, PageCursor, Protocol};
 
-const PAGE_V3: &str = "google-page-3";
+const PAGE_V4: &str = "google-page-4";
 
 /// The account a page walk runs as: the mailbox address Gmail's getProfile
 /// reported at open (case-folded by [`MailboxAddress`]) plus the configured
@@ -90,7 +90,7 @@ pub(crate) fn encode(
 ) -> PageCursor {
     let owner = &owner.0;
     format!(
-        "{PAGE_V3}:{}:{}:{owner}{}:{criteria}{token}",
+        "{PAGE_V4}:{}:{}:{owner}{}:{criteria}{token}",
         operation.ledger_tag(),
         owner.len(),
         criteria.len()
@@ -111,9 +111,10 @@ fn segment(rest: &str) -> Option<(&str, &str)> {
 
 /// The provider token of `cursor`, refused unless it was minted by `owner`
 /// for `operation` and exactly `criteria`. For Gmail search the criteria are
-/// the emitted `q` (two requests compiling to the same `q` are the same
-/// search, and `limit` is presentation only); if the request ever gains
-/// another selection parameter it must join the criteria.
+/// every selection parameter sent, the `labelIds` list and the `q` (two
+/// requests sending the same pair are the same search, and `limit` is
+/// presentation only); if the request ever gains another selection parameter
+/// it must join the criteria.
 pub(crate) fn token<'a>(
     cursor: &'a [u8],
     owner: &PageOwner,
@@ -159,7 +160,7 @@ fn owned_parts<'a>(
     };
     let text = std::str::from_utf8(cursor).map_err(|_| malformed())?;
     let rest = text
-        .strip_prefix(&format!("{PAGE_V3}:{}:", operation.ledger_tag()))
+        .strip_prefix(&format!("{PAGE_V4}:{}:", operation.ledger_tag()))
         .ok_or_else(malformed)?;
     let (minted_by, rest) = segment(rest).ok_or_else(malformed)?;
     let (bound, token) = segment(rest).ok_or_else(malformed)?;
@@ -323,7 +324,7 @@ mod tests {
                 );
             }
             for bad in ["9:x0:t", "0:0:", "x:ab", ":ab", "01a", "0:", "0:9:x"] {
-                let cursor = format!("{PAGE_V3}:{}:{bad}", op.ledger_tag()).into_bytes();
+                let cursor = format!("{PAGE_V4}:{}:{bad}", op.ledger_tag()).into_bytes();
                 assert!(
                     token(&cursor, &PageOwner::for_test(""), op, "").is_err(),
                     "{bad}"

@@ -21,7 +21,9 @@ fn invalid(op: AccountOperation, detail: impl Into<String>) -> AccountError {
 // surfaces use one encoder so escaping, grouping and containers cannot drift.
 //
 // `op` stamps every refusal, so a `SearchMessages` request refused here reports
-// `SearchMessages`, not `Search`.
+// `SearchMessages`, not `Search`. The whole filter as one `q`, nothing
+// hoisted: the rendering `search_plan` falls back to.
+#[cfg(test)]
 pub(super) fn filter_query(
     filter: &SearchFilter,
     op: AccountOperation,
@@ -30,9 +32,162 @@ pub(super) fn filter_query(
     render(&condition, op, Origin::Search)
 }
 
+/// Which list call a search plan is for. The two differ in what `labelIds`
+/// can express exactly; see `search_plan`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PlanShape {
+    Messages,
+    Threads,
+}
+
+/// What a search sends: the `q` text and the `labelIds` list parameter.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct SearchPlan {
+    pub(super) q: Option<String>,
+    pub(super) label_ids: Vec<String>,
+}
+
+impl SearchPlan {
+    pub(super) fn raw(q: Option<String>) -> Self {
+        Self {
+            q,
+            label_ids: Vec::new(),
+        }
+    }
+
+    /// The walk criteria a page cursor binds: every selection parameter the
+    /// request sends, length-prefixed so no `q` can impersonate a label list.
+    pub(super) fn binding(&self) -> String {
+        let mut out = format!("{}:", self.label_ids.len());
+        for id in &self.label_ids {
+            out.push_str(&format!("{}:{id}", id.len()));
+        }
+        out.push_str(self.q.as_deref().unwrap_or_default());
+        out
+    }
+}
+
+/// The search plan for a structured filter.
+///
+/// Gmail documents `label:` as taking a label's display name, while bifrost
+/// holds label ids; whether REST `q` also resolves an id is unverified. The
+/// documented id form is the `labelIds` list parameter, so every label a
+/// match must carry (a positive top-level conjunct, nested `And` included)
+/// goes there instead of into `q`. An enterprise user who opens a label and
+/// searches inside it expects exactly that label's mail, whatever it is named.
+///
+/// On `messages.list` both parameters restrict the same message, so the
+/// hoist is exact. On `threads.list` a thread's labels are the union of its
+/// messages' labels, and Gmail does not say whether `labelIds` and `q` must
+/// hold of one message; so threads hoist only a plan that is exactly one
+/// label and nothing else, where union membership and "some message carries
+/// it" agree. Every other thread plan, and every label under `Or` or `Not`,
+/// keeps `label:<id>` in `q` (see `container_query`). The synthetic Archive
+/// container is a predicate, not a label, and is never hoisted.
+pub(super) fn search_plan(
+    filter: &SearchFilter,
+    op: AccountOperation,
+    shape: PlanShape,
+) -> Result<SearchPlan, AccountError> {
+    let condition = search_condition(filter, op)?;
+    refuse_blank_operands(&condition, op)?;
+    let Reduced::Condition(reduced) = reduce(&condition) else {
+        return render(&condition, op, Origin::Search).map(|q| SearchPlan::raw(Some(q)));
+    };
+    let mut conjuncts = Vec::new();
+    flatten_and(reduced, &mut conjuncts);
+    let mut label_ids = Vec::new();
+    let mut residual = Vec::new();
+    for conjunct in conjuncts {
+        match conjunct {
+            FilterCondition::InContainer(container)
+                if !super::flags::is_archive_id(&container.0) =>
+            {
+                label_ids.push(canonical_label_id(&container.0));
+            }
+            other => residual.push(other),
+        }
+    }
+    label_ids.sort();
+    label_ids.dedup();
+    if shape == PlanShape::Threads && !(residual.is_empty() && label_ids.len() == 1) {
+        return render(&condition, op, Origin::Search).map(|q| SearchPlan::raw(Some(q)));
+    }
+    // A hoisted label is known to hold, so every other mention of it in the
+    // residual is the constant true. Left as `label:<id>` it would be judged
+    // by a second mechanism, and `And(L, Not(L))` could match mail carrying L
+    // if Gmail reads the id in `q` differently from `labelIds`.
+    let residual = residual
+        .into_iter()
+        .map(|item| assume_labels(item, &label_ids))
+        .collect();
+    let q = match reduce(&FilterCondition::And(residual)) {
+        Reduced::Constant(true) => None,
+        Reduced::Constant(false) => Some("has:attachment -has:attachment".to_string()),
+        Reduced::Condition(residual) => Some(compile_condition(
+            &residual,
+            op,
+            Context {
+                positive: true,
+                origin: Origin::Search,
+            },
+        )?),
+    };
+    Ok(SearchPlan { q, label_ids })
+}
+
+/// `condition` with every container predicate naming one of `held` replaced
+/// by the constant true (an unbounded date range). Raw provider text is
+/// opaque and left alone.
+fn assume_labels(condition: FilterCondition, held: &[String]) -> FilterCondition {
+    let always = || FilterCondition::DateRange {
+        after: None,
+        before: None,
+    };
+    match condition {
+        FilterCondition::InContainer(container)
+            if !super::flags::is_archive_id(&container.0)
+                && held.contains(&canonical_label_id(&container.0)) =>
+        {
+            always()
+        }
+        FilterCondition::And(items) => FilterCondition::And(
+            items
+                .into_iter()
+                .map(|item| assume_labels(item, held))
+                .collect(),
+        ),
+        FilterCondition::Or(items) => FilterCondition::Or(
+            items
+                .into_iter()
+                .map(|item| assume_labels(item, held))
+                .collect(),
+        ),
+        FilterCondition::Not(item) => FilterCondition::Not(Box::new(assume_labels(*item, held))),
+        other => other,
+    }
+}
+
+fn flatten_and(condition: FilterCondition, out: &mut Vec<FilterCondition>) {
+    match condition {
+        FilterCondition::And(items) => items.into_iter().for_each(|item| flatten_and(item, out)),
+        other => out.push(other),
+    }
+}
+
+/// Known system and category ids in Gmail's own (upper-case) spelling, so
+/// `inbox` and `INBOX` hoist to the same label; user ids are opaque and keep
+/// their exact spelling.
+fn canonical_label_id(id: &str) -> String {
+    match super::flags::GmailLabelId::parse(id) {
+        super::flags::GmailLabelId::User(id) => id.to_string(),
+        _ => id.to_ascii_uppercase(),
+    }
+}
+
 /// Where a condition tree came from, which decides whether its
-/// `ProviderExpression`s are trusted. Search builds them itself (`filename:`,
-/// `label:`) or has already checked the raw leaf in `search_condition`; a stored
+/// `ProviderExpression`s are trusted. Search builds them itself (`filename:`)
+/// or has already checked the raw leaf in `search_condition`; a stored
 /// rule's expression is caller (or Gmail `criteria.query`) text, so once it is
 /// composed with anything it is screened and grouped. The one exemption, a raw
 /// expression filling the whole native query field, is `filters.rs`'s call.
@@ -140,13 +295,12 @@ fn search_condition(
             }
         }
         SearchFilter::In(container) => FilterCondition::InContainer(container.clone()),
-        // Checked here: past this point it is an encoder-built expression.
+        // On Gmail a container is a label, so both spellings of "carries this
+        // label" are one condition: hoisted into `labelIds` by `search_plan`
+        // where it can be, rendered by `container_query` where it cannot.
         SearchFilter::Labeled(label) => {
             refuse_blank(&label.0, "label", op)?;
-            FilterCondition::ProviderExpression {
-                provider: Provider::Gmail,
-                expression: format!("label:{}", query_term(&label.0)),
-            }
+            FilterCondition::InContainer(bifrost_types::ContainerId(label.0.clone()))
         }
         SearchFilter::DateRange { after, before } => FilterCondition::DateRange {
             after: *after,
@@ -422,12 +576,15 @@ fn query_term(value: &str) -> String {
     }
 }
 
-// User labels are sent by id (`label:Label_123`). Gmail documents `label:` as
-// taking the display name; whether REST `q` also resolves an id is unverified
-// and needs a live probe. Resolving to a name is not a safe substitute: Gmail's
-// name spelling (space and `/` become `-`) can make two labels collide, and a
-// stored rule written by name drifts on rename. `labelIds` on the list calls
-// only expresses a positive top-level conjunct.
+// The residual label form: a label `search_plan` could not hoist into
+// `labelIds` (under `Or` or `Not`, a mixed thread search, a stored rule, whose
+// criteria have no id parameter) is sent by id (`label:Label_123`). Gmail
+// documents `label:` as taking the display name; whether REST `q` also
+// resolves an id is unverified and needs a live probe. Resolving to a name is
+// not a safe substitute: Gmail's name spelling (space and `/` become `-`) can
+// make two labels collide, and a stored rule written by name drifts on
+// rename. Refusing these positions instead would remove a search that may
+// work, which is the owner's call, not the encoder's.
 fn container_query(id: &str) -> String {
     super::flags::container_search_operator(id)
         .map(str::to_owned)
@@ -485,6 +642,140 @@ mod tests {
         }
         assert!(container_query("Archive").starts_with("-in:inbox"));
         assert_eq!(container_query("Label_Case"), "label:Label_Case");
+    }
+
+    fn plan(filter: &SearchFilter, shape: PlanShape) -> SearchPlan {
+        search_plan(filter, AccountOperation::Search, shape).unwrap()
+    }
+
+    fn labeled(id: &str) -> SearchFilter {
+        SearchFilter::Labeled(bifrost_types::LabelId(id.into()))
+    }
+
+    fn ids(values: &[&str]) -> Vec<String> {
+        values.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn message_search_hoists_every_positive_label_conjunct() {
+        let filter = SearchFilter::And(vec![
+            labeled("Label_2"),
+            SearchFilter::And(vec![
+                SearchFilter::In(ContainerId("inbox".into())),
+                SearchFilter::Subject("budget".into()),
+                SearchFilter::And(vec![]),
+            ]),
+            SearchFilter::In(ContainerId("Label_2".into())),
+            SearchFilter::Not(Box::new(labeled("Label_9"))),
+            SearchFilter::In(ContainerId("Archive".into())),
+        ]);
+        let mixed = plan(&filter, PlanShape::Messages);
+        assert_eq!(mixed.label_ids, ids(&["INBOX", "Label_2"]));
+        assert_eq!(
+            mixed.q.as_deref(),
+            Some(
+                format!(
+                    "subject:budget -(label:Label_9) {}",
+                    container_query("Archive")
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            plan(&labeled("Label_1"), PlanShape::Messages),
+            SearchPlan {
+                q: None,
+                label_ids: ids(&["Label_1"]),
+            }
+        );
+    }
+
+    #[test]
+    fn a_hoisted_label_is_true_throughout_the_residual() {
+        let contradiction = SearchFilter::And(vec![
+            labeled("Label_1"),
+            SearchFilter::Not(Box::new(labeled("Label_1"))),
+        ]);
+        assert_eq!(
+            plan(&contradiction, PlanShape::Messages),
+            SearchPlan {
+                q: Some("has:attachment -has:attachment".into()),
+                label_ids: ids(&["Label_1"]),
+            }
+        );
+        let redundant = SearchFilter::And(vec![
+            labeled("Label_1"),
+            SearchFilter::Or(vec![
+                SearchFilter::In(ContainerId("Label_1".into())),
+                SearchFilter::Subject("x".into()),
+            ]),
+            SearchFilter::Or(vec![labeled("Label_2"), SearchFilter::Subject("y".into())]),
+        ]);
+        assert_eq!(
+            plan(&redundant, PlanShape::Messages).q.as_deref(),
+            Some("((label:Label_2) OR (subject:y))")
+        );
+    }
+
+    #[test]
+    fn thread_search_hoists_only_a_lone_label() {
+        for filter in [
+            labeled("Label_1"),
+            SearchFilter::And(vec![
+                labeled("Label_1"),
+                SearchFilter::In(ContainerId("Label_1".into())),
+            ]),
+        ] {
+            let plan = plan(&filter, PlanShape::Threads);
+            assert_eq!(
+                plan,
+                SearchPlan {
+                    q: None,
+                    label_ids: ids(&["Label_1"]),
+                }
+            );
+        }
+        // A label beside another predicate, or a second label, could be
+        // satisfied by different messages of one thread: kept whole in `q`.
+        for (filter, q) in [
+            (
+                SearchFilter::And(vec![labeled("Label_1"), SearchFilter::From("a@b.c".into())]),
+                "label:Label_1 from:a@b.c",
+            ),
+            (
+                SearchFilter::And(vec![labeled("Label_1"), labeled("Label_2")]),
+                "label:Label_1 label:Label_2",
+            ),
+        ] {
+            assert_eq!(
+                plan(&filter, PlanShape::Threads),
+                SearchPlan::raw(Some(q.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn constant_and_archive_plans_hoist_nothing() {
+        for shape in [PlanShape::Messages, PlanShape::Threads] {
+            assert_eq!(
+                plan(&SearchFilter::Or(vec![]), shape),
+                SearchPlan::raw(Some("has:attachment -has:attachment".into()))
+            );
+            let archive = plan(&SearchFilter::In(ContainerId("archive".into())), shape);
+            assert!(archive.label_ids.is_empty());
+            assert_eq!(archive.q, Some(container_query("Archive")));
+        }
+    }
+
+    #[test]
+    fn cursor_binding_separates_labels_from_q() {
+        let hoisted = SearchPlan {
+            q: Some("x".into()),
+            label_ids: ids(&["L"]),
+        };
+        let spoof = SearchPlan::raw(Some("1:1:Lx".into()));
+        assert_eq!(hoisted.binding(), "1:1:Lx");
+        assert_ne!(hoisted.binding(), spoof.binding());
     }
 
     #[test]

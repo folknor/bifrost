@@ -2,7 +2,7 @@
 
 use super::super::error;
 use super::super::page_cursor::{self, PageOwner};
-use super::super::query::filter_query;
+use super::super::query::{PlanShape, SearchPlan, search_plan};
 use super::{account_error_for, non_negative_i64};
 use crate::client::GmailClient;
 use bifrost_types::{
@@ -18,8 +18,12 @@ pub(crate) fn search(
     request: SearchRequest,
 ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
     Box::pin(async move {
-        let query = gmail_query(&request, bifrost_types::AccountOperation::Search)?;
-        let binding = query.as_deref().unwrap_or_default();
+        let plan = gmail_query(
+            &request,
+            bifrost_types::AccountOperation::Search,
+            PlanShape::Threads,
+        )?;
+        let binding = &plan.binding();
         let page_token = page_token(
             &request,
             &owner,
@@ -36,7 +40,12 @@ pub(crate) fn search(
             return Ok(page_cursor::empty_terminal_page());
         }
         let (threads, next) = client
-            .list_threads(query.as_deref(), Some(max), page_token.as_deref())
+            .list_threads(
+                plan.q.as_deref(),
+                &plan.label_ids,
+                Some(max),
+                page_token.as_deref(),
+            )
             .await
             .map_err(|e| account_error_for(e, error::GmailErrorContext::search()))?;
         Ok(Page {
@@ -66,8 +75,12 @@ pub(crate) fn search_messages(
     request: SearchRequest,
 ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
     Box::pin(async move {
-        let query = gmail_query(&request, bifrost_types::AccountOperation::SearchMessages)?;
-        let binding = query.as_deref().unwrap_or_default();
+        let plan = gmail_query(
+            &request,
+            bifrost_types::AccountOperation::SearchMessages,
+            PlanShape::Messages,
+        )?;
+        let binding = &plan.binding();
         let page_token = page_token(
             &request,
             &owner,
@@ -84,7 +97,12 @@ pub(crate) fn search_messages(
             return Ok(page_cursor::empty_terminal_page());
         }
         let response = client
-            .list_messages(query.as_deref(), Some(max), page_token.as_deref())
+            .list_messages(
+                plan.q.as_deref(),
+                &plan.label_ids,
+                Some(max),
+                page_token.as_deref(),
+            )
             .await
             .map_err(|e| account_error_for(e, error::GmailErrorContext::search_messages()))?;
         Ok(Page {
@@ -112,7 +130,8 @@ pub(crate) fn search_messages(
 fn gmail_query(
     request: &SearchRequest,
     operation: bifrost_types::AccountOperation,
-) -> Result<Option<String>, AccountError> {
+    shape: PlanShape,
+) -> Result<SearchPlan, AccountError> {
     let provider = request
         .provider_query
         .as_deref()
@@ -120,20 +139,21 @@ fn gmail_query(
         .filter(|raw| !raw.is_empty());
     match (&request.filter, provider) {
         // Conjoined, the raw query is a `ProviderQuery` leaf: checked and
-        // grouped so it cannot close or join a term of the structured part.
-        (Some(filter), Some(raw)) => filter_query(
+        // grouped so it cannot close or join a term of the structured part,
+        // even when label hoisting leaves it the only text in `q`.
+        (Some(filter), Some(raw)) => search_plan(
             &SearchFilter::And(vec![
                 filter.clone(),
                 SearchFilter::ProviderQuery(raw.to_string()),
             ]),
             operation,
-        )
-        .map(Some),
-        (Some(filter), None) => filter_query(filter, operation).map(Some),
+            shape,
+        ),
+        (Some(filter), None) => search_plan(filter, operation, shape),
         // Alone it is the whole query and goes to Gmail as typed: refusing a
         // stray quote in a user's own search would be hostile.
-        (None, Some(raw)) => Ok(Some(raw.to_string())),
-        (None, None) => Ok(None),
+        (None, Some(raw)) => Ok(SearchPlan::raw(Some(raw.to_string()))),
+        (None, None) => Ok(SearchPlan::raw(None)),
     }
 }
 
@@ -159,26 +179,35 @@ mod tests {
         let mut request = SearchRequest::default();
         request.filter = Some(SearchFilter::From("ada@example.com".to_string()));
         request.provider_query = Some("larger:5M".to_string());
-        let query = gmail_query(&request, bifrost_types::AccountOperation::Search)
-            .expect("query")
-            .expect("some query");
+        let op = bifrost_types::AccountOperation::Search;
+        let q = |request: &SearchRequest| gmail_query(request, op, PlanShape::Threads);
+        let query = q(&request).expect("query").q.expect("some query");
         assert_eq!(query, "from:ada@example.com (larger:5M)");
 
         request.provider_query = Some("a) OR (b".to_string());
-        assert!(gmail_query(&request, bifrost_types::AccountOperation::Search).is_err());
+        assert!(q(&request).is_err());
 
         request.filter = None;
-        assert_eq!(
-            gmail_query(&request, bifrost_types::AccountOperation::Search)
-                .unwrap()
-                .as_deref(),
-            Some("a) OR (b")
-        );
+        assert_eq!(q(&request).unwrap().q.as_deref(), Some("a) OR (b"));
         request.provider_query = Some("  ".to_string());
-        assert_eq!(
-            gmail_query(&request, bifrost_types::AccountOperation::Search).unwrap(),
-            None
-        );
+        assert_eq!(q(&request).unwrap(), SearchPlan::raw(None));
+    }
+
+    #[test]
+    fn a_raw_leaf_stays_grouped_when_labels_hoist_out_of_q() {
+        let mut request = SearchRequest::default();
+        request.filter = Some(SearchFilter::Labeled(bifrost_types::LabelId(
+            "Label_1".into(),
+        )));
+        request.provider_query = Some("from:a OR from:b".to_string());
+        let plan = gmail_query(
+            &request,
+            bifrost_types::AccountOperation::SearchMessages,
+            PlanShape::Messages,
+        )
+        .unwrap();
+        assert_eq!(plan.q.as_deref(), Some("(from:a OR from:b)"));
+        assert_eq!(plan.label_ids, vec!["Label_1".to_string()]);
     }
 
     #[test]

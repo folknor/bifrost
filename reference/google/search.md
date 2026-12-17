@@ -36,7 +36,7 @@ The encoder renders each predicate as follows:
 |---|---|
 | Blank `From`, `To`, `Subject`, `Body`, `In` or `Labeled` | `Request(Malformed)`, judged on the tree as written, before folding |
 | A value that would lex as syntax (colon, leading `-` or `+`, bare `OR` or `AND`) | Quoted, in every field, so `Body("in:trash")` is a phrase |
-| `Labeled`, or `In` with a non-system id | `label:<id>` |
+| `Labeled`, or `In` with any id but Archive | The `labelIds` list parameter where [hoisted](#label-ids), otherwise `in:` for the five mapped system containers and `label:<id>` for the rest |
 | `Attachment(Any)` | `has:attachment` |
 | `Attachment(Name)` | `filename:` (name or extension, word matching); blank is `Request(Malformed)` |
 | `Attachment(MediaType)` | `Unsupported`: `filename:application/pdf` would be a filename search |
@@ -44,8 +44,37 @@ The encoder renders each predicate as follows:
 A blank operand would render as a valueless operator such as `subject:`, which
 Gmail gives no meaning, and folding it to "every message" could widen a rule
 that moves or deletes mail. A rule listed from Gmail with a blank criterion is
-read back unchanged, so recreating it is refused. Gmail documents `label:` as
-taking the display name; the id form is unverified against live Gmail.
+read back unchanged, so recreating it is refused.
+
+### Label ids
+
+Gmail documents `label:` as taking a label's display name, while the shared
+types carry label ids; the documented id form is the `labelIds` list
+parameter. Search therefore sends every label a match must carry (a positive
+conjunct at the top of the tree, through nested `And`s, after constants fold)
+as repeated `labelIds`, with known system and category ids in Gmail's
+upper-case spelling and user ids as given. A user who opens a label and
+searches in it expects that label's mail, whatever it is named.
+
+- Message search hoists every such label; `labelIds` and the residual `q`
+  restrict the same message. A raw query leaf keeps its group even when it is
+  all of `q`; a label-only search sends no `q`. A hoisted label is true
+  wherever else the tree names it, and the residual folds again, so
+  `And(L, Not(L))` matches nothing rather than leaving `-label:L` to a second
+  reading of the id.
+- Thread search hoists only a search that is exactly one label. A thread's
+  labels are the union of its messages', and Gmail does not say whether
+  `labelIds` and `q` must hold of one message, so any other thread search
+  keeps its whole query in `q`.
+- Archive is a predicate, not a label, and is never hoisted.
+
+A label that is not hoisted (under `Or` or `Not`, in a mixed thread search,
+or in a stored rule, whose criteria have no id parameter) is sent as
+`label:<id>`. Whether REST `q` resolves an id there is unverified against
+live Gmail. Rendering the display name instead is not a safe substitute:
+Gmail's name spelling turns space and `/` into `-`, so two labels can
+collide, and a stored rule written by name drifts on rename. Refusing those
+positions would drop a search that may work, and is left to an owner ruling.
 
 ### Body matching
 
@@ -105,14 +134,15 @@ fail.
 
 ## Search cursors
 
-Thread and message search bind the exact `q` the token was issued for, empty
-when no query was sent, inside the [page cursor
-envelope](account.md#caller-owned-page-cursors). `search` compiles `q` once,
-checks a resumed cursor against it, sends it and binds the next cursor to it.
-A mismatch is `invalid_page_cursor`: Gmail doesn't define a `pageToken` sent
-with another `q`, and a user who changes a query expects fresh results. Two
-requests compiling to the same `q` continue each other, and `limit` is not
-bound. Any change to the encoder's output therefore invalidates cursors minted
+Thread and message search bind the exact selection the token was issued for,
+the `labelIds` list and the `q` (empty when none was sent), length-prefixed so
+no `q` can pass for a label list, inside the [page cursor
+envelope](account.md#caller-owned-page-cursors). `search` compiles the plan
+once, checks a resumed cursor against it, sends it and binds the next cursor
+to it. A mismatch is `invalid_page_cursor`: Gmail doesn't define a
+`pageToken` sent with another selection, and a user who changes a query
+expects fresh results. Two requests compiling to the same selection continue
+each other, and `limit` is not bound. Any change to the encoder's output therefore invalidates cursors minted
 for the old string, and the caller restarts.
 
 Message-list search reads the typed wire response.

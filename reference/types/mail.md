@@ -28,7 +28,7 @@ The provider references give the full binding; the identity part is:
 | Graph | version 2 envelope `owner`: API base, authenticated user, factory mailbox route and its resolved mailbox; public-folder cursors also bind to the minting handle through a per-handle nonce |
 | JMAP | mail search, contact and calendar cursors bind to the native `accountId` queried, primary account included |
 | IMAP | folder, UIDVALIDITY and UID, with no account identity; folders with non-sticky UIDs also bind the generation of the retained selection (`reference/imap/search.md`) |
-| Google (`google-page-3`) | operation, page token, the minting account owner and the walk criteria (`reference/google/account.md`) |
+| Google | operation, page token, the minting account owner and the walk criteria (`reference/google/account.md`) |
 
 A changed live UIDVALIDITY under an IMAP cursor is not a binding mismatch;
 the IMAP reference states its recovery.
