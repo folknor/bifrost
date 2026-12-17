@@ -455,6 +455,11 @@ and `=`, as `+HH` with uppercase hex; UTF-8 sequences are encoded byte by
 byte. It is used for ENVID, the ORCPT address part and unknown ESMTP
 parameter values, and is centralized in `util.rs`.
 
+Custom MAIL and RCPT keywords start with an ASCII letter or digit. Later
+characters may also be hyphens (RFC 5321 section 4.1.2). Use `None` for a bare
+keyword. An explicit empty value fails with `invalid_input` before
+`MAIL FROM` so a send queue can report the malformed option for correction.
+
 `OtherRaw` custom values and typed `HOLDUNTIL` values bypass xtext and are
 validated as raw ESMTP values: printable ASCII without spaces, `=` excluded
 by RFC 5321. EHLO domain values use the same check.

@@ -516,9 +516,18 @@ mod tests {
         .unwrap()
     }
 
-    // Exercise the public construction paths, not only the validation helper:
-    // direct DATA/BDAT and SMTP/LMTP batch sends must share each refusal.
     fn rejects(info: &ServerInfo, options: &SendOptions, body: &[u8], message: &str) {
+        rejects_at(info, options, body, message, SmtpCommandPhase::MailFrom);
+    }
+
+    // Direct DATA/BDAT and SMTP/LMTP batch sends share envelope preflight.
+    fn rejects_at(
+        info: &ServerInfo,
+        options: &SendOptions,
+        body: &[u8],
+        message: &str,
+        phase: SmtpCommandPhase,
+    ) {
         let builder = EnvelopeBuilder {
             server_info: info,
             encrypted: false,
@@ -545,7 +554,7 @@ mod tests {
                 panic!("invalid options must fail before MAIL FROM");
             };
             assert!(error.to_string().contains(message), "{error}");
-            assert_eq!(error.phase(), Some(SmtpCommandPhase::MailFrom));
+            assert_eq!(error.phase(), Some(phase));
             assert_eq!(error.attempt(), Some(SmtpTransmissionState::Unsent));
             assert_eq!(progress.recipients.len(), 1);
         }
@@ -663,6 +672,64 @@ mod tests {
     }
 
     #[test]
+    fn custom_parameter_keywords_must_start_with_an_ascii_letter_or_digit() {
+        let info = server("250 smtp.example\r\n");
+        let keyword = "-X-VENDOR".to_owned();
+        for options in [
+            SendOptions::new().mail_parameter(MailParameter::Other {
+                keyword: keyword.clone(),
+                value: None,
+            }),
+            SendOptions::new().mail_parameter(MailParameter::OtherRaw {
+                keyword: keyword.clone(),
+                value: Some("raw".to_owned()),
+            }),
+        ] {
+            rejects(
+                &info,
+                &options,
+                b"body",
+                "ESMTP parameter keyword is invalid",
+            );
+        }
+        rejects_at(
+            &info,
+            &SendOptions::new().rcpt_parameter(RcptParameter::Other {
+                keyword,
+                value: None,
+            }),
+            b"body",
+            "ESMTP parameter keyword is invalid",
+            SmtpCommandPhase::RcptTo,
+        );
+    }
+
+    #[test]
+    fn custom_parameter_values_must_be_nonempty_when_present() {
+        let info = server("250 smtp.example\r\n");
+        let message = "ESMTP parameter value must not be empty";
+        rejects(
+            &info,
+            &SendOptions::new().mail_parameter(MailParameter::Other {
+                keyword: "X-VENDOR".to_owned(),
+                value: Some(String::new()),
+            }),
+            b"body",
+            message,
+        );
+        rejects_at(
+            &info,
+            &SendOptions::new().rcpt_parameter(RcptParameter::Other {
+                keyword: "X-VENDOR".to_owned(),
+                value: Some(String::new()),
+            }),
+            b"body",
+            message,
+            SmtpCommandPhase::RcptTo,
+        );
+    }
+
+    #[test]
     fn unknown_custom_mail_parameters_remain_available() {
         let info = server("250 smtp.example\r\n");
         let builder = EnvelopeBuilder {
@@ -677,6 +744,10 @@ mod tests {
             .mail_parameter(MailParameter::OtherRaw {
                 keyword: "X-RAW".to_owned(),
                 value: Some("value!".to_owned()),
+            })
+            .mail_parameter(MailParameter::Other {
+                keyword: "1-VENDOR".to_owned(),
+                value: None,
             });
 
         let (mail, _) = builder
@@ -684,7 +755,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             mail.to_string(),
-            "MAIL FROM:<sender@example.com> X-VENDOR=a+20b X-RAW=value!\r\n"
+            "MAIL FROM:<sender@example.com> X-VENDOR=a+20b X-RAW=value! 1-VENDOR\r\n"
         );
     }
 

@@ -493,7 +493,7 @@ pub enum MailParameter {
     Other {
         /// Parameter keyword
         keyword: String,
-        /// Parameter value
+        /// Non-empty xtext-encoded value source, or `None` for a bare keyword.
         value: Option<String>,
     },
     /// Custom parameter without a typed `MailParameter` variant, whose value
@@ -594,7 +594,9 @@ impl MailParameter {
                 validate_esmtp_raw_value(datetime)
             }
             MailParameter::EnvelopeId(value) => validate_envelope_id(value),
-            MailParameter::Other { keyword, .. } => validate_esmtp_keyword(keyword),
+            MailParameter::Other { keyword, value } => {
+                validate_esmtp_xtext_parameter(keyword, value.as_deref())
+            }
             MailParameter::OtherRaw {
                 keyword,
                 value: Some(value),
@@ -1044,7 +1046,7 @@ pub enum RcptParameter {
     Other {
         /// Parameter keyword
         keyword: String,
-        /// Parameter value
+        /// Non-empty xtext-encoded value source, or `None` for a bare keyword.
         value: Option<String>,
     },
 }
@@ -1087,7 +1089,9 @@ impl RcptParameter {
                 address_type,
                 address,
             } => validate_original_recipient(address_type, address),
-            RcptParameter::Other { keyword, .. } => validate_esmtp_keyword(keyword),
+            RcptParameter::Other { keyword, value } => {
+                validate_esmtp_xtext_parameter(keyword, value.as_deref())
+            }
             _ => Ok(()),
         }
     }
@@ -1213,14 +1217,28 @@ fn validate_original_recipient(address_type: &str, address: &str) -> Result<(), 
 }
 
 fn validate_esmtp_keyword(keyword: &str) -> Result<(), Error> {
-    if keyword.is_empty()
-        || !keyword
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    // RFC 5321 section 4.1.2 permits hyphens only after the first byte.
+    let mut bytes = keyword.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     {
         return Err(error::invalid_input("ESMTP parameter keyword is invalid"));
     }
 
+    Ok(())
+}
+
+fn validate_esmtp_xtext_parameter(keyword: &str, value: Option<&str>) -> Result<(), Error> {
+    validate_esmtp_keyword(keyword)?;
+    // Keep absence explicit so the send queue can report a malformed value
+    // for correction instead of silently changing the requested parameter.
+    if value == Some("") {
+        return Err(error::invalid_input(
+            "ESMTP parameter value must not be empty",
+        ));
+    }
     Ok(())
 }
 
