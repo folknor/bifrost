@@ -355,8 +355,15 @@ other than the `(MODSEQ n)` suffix and spaces.
 ### Membership and observing readers
 
 The ESEARCH decoder skips result options it does not model (`PARTIAL`, which
-names matches, and any unknown key) and the consumer records the skip. The
-matches are private, and a reader picks one of two doors:
+names matches, and any unknown key) and the consumer records the skip.
+`PARTIAL` stays unmodelled on purpose. RFC 9394 defines it as a window of
+the result set that a client asks for, and forbids it beside `ALL`. No account
+path requests it, so one that arrives was not asked for. Decoding it could not
+make an answer complete, because even a requested window is only part of the
+result set. Merging its ids into the hits would add matches that nothing
+vouches for, and `may_omit` only tells a reader that hits may be missing, not
+that a hit may be wrong. The matches are private, and a reader picks one of
+two doors:
 
 - **`into_membership`**: for every reader whose omission is an action. It
   refuses a flagged answer with `ProviderFailure::Missing`, even beside an

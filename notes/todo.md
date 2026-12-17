@@ -320,14 +320,6 @@ Narrow edge cases, audits with no known defect, and design work.
   `tel:` URI, or a fold the server's collation does not share, can drop a
   candidate that the local match would accept. Same class as the CalDAV text
   legs entry above; not examined for CardDAV when that entry was written.
-- **IMAP ESEARCH PARTIAL data is skipped, not decoded.** After bz bifrost#25
-  an answer carrying PARTIAL or another unmodelled return key keeps its
-  decoded ids and marks the folder skipped, but matches carried only inside
-  the PARTIAL range are never read, so such a folder yields no hits plus a
-  skip. Decoding PARTIAL (RFC 9051 section 6.4.4.1) in
-  `crates/imap/src/codec/decode/search_response.rs` would turn that skip into
-  a complete answer for servers that use it; a separate change from #25.
-
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
   IMAP, Gmail and DAV refuse it by the trait default, which is correct (no

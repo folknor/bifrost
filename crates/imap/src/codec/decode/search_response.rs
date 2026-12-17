@@ -209,6 +209,11 @@ pub(super) fn parse_untagged_esearch(input: &[u8]) -> IResult<&[u8], UntaggedRes
                 // Unknown keys may or may not have a value. Skip the value
                 // if present, preserving known result data already parsed,
                 // and record the skip: the option may have been the matches.
+                // PARTIAL (RFC 9394) lands here on purpose. It is a window
+                // of the result set that only a requesting client receives,
+                // and no account path requests it. Its ids can never make
+                // the answer complete, and an unrequested window has nothing
+                // vouching for its ids, so the skip is the whole truth.
                 esearch.skipped_options = true;
                 let Ok((rest2, _)) = sp(rest) else {
                     input = rest;
