@@ -125,6 +125,20 @@ pub(crate) fn container_search_operator(id: &str) -> Option<&'static str> {
         GmailLabelId::System(SystemLabel::Draft) => Some("in:drafts"),
         GmailLabelId::System(SystemLabel::Trash) => Some("in:trash"),
         GmailLabelId::System(SystemLabel::Spam) => Some("in:spam"),
+        GmailLabelId::System(SystemLabel::Starred) => Some("is:starred"),
+        GmailLabelId::System(SystemLabel::Unread) => Some("is:unread"),
+        GmailLabelId::System(SystemLabel::Important) => Some("is:important"),
+        // A search or rule for an inbox category should match the same mail
+        // the user sees under that category in Gmail. Map only documented ids.
+        GmailLabelId::Category(id) => [
+            ("CATEGORY_PERSONAL", "category:primary"),
+            ("CATEGORY_SOCIAL", "category:social"),
+            ("CATEGORY_PROMOTIONS", "category:promotions"),
+            ("CATEGORY_UPDATES", "category:updates"),
+            ("CATEGORY_FORUMS", "category:forums"),
+        ]
+        .into_iter()
+        .find_map(|(name, operator)| id.eq_ignore_ascii_case(name).then_some(operator)),
         _ => None,
     }
 }

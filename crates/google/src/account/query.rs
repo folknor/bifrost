@@ -82,7 +82,7 @@ impl SearchPlan {
 /// hold of one message; so threads hoist only a plan that is exactly one
 /// label and nothing else, where union membership and "some message carries
 /// it" agree. Every other thread plan, and every label under `Or` or `Not`,
-/// keeps `label:<id>` in `q` (see `container_query`). The synthetic Archive
+/// renders the label in `q` via `container_query`. The synthetic Archive
 /// container is a predicate, not a label, and is never hoisted.
 pub(super) fn search_plan(
     filter: &SearchFilter,
@@ -114,7 +114,7 @@ pub(super) fn search_plan(
         return render(&condition, op, Origin::Search).map(|q| SearchPlan::raw(Some(q)));
     }
     // A hoisted label is known to hold, so every other mention of it in the
-    // residual is the constant true. Left as `label:<id>` it would be judged
+    // residual is the constant true. Left in `q` it would be judged
     // by a second mechanism, and `And(L, Not(L))` could match mail carrying L
     // if Gmail reads the id in `q` differently from `labelIds`.
     let residual = residual
@@ -576,9 +576,9 @@ fn query_term(value: &str) -> String {
     }
 }
 
-// The residual label form: a label `search_plan` could not hoist into
-// `labelIds` (under `Or` or `Not`, a mixed thread search, a stored rule, whose
-// criteria have no id parameter) is sent by id (`label:Label_123`). Gmail
+// When a label must go into `q` or stored rule criteria, prefer its documented
+// operator so a user can search or filter on the same state Gmail displays.
+// Labels without a mapped operator are sent by id (`label:Label_123`). Gmail
 // documents `label:` as taking the display name; whether REST `q` also
 // resolves an id is unverified and needs a live probe. Resolving to a name is
 // not a safe substitute: Gmail's name spelling (space and `/` become `-`) can
@@ -650,6 +650,48 @@ mod tests {
 
     fn labeled(id: &str) -> SearchFilter {
         SearchFilter::Labeled(bifrost_types::LabelId(id.into()))
+    }
+
+    #[test]
+    fn system_label_operators_in_search_and_stored_queries() {
+        for (id, term) in [
+            ("starred", "is:starred"),
+            ("Unread", "is:unread"),
+            ("IMPORTANT", "is:important"),
+            ("category_personal", "category:primary"),
+            ("CATEGORY_SOCIAL", "category:social"),
+            ("CATEGORY_PROMOTIONS", "category:promotions"),
+            ("CATEGORY_UPDATES", "category:updates"),
+            ("CATEGORY_FORUMS", "category:forums"),
+            ("CATEGORY_UNKNOWN", "label:CATEGORY_UNKNOWN"),
+        ] {
+            let mixed =
+                SearchFilter::And(vec![labeled(id), SearchFilter::Subject("budget".into())]);
+            assert_eq!(
+                plan(&mixed, PlanShape::Threads),
+                SearchPlan::raw(Some(format!("{term} subject:budget")))
+            );
+            let disjunction = SearchFilter::Or(vec![
+                SearchFilter::Not(Box::new(labeled(id))),
+                SearchFilter::Subject("budget".into()),
+            ]);
+            assert_eq!(
+                plan(&disjunction, PlanShape::Messages),
+                SearchPlan::raw(Some(format!("((-({term})) OR (subject:budget))")))
+            );
+            let stored = FilterCondition::InContainer(ContainerId(id.into()));
+            assert_eq!(
+                render(&stored, AccountOperation::FilterCreate, Origin::Stored).unwrap(),
+                term
+            );
+            assert_eq!(
+                plan(&labeled(id), PlanShape::Messages),
+                SearchPlan {
+                    q: None,
+                    label_ids: vec![id.to_ascii_uppercase()],
+                }
+            );
+        }
     }
 
     fn ids(values: &[&str]) -> Vec<String> {

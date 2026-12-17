@@ -36,7 +36,7 @@ The encoder renders each predicate as follows:
 |---|---|
 | Blank `From`, `To`, `Subject`, `Body`, `In` or `Labeled` | `Request(Malformed)`, judged on the tree as written, before folding |
 | A value that would lex as syntax (colon, leading `-` or `+`, bare `OR` or `AND`) | Quoted, in every field, so `Body("in:trash")` is a phrase |
-| `Labeled`, or `In` with any id but Archive | The `labelIds` list parameter where [hoisted](#label-ids), otherwise `in:` for the five mapped system containers and `label:<id>` for the rest |
+| `Labeled`, or `In` with any id but Archive | The `labelIds` list parameter where [hoisted](#label-ids), otherwise a [Gmail query operator](#label-ids) |
 | `Attachment(Any)` | `has:attachment` |
 | `Attachment(Name)` | `filename:` (name or extension, word matching); blank is `Request(Malformed)` |
 | `Attachment(MediaType)` | `Unsupported`: `filename:application/pdf` would be a filename search |
@@ -68,10 +68,17 @@ searches in it expects that label's mail, whatever it is named.
   keeps its whole query in `q`.
 - Archive is a predicate, not a label, and is never hoisted.
 
-A label that is not hoisted (under `Or` or `Not`, in a mixed thread search,
-or in a stored rule, whose criteria have no id parameter) is sent as
-`label:<id>`. Whether REST `q` resolves an id there is unverified against
-live Gmail. Rendering the display name instead is not a safe substitute:
+Labels under `Or` or `Not`, in mixed thread searches, and in stored rules use
+query operators. Inbox, Sent, Draft, Trash and Spam use `in:`. Starred, Unread
+and Important use `is:`. The five inbox category labels use `category:`,
+with `CATEGORY_PERSONAL` rendered as `category:primary`. These operators
+follow [Gmail's search vocabulary](https://support.google.com/mail/answer/7190)
+so a search or rule can name the same states and categories Gmail displays.
+The mappings recognize system ids case-insensitively.
+
+Other ids in query text use `label:<id>`. Whether REST `q` resolves an id
+there is unverified against live Gmail. Rendering the display name can
+change which label a rule matches:
 Gmail's name spelling turns space and `/` into `-`, so two labels can
 collide, and a stored rule written by name drifts on rename. Refusing those
 positions would drop a search that may work, and is left to an owner ruling.
