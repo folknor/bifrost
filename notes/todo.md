@@ -290,22 +290,6 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **The Page doc says skipped scopes are not visited, but IMAP search can
-  return hits and a skip for the same folder.** Since commit 88c3750e, an
-  ESEARCH answer that may omit matches keeps its decoded hits and also records
-  the folder as a skipped scope. The doc on `skipped_scopes` in
-  `crates/types/src/page.rs` still reads as if a skipped scope yielded nothing.
-  The rule is stated in `reference/imap/search.md`; the type's doc should say
-  that a scope can be both searched and skipped.
-- **Gmail system label ids render as label:ID outside labelIds.** STARRED,
-  UNREAD, IMPORTANT and `CATEGORY_*` reach `q` as `label:<ID>` wherever they
-  are not sent as `labelIds` (under Or or Not, in mixed thread searches, in
-  saved filters), while Gmail documents `is:starred`-style and `category:`
-  operators for them. It is the same unverified question as bifrost#17's
-  residue, but here a documented operator exists, so the rendering can move to
-  it without a live probe. Site: `container_query` in
-  `crates/google/src/account/query.rs`.
-
 - **A DAV href query truncated inside its 207 is served as complete.** RFC
   5323 section 2.3.1 and RFC 6352 section 8.6.2 report a result limit as a 207
   whose request-URI response carries 507
@@ -327,6 +311,22 @@ Narrow edge cases, audits with no known defect, and design work.
   fold differs between the two rules (or a backslash escape spanning the
   needle) can drop a candidate. Only the ATTENDEE leg was made
   encoding-independent (bz bifrost#30).
+- **CardDAV's eight text legs have the same served-versus-projected gap.**
+  `query_vcard_hrefs_text` in `crates/carddav/src/client.rs` text-matches the
+  raw FN, N, EMAIL, TEL, ADR, ORG, TITLE and NOTE lines with the typed query,
+  while `contact_matches` in `crates/carddav/src/account.rs` reads projected,
+  unescaped fields folded by Rust's `to_lowercase`. A needle spanning a TEXT
+  escape (`\,`, `\n`), a structured N or ADR separator, or a TEL written as a
+  `tel:` URI, or a fold the server's collation does not share, can drop a
+  candidate that the local match would accept. Same class as the CalDAV text
+  legs entry above; not examined for CardDAV when that entry was written.
+- **IMAP ESEARCH PARTIAL data is skipped, not decoded.** After bz bifrost#25
+  an answer carrying PARTIAL or another unmodelled return key keeps its
+  decoded ids and marks the folder skipped, but matches carried only inside
+  the PARTIAL range are never read, so such a folder yields no hits plus a
+  skip. Decoding PARTIAL (RFC 9051 section 6.4.4.1) in
+  `crates/imap/src/codec/decode/search_response.rs` would turn that skip into
+  a complete answer for servers that use it; a separate change from #25.
 
 - **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
   is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
@@ -349,30 +349,6 @@ Narrow edge cases, audits with no known defect, and design work.
   blind 28-hour widening can turn a short query into a limit error. Needs
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
-- **CardDAV can write a `photo_url` it cannot read back or clear.**
-  `append_photo` in `crates/carddav/src/vcard.rs` accepts `Some("")`, which
-  emits `PHOTO;VALUE=URI:` and rereads as `Unavailable` (a later URL clear
-  leaves it), and a value holding a literal backslash-n, which the reader
-  TEXT-unescapes to a newline that the writer then refuses on re-save. The
-  write domain should be what rereads unchanged and a URL clear removes.
-- **CardDAV blames the caller for a fetched card it cannot re-render.**
-  `vcard_from_patch` synthesizes FN from `current.display_name` when the card
-  has none; a control character decoded from the server's N fails
-  `append_fn` after the GET and `write_error` reports it as the caller's
-  `Request(Malformed)`. A move-only patch hits it too, though
-  `contact_update` then discards the rendered body. A move-only patch should
-  skip rendering, and a source-caused refusal belongs on the provider side.
-- **CardDAV reports every unwritable photo media type as malformed.**
-  `photo_media` refuses well-formed MIME it chooses not to represent
-  (`image/png;name=""`, RFC 2231 `*` names) and `write_error` maps that to
-  `Request(Malformed)` (`ClientBug`), the same as a genuinely malformed type.
-  A representation limit is arguably `Unsupported` with a `Photo`
-  violation, which needs a `FieldConstraint` for it; the `ContactPatch`
-  type-level doc promises `field_violations` for what cannot be stored.
-- **A PHOTO with both `VALUE=URI` and a binary marker reads as a URL.**
-  `photo_url` lets `VALUE=URI` win, so `PHOTO;ENCODING=b;VALUE=URI:YWJj`
-  publishes `YWJj` as a URL and an inline clear leaves decodable bytes behind.
-  The conflict needs a ruled precedence.
 
 ## Coverage gaps from the October 2026 hunt
 
