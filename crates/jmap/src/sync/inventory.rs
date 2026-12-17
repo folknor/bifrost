@@ -467,7 +467,14 @@ pub(crate) fn email_to_inventory(email: Email, state: &ServerVersion) -> Invento
     let blob_id = email.blob_id().map(|id| BlobId(id.to_string()));
     let thread_id = email.thread_id().map(|id| ThreadId(id.to_string()));
     let message_id = email.message_id().and_then(|ids| ids.first().cloned());
-    let references = email.references().map(<[_]>::to_vec).unwrap_or_default();
+    // Same filter as hydration: only entries the References writer accepts.
+    let references = email
+        .references()
+        .unwrap_or_default()
+        .iter()
+        .filter(|id| bifrost_types::message_id::reference_entry_fault(id).is_none())
+        .cloned()
+        .collect();
     let in_reply_to = email.in_reply_to().and_then(|ids| ids.first().cloned());
 
     InventoryEntry {

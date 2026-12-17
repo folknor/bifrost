@@ -313,7 +313,7 @@ pub(super) fn message_from_value(
         size_bytes: value.get("size").and_then(Value::as_u64),
         in_reply_to: internet_header(value, "In-Reply-To"),
         references: internet_header(value, "References")
-            .map(|header| header.split_whitespace().map(str::to_string).collect())
+            .map(|header| crate::ews::references_list(&header))
             .unwrap_or_default(),
     })
 }
@@ -487,7 +487,7 @@ pub(super) async fn apply_draft_threading(
     let references = fetch_threading_property(account, &message.id, REFERENCES_TAG).await?;
     message.in_reply_to = in_reply_to;
     message.references = references
-        .map(|value| value.split_whitespace().map(str::to_string).collect())
+        .map(|value| crate::ews::references_list(&value))
         .unwrap_or_default();
     Ok(())
 }

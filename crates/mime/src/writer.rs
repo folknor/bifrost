@@ -212,6 +212,47 @@ pub fn write_header(name: &str, value: HeaderValue<'_>) -> Result<String, Accoun
     fold(name, &value.replace("\r\n ", " "), structured)
 }
 
+/// Encode a `References` header from its entries, without the terminating
+/// CRLF.
+///
+/// Each entry must pass `bifrost_types::message_id::reference_entry_fault`,
+/// so every entry the shared reader yields can be written back, a quoted
+/// local part with a space in it included. The value folds only at the
+/// space between two ids, never inside one: the generic folder's quote and
+/// angle tracking does not know the msg-id grammar (a `>` or `"` inside a
+/// domain literal would mislead it), and the entry rule caps an id so that
+/// `<id>` always fits a continuation line.
+///
+/// # Errors
+///
+/// `Request(Malformed)` naming the first entry the rule refuses.
+pub fn write_references(entries: &[String]) -> Result<String, AccountError> {
+    if let Some(fault) = entries
+        .iter()
+        .find_map(|entry| bifrost_types::message_id::reference_entry_fault(entry))
+    {
+        return Err(malformed(fault));
+    }
+    let mut out = String::from("References:");
+    let mut column = out.len();
+    for entry in entries {
+        let id = format!("<{}>", bifrost_types::message_id::reference_id(entry));
+        let width = id.len() + 1;
+        // Not before the first id unless it would pass the hard limit: the
+        // entry rule fits `<id>` on a continuation line, not after the name.
+        if column + width > 78 && (column > "References:".len() || column + width > 998) {
+            out.push_str("\r\n ");
+            column = 1;
+        } else {
+            out.push(' ');
+            column += 1;
+        }
+        out.push_str(&id);
+        column += id.len();
+    }
+    Ok(out)
+}
+
 // Decode quoted-pairs before encoding a phrase; syntax must never become
 // part of an encoded display name. Comments retain their own grammar.
 fn phrase_list_item(text: &str) -> Result<String, AccountError> {

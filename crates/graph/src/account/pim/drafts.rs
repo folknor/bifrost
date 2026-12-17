@@ -383,11 +383,7 @@ fn threading_properties(
                 fault,
             ));
         }
-        let value = references
-            .iter()
-            .map(|entry| format!("<{}>", bifrost_types::message_id::reference_id(entry)))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let value = bifrost_types::message_id::references_value(references);
         properties.push(json!({ "id": REFERENCES_PROPERTY_ID, "value": value }));
     }
     Ok(properties)

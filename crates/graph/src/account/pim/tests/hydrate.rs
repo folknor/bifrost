@@ -516,6 +516,43 @@ fn scripted_graph_account(
     )
 }
 
+/// A draft saved with a quoted-local-part parent between two ordinary ids
+/// reopens with all three, in order, and saves again: the References value
+/// is read by the shared reader, not split on whitespace.
+#[tokio::test]
+async fn a_reopened_draft_keeps_a_quoted_reference_whole() {
+    let entries: Vec<String> = ["<first@x>", "<\"case 42\"@acme.no>", "<last@x>"]
+        .map(String::from)
+        .to_vec();
+    let (account, _script) = scripted_graph_account(vec![
+        json!({ "id": "draft-1", "isDraft": true }),
+        json!({ "id": "draft-1" }),
+        json!({
+            "id": "draft-1",
+            "singleValueExtendedProperties": [
+                {
+                    "id": "String 0x1039",
+                    "value": bifrost_types::message_id::references_value(&entries),
+                },
+            ],
+        }),
+    ]);
+    let message = message_hydrate(
+        account,
+        ObjectId("draft-1".to_string()),
+        HydrationProjection::Headers,
+    )
+    .await
+    .expect("draft hydrates");
+    assert_eq!(message.references, entries);
+    bifrost_types::message_id::validate_references(
+        &message.references,
+        bifrost_types::Protocol::Graph,
+        bifrost_types::AccountOperation::DraftUpdate,
+    )
+    .expect("the reopened entries save again");
+}
+
 /// A reopened draft reads its threading from the extended properties its
 /// writes carried, not from headers Exchange renders only at send: a
 /// present property wins over a stale header, and a confirmed-absent one

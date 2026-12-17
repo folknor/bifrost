@@ -51,7 +51,7 @@ pub use wire::{
 };
 pub use words::decode_encoded_words;
 
-pub use writer::{HeaderValue, format_address, write_header};
+pub use writer::{HeaderValue, format_address, write_header, write_references};
 
 #[cfg(test)]
 mod writer_tests;

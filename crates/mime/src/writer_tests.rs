@@ -136,13 +136,62 @@ fn bare_references_entries_survive_a_read_back() {
     assert_eq!(headers.message_ids("References"), vec!["a@b", "c@d"]);
 }
 
-// A joined References value is split on whitespace by every reader, so an
-// entry holding whitespace (a CRLF included) or no id at all is refused
-// rather than written as several ids or none.
+// An id the reader yields is written back whole, even with a quoted space
+// or a domain literal holding `>`, and the header folds only between ids:
+// the long first id forces the quoted parent onto a continuation line.
+#[test]
+fn a_quoted_reference_survives_a_folded_read_back() {
+    let mut request = request();
+    let long = format!("{}@x", "a".repeat(70));
+    request.references = vec![
+        long.clone(),
+        "<\"case\t42 x\"@acme.no>".into(),
+        "d@[1> 2]".into(),
+        "<last@x>".into(),
+    ];
+    let raw = render(&request).expect("render");
+    let head = raw.split("\r\n\r\n").next().expect("headers");
+    assert!(head.contains("\r\n <\"case\t42 x\"@acme.no>"), "{head}");
+    let headers = HeaderMap::parse(head.as_bytes());
+    assert_eq!(
+        headers.references(),
+        vec![
+            long.as_str(),
+            "\"case\t42 x\"@acme.no",
+            "d@[1> 2]",
+            "last@x"
+        ]
+    );
+}
+
+// The longest id the entry rule admits still fits when it comes first.
+#[test]
+fn the_longest_first_reference_stays_within_the_line_limit() {
+    let id = format!("{}@x", "a".repeat(993));
+    let header = crate::write_references(std::slice::from_ref(&id)).expect("fits");
+    assert!(
+        header.split("\r\n").all(|line| line.len() <= 998),
+        "{header}"
+    );
+    let headers = HeaderMap::parse(format!("{header}\r\n\r\n").as_bytes());
+    assert_eq!(headers.references(), vec![id]);
+}
+
+// A joined References value would read back as several ids or none from an
+// entry holding unquoted whitespace (a CRLF included), a comment, or no id
+// at all, so such an entry is refused.
 #[test]
 fn renderer_refuses_a_references_entry_that_is_not_one_id() {
     let mut request = request();
-    for bad in ["<a b@c>", "<a@b>\r\n<c@d>", "", "<>", "a@b><c@d", "<<a@b>>"] {
+    for bad in [
+        "<a b@c>",
+        "<a@b>\r\n<c@d>",
+        "",
+        "<>",
+        "a@b><c@d",
+        "<<a@b>>",
+        "<a(x)@b>",
+    ] {
         request.references = vec!["<ok@x>".into(), bad.into()];
         let error = render(&request).expect_err(bad);
         assert_eq!(

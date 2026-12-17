@@ -367,7 +367,7 @@ fn fetch_to_message_in(
             .and_then(|env| env.first_in_reply_to().map(str::to_owned)),
         references: parsed
             .as_ref()
-            .map(|message| message.headers.message_ids("References"))
+            .map(|message| message.headers.references())
             .unwrap_or_default(),
         draft_parts: Vec::new(),
         incomplete,

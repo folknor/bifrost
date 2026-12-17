@@ -143,12 +143,23 @@ impl ThreadingEvidence {
             references: self
                 .references
                 .value()
-                .into_iter()
-                .flat_map(|value| value.split_whitespace())
-                .map(str::to_owned)
-                .collect(),
+                .map(|value| references_list(value))
+                .unwrap_or_default(),
         }
     }
+}
+
+/// A References value as Graph hands it to consumers: the ids the shared
+/// reader (`bifrost_types::message_id::parse_references_allowing_bare`)
+/// yields, each in one pair of angle brackets, Graph's spelling for every
+/// message id it reports. Splitting on whitespace instead would cut a
+/// quoted local part (`<"case 42"@acme.no>`) into fragments the References
+/// writer then refuses, so a reopened draft could not be saved again.
+pub(crate) fn references_list(value: &str) -> Vec<String> {
+    bifrost_types::message_id::parse_references_allowing_bare(value)
+        .into_iter()
+        .map(|id| format!("<{id}>"))
+        .collect()
 }
 
 /// One flag-bearing item property as the wire carried it.

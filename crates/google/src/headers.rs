@@ -14,14 +14,15 @@ where
         .map(|header| header_value(header).to_string())
 }
 
+/// The bare ids of a References header, read by the shared reader so every
+/// id handed out can be written back as a References entry (a quoted local
+/// part with a space in it stays one id). Bare `a@b` words outside brackets
+/// are still yielded, as Gmail callers have always seen them.
 pub(crate) fn references_from_header(value: Option<&str>) -> Vec<String> {
-    value.map_or_else(Vec::new, |value| {
-        value
-            .split_whitespace()
-            .map(|item| item.trim_matches(|ch| ch == '<' || ch == '>').to_string())
-            .filter(|item| !item.is_empty())
-            .collect()
-    })
+    value.map_or_else(
+        Vec::new,
+        bifrost_types::message_id::parse_references_allowing_bare,
+    )
 }
 
 #[cfg(test)]
@@ -29,8 +30,10 @@ mod tests {
     #[test]
     fn references_ignore_empty_bracket_tokens() {
         assert_eq!(
-            super::references_from_header(Some("<> <first@example>  <> <second@example>")),
-            vec!["first@example", "second@example"]
+            super::references_from_header(Some(
+                "<> <first@example>  <> <\"case 42\"@example> bare@example"
+            )),
+            vec!["first@example", "\"case 42\"@example", "bare@example"]
         );
         assert!(super::references_from_header(None).is_empty());
     }

@@ -381,7 +381,7 @@ pub(super) fn inventory_entry_from_admitted(
             .map(str::to_string)
     });
     let references = internet_header(value, "References")
-        .map(|header| header.split_whitespace().map(str::to_string).collect())
+        .map(|header| crate::ews::references_list(&header))
         .unwrap_or_default();
     let in_reply_to = internet_header(value, "In-Reply-To");
     let thread_id = item.conversation.and_then(|thread| scope.thread_id(thread));

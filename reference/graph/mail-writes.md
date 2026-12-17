@@ -394,6 +394,11 @@ GET and a single-id filtered `$expand=singleValueExtendedProperties`
 expansion reads as cleared; an answer for another message, a malformed one
 or a failed read fails the hydration, because a reopened reply draft showing
 no threading would be saved back as a clear. Inventory reads headers only.
+Every References read (headers, the draft property, inventory, EWS) goes
+through `crate::ews::references_list`: the shared reader
+`parse_references_allowing_bare`, each id re-wrapped in one bracket pair, so
+a quoted local part with a space stays one entry and a reopened draft saves
+again.
 
 `SendRequest::send_as` (gated by `pim_methods.send_as`) routes create, stamp
 and send through the shared mailbox's client. `apply_send_as`:

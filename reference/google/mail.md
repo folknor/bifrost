@@ -122,10 +122,10 @@ handles are unsupported.
   recipients to fail before submission. Gmail has no conditional draft send,
   so an edit between validation and send is possible. Draft saves may have no
   recipients.
-- **References**: send, draft create and draft update refuse a blank,
-  bracket-only, whitespace-bearing or control-character entry before any
-  request, as `InvalidArgument` field `references`; the entry rule is
-  `bifrost_types::message_id`.
+- **References**: send, draft create and draft update refuse an entry the
+  shared entry rule (`bifrost_types::message_id`, described under the
+  renderer in `reference/mime.md`) rejects before any request, as
+  `InvalidArgument` field `references`.
 - **Outcomes**: a 5xx from `messages.send` or `drafts.send` is an uncertain
   submission, since Gmail may have queued it. A success with an empty message
   id still reports success and provider-filed Sent, with a local
@@ -177,7 +177,9 @@ rejection marks `Message.incomplete` in every projection, so users keep
 readable mail and see that the recipient list is incomplete before relying on
 reply-all. The checked parser exposes no siblings on failure, so a rejected
 field gets a second, tolerant parse. Inventory and hydration share References
-parsing, which strips brackets and drops empty tokens.
+parsing, the shared reader `parse_references_allowing_bare`: bare ids, a
+quoted local part kept whole, empty and malformed candidates dropped, and
+bare `a@b` words outside brackets still yielded.
 
 Body selection adapts Gmail's part tree to the shared MIME body selector.
 Gmail body data is base64url-decoded once and treated as transfer-decoded;

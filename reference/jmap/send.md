@@ -423,13 +423,18 @@ identity is resolved on the caller's patch before any merge, so a stored From
 never masks the identity asked for.
 
 References entries on `send_message`, `draft_create` and `draft_update` are
-held to the shared entry rule (`bifrost_types::message_id`): an entry that is
-blank, only brackets, or holds whitespace or a control character is
-`InvalidArgument` field `references` before any read, upload or write, since
-the server renders the array into one whitespace-split header and a dropped
-entry would turn an edit into a clear. Each entry loses exactly one optional
-bracket pair (`reference_id`) for the bare-id property, or keeps it for a
-header-only splice; an empty list is the clear.
+held to the shared entry rule (`bifrost_types::message_id`, described under
+the renderer in `reference/mime.md`): an entry that is not one id in the
+CFWS-free spelling the shared reader yields is `InvalidArgument` field
+`references` before any read, upload or write, since the server renders the
+array into one header and a dropped entry would turn an edit into a clear.
+Each entry loses exactly one optional bracket pair (`reference_id`) for the
+bare-id property, which for an id with an `@` is the RFC 8621 `asMessageIds`
+form (a legacy id with no `@` is outside that grammar and left to the
+server); a header-only splice writes the entries through
+`bifrost_mime::write_references`. An empty list is the clear. Hydration and
+inventory keep the server's spelling of `references` but drop an entry the
+rule refuses, so a reopened draft's list always saves again.
 
 ### Attachments
 

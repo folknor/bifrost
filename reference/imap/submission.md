@@ -115,10 +115,11 @@ have gone, and discarding the draft would destroy the user's only copy.
   the user pressed Send, so an offline outbox's message keeps it, as Outlook
   does) or the submission second.
 - **References**: `send_message` and `draft_create` refuse an entry that is
-  not one structurally recoverable id (blank, only brackets, whitespace, a
-  control character, a lone bracket, or `<>()"\` inside) before I/O, as
-  `InvalidArgument` field `references` (`bifrost_types::message_id`), since
-  the renderer joins entries and readers split on whitespace.
+  not one id in the CFWS-free spelling the shared reader yields before I/O,
+  as `InvalidArgument` field `references` (`bifrost_types::message_id`; the
+  rule is described under the renderer in `reference/mime.md`). A message's
+  References are read with that reader (`HeaderMap::references`), so every
+  id read back can be written into a reply.
 
 ### Receipt id
 

@@ -428,6 +428,15 @@ impl HeaderMap {
         bare_dot_atom_message_id(&field.value)
     }
 
+    /// The ids of every `References` field, read by the shared reader
+    /// (`bifrost_types::message_id::parse_references`), so each one can be
+    /// written back as a References entry.
+    pub fn references(&self) -> Vec<String> {
+        self.get_all("References")
+            .flat_map(bifrost_types::message_id::parse_references)
+            .collect()
+    }
+
     /// Extract structural angle-delimited IDs from every occurrence of a field.
     /// Unlike the single-ID convenience parser, lists require angle delimiters.
     pub fn message_ids(&self, name: &str) -> Vec<String> {

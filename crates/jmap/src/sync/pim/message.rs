@@ -475,7 +475,16 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
         },
         size_bytes: email.size(),
         in_reply_to: email.in_reply_to().and_then(|ids| ids.first().cloned()),
-        references: email.references().map(<[_]>::to_vec).unwrap_or_default(),
+        // The server's parsed spelling is kept, but an entry the shared
+        // References rule would refuse (one too long to write back, say) is
+        // dropped, so a reopened draft's list always saves again.
+        references: email
+            .references()
+            .unwrap_or_default()
+            .iter()
+            .filter(|id| bifrost_types::message_id::reference_entry_fault(id).is_none())
+            .cloned()
+            .collect(),
         incomplete: false,
     }
 }

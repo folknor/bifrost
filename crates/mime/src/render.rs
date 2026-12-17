@@ -300,30 +300,10 @@ fn render_headers(msg: &ComposedMessage<'_>) -> Result<Vec<String>, AccountError
         )?);
     }
     if !msg.references.is_empty() {
-        // The join erases entry boundaries, so an entry holding whitespace
-        // (CR and LF included, which the writer would turn into spaces) would
-        // read back as several ids. Provider boundaries refuse it first with
-        // their operation; this is the backstop for direct renderer callers.
-        if let Some(fault) = msg
-            .references
-            .iter()
-            .find_map(|entry| bifrost_types::message_id::reference_entry_fault(entry))
-        {
-            return Err(malformed(fault));
-        }
-        // Every entry goes out as exactly one `<id>`: the reader extracts only
-        // bracketed ids (`HeaderMap::message_ids`), so an entry given bare
-        // (`a@b`, which the shared rule accepts) would vanish on read-back.
-        let references = msg
-            .references
-            .iter()
-            .map(|entry| format!("<{}>", bifrost_types::message_id::reference_id(entry)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        headers.push(write_header(
-            "References",
-            HeaderValue::MessageIds(&references),
-        )?);
+        // Provider boundaries refuse a bad entry first with their operation;
+        // `write_references` applies the same rule as the backstop for direct
+        // renderer callers, and writes each entry as exactly one `<id>`.
+        headers.push(crate::writer::write_references(msg.references)?);
     }
     if let Some(message_id) = msg.message_id {
         headers.push(write_header(

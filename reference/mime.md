@@ -11,13 +11,14 @@ The crate depends on `bifrost-types`; nothing in `bifrost-types` depends on
 it. The renderer turns a `compose::SendRequest` into wire bytes and reports
 `AccountError`, and its address vocabulary is the contract's
 `compose::Address`, so the contract types stay in the contract crate and
-MIME sits above them. Crates that only need the account contract (JMAP,
-Graph, the DAV crates, sync, net) do not compile MIME or its encoding and
-charset dependencies. Consumers are `bifrost-imap` (hydration,
-BODYSTRUCTURE decoding, composition, raw and draft submission),
-`bifrost-google` (hydration of the Gmail MIME tree, composition) and
+MIME sits above them, and a crate that needs only the account contract
+depends on `bifrost-types` alone. Consumers include `bifrost-imap`
+(hydration, BODYSTRUCTURE decoding, composition, raw and draft submission),
+`bifrost-google` (hydration of the Gmail MIME tree, composition),
 `bifrost-smtp` (header-derived `Envelope::try_from` and the account-side
-`Submission` facade). The dependency graph is acyclic:
+`Submission` facade), `bifrost-caldav` (address grammar), `bifrost-carddav`
+(the strict media type parser behind photo media types) and `bifrost-jmap`
+under its `sync` feature. The dependency graph is acyclic:
 imap -> smtp -> mime -> types.
 
 Inbound parsing is deliberately tolerant (`parse_content_type` substitutes
@@ -216,23 +217,31 @@ bodies with a `multipart/mixed` wrapper for inline attachments, and a
 sender-domain `Message-ID` (never a machine hostname), unless the send
 carries a caller-chosen `SendRequest::message_id`, which
 `send_request_to_rfc5322` validates (`message_id::validate_message_id`: one
-`left@right` id under the References entry rule) and writes verbatim in one
-bracket pair instead. `References` is the
-entries joined by one space, each written as exactly one `<id>`: a bare
-entry (`a@b`) is bracketed, a bracketed one is written as given
-(`reference_id` strips one matched pair), because `HeaderMap::message_ids`
-reads only bracketed ids and a bare entry would vanish on read-back. An entry
-that `bifrost_types::message_id::reference_entry_fault` rejects (blank, only
-brackets, any whitespace including CR and LF, a control character, a lone
-bracket on one side, or an id holding `<`, `>`, `(`, `)`, `"` or a backslash,
-which would let a reader see two ids or none) fails as
-`Request(Malformed)`, because the join erases entry boundaries and every
-reader splits the value on whitespace. That rule is shared by every
-provider's References writer; the account crates apply it first, before any
-I/O, as `InvalidArgument` field `references` with their own operation and
-protocol, so this refusal is the backstop for direct renderer callers. It
-defines a round-trippable subset, not message-id grammar: `garbage` passes.
-In-Reply-To is one caller string and is not held to it. Text parts are
+plain `left@right` id with no whitespace, control, bracket, comment, quote or
+backslash) and writes verbatim in one bracket pair instead.
+
+`References` is written by `write_references`: each entry as exactly one
+`<id>` (a bare `a@b` is bracketed, `reference_id` strips one matched pair from
+a bracketed one), joined by one space and folded only at those spaces, never
+inside an id. The References reader and writer are one contract, both in
+`bifrost_types::message_id`. `parse_references` (reached here as
+`HeaderMap::references`) reads the RFC 5322 `msg-id` grammar with its obsolete
+forms: it yields each id CFWS-free (comments and folding whitespace around
+words removed, quoted strings and domain literals kept as received, so
+`<"case 42"@acme.no>` is one id, and a legacy `<12345.abc>` with no `@` is
+read as its left side), skips decoys inside quoted strings and
+comments, and drops a bracketed candidate that is not one id while reading
+the rest. `reference_entry_fault` accepts exactly that spelling and refuses
+anything else (blank, only brackets, unquoted whitespace, a comment, a lone
+bracket, a control character other than a tab in a quoted string, an id too
+long for one folded line); the reader drops what the writer would refuse, so
+every id a bifrost reader yields can be written back. A user replying to a
+message with a quoted-local-part id expects the reply threaded like any
+other. A refused entry fails here as `Request(Malformed)`; every provider's
+References writer applies the same rule first, before any I/O, as
+`InvalidArgument` field `references` with its own operation and protocol, so
+this refusal is the backstop for direct renderer callers. In-Reply-To is one
+caller string and is not held to it. Text parts are
 canonicalized to CRLF line endings and a nonempty text ends in CRLF, both
 before encoding, then take the shared chooser (7bit, quoted-printable or
 base64; never 8bit, since no composition path has negotiated 8BITMIME), so

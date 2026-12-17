@@ -323,6 +323,14 @@ Narrow edge cases, audits with no known defect, and design work.
   Separately, `photo_url` and `should_replace_photo` match the `data:` scheme
   case-sensitively, so another producer's `VALUE=URI:DATA:...` is read as a
   photo URL, not inline data.
+- **A caller-chosen Message-ID is not checked against id grammar.**
+  `message_id_fault` (`crates/types/src/message_id.rs`) refuses whitespace,
+  controls, brackets, comments, quotes and backslashes and needs one `@`, but
+  accepts `a..b@c`, `.a@c` and `a:b@c`, which are not `dot-atom-text`, so a
+  strict JMAP server may refuse or rewrite the id a journal then cannot match.
+  Proposal: hold it to `dot-atom-text "@" (dot-atom-text / no-fold-literal)`.
+  Surfaced while reworking the References rule (bifrost#27), kept out of that
+  change so it had one acceptance contract.
 
 ## Coverage gaps from the October 2026 hunt
 
