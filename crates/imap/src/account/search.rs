@@ -84,7 +84,11 @@ pub(crate) fn search(
                             Some(account.observer(&folder, conn.connection())),
                         )
                         .await
-                        .map_err(err)?;
+                        .map_err(err)?
+                        // The thread surface reads every set through UID
+                        // THREAD, which has no ESEARCH result options, so
+                        // `may_omit` is never set here.
+                        .uids;
                         let roots = if matching.is_empty() {
                             Vec::new()
                         } else {
@@ -185,25 +189,29 @@ pub(crate) fn search_messages(
             };
             pager.check_epoch(&folder, epoch)?;
             let outcome = async {
-                let ids: Vec<u32> = match &plan.query {
-                    SearchQuery::Server(criteria) => conn
-                        .connection()
-                        .uid_search(criteria, account.command_timeout())
+                let (ids, may_omit): (Vec<u32>, bool) = match &plan.query {
+                    SearchQuery::Server(criteria) => {
+                        let observed = conn
+                            .connection()
+                            .uid_search(criteria, account.command_timeout())
+                            .await
+                            .map_err(err)?
+                            .into_observed_ids();
+                        (observed.ids, observed.may_omit)
+                    }
+                    SearchQuery::Attachment { tree, universe } => {
+                        let matches = attachment::matching_uids(
+                            conn.connection(),
+                            attachment::Surface::Messages,
+                            tree,
+                            universe,
+                            account.command_timeout(),
+                            Some(account.observer(&folder, conn.connection())),
+                        )
                         .await
-                        .map_err(err)?
-                        .into_best_effort_ids(),
-                    SearchQuery::Attachment { tree, universe } => attachment::matching_uids(
-                        conn.connection(),
-                        attachment::Surface::Messages,
-                        tree,
-                        universe,
-                        account.command_timeout(),
-                        Some(account.observer(&folder, conn.connection())),
-                    )
-                    .await
-                    .map_err(err)?
-                    .into_iter()
-                    .collect(),
+                        .map_err(err)?;
+                        (matches.uids.into_iter().collect(), matches.may_omit)
+                    }
                 };
                 let uids = ids.into_iter().map(|uid| (uid, uid)).collect();
                 pager.accept(&folder, epoch, uids, |uid| {
@@ -215,11 +223,34 @@ pub(crate) fn search_messages(
                         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
                     )
                 })?;
-                Ok(())
+                Ok(may_omit)
             }
             .await;
-            if let Err(error) = outcome {
-                pager.skip_or_fail(&folder, error, SearchPhase::Execution)?;
+            match outcome {
+                // The server answered with an ESEARCH result option the
+                // client does not model, so the folder may hold matches the
+                // decoded set lacks. The hits found are sound and stay on
+                // the page, and the folder is also a skipped scope: an
+                // enterprise user sees what was found plus a notice that the
+                // folder was not fully searched, and a consumer reading a
+                // clean page as proof of absence (an interrupted send
+                // reconciled against Sent) is not told the search covered
+                // the folder. Recorded whether or not any hit was accepted
+                // (none decoded, all below the cursor floor, or only the
+                // lookahead), so the gap rides every later cursor.
+                Ok(true) => pager.skip_or_fail(
+                    &folder,
+                    err(crate::Error::Provider(
+                        crate::error::ProviderFailure::Missing(
+                            "SEARCH answered with a result option the client does not \
+                             model, so the folder may hold matches the search did not return"
+                                .into(),
+                        ),
+                    )),
+                    SearchPhase::Execution,
+                )?,
+                Ok(false) => {}
+                Err(error) => pager.skip_or_fail(&folder, error, SearchPhase::Execution)?,
             }
         }
         Ok(pager.finish())
@@ -1082,6 +1113,13 @@ impl<T> SearchPager<T> {
         // wire syntax. A representation change safely refuses older cursors.
         let mut binding =
             format!("{:?}|{:?}|{:?}", request.filter, request.provider_query, op).into_bytes();
+        // Restart message searches whose cursor was minted before a SEARCH
+        // answer that may omit matches recorded its folder as skipped: such
+        // a cursor can sit past a folder it certified without carrying the
+        // gap. Thread search reads only UID THREAD, which has no such answer.
+        if matches!(op, AccountOperation::SearchMessages) {
+            binding.extend_from_slice(b"|esearch-coverage-v1");
+        }
         // Restart recipient searches whose old position could hide copied mail.
         if let Some(filter) = &request.filter {
             if has_filter(filter, |leaf| matches!(leaf, SearchFilter::To(_))) {

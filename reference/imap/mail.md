@@ -117,7 +117,7 @@ requested message's answer with its mandatory UID left out (RFC 9051 section
 6.4.9), and nothing on the wire tells them apart. `merge_requested_fetches`
 reports it (`RequestedRows::unattributed`), and `get::still_present` settles
 the unanswered UIDs with one `UID SEARCH UID <set>` on the same selection,
-read through `into_membership` ([protocol.md](protocol.md#membership-and-best-effort-readers)):
+read through `into_membership` ([protocol.md](protocol.md#membership-and-observing-readers)):
 a UID the answer omits is `NotFound(Message)`, one it lists is
 `Protocol(MissingField)` ("no attributable row"), and a failed probe leaves
 only those targets `Uncertain` with folder scope, so a refusal such as

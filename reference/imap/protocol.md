@@ -352,7 +352,7 @@ The search consumer refuses as a protocol error:
 The SEARCH and SORT decoder fails a line with anything after its numbers
 other than the `(MODSEQ n)` suffix and spaces.
 
-### Membership and best-effort readers
+### Membership and observing readers
 
 The ESEARCH decoder skips result options it does not model (`PARTIAL`, which
 names matches, and any unknown key) and the consumer records the skip. The
@@ -365,9 +365,13 @@ matches are private, and a reader picks one of two doors:
   question and may hold the very matches whose omission would read as
   absence. The reply completed with sound framing, so the connection stays
   usable; no cursor advances and the failure is visible.
-- **`into_best_effort_ids`**: for user and criteria searches whose results
-  drive no removal, baseline or expunge. It ignores such options, as RFC 4466
-  extension data is meant to be; an omission costs only a missing result.
+- **`into_observed_ids`**: for user and criteria searches whose results
+  drive no removal, baseline or expunge. It keeps every decoded match and
+  reports `may_omit` for a flagged answer. Account search keeps those hits
+  and records the folder as a skipped scope
+  ([search.md](search.md#gaps-and-skips)), since a consumer reads a clean
+  page as proof of absence. Matches carried only inside the skipped option
+  are not recovered.
 
 The membership readers, each with the action an omission would cause:
 

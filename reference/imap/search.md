@@ -120,6 +120,17 @@ Both surfaces record in `Page::skipped_scopes`, per folder:
   including a FETCH that answered a UID without its requested BODYSTRUCTURE,
   or a negated attachment criterion whose ESEARCH answer cannot establish
   membership
+- a message search whose ESEARCH answer, for the query, the attachment
+  universe or a positive attachment criterion, carried a result option the
+  client does not model (`PARTIAL` or an unknown key). The decoded hits stay
+  on the page and the folder is also skipped, so a one-folder `In` search
+  can return both hits and a skip for that folder. An enterprise user sees
+  what was found plus a notice that the folder was not fully searched; a
+  consumer proving absence is not told the folder was covered. The skip is
+  recorded whether or not a hit was accepted, so it rides every later
+  cursor. Message-search cursors minted before this rule are refused as
+  invalid and restart the walk. Thread search reads only `UID THREAD`, which
+  has no such answer
 
 Healthy folders continue: an enterprise user expects to find healthy mail
 and see which folders could not be searched. Runtime skips keep the folder
@@ -151,9 +162,10 @@ Because `NOT` complements, an omitted match under an odd number of local
 `NOT`s would surface as a hit the filter excludes. A criteria leaf at
 negative parity, combined across every occurrence of the same leaf before the
 command is issued, is read through `into_membership`, and a flagged answer
-leaves that folder visibly skipped. The universe and positive leaves stay
-best-effort, since `AND`, `OR` and the universe restriction are monotone and
-an omission there can only hide a hit.
+leaves that folder visibly skipped. The universe and positive leaves keep a
+flagged answer's decoded matches, since `AND`, `OR` and the universe
+restriction are monotone and an omission there can only hide a hit; the
+folder is then skipped as above while its hits stay.
 
 FETCH observations aggregate per requested UID over the whole command. A UID
 with no response was expunged and leaves the universe, so it never surfaces

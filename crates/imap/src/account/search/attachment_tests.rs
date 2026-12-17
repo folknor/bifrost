@@ -74,7 +74,8 @@ async fn negated_has_complements_within_the_surviving_universe() {
         .await
         .unwrap();
     let _server = script.await.unwrap();
-    assert_eq!(result.into_iter().collect::<Vec<_>>(), [2]);
+    assert!(!result.may_omit);
+    assert_eq!(result.uids.into_iter().collect::<Vec<_>>(), [2]);
     // UID 99 is another client's change in the selected folder: it wakes
     // the folder and is never a result.
     use futures::{FutureExt, StreamExt};
@@ -121,7 +122,7 @@ async fn an_answered_uid_without_bodystructure_fails_rather_than_reads_as_no_att
 
 /// Scripts universe `1 2`, both plain, then one criteria SEARCH answered
 /// with an unrequested `PARTIAL` that may carry the match for UID 1.
-async fn run_with_flagged_leaf(tree: FilterNode) -> Result<BTreeSet<u32>, crate::Error> {
+async fn run_with_flagged_leaf(tree: FilterNode) -> Result<super::Matches, crate::Error> {
     let (conn, mut server) = selected().await;
     let script = tokio::spawn(async move {
         let line = read_line(&mut server).await;
@@ -188,10 +189,13 @@ async fn a_negated_leaf_refuses_an_answer_that_may_omit_matches() {
 }
 
 #[tokio::test]
-async fn a_positive_leaf_reads_an_answer_that_may_omit_matches_best_effort() {
+async fn a_positive_leaf_keeps_its_hits_and_reports_it_may_omit_matches() {
     let tree = FilterNode::And(vec![from_a(), no_attachment()]);
     let result = run_with_flagged_leaf(tree).await.unwrap();
-    assert_eq!(result.into_iter().collect::<Vec<_>>(), [2]);
+    assert_eq!(result.uids.iter().copied().collect::<Vec<_>>(), [2]);
+    // UID 1's match may ride in the skipped PARTIAL: the result must not
+    // read as complete.
+    assert!(result.may_omit);
 }
 
 #[tokio::test]
@@ -272,7 +276,8 @@ async fn server_subtrees_are_searched_once_and_composed_with_has() {
     .await
     .unwrap();
     let _server = script.await.unwrap();
-    assert_eq!(result.into_iter().collect::<Vec<_>>(), [1, 2]);
+    assert!(!result.may_omit);
+    assert_eq!(result.uids.into_iter().collect::<Vec<_>>(), [1, 2]);
     // Every FETCH row named a requested UID: nothing is evidence.
     use futures::{FutureExt, StreamExt};
     assert!(woken.next().now_or_never().is_none());

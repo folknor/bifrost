@@ -770,8 +770,8 @@ pub(crate) struct SearchResult<I = super::Uid> {
     /// Numeric projection for the account identity boundary. The result's
     /// `I` retains whether these observations identify UIDs or sequences.
     /// Private: a reader states whether it needs complete membership
-    /// ([`Self::into_membership`]) or tolerates omission
-    /// ([`Self::into_best_effort_ids`]).
+    /// ([`Self::into_membership`]) or keeps what decoded and reports the
+    /// possible omission ([`Self::into_observed_ids`]).
     ids: Vec<u32>,
     /// Highest mod-sequence of matching messages, if MODSEQ was used
     /// in the search criteria (RFC 7162 Section 3.1.5).
@@ -825,19 +825,34 @@ impl<I> SearchResult<I> {
     }
 
     /// The matches for a user query or criteria search, whose results drive
-    /// no removal, baseline or expunge. Unmodelled result options are
-    /// ignored, as RFC 4466 extension data is meant to be; an omission here
-    /// costs a missing result. A reader that complements the set (the
-    /// attachment search under `NOT`) would turn an omission into a spurious
-    /// hit, so it reads through `into_membership` instead.
-    pub(crate) fn into_best_effort_ids(self) -> Vec<u32> {
-        self.ids
+    /// no removal, baseline or expunge, together with whether they may omit
+    /// matches. Every decoded match is kept, and an answer carrying an
+    /// unmodelled result option reports `may_omit` rather than reading as
+    /// complete: a search page built from it must disclose the folder as not
+    /// fully searched, since a consumer reads a clean page as proof of
+    /// absence (an interrupted send reconciled against Sent). A reader that
+    /// complements the set (the attachment search under `NOT`) would turn an
+    /// omission into a spurious hit no disclosure excuses, so it reads
+    /// through `into_membership` instead.
+    pub(crate) fn into_observed_ids(self) -> ObservedIds {
+        ObservedIds {
+            ids: self.ids,
+            may_omit: self.unmodelled_options,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn ids(&self) -> &[u32] {
         &self.ids
     }
+}
+
+/// A search answer read without demanding membership: the decoded matches,
+/// and whether the server's answer may hold matches they lack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObservedIds {
+    pub(crate) ids: Vec<u32>,
+    pub(crate) may_omit: bool,
 }
 
 impl<I> Default for SearchResult<I> {

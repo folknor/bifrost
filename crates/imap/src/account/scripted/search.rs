@@ -41,6 +41,77 @@ async fn search_messages_returns_the_boundary_survivor_after_an_earlier_expunge(
     assert_eq!(second.next_cursor, None);
 }
 
+/// An ESEARCH answer carrying a result option the client does not model
+/// (here an unrequested `PARTIAL`) may omit matches. The decoded hits stay on
+/// the page, and the folder is a skipped scope with no total, so a consumer
+/// proving absence (a reply reconciled against Sent) is not told the folder
+/// was covered. The gap rides the cursor of a page that fills mid-folder.
+#[tokio::test]
+async fn search_messages_keeps_hits_and_discloses_an_answer_that_may_omit_matches() {
+    use bifrost_types::{AccountErrorKind, ErrorScope, ProtocolErrorKind, SearchFilter};
+    use bifrost_types::{PageCursor, SearchRequest};
+    let inbox = crate::types::MailboxName::new("INBOX").unwrap();
+    let request = |limit: u32, cursor: Option<PageCursor>| {
+        let mut request = SearchRequest::filter(SearchFilter::In(ContainerId("INBOX".to_owned())));
+        request.provider_query = Some("HEADER Message-ID \"<a@b>\"".to_owned());
+        request.limit = Some(limit);
+        request.page_cursor = cursor;
+        request
+    };
+    let id = |uid: u32| {
+        crate::account::encode_object_id(
+            &inbox,
+            crate::types::UidValidity::new(7).unwrap(),
+            crate::types::Uid::new(uid).unwrap(),
+        )
+    };
+    let flagged = "* ESEARCH UID ALL 101:102 PARTIAL (1:1 103)";
+    let assert_gap = |page: &bifrost_types::page::Page<bifrost_types::ids::ObjectId>| {
+        assert_eq!(page.skipped_scopes.len(), 1, "{page:?}");
+        assert_eq!(
+            page.skipped_scopes[0].scope,
+            ErrorScope::Cursor(crate::account::folder_scope(&inbox))
+        );
+        assert_eq!(
+            page.skipped_scopes[0].error.kind(),
+            &AccountErrorKind::Protocol(ProtocolErrorKind::MissingField)
+        );
+        assert_eq!(page.estimated_total, None);
+    };
+
+    let whole = search_page_against(flagged, move |account| {
+        crate::account::search::search_messages(account, request(10, None))
+    })
+    .await;
+    assert_eq!(whole.items, [id(101), id(102)]);
+    assert_eq!(whole.next_cursor, None);
+    assert_gap(&whole);
+
+    let first = search_page_against(flagged, move |account| {
+        crate::account::search::search_messages(account, request(1, None))
+    })
+    .await;
+    assert_eq!(first.items, [id(101)]);
+    assert_gap(&first);
+    // The resumed folder now answers cleanly, but the earlier answer may
+    // have omitted a match below the cursor: the gap stays.
+    let cursor = first.next_cursor.clone();
+    assert!(cursor.is_some());
+    let second = search_page_against("* SEARCH 101 102", move |account| {
+        crate::account::search::search_messages(account, request(1, cursor))
+    })
+    .await;
+    assert_eq!(second.items, [id(102)]);
+    assert_gap(&second);
+
+    let clean = search_page_against("* SEARCH 101 102", move |account| {
+        crate::account::search::search_messages(account, request(10, None))
+    })
+    .await;
+    assert!(clean.skipped_scopes.is_empty());
+    assert_eq!(clean.estimated_total, Some(2));
+}
+
 /// Thread search pages by each thread's lowest member UID, not by the
 /// server's thread order, so the same expunge cannot skip a thread.
 #[tokio::test]

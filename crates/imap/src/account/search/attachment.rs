@@ -13,7 +13,8 @@
 //!    with `U`. Identical subtrees share one command. A subtree under an odd
 //!    number of `Not`s refuses an answer whose ESEARCH result options may
 //!    have omitted matches (see `Read`); every other SEARCH, the universe
-//!    included, reads such an answer best-effort.
+//!    included, keeps such an answer's decoded matches and marks the folder's
+//!    result as possibly incomplete.
 //! 3. `Has` leaves are evaluated from a `UID FETCH (UID BODYSTRUCTURE)` over
 //!    `U`, in bounded chunks, aggregated per requested UID across the whole
 //!    command (an unsolicited FLAGS update for the same UID can arrive before
@@ -64,8 +65,8 @@ pub(super) async fn matching_uids(
     universe: &SearchCriteria,
     timeout: std::time::Duration,
     observer: Option<crate::account::wakes::Observer<'_>>,
-) -> Result<BTreeSet<u32>, crate::Error> {
-    let mut universe_uids = criteria_uids(conn, surface, universe, timeout).await?;
+) -> Result<Matches, crate::Error> {
+    let (mut universe_uids, mut may_omit) = criteria_uids(conn, surface, universe, timeout).await?;
 
     let mut values = Vec::new();
     let mut criteria = Vec::new();
@@ -101,11 +102,26 @@ pub(super) async fn matching_uids(
         } else {
             Read::BestEffort
         };
-        let uids = criteria_uids_as(conn, surface, leaf, read, timeout).await?;
+        let (uids, leaf_may_omit) = criteria_uids_as(conn, surface, leaf, read, timeout).await?;
+        may_omit |= leaf_may_omit;
         server_sets.insert(leaf.as_str().to_owned(), uids);
     }
 
-    Ok(evaluate(tree, &universe_uids, &has_sets, &server_sets))
+    Ok(Matches {
+        uids: evaluate(tree, &universe_uids, &has_sets, &server_sets),
+        may_omit,
+    })
+}
+
+/// The matching UIDs of one folder. `may_omit` is set when the universe or a
+/// positive-parity criteria leaf was answered with an ESEARCH result option
+/// the client does not model: those reads are monotone, so the set holds no
+/// false hit but may lack true ones, and the caller must report the folder
+/// as not fully searched.
+#[derive(Debug)]
+pub(super) struct Matches {
+    pub(super) uids: BTreeSet<u32>,
+    pub(super) may_omit: bool,
 }
 
 /// Set-algebra evaluation of the tree over `universe`. Every leaf set is
@@ -170,8 +186,9 @@ fn collect_leaves(
 ///
 /// An answer carrying an ESEARCH result option the client does not model
 /// may omit matches. `And`, `Or` and the universe restriction are monotone,
-/// so at even negation parity an omission can only hide a hit, which is the
-/// cost every user search already accepts. Under an odd number of `Not`s the
+/// so at even negation parity an omission can only hide a hit: the hits kept
+/// are sound, and the folder is reported as not fully searched
+/// (`Matches::may_omit`). Under an odd number of `Not`s the
 /// complement turns the omitted match into a hit: a message the user's
 /// filter excludes would be shown. An enterprise user would rather see the
 /// search fail than be shown mail the filter rules out, so a negated leaf is
@@ -187,33 +204,38 @@ async fn criteria_uids(
     surface: Surface,
     criteria: &SearchCriteria,
     timeout: std::time::Duration,
-) -> Result<BTreeSet<u32>, crate::Error> {
+) -> Result<(BTreeSet<u32>, bool), crate::Error> {
     criteria_uids_as(conn, surface, criteria, Read::BestEffort, timeout).await
 }
 
+/// The criteria's matches, and whether the answer may omit some (only ever
+/// true for a best-effort read).
 async fn criteria_uids_as(
     conn: &ImapConnection,
     surface: Surface,
     criteria: &SearchCriteria,
     read: Read,
     timeout: std::time::Duration,
-) -> Result<BTreeSet<u32>, crate::Error> {
+) -> Result<(BTreeSet<u32>, bool), crate::Error> {
     match surface {
         Surface::Messages => {
             let result = conn.uid_search(criteria.clone(), timeout).await?;
-            let ids = match read {
-                Read::BestEffort => result.into_best_effort_ids(),
-                Read::Membership => result.into_membership()?,
+            let (ids, may_omit) = match read {
+                Read::BestEffort => {
+                    let observed = result.into_observed_ids();
+                    (observed.ids, observed.may_omit)
+                }
+                Read::Membership => (result.into_membership()?, false),
             };
-            Ok(ids.into_iter().filter(|uid| *uid != 0).collect())
+            Ok((ids.into_iter().filter(|uid| *uid != 0).collect(), may_omit))
         }
         // UID THREAD has no ESEARCH result options, so there is nothing a
-        // strict read could refuse.
+        // strict read could refuse and no answer that may omit matches.
         Surface::Threads => {
             let roots = conn
                 .uid_thread("REFERENCES", "UTF-8", criteria.clone(), timeout)
                 .await?;
-            Ok(thread_members(&roots))
+            Ok((thread_members(&roots), false))
         }
     }
 }

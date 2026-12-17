@@ -881,7 +881,8 @@ fn modseq_refuses_values_above_protocol_ceiling() {
 
 /// A flagged answer is not membership and is refused with the
 /// non-fatal `Missing`: the reply completed with sound framing, so the
-/// connection stays usable. A best-effort reader still gets the matches.
+/// connection stays usable. An observing reader still gets the matches,
+/// marked as possibly incomplete.
 #[test]
 fn membership_refuses_an_answer_with_an_unmodelled_option() {
     let flagged =
@@ -895,7 +896,14 @@ fn membership_refuses_an_answer_with_an_unmodelled_option() {
         "{error:?}"
     );
     assert!(!error.is_connection_fatal());
-    assert_eq!(flagged().into_best_effort_ids(), vec![4]);
+    let observed = flagged().into_observed_ids();
+    assert_eq!(observed.ids, vec![4]);
+    assert!(observed.may_omit);
+    assert!(
+        !SearchResult::<crate::types::Uid>::new(vec![4], None)
+            .into_observed_ids()
+            .may_omit
+    );
     assert_eq!(
         SearchResult::<crate::types::Uid>::new(vec![4], None)
             .into_membership()
