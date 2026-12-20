@@ -79,7 +79,8 @@ spends long enough in CPU work for it to pay.
 - **A test never waits out a real timer to pass.** A test that expects a
   teardown or drain to finish on its own bounds it well inside the budget
   and fails on expiry: the sync reattach fixture's `detach_promptly` under a
-  one-hour `detach_timeout`, the IMAP tests' join of the driver task under a
+  one-hour `detach_timeout`, the recovery attribution tests' `detach_promptly`
+  under the default one, the IMAP tests' join of the driver task under a
   bound shorter than `LOGOUT_DRAIN_TIMEOUT`. A test that is about a deadline
   runs on a paused tokio clock (`start_paused = true`) and asserts the expiry
   outcome. The deferred inventory fusion test in

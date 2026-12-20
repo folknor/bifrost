@@ -56,6 +56,16 @@ async fn attach(
     (engine, slot, id)
 }
 
+/// Detaches under a bound well inside the engine's default `detach_timeout`,
+/// so a test that leaks a `WriterHandle` (or anything else detach waits for)
+/// fails instead of quietly waiting out the teardown budget.
+async fn detach_promptly(engine: &SyncEngine, id: &AccountId) {
+    tokio::time::timeout(std::time::Duration::from_secs(1), engine.detach(id))
+        .await
+        .expect("detach waited out a teardown budget")
+        .expect("detach");
+}
+
 /// A quarantine raised by a drive of one cursor, queued while the scope was
 /// deleted and established again at the same lifecycle epoch (an
 /// establish-if-absent restoring it, say), must not quarantine the restored
@@ -114,7 +124,7 @@ async fn a_queued_quarantine_spares_a_cursor_restored_since_its_drive() {
     )
     .await;
     assert!(slot.cursors.snapshot(&scope).is_none());
-    engine.detach(&id).await.expect("detach");
+    detach_promptly(&engine, &id).await;
 }
 
 /// A drive's directive about another scope carries no identity for it.
@@ -191,7 +201,7 @@ async fn a_queued_receipt_stamped_quarantine_spares_a_cursor_restored_since() {
     )
     .await;
     assert!(slot.cursors.snapshot(&scope).is_none());
-    engine.detach(&id).await.expect("detach");
+    detach_promptly(&engine, &id).await;
 }
 
 #[tokio::test]
@@ -245,7 +255,7 @@ async fn restored_scope_walk_quarantine_rechecks_vacancy_under_the_establishment
     )
     .await;
     assert_ne!(slot.cursors.lifecycle_epoch(&scope), epoch);
-    engine.detach(&id).await.expect("detach");
+    detach_promptly(&engine, &id).await;
 }
 
 #[tokio::test]
@@ -267,27 +277,29 @@ async fn scope_attribution_spares_a_cursor_restored_after_an_inline_refusal() {
     let epoch = ctx.cursors.lifecycle_epoch(&scope);
     let fence = ctx.coverage.scope_fence(&scope);
     let reopen = ctx.reopen_lock.lock().await;
-    let mut repair = std::pin::pin!(re_establish_scope_with_backoff(
-        &ctx,
-        scope.clone(),
-        &ctx.control,
-        fence,
-        Continuation {
-            epoch,
-            origin: Origin::Resume
-        },
-    ));
-    // The repair holds the owner across its first writer exchange. Queue the
-    // install before it can return the refusal and reacquire the owner.
-    assert!(futures::poll!(&mut repair).is_pending());
-    let owner = ctx.coverage.establishment_owner(&scope);
-    let mut install = std::pin::pin!(owner.acquire_preempting());
-    assert!(futures::poll!(&mut install).is_pending());
     let restored = common::cursor_for(&scope, b"restored");
-    tokio::join!(repair, async {
-        let _owner = install.await;
-        assert!(ctx.cursors.put(restored.clone()));
-    });
+    {
+        let mut repair = std::pin::pin!(re_establish_scope_with_backoff(
+            &ctx,
+            scope.clone(),
+            &ctx.control,
+            fence,
+            Continuation {
+                epoch,
+                origin: Origin::Resume
+            },
+        ));
+        // The repair holds the owner across its first writer exchange. Queue
+        // the install before it can return the refusal and reacquire the owner.
+        assert!(futures::poll!(&mut repair).is_pending());
+        let owner = ctx.coverage.establishment_owner(&scope);
+        let mut install = std::pin::pin!(owner.acquire_preempting());
+        assert!(futures::poll!(&mut install).is_pending());
+        tokio::join!(repair, async {
+            let _owner = install.await;
+            assert!(ctx.cursors.put(restored.clone()));
+        });
+    }
     assert_eq!(ctx.cursors.snapshot(&scope), Some(restored));
     assert_eq!(ctx.cursors.lifecycle_epoch(&scope), epoch);
     // A refusal of the current registration still takes the folder offline.
@@ -304,7 +316,9 @@ async fn scope_attribution_spares_a_cursor_restored_after_an_inline_refusal() {
     .await;
     assert!(ctx.cursors.snapshot(&scope).is_none());
     drop(reopen);
-    engine.detach(&id).await.expect("detach");
+    drop(ctx);
+    drop(writer);
+    detach_promptly(&engine, &id).await;
 }
 
 /// Receipt stamps require an exact target even when the scope is vacant.
@@ -434,7 +448,7 @@ async fn an_unattributed_downgrade_tail_declines_after_a_later_replacement() {
         "the tail restarted the scope on an account its restart did not install"
     );
     drop(third);
-    engine.detach(&id).await.expect("detach");
+    detach_promptly(&engine, &id).await;
 }
 
 fn downgrade_warnings(rx: &mut crate::ChangesReceiver) -> usize {
@@ -497,7 +511,8 @@ async fn a_declined_capability_downgrade_of_a_cursorless_scope_parks_and_announc
     );
     assert_eq!(downgrade_warnings(&mut rx), 1);
     drop(ctx);
-    engine.detach(&id).await.expect("detach");
+    drop(writer);
+    detach_promptly(&engine, &id).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -548,7 +563,7 @@ async fn a_restart_waiting_for_its_owner_spares_a_replaced_cursor() {
     assert_eq!(slot.cursors.snapshot(&scope), Some(replacement));
     assert_eq!(slot.cursors.drive_generation(&scope), generation);
     assert_eq!(slot.coverage.scope_fence(&scope), coverage_fence);
-    engine.detach(&id).await.expect("detach");
+    detach_promptly(&engine, &id).await;
 }
 
 /// A walk's verdict loses its authority under the scope's owner when the
@@ -588,5 +603,6 @@ async fn a_walk_verdict_loses_authority_under_the_owner_when_its_fence_moved() {
     assert!(scoped::attribution_lost(&ctx, &scope));
     assert!(superseded.load(Ordering::Relaxed));
     drop(ctx);
-    engine.detach(&id).await.expect("detach");
+    drop(writer);
+    detach_promptly(&engine, &id).await;
 }
