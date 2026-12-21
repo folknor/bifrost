@@ -843,7 +843,7 @@ async fn unsolicited_reply_coalesced_with_an_answer_breaks_the_connection() {
         let hello = ClientId::Domain("client.example".to_owned());
         let transcript = Transcript::new("220 smtp.example\r\n")
             .expect(HELLO, "250 smtp.example\r\n")
-            .expect_coalesced("NOOP\r\n", "250 noop ok\r\n421 service closing\r\n");
+            .expect_coalesced("NOOP\r\n", "250 noop ok\r\n250 unsolicited\r\n");
         let mut connection =
             Connection::from_transcript(adapter, transcript, &hello, Dialect::Smtp)
                 .await
@@ -857,6 +857,28 @@ async fn unsolicited_reply_coalesced_with_an_answer_breaks_the_connection() {
             error.to_string().contains("unsolicited reply"),
             "expected a desynchronization error, got: {error}"
         );
+        assert!(connection.has_broken());
+    }
+}
+
+#[tokio::test]
+async fn coalesced_shutdown_preserves_status_and_breaks_the_connection() {
+    for &adapter in ADAPTERS {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let transcript = Transcript::new("220 smtp.example\r\n")
+            .expect(HELLO, "250 smtp.example\r\n")
+            .expect_coalesced("NOOP\r\n", "250 noop ok\r\n421 4.7.0 too many errors\r\n");
+        let mut connection =
+            Connection::from_transcript(adapter, transcript, &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+
+        let error = connection
+            .command(crate::transport::smtp::commands::Noop)
+            .await
+            .expect_err("421 closes the connection");
+        assert_eq!(error.status().map(u16::from), Some(421));
+        assert!(error.to_string().contains("4.7.0 too many errors"));
         assert!(connection.has_broken());
     }
 }

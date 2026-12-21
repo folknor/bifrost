@@ -223,12 +223,22 @@ fully accepted send. Reply diagnostics record numeric status codes.
 Lifecycle and submission fields have no server reply text, addresses,
 credentials or message content.
 
+## Session diagnostics
+
+`check_session()` opens a fresh connection, runs the configured greeting,
+TLS and authentication sequence, and closes it without sending NOOP. This
+lets an account setup screen report whether the credentials were accepted
+independently of the server's handling of NOOP. `probe_noop()` runs the same
+setup and sends one NOOP, returning its reply or the SMTP error with the
+server's status and text. Both use dedicated connections outside the pool.
+`test_connection()` remains the pooled boolean liveness check.
+
 ## Pool
 
 `PoolConfig` configures min idle, max size, idle timeout and the checkout
 NOOP probe:
 
-- **`max_size`**: bounds all live connections, checked out and idle, in
+- **`max_size`**: bounds live pooled connections, checked out and idle, in
   both pools. Checkout waits for a slot instead of dialing past the bound.
   Zero is rejected at checkout.
 - **`min_idle`**: defaults to 0, which starts no background worker, and

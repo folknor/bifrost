@@ -422,6 +422,27 @@ macro_rules! transport_methods {
         Ok(is_connected)
     }
 
+    /// Opens a fresh session, including TLS and authentication when configured,
+    /// then closes it without sending NOOP.
+    ///
+    /// This diagnostic uses a dedicated connection outside the pool.
+    pub $($async)* fn check_session(&self) -> Result<(), Error> {
+        let mut conn = self.inner.diagnostic_connection() $($wait)* ?;
+        conn.abort() $($wait)*;
+        Ok(())
+    }
+
+    /// Opens a fresh session and sends one NOOP, preserving the SMTP reply
+    /// on success or in the returned error.
+    ///
+    /// This diagnostic uses a dedicated connection outside the pool.
+    pub $($async)* fn probe_noop(&self) -> Result<Response, Error> {
+        let mut conn = self.inner.diagnostic_connection() $($wait)* ?;
+        let result = conn.command(super::commands::Noop) $($wait)*;
+        conn.abort() $($wait)*;
+        result
+    }
+
     /// Sends `VRFY` and returns the server response.
     ///
     /// Many servers disable `VRFY` for privacy. Negative SMTP replies are

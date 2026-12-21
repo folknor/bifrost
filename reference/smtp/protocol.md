@@ -288,6 +288,11 @@ why.
 
 ### The 421 override
 
+When a standalone command reply is followed by a complete 421 already in
+the read buffer, the reader returns the 421 with its text and leaves the
+connection broken. It checks only the bytes already buffered. Other
+unsolicited replies are protocol errors.
+
 Outside the LMTP per-recipient final drain, 421 means "closing transmission
 channel" (RFC 5321 section 4.2.3). `core::closing_channel` is asked ahead of
 every reset-or-keep decision a negative reply reaches, at every boundary,

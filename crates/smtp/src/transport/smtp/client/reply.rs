@@ -67,6 +67,23 @@ impl ReplyAssembler {
         }
     }
 
+    pub(super) fn check_command_surplus(bytes: &[u8]) -> Result<(), Error> {
+        // A server can announce shutdown immediately after a command reply.
+        // Preserve a complete 421 already buffered without waiting for more data.
+        let mut remaining = bytes;
+        let mut assembler = Self::default();
+        while !remaining.is_empty() && bytes.starts_with(b"421") {
+            match assembler.feed(remaining) {
+                Ok((_, Some(response))) if response.has_code(421) => {
+                    return Err(error::status(response));
+                }
+                Ok((consumed, None)) => remaining = &remaining[consumed..],
+                _ => break,
+            }
+        }
+        Self::check_surplus(!bytes.is_empty(), false)
+    }
+
     pub(super) fn check_surplus(buffered: bool, upgrading: bool) -> Result<(), Error> {
         if !buffered {
             return Ok(());

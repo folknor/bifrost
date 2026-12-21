@@ -770,7 +770,7 @@ impl SmtpConnection {
             self.stream.consume(consumed);
             if let Some(response) = response {
                 if mode.manages_state() {
-                    ReplyAssembler::check_surplus(!self.stream.buffer().is_empty(), false)?;
+                    ReplyAssembler::check_command_surplus(self.stream.buffer())?;
                     self.stream.get_mut().set_state(ConnectionState::Ok);
                 }
                 return ReplyAssembler::complete(response, mode);

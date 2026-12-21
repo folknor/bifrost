@@ -273,6 +273,21 @@ impl Pool {
         }
     }
 
+    pub(crate) fn diagnostic_connection(&self) -> Result<SmtpConnection, Error> {
+        if self
+            .connections
+            .lock()
+            .map_err(|_| error::internal("connection pool lock poisoned"))?
+            .is_none()
+        {
+            return Err(error::transport_shutdown());
+        }
+        self.client.connection(
+            #[cfg(feature = "tracing")]
+            &self.span,
+        )
+    }
+
     pub(crate) fn connection(self: &Arc<Self>) -> Result<PooledConnection, Error> {
         if let Some(error) = self.worker_error.get() {
             // Not `connection_io`: thread creation reports EAGAIN as

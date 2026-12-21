@@ -233,6 +233,21 @@ impl Pool {
         }
     }
 
+    pub(crate) async fn diagnostic_connection(&self) -> Result<AsyncSmtpConnection, Error> {
+        if self
+            .connections
+            .lock()
+            .map_err(|_| error::internal("connection pool lock poisoned"))?
+            .is_none()
+        {
+            return Err(error::transport_shutdown());
+        }
+        self.client.connection(
+            #[cfg(feature = "tracing")]
+            &self.span,
+        ).await
+    }
+
     pub(crate) async fn connection(self: &Arc<Self>) -> Result<PooledConnection, Error> {
         if self.config.max_size == 0 {
             return Err(error::invalid_input(

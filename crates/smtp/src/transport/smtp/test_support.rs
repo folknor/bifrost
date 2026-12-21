@@ -903,6 +903,54 @@ mod connector_tests {
     use crate::transport::smtp::extension::ClientId;
     use crate::{AsyncLmtpTransport, AsyncSmtpTransport};
 
+    #[tokio::test]
+    async fn session_check_and_noop_probe_report_separate_results() {
+        use crate::transport::smtp::authentication::Mechanism;
+
+        let setup = || {
+            Transcript::new("220 peer\r\n")
+                .expect("EHLO client\r\n", "250-peer\r\n250 AUTH PLAIN\r\n")
+                .expect("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 authenticated\r\n")
+                .expect("EHLO client\r\n", "250 peer\r\n")
+        };
+        let setup_only = setup().expect("NOOP\r\n", "250 unexpected probe\r\n");
+        let probe = setup().push(
+            "NOOP\r\n",
+            "250 2.0.0 Ok\r\n421 4.7.0 Error: too many errors\r\n",
+            false,
+            true,
+            true,
+        );
+        let transcripts = std::sync::Mutex::new(VecDeque::from([
+            setup_only.clone(),
+            probe.clone(),
+        ]));
+        let transport = AsyncSmtpTransport::builder_dangerous("invalid")
+            .hello_name(ClientId::Domain("client".into()))
+            .password("user", "pass")
+            .dangerous_allow_insecure_auth(true)
+            .authentication(vec![Mechanism::Plain])
+            .scripted_connector(ScriptedConnector::new(move || {
+                transcripts.lock().unwrap().pop_front().unwrap()
+            }))
+            .build();
+        transport.check_session().await.unwrap();
+        {
+            let state = setup_only.shared.lock().unwrap();
+            assert_eq!(state.steps.len(), 1, "setup must leave NOOP unsent");
+            assert_eq!(state.steps.front().unwrap().matched, 0);
+            assert!(state.pending_server_bytes.is_empty());
+        }
+
+        let error = transport.probe_noop().await.unwrap_err();
+        assert_eq!(error.status().map(u16::from), Some(421));
+        assert_eq!(
+            error.smtp_response().unwrap().first_line(),
+            Some("4.7.0 Error: too many errors"),
+        );
+        probe.assert_exhausted();
+    }
+
     #[test]
     fn blocking_scripted_connector_drives_smtp_and_lmtp_without_sockets() {
         for lmtp in [false, true] {
