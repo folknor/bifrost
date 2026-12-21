@@ -559,6 +559,12 @@ with `Request(PreconditionFailed)`). Native mailbox paths are the ids.
 `containers_list` maps roles ([account.md](account.md#account-roles)) and
 shared metadata ([account.md](account.md#shared-folders)).
 
+Each listed container takes its selectability from the current
+[folder registry](account.md#folder-registry). A client can show a hierarchy
+parent and skip opening it on every mail pass. A name absent from the
+registry produces no container row. CREATE and RENAME use the registry
+refreshed by LIST, so an acknowledged name alone supplies no selectability.
+
 ### Hierarchy writes
 
 Each container door runs its CREATE, RENAME or DELETE and the refresh after

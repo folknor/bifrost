@@ -125,6 +125,10 @@ of `provenance().kind`, which records the wire classification, so a consumer
 can present a native label as a folder without changing its protocol
 identity. `Container::new` keeps its arguments and every metadata builder.
 
+Use `Container::selectable` to skip opening a container and still show it
+in the hierarchy. It defaults to `true`. A provider can set it with
+`with_selectable` when discovery determines whether the container can open.
+
 `ContainerRights::may_share` reports authority to change folder sharing.
 JMAP projects `mayShare`, IMAP projects ACL administration, and EWS
 EffectiveRights leaves it unknown.

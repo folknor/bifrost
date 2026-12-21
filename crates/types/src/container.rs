@@ -248,6 +248,9 @@ pub struct Container {
     /// hierarchical mailboxes). `None` for top-level containers and
     /// for flat-namespace protocols.
     pub parent: Option<ContainerId>,
+    /// Whether this container can be opened to read its contents.
+    /// Defaults to true when the provider does not set it.
+    pub selectable: bool,
     /// Display color, when the protocol surfaces one. Only Gmail
     /// populates this (from the label's `color`); folder-shaped
     /// protocols leave it `None`. See [`ContainerStyle`].
@@ -342,6 +345,7 @@ impl Container {
             provenance,
             name,
             parent,
+            selectable: true,
             style: None,
             system: false,
             rights: None,
@@ -352,6 +356,13 @@ impl Container {
             owner_email: None,
             content_class: None,
         }
+    }
+
+    /// Set whether this container can be opened to read its contents.
+    #[must_use]
+    pub fn with_selectable(mut self, selectable: bool) -> Self {
+        self.selectable = selectable;
+        self
     }
 
     /// Set the display color.
@@ -589,6 +600,8 @@ mod tests {
         );
         assert!(c.style.is_none());
         assert!(!c.system);
+        assert!(c.selectable);
+        assert!(!c.clone().with_selectable(false).selectable);
         assert!(c.rights.is_none());
         assert!(c.is_subscribed.is_none());
         // A container is personal-namespace, unowned, and untyped unless

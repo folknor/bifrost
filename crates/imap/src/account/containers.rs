@@ -484,6 +484,7 @@ fn container_from_folder_entry(
     // IMAP mailboxes carry no container color, and IMAP is folder-shaped
     // (special-use maps into `role`), so `style` and `system` keep their
     // `Container::new` defaults.
+    .with_selectable(entry.selectable())
     .with_namespace(namespace)
     .with_owner(entry.shared_owner.clone())
     .with_owner_local_id(entry.shared_owner.as_ref().map(|_| native.clone()))

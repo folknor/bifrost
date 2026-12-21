@@ -61,6 +61,32 @@ fn container_projection_namespaces_shared_folder_and_leaves_personal_alone() {
     assert!(container.rights.is_none());
 }
 
+#[test]
+fn container_selectability_follows_live_registry() {
+    let name = MailboxName::new("Parent").unwrap();
+    let row = |attributes| MailboxInfo {
+        name: name.clone(),
+        attributes,
+        ..Default::default()
+    };
+    let registry =
+        FolderRegistry::from_lists(vec![row(vec![MailboxAttribute::NonExistent])], Vec::new());
+    let selectable = || {
+        let entry = registry.get(&name).unwrap();
+        container_from_folder_entry(&entry, "Parent".into()).selectable
+    };
+    assert!(!selectable());
+    registry.apply_mailbox_event(row(Vec::new()));
+    assert!(selectable());
+    registry.apply_mailbox_event(row(vec![MailboxAttribute::NoSelect]));
+    assert!(!selectable());
+
+    let registry = registry_with_shared(Some("l"));
+    let name = MailboxName::new("Shared/alice/Reports").unwrap();
+    let entry = registry.get(&name).unwrap();
+    assert!(!container_from_folder_entry(&entry, "Reports".into()).selectable);
+}
+
 // The rights projection has to survive the case where the personal
 // `LIST "" "*"` ALSO returned the shared path (RFC 2342 permits it and
 // several servers do it). Before the precedence fix the overlapping entry
