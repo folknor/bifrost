@@ -521,7 +521,7 @@ mod tests {
         // would issue a mailFolders request, which the URL check below sees.
         let empty = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({ "value": [] }),
             )
         };
@@ -529,7 +529,7 @@ mod tests {
         // not-found answer leaves the listing order.
         let no_inbox = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::NOT_FOUND,
+                http::StatusCode::NOT_FOUND,
                 serde_json::json!({ "error": { "code": "ErrorItemNotFound", "message": "none" } }),
             )
         };
@@ -538,7 +538,7 @@ mod tests {
             empty(),
             empty(),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({ "value": [{ "id": "relisted", "displayName": "Relisted" }] }),
             ),
             no_inbox(),
@@ -628,8 +628,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_emits_calendar_and_nested_contact_scopes() {
         let client = GraphClient::new("token");
-        let json =
-            |value| crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, value);
+        let json = |value| crate::client::ScriptedRestResponse::json(http::StatusCode::OK, value);
         client.script_rest([
             json(serde_json::json!({ "id": "inbox" })),
             json(serde_json::json!({ "value": [
@@ -684,8 +683,7 @@ mod tests {
     #[tokio::test]
     async fn discovery_puts_the_primary_inbox_first() {
         let client = GraphClient::new("token");
-        let json =
-            |value| crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, value);
+        let json = |value| crate::client::ScriptedRestResponse::json(http::StatusCode::OK, value);
         client.script_rest([
             json(serde_json::json!({ "id": "AAMkInbox" })),
             json(serde_json::json!({ "value": [] })),
@@ -734,18 +732,18 @@ mod tests {
         let client = GraphClient::new("token");
         let inbox = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({ "id": "inbox" }),
             )
         };
         client.script_rest([
             inbox(),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::FORBIDDEN,
+                http::StatusCode::FORBIDDEN,
                 serde_json::json!({ "error": { "code": "ErrorAccessDenied", "message": "denied" } }),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({ "value": [] }),
             ),
         ]);
@@ -770,7 +768,7 @@ mod tests {
         client.script_rest([
             inbox(),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::BAD_REQUEST,
+                http::StatusCode::BAD_REQUEST,
                 serde_json::json!({ "error": { "code": "BadRequest", "message": "bad" } }),
             ),
         ]);
@@ -784,10 +782,10 @@ mod tests {
         use futures::StreamExt;
 
         let response = |status, value| crate::client::ScriptedRestResponse::json(status, value);
-        let empty = || response(reqwest::StatusCode::OK, serde_json::json!({"value": []}));
+        let empty = || response(http::StatusCode::OK, serde_json::json!({"value": []}));
         let primary = GraphClient::new("primary");
         primary.script_rest([
-            response(reqwest::StatusCode::OK, serde_json::json!({"id": "inbox"})),
+            response(http::StatusCode::OK, serde_json::json!({"id": "inbox"})),
             empty(),
             empty(),
         ]);
@@ -795,7 +793,7 @@ mod tests {
         seed_inbox(&account).await;
         let denied = GraphClient::new("denied").for_shared_mailbox("Denied@contoso.com");
         denied.script_rest([response(
-            reqwest::StatusCode::FORBIDDEN,
+            http::StatusCode::FORBIDDEN,
             serde_json::json!({
                 "error": {"code": "ErrorAccessDenied", "message": "denied"}
             }),

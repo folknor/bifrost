@@ -366,7 +366,7 @@ pub(crate) fn update(
                         &native_event_id,
                         &target_calendar.0,
                     ),
-                    reqwest::Method::POST,
+                    http::Method::POST,
                     Some(&json!({})),
                     bifrost_net::ReplayPolicy::Never,
                 )
@@ -471,7 +471,7 @@ pub(crate) fn update(
             .calendar()
             .execute_if_match(
                 &url,
-                reqwest::Method::PATCH,
+                http::Method::PATCH,
                 Some(&google_patch),
                 if_match.as_deref(),
                 bifrost_net::ReplayPolicy::Never,
@@ -890,7 +890,7 @@ pub(crate) fn delete_if_version(
             .calendar()
             .execute_if_match(
                 &url,
-                reqwest::Method::DELETE,
+                http::Method::DELETE,
                 None::<&()>,
                 expected,
                 bifrost_net::ReplayPolicy::Never,
@@ -948,7 +948,7 @@ pub(crate) fn rsvp_if_version(
             .calendar()
             .execute_if_match(
                 &event_url(client.calendar_base(), &calendar_id, &event_id),
-                reqwest::Method::PATCH,
+                http::Method::PATCH,
                 Some(&patch),
                 expected,
                 bifrost_net::ReplayPolicy::Never,
@@ -2730,7 +2730,7 @@ mod tests {
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use bifrost_types::RecoveryClass;
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
     use bifrost_types::RecurrenceEdit;
@@ -2832,7 +2832,7 @@ mod tests {
     fn canned_json(status: StatusCode, value: serde_json::Value) -> Canned {
         Canned::Response {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(serde_json::to_vec(&value).expect("fixture serializes")),
         }
     }
@@ -3079,8 +3079,8 @@ mod tests {
             .unwrap();
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
         let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(
@@ -3125,8 +3125,8 @@ mod tests {
             .unwrap();
         let requests = script.requests();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[1].method, reqwest::Method::POST);
-        assert_eq!(requests[2].method, reqwest::Method::PATCH);
+        assert_eq!(requests[1].method, http::Method::POST);
+        assert_eq!(requests[2].method, http::Method::PATCH);
         assert_eq!(
             requests[2].headers.get("If-Match").unwrap(),
             "\"destination\""
@@ -3268,7 +3268,7 @@ mod tests {
             assert_eq!(error.kind(), &AccountErrorKind::Unsupported(AccountOperation::EventUpdate));
             let requests = script.requests();
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[0].method, http::Method::GET);
         }
     }
 
@@ -3297,7 +3297,7 @@ mod tests {
             );
             let requests = script.requests();
             assert_eq!(requests.len(), 1, "{lossy:?}: only the read went out");
-            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[0].method, http::Method::GET);
         }
     }
 
@@ -4745,7 +4745,7 @@ mod tests {
             let requests = script.requests();
             assert_eq!(requests.len(), if with_edit { 2 } else { 1 });
             if with_edit {
-                assert_eq!(requests[1].method, reqwest::Method::PATCH);
+                assert_eq!(requests[1].method, http::Method::PATCH);
                 assert!(
                     requests[1]
                         .url
@@ -4790,10 +4790,10 @@ mod tests {
 
     #[tokio::test]
     async fn failed_patch_after_move_keeps_its_classification_and_records_the_move() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::HeaderName::from_static("x-goog-request-id"),
-            reqwest::header::HeaderValue::from_static("req-77"),
+            http::header::HeaderName::from_static("x-goog-request-id"),
+            http::header::HeaderValue::from_static("req-77"),
         );
         let denied_body = Bytes::from(
             serde_json::to_vec(&json!({
@@ -4887,17 +4887,17 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::POST);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::POST);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert_eq!(direct_script.requests().len(), 1);
     }
 
     #[tokio::test]
     async fn rate_limit_after_move_continues_at_destination_without_repeating_move() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static("42"),
+            http::header::RETRY_AFTER,
+            http::header::HeaderValue::from_static("42"),
         );
         let rate_limited = Canned::Response {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -4965,9 +4965,9 @@ mod tests {
             .expect("destination continuation succeeds");
         let requests = script.requests();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].method, reqwest::Method::POST);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
-        assert_eq!(requests[2].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::POST);
+        assert_eq!(requests[1].method, http::Method::PATCH);
+        assert_eq!(requests[2].method, http::Method::PATCH);
         assert_eq!(requests[1].url, requests[2].url);
         assert_eq!(requests[1].body, requests[2].body);
     }
@@ -5035,7 +5035,7 @@ mod tests {
             1,
             "no move may be issued for a patch that can never be applied"
         );
-        assert_eq!(requests[0].method, reqwest::Method::GET);
+        assert_eq!(requests[0].method, http::Method::GET);
     }
 
     #[tokio::test]
@@ -5713,7 +5713,7 @@ mod tests {
             ));
             let requests = script.requests();
             assert_eq!(requests.len(), 1, "only the read went out");
-            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[0].method, http::Method::GET);
         }
     }
 
@@ -5735,7 +5735,7 @@ mod tests {
         .unwrap();
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
         let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(body, json!({"end": {"date": "2026-06-05"}}));
@@ -5790,11 +5790,11 @@ mod tests {
             )
             .await;
             let requests = script.requests();
-            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[0].method, http::Method::GET);
             if accepted {
                 let _ = result.expect("ordered or indeterminate bounds are writable");
                 assert_eq!(requests.len(), 2);
-                assert_eq!(requests[1].method, reqwest::Method::PATCH);
+                assert_eq!(requests[1].method, http::Method::PATCH);
                 assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
             } else {
                 let error = result.expect_err("an inverted bound must be refused");
@@ -5836,7 +5836,7 @@ mod tests {
         );
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
+        assert_eq!(requests[0].method, http::Method::GET);
     }
 
     #[tokio::test]

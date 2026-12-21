@@ -3,14 +3,14 @@
 bifrost-smtp and bifrost-imap speak SMTP, LMTP, IMAP and ManageSieve over
 their own sockets. The account plumbing they share with the HTTP clients
 (credentials, token sources, bandwidth budgets, the transport error) lives in
-bifrost-net-core so they need not compile reqwest, hyper or h2. imap's default
+bifrost-net-core so they need no HTTP or WebSocket implementation. imap's default
 `dav` feature composes CardDAV and CalDAV, which are HTTP, so imap is checked
 with default features off. bifrost-sync uses net-core for bandwidth controls.
 
 Each shape is resolved on its own (`cargo tree -p`), over normal edges only,
 so neither a sibling member nor a dev-dependency can enable a feature that
-pulls the stack in. A positive control (imap with `dav`) proves the check can
-see the stack at all, so an empty answer is never vacuous.
+pulls the stack in. The IMAP DAV and JMAP WebSocket controls must see
+each of the straumr crates they exercise.
 
 Prints "http-free ok" on success; anything else is a failure.
 """
@@ -18,14 +18,19 @@ Prints "http-free ok" on success; anything else is a failure.
 import subprocess
 import sys
 
-FORBIDDEN = {"reqwest", "hyper", "hyper-util", "h2"}
+HTTP = {"straumr-http", "straumr-http-core", "straumr-proxy"}
+WEB = HTTP | {"straumr-ws"}
+FORBIDDEN = WEB | {"reqwest", "hyper", "hyper-util", "h2", "tokio-websockets"}
 
-# (label, cargo tree args, must the stack be present?)
+# Each control names the stack it must see. A legacy dependency can
+# never satisfy the control for its replacement.
 SHAPES = [
-    ("bifrost-smtp, all features", ["-p", "bifrost-smtp", "--all-features"], False),
-    ("bifrost-imap, no default features", ["-p", "bifrost-imap", "--no-default-features"], False),
-    ("bifrost-sync, all features", ["-p", "bifrost-sync", "--all-features"], False),
-    ("bifrost-imap with dav (control)", ["-p", "bifrost-imap"], True),
+    ("bifrost-net-core, all features", ["-p", "bifrost-net-core", "--all-features"], None),
+    ("bifrost-smtp, all features", ["-p", "bifrost-smtp", "--all-features"], None),
+    ("bifrost-imap, no default features", ["-p", "bifrost-imap", "--no-default-features"], None),
+    ("bifrost-sync, all features", ["-p", "bifrost-sync", "--all-features"], None),
+    ("bifrost-imap with dav (control)", ["-p", "bifrost-imap"], HTTP),
+    ("bifrost-jmap with websockets (control)", ["-p", "bifrost-jmap", "--features", "websockets"], WEB),
 ]
 
 
@@ -42,12 +47,12 @@ def reachable(args):
 def main():
     failed = False
     for label, args, expected in SHAPES:
-        found = sorted(reachable(args) & FORBIDDEN)
-        if expected and not found:
-            print(f"{label}: control found none of {sorted(FORBIDDEN)}; the check is blind")
+        found = reachable(args) & FORBIDDEN
+        if expected and expected - found:
+            print(f"{label}: control missing {sorted(expected - found)}")
             failed = True
         elif not expected and found:
-            print(f"{label}: reaches {found}")
+            print(f"{label}: reaches {sorted(found)}")
             failed = True
     if failed:
         return 1

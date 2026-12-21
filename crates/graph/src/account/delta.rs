@@ -334,7 +334,7 @@ mod tests {
 
     fn account(page: Value) -> (GraphAccount, GraphClient) {
         let client = GraphClient::new("token");
-        client.script_rest([ScriptedRestResponse::json(reqwest::StatusCode::OK, page)]);
+        client.script_rest([ScriptedRestResponse::json(http::StatusCode::OK, page)]);
         (
             GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions),
             client,

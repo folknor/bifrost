@@ -588,10 +588,23 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
         Error::Transport {
             kind: crate::error::TransportFailure::Io(crate::error::IoFailure(source)),
             ..
-        } => Translation::new(PrimaryCause::Transport(TransportCause::new(
-            TransportErrorKind::Network,
-            Some(DiagnosticText::support_only(source.to_string())),
-        ))),
+        } => {
+            let mut translation = Translation::new(PrimaryCause::Transport(TransportCause::new(
+                TransportErrorKind::Network,
+                Some(DiagnosticText::support_only(source.to_string())),
+            )));
+            // Both IMAP and ManageSieve wrap the handshake in io::Error.
+            // Keep the recovery class and expose the policy refusal without
+            // requiring callers to parse support-only diagnostics.
+            if source
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::tls::TlsError>())
+                .is_some_and(crate::tls::TlsError::is_extended_master_secret_required)
+            {
+                translation.native_code = Some("TLS_EXTENDED_MASTER_SECRET_REQUIRED".into());
+            }
+            translation
+        }
         Error::Transport {
             kind: crate::error::TransportFailure::Timeout,
             ..

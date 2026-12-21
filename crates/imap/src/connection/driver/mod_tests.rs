@@ -435,8 +435,8 @@ async fn run_read_frame(
     let mut state = super::super::state::ProtocolState::new();
     let (client, mut server) = tokio::io::duplex(1024);
     server.write_all(wire).await.unwrap();
-    let mut reader = super::super::wire::WireReader::new(super::super::stream::ImapStream::Memory(
-        super::super::stream::Tracked::new(client),
+    let mut reader = super::super::wire::WireReader::new(super::super::stream::ImapStream::Plain(
+        super::super::stream::Tracked::memory(client),
     ));
     let result = read_loop::ReadLoop::next(
         &mut reader,

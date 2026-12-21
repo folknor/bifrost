@@ -26,10 +26,11 @@ use bifrost_types::{
     StepTargets, TargetRef, TargetRole,
 };
 use bytes::Bytes;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, StatusCode, Url};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use http::{Method, StatusCode};
 #[cfg(test)]
 use tokio::time::Instant;
+use url::Url;
 
 /// The WebDAV `Destination` header, lowercased so it is both a valid
 /// `HeaderName::from_static` argument and the key `HeaderMap` stores it under.
@@ -1243,7 +1244,7 @@ impl DavDispatch {
         if let Some(tag) = if_match {
             let value = HeaderValue::from_str(&tag.to_header())
                 .map_err(|error| local_error(operation, error.to_string(), self.protocol))?;
-            request = request.header(reqwest::header::IF_MATCH, value);
+            request = request.header(http::header::IF_MATCH, value);
         }
         let Evidenced {
             response,
@@ -1720,14 +1721,14 @@ fn put_effect(operation: AccountOperation, headers: &HeaderMap) -> StepEffect {
 
 fn creates_with_put(headers: &HeaderMap) -> bool {
     headers
-        .get(reqwest::header::IF_NONE_MATCH)
+        .get(http::header::IF_NONE_MATCH)
         .is_some_and(|value| value == "*")
 }
 
 fn tracks_request_url(method: &Method, headers: &HeaderMap) -> bool {
     *method == Method::DELETE
         || (*method == Method::PUT
-            && (creates_with_put(headers) || headers.contains_key(reqwest::header::IF_MATCH)))
+            && (creates_with_put(headers) || headers.contains_key(http::header::IF_MATCH)))
 }
 
 fn reconciliation_target<'a>(
@@ -1787,7 +1788,7 @@ mod tests {
     use bifrost_types::{
         AccountErrorKind, AuthErrorKind, Cause, ProtocolErrorKind, TransmissionState,
     };
-    use reqwest::header::HeaderMap;
+    use http::header::HeaderMap;
     use std::sync::atomic::Ordering;
 
     use super::*;
@@ -2126,7 +2127,7 @@ mod tests {
             body: Bytes::from_static(body),
         };
         let mut redirect_headers = HeaderMap::new();
-        redirect_headers.insert(reqwest::header::LOCATION, "/next".parse().unwrap());
+        redirect_headers.insert(http::header::LOCATION, "/next".parse().unwrap());
         let script = dav_script([
             response(StatusCode::SERVICE_UNAVAILABLE, b"retry"),
             Canned::Response {
@@ -2938,7 +2939,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut undecodable = HeaderMap::new();
         undecodable.insert(
-            reqwest::header::LOCATION,
+            http::header::LOCATION,
             HeaderValue::from_bytes(b"/caf\xe9").expect("obs-text is a legal header value"),
         );
         for (steps, requests, label) in [

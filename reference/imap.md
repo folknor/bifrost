@@ -1,7 +1,7 @@
 # bifrost-imap reference
 
 `bifrost-imap` is the IMAP client crate: a driver-task connection model
-derived from Daaki, over Tokio and native-tls only, and an `Account`
+derived from Daaki, over Tokio and `straumr-tls`, and an `Account`
 implementation with optional SMTP submission, ManageSieve filters, and
 composed CardDAV and CalDAV accounts. This page lists the subsystem pages and
 holds only the contracts every subsystem shares; read the page for the
@@ -18,6 +18,10 @@ Consumers construct `ImapAccountFactory` and use it through
 - the UID polling surface: `ImapPoller`, `ImapMessageRef`, `InvalidImapRef`,
   `ImapMessageView` (the account's `WireView`), `FolderObservation`,
   `UidScan`, `UidListing`, `UidPage`, `RawMessage`, `Uid` and `UidValidity`
+
+The `tls` module re-exports `bifrost_net_core::tls`. You can share a
+`TlsConnector` across IMAP, ManageSieve and SMTP submission by calling
+`with_tls_connector` on each configuration.
 
 Raw IMAP, ManageSieve, parser, command, protocol-error and sync-helper
 surfaces are crate-internal.

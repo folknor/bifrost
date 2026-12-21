@@ -21,7 +21,7 @@ fn policy() -> bifrost_net::RetryPolicy {
 async fn graph_unconditional_absolute_patch_replays_after_a_drop() {
     let client = GraphClient::new("token");
     client.script_wire(
-        [dropped(), canned(reqwest::StatusCode::NO_CONTENT, b"")],
+        [dropped(), canned(http::StatusCode::NO_CONTENT, b"")],
         policy(),
     );
     let account =
@@ -40,7 +40,7 @@ async fn graph_unconditional_absolute_patch_replays_after_a_drop() {
 async fn graph_unabsorbed_delete_is_not_replayed() {
     let client = GraphClient::new("token");
     client.script_wire(
-        [dropped(), canned(reqwest::StatusCode::NO_CONTENT, b"")],
+        [dropped(), canned(http::StatusCode::NO_CONTENT, b"")],
         policy(),
     );
     let account =
@@ -62,7 +62,7 @@ async fn graph_read_batch_replays_and_mutation_batch_does_not() {
         client.script_wire(
             [
                 dropped(),
-                canned(reqwest::StatusCode::OK, br#"{"responses":[]}"#),
+                canned(http::StatusCode::OK, br#"{"responses":[]}"#),
             ],
             policy(),
         );
@@ -91,9 +91,9 @@ async fn event_patch(conditional: bool) {
     let client = GraphClient::new("token");
     client.script_wire(
         [
-            canned(reqwest::StatusCode::OK, br#"{"id":"e1","subject":"old"}"#),
+            canned(http::StatusCode::OK, br#"{"id":"e1","subject":"old"}"#),
             dropped(),
-            canned(reqwest::StatusCode::NO_CONTENT, b""),
+            canned(http::StatusCode::NO_CONTENT, b""),
         ],
         policy(),
     );
@@ -126,7 +126,7 @@ async fn event_patch(conditional: bool) {
         client
             .rest_requests()
             .iter()
-            .filter(|r| r.method == reqwest::Method::PATCH)
+            .filter(|r| r.method == http::Method::PATCH)
             .count(),
         1
     );

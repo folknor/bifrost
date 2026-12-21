@@ -104,8 +104,8 @@ mod tests {
     use bifrost_net::test_support::Canned;
     use bifrost_types::{AccountErrorKind, AuthErrorKind, ProtocolErrorKind};
     use bytes::Bytes;
-    use reqwest::StatusCode;
-    use reqwest::header::HeaderMap;
+    use http::StatusCode;
+    use http::header::HeaderMap;
 
     use super::*;
     use crate::DavCredentials;

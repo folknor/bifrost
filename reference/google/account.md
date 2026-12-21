@@ -39,7 +39,7 @@ the request's surface explicitly; URL spelling never selects quota, concurrency
 or error attribution. After the Gmail view is selected,
 `gmail::endpoint::GmailEndpoint` resolves the path once and owns its quota
 cost, its data-concurrency admission and its payload-door classification. The
-shared request funnel takes `reqwest::Method`.
+shared request funnel takes `http::Method`.
 
 Rate limits are registered against hosts derived from the configured bases.
 Each bucket is scoped by engine account identity and API surface, and the send

@@ -113,7 +113,7 @@ mod tests {
         ThrottleScope,
     };
     use bytes::Bytes;
-    use reqwest::{
+    use http::{
         StatusCode,
         header::{HeaderMap, HeaderValue, RETRY_AFTER},
     };
@@ -374,11 +374,7 @@ mod tests {
             ),
             _ => unreachable!(),
         };
-        assert!(
-            client
-                .gmail_quota_cost(&url, reqwest::Method::GET)
-                .is_none()
-        );
+        assert!(client.gmail_quota_cost(&url, http::Method::GET).is_none());
         let error = into_account_error(
             match surface {
                 ApiSurface::Calendar => client.calendar().get::<serde_json::Value>(&url).await,
@@ -588,7 +584,7 @@ mod tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::LOCATION,
+            http::header::LOCATION,
             HeaderValue::from_str(&format!("{base}{}", path(to))).unwrap(),
         );
         let script = ScriptedDispatch::new([
@@ -620,7 +616,7 @@ mod tests {
             .execute_on(
                 from,
                 &url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None::<&()>,
                 None,
                 bifrost_net::ReplayPolicy::Idempotent,
@@ -668,7 +664,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn review_r1_same_surface_redirect_remains_supported() {
         let mut headers = HeaderMap::new();
-        headers.insert(reqwest::header::LOCATION, "/labels".parse().unwrap());
+        headers.insert(http::header::LOCATION, "/labels".parse().unwrap());
         let script = ScriptedDispatch::new([
             Canned::Response {
                 status: StatusCode::TEMPORARY_REDIRECT,

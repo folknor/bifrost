@@ -8,8 +8,8 @@ use bifrost_types::{
     SyncStateErrorKind,
 };
 use bytes::Bytes;
-use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
+use http::StatusCode;
+use http::header::{HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 
 fn body(json: &str) -> Bytes {
     Bytes::copy_from_slice(json.as_bytes())

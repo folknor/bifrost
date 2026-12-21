@@ -30,8 +30,17 @@ pub use account::{
     ImapPoller, InvalidImapRef, ManageSieveConfig, RawMessage, SmtpSubmissionConfig,
     SubmissionCredentials, SubmissionTls, UidListing, UidPage, UidScan,
 };
+/// Shared TLS policy for IMAP, ManageSieve and SMTP submission.
+pub use bifrost_net_core::tls;
 pub use connection::ImapConfig;
 pub use types::{AuthPolicy, Credentials, Uid, UidValidity};
+
+// Put the test duplex below TLS so upgrades and all subsequent I/O use
+// the same stream variants as a network connection.
+#[cfg(not(test))]
+type Socket = tokio::net::TcpStream;
+#[cfg(test)]
+type Socket = tokio_util::either::Either<tokio::net::TcpStream, tokio::io::DuplexStream>;
 
 pub(crate) use connection::ImapConnection;
 pub(crate) use error::Error;

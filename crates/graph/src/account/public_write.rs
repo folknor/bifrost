@@ -1138,8 +1138,8 @@ mod tests {
 
     fn typed_write_reply(body: String) -> Canned {
         Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: body.into(),
         }
     }
@@ -1335,7 +1335,7 @@ mod tests {
         use crate::account::{GraphClient, PushMode};
         use crate::account::{cursor::PublicFolderRouting, foreign::encode_public_item_id, mutate};
         use bifrost_types::{Account, BulkMutationOutcome, BulkStop};
-        use reqwest::{StatusCode, header::HeaderMap};
+        use http::{StatusCode, header::HeaderMap};
 
         let script = ScriptedDispatch::new(
             [
@@ -1405,7 +1405,7 @@ mod tests {
     async fn public_bulk_write_uses_single_ews_verdicts_and_never_replays() {
         use crate::account::{GraphClient, PushMode};
         use crate::account::{cursor::PublicFolderRouting, foreign::encode_public_item_id, mutate};
-        use reqwest::{StatusCode, header::HeaderMap};
+        use http::{StatusCode, header::HeaderMap};
 
         let script = ScriptedDispatch::new(
             [
@@ -1618,7 +1618,7 @@ mod tests {
             public_folder::PublicFolderMeta,
         };
         use bifrost_types::MembershipScope;
-        use reqwest::{StatusCode, header::HeaderMap};
+        use http::{StatusCode, header::HeaderMap};
 
         let script = ScriptedDispatch::new([
             answer("MoveItem", "Success", "NoError",
@@ -1772,7 +1772,7 @@ mod tests {
             public_folder::PublicFolderMeta,
         };
         use bifrost_types::MembershipScope;
-        use reqwest::{StatusCode, header::HeaderMap};
+        use http::{StatusCode, header::HeaderMap};
 
         let json = |body: &str| (body.to_owned(), true);
         let soap = |body: String| (body, false);
@@ -1830,7 +1830,7 @@ mod tests {
                 let mut headers = HeaderMap::new();
                 if json {
                     headers.insert(
-                        reqwest::header::CONTENT_TYPE,
+                        http::header::CONTENT_TYPE,
                         "application/json".parse().expect("header"),
                     );
                 }

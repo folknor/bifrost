@@ -30,8 +30,8 @@ use std::time::Duration;
 use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_net};
 use bifrost_net::{AccountId, AccountNet, AccountSpec, FollowRedirects, NetConfig, RetryPolicy};
 use bytes::Bytes;
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use http::StatusCode;
+use http::header::HeaderMap;
 
 /// A redirect to `location`, for driving the dispatcher's hop walk.
 ///
@@ -47,7 +47,7 @@ use reqwest::header::HeaderMap;
 pub fn dav_redirect(status: StatusCode, location: &str) -> Canned {
     let mut headers = HeaderMap::new();
     headers.insert(
-        reqwest::header::LOCATION,
+        http::header::LOCATION,
         location.parse().expect("valid Location header"),
     );
     Canned::Response {
@@ -65,7 +65,7 @@ pub fn dav_redirect(status: StatusCode, location: &str) -> Canned {
 /// of at each of the call sites.
 #[derive(Debug, Clone)]
 pub struct DavTranscript {
-    pub method: reqwest::Method,
+    pub method: http::Method,
     pub url: String,
     pub headers: HeaderMap,
     pub body: String,

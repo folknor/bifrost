@@ -1434,7 +1434,7 @@ pub(crate) async fn fetch_message_observation(
     let value: Value = match client.get_json(Resource::Outlook, &path).await {
         Ok(value) => value,
         Err(error) => {
-            if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) {
+            if error.response_status() == Some(http::StatusCode::NOT_FOUND) {
                 account
                     .etag_index
                     .lock()
@@ -1874,7 +1874,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 200, "body": {"id": "m2"}}]}),
             )]);
         let events = bulk_set_flags_stream(
@@ -1984,7 +1984,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::NOT_FOUND,
+                http::StatusCode::NOT_FOUND,
                 json!({"error": {"code": "ErrorItemNotFound", "message": "gone"}}),
             )]);
         let events = bulk_move_stream(
@@ -2019,15 +2019,15 @@ mod tests {
         let account = shared_account();
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "AAMkArchive"}),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "m1", "@odata.etag": "v1"}),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 201, "body": {"id": "m2"}}]}),
             ),
         ]);
@@ -2050,7 +2050,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_move_404_checks_the_source_before_skipping() {
         use crate::client::ScriptedRestResponse;
-        use reqwest::StatusCode;
+        use http::StatusCode;
 
         for source_missing in [false, true] {
             let account = shared_account();
@@ -2140,7 +2140,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 200, "body": {"id": "m2"}}]}),
             )]);
         let events = bulk_set_flags_if_version_stream(
@@ -2216,7 +2216,7 @@ mod tests {
             .lock()
             .insert("m1".into(), GraphETag::from_odata_annotation("W/\"new\""));
         account.mailboxes.primary().script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"responses": [
                 {"id": "0", "status": 412, "body": {"error": {"code": "ErrorIrresolvableConflict", "message": "stale"}}},
                 {"id": "1", "status": 200, "body": {"id": "m2"}}
@@ -2286,10 +2286,10 @@ mod tests {
             GraphETag::from_odata_annotation("W/\"cached\""),
         );
         account.mailboxes.primary().script_rest([
-            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "responses": [{"id": "0", "status": 200, "body": {"id": "m1"}}]
             })),
-            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "responses": [
                     {"id": "0", "status": 412, "body": {"error": {"code": "ErrorIrresolvableConflict", "message": "stale"}}},
                     {"id": "1", "status": 200, "body": {"id": "m2"}}
@@ -2419,14 +2419,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id": "m1", "changeKey": "CK1"}],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "m1", "@odata.etag": "W/\"CK1\""}),
             ),
         ]);
@@ -3272,7 +3272,7 @@ mod tests {
                 .mailboxes
                 .primary()
                 .script_rest([crate::client::ScriptedRestResponse::json(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     json!({"responses": [{"id": "0", "status": 200, "body": {"id": "m1"}}]}),
                 )]);
             let events = submit_batch(
@@ -3316,7 +3316,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 200, "body": {"id": "m1"}}]}),
             )]);
         let events = submit_batch(
@@ -3538,7 +3538,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({ "responses": [{ "id": "0", "status": 204 }] }),
             )]);
         let targets: AccountStream<ObjectId> =
@@ -3592,7 +3592,7 @@ mod tests {
             ),
             (
                 Canned::Response {
-                    status: reqwest::StatusCode::BAD_REQUEST,
+                    status: http::StatusCode::BAD_REQUEST,
                     headers: Default::default(),
                     body: bytes::Bytes::from_static(b"{}"),
                 },
@@ -3600,7 +3600,7 @@ mod tests {
             ),
             (
                 Canned::Response {
-                    status: reqwest::StatusCode::FORBIDDEN,
+                    status: http::StatusCode::FORBIDDEN,
                     headers: Default::default(),
                     body: bytes::Bytes::from_static(b"{}"),
                 },
@@ -3608,7 +3608,7 @@ mod tests {
             ),
             (
                 Canned::Response {
-                    status: reqwest::StatusCode::OK,
+                    status: http::StatusCode::OK,
                     headers: Default::default(),
                     body: bytes::Bytes::from_static(b"not JSON"),
                 },
@@ -3622,7 +3622,7 @@ mod tests {
                 [
                     failure,
                     Canned::Response {
-                        status: reqwest::StatusCode::OK,
+                        status: http::StatusCode::OK,
                         headers: Default::default(),
                         body: bytes::Bytes::from_static(
                             b"{\"responses\":[{\"id\":\"0\",\"status\":204}]}",
@@ -3697,8 +3697,8 @@ mod tests {
         account.mailboxes.primary().script_rest([
             // A 404 preflight now means the message vanished and is skipped, so
             // the preflight failure kept here must be a different refusal.
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::BAD_REQUEST),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::BAD_REQUEST),
         ]);
         let events = submit_batch(
             &account,
@@ -3750,17 +3750,17 @@ mod tests {
         }
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "archive"}),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [
                     {"id": "0", "status": 201, "body": {"id": "moved0"}},
                     {"id": "2", "status": 404, "body": {"error": {"code": "ErrorItemNotFound"}}},
                 ]}),
             ),
-            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "m2"})),
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "m2"})),
         ]);
         let stop = BulkStop::default();
         let mut stream = bulk_move_stoppable(
@@ -3808,10 +3808,10 @@ mod tests {
         }
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "archive"}),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::BAD_REQUEST),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::BAD_REQUEST),
         ]);
         let events = submit_batch(
             &account,
@@ -3865,7 +3865,7 @@ mod tests {
             .mailboxes
             .primary()
             .script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 204}]}),
             )]);
         let stop = BulkStop::default();
@@ -3901,11 +3901,11 @@ mod tests {
         let now = tokio::time::Instant::now();
         client.script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": 204}]}),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "1", "status": 204}]}),
             ),
         ]);

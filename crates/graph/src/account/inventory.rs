@@ -635,7 +635,7 @@ mod tests {
         let account = test_account();
         let client = account.mailboxes.primary();
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/repaired"
             }),
@@ -674,7 +674,7 @@ mod tests {
 
         let requests = client.take_rest_requests();
         assert_eq!(requests.len(), 1);
-        let url = reqwest::Url::parse(&requests[0].url).unwrap();
+        let url = url::Url::parse(&requests[0].url).unwrap();
         assert!(
             url.path()
                 .ends_with("/calendars/calendar/calendarView/delta")
@@ -696,13 +696,13 @@ mod tests {
         let next_url = "https://graph.microsoft.com/v1.0/next-page";
         let repair_url = "https://graph.microsoft.com/v1.0/repaired";
         client.script_rest([
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "value": [{"id": "added", "parentFolderId": "inbox"}], "@odata.nextLink": next_url
             })),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "value": [], "@odata.deltaLink": repair_url
             })),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "value": [{"id": "added", "@removed": {"reason": "deleted"}}],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/after-deletion"
             })),
@@ -859,14 +859,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id": "one", "changeKey": "ck-one"}],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id": "two", "changeKey": "ck-two"}]
                 }),
@@ -921,14 +921,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id": "one", "changeKey": "ck-one"}],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id": "two", "changeKey": "ck-two"}],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
@@ -979,7 +979,7 @@ mod tests {
         };
         let first_client = GraphClient::new("token");
         first_client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{"id": "one", "changeKey": "ck-one"}],
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
@@ -998,7 +998,7 @@ mod tests {
 
         let resumed_client = GraphClient::new("token");
         resumed_client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{"id": "two", "changeKey": "ck-two"}],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
@@ -1028,7 +1028,7 @@ mod tests {
     async fn inventory_tombstone_evicts_its_cached_etag() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{"id":"gone", "@removed":{"reason":"deleted"}}],
                 "@odata.deltaLink":"https://graph.microsoft.com/v1.0/delta"
@@ -1077,7 +1077,7 @@ mod tests {
         ] {
             let client = GraphClient::new("token");
             client.script_rest([ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{"id":"gone", "@removed":{"reason":"deleted"}}],
                     "@odata.nextLink":"https://graph.microsoft.com/v1.0/next"
@@ -1182,14 +1182,14 @@ mod tests {
         let shared = GraphClient::new("shared-token").for_shared_mailbox("shared@contoso.com");
         shared.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{ "id": "m1", "changeKey": "ck1" }],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/shared%40contoso.com/delta?$skiptoken=p2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/shared%40contoso.com/delta?$deltatoken=d1"
@@ -1283,14 +1283,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{ "id": "event-1", "changeKey": "ck1" }],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
@@ -1330,14 +1330,14 @@ mod tests {
         fn walk_pages() -> [ScriptedRestResponse; 2] {
             [
                 ScriptedRestResponse::json(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     json!({
                         "value": [{ "id": "event-1", "changeKey": "ck1" }],
                         "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
                     }),
                 ),
                 ScriptedRestResponse::json(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     json!({
                         "value": [],
                         "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
@@ -1388,7 +1388,7 @@ mod tests {
         );
 
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "changeKey": "no-id" }],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
@@ -1665,8 +1665,8 @@ mod tests {
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
             });
             client.script_rest([
-                ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
-                ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+                ScriptedRestResponse::json(http::StatusCode::OK, page.clone()),
+                ScriptedRestResponse::json(http::StatusCode::OK, page),
             ]);
             let account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
             account.etag_index.lock().insert(
@@ -1899,7 +1899,7 @@ mod tests {
     async fn an_id_less_value_becomes_a_barrier_region_obligation() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [
                     { "id": "m1", "changeKey": "CK1" },
@@ -1970,7 +1970,7 @@ mod tests {
         ] {
             let client = GraphClient::new("token");
             client.script_rest([ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [value],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=final"

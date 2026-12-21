@@ -7,6 +7,8 @@ use bifrost_types::{
 };
 
 use super::error::{GmailErrorContext, into_account_error};
+use super::query_labels;
+use crate::types::GmailLabel;
 
 fn invalid(op: AccountOperation, detail: impl Into<String>) -> AccountError {
     into_account_error(
@@ -29,7 +31,7 @@ pub(super) fn filter_query(
     op: AccountOperation,
 ) -> Result<String, AccountError> {
     let condition = search_condition(filter, op)?;
-    render(&condition, op, Origin::Search)
+    render(&condition, op, Origin::Search, &[])
 }
 
 /// Which list call a search plan is for. The two differ in what `labelIds`
@@ -67,6 +69,43 @@ impl SearchPlan {
     }
 }
 
+pub(super) struct PendingSearch {
+    plan: SearchPlan,
+    residual: Option<FilterCondition>,
+}
+
+impl PendingSearch {
+    pub(super) fn ready(plan: SearchPlan) -> Self {
+        Self {
+            plan,
+            residual: None,
+        }
+    }
+
+    pub(super) fn needs_labels(&self) -> bool {
+        self.residual.as_ref().is_some_and(query_labels::needed)
+    }
+
+    pub(super) fn finish(
+        mut self,
+        op: AccountOperation,
+        labels: &[GmailLabel],
+    ) -> Result<SearchPlan, AccountError> {
+        if let Some(condition) = self.residual {
+            self.plan.q = Some(compile_condition(
+                &condition,
+                op,
+                Context {
+                    positive: true,
+                    origin: Origin::Search,
+                    labels,
+                },
+            )?);
+        }
+        Ok(self.plan)
+    }
+}
+
 /// The search plan for a structured filter.
 ///
 /// Gmail documents `label:` as taking a label's display name, while bifrost
@@ -88,14 +127,15 @@ pub(super) fn search_plan(
     filter: &SearchFilter,
     op: AccountOperation,
     shape: PlanShape,
-) -> Result<SearchPlan, AccountError> {
+) -> Result<PendingSearch, AccountError> {
     let condition = search_condition(filter, op)?;
     refuse_blank_operands(&condition, op)?;
     let Reduced::Condition(reduced) = reduce(&condition) else {
-        return render(&condition, op, Origin::Search).map(|q| SearchPlan::raw(Some(q)));
+        return render(&condition, op, Origin::Search, &[])
+            .map(|q| PendingSearch::ready(SearchPlan::raw(Some(q))));
     };
     let mut conjuncts = Vec::new();
-    flatten_and(reduced, &mut conjuncts);
+    flatten_and(reduced.clone(), &mut conjuncts);
     let mut label_ids = Vec::new();
     let mut residual = Vec::new();
     for conjunct in conjuncts {
@@ -111,7 +151,10 @@ pub(super) fn search_plan(
     label_ids.sort();
     label_ids.dedup();
     if shape == PlanShape::Threads && !(residual.is_empty() && label_ids.len() == 1) {
-        return render(&condition, op, Origin::Search).map(|q| SearchPlan::raw(Some(q)));
+        return Ok(PendingSearch {
+            plan: SearchPlan::default(),
+            residual: Some(reduced),
+        });
     }
     // A hoisted label is known to hold, so every other mention of it in the
     // residual is the constant true. Left in `q` it would be judged
@@ -121,19 +164,13 @@ pub(super) fn search_plan(
         .into_iter()
         .map(|item| assume_labels(item, &label_ids))
         .collect();
-    let q = match reduce(&FilterCondition::And(residual)) {
-        Reduced::Constant(true) => None,
-        Reduced::Constant(false) => Some("has:attachment -has:attachment".to_string()),
-        Reduced::Condition(residual) => Some(compile_condition(
-            &residual,
-            op,
-            Context {
-                positive: true,
-                origin: Origin::Search,
-            },
-        )?),
-    };
-    Ok(SearchPlan { q, label_ids })
+    let mut pending = PendingSearch::ready(SearchPlan { q: None, label_ids });
+    match reduce(&FilterCondition::And(residual)) {
+        Reduced::Constant(true) => {}
+        Reduced::Constant(false) => pending.plan.q = Some("has:attachment -has:attachment".into()),
+        Reduced::Condition(residual) => pending.residual = Some(residual),
+    }
+    Ok(pending)
 }
 
 /// `condition` with every container predicate naming one of `held` replaced
@@ -369,16 +406,18 @@ fn reduce(condition: &FilterCondition) -> Reduced {
 
 /// Stored-filter entry: the rule's `ProviderExpression`s are raw text.
 pub(super) fn condition_query(
+    labels: &[GmailLabel],
     condition: &FilterCondition,
     op: AccountOperation,
 ) -> Result<String, AccountError> {
-    render(condition, op, Origin::Stored)
+    render(condition, op, Origin::Stored, labels)
 }
 
 fn render(
     condition: &FilterCondition,
     op: AccountOperation,
     origin: Origin,
+    labels: &[GmailLabel],
 ) -> Result<String, AccountError> {
     refuse_blank_operands(condition, op)?;
     match reduce(condition) {
@@ -393,13 +432,15 @@ fn render(
             Context {
                 positive: true,
                 origin,
+                labels,
             },
         ),
     }
 }
 
 #[derive(Clone, Copy)]
-struct Context {
+struct Context<'a> {
+    labels: &'a [GmailLabel],
     /// Even negation depth; decides date rounding.
     positive: bool,
     origin: Origin,
@@ -419,7 +460,7 @@ fn nonempty(fragment: String, op: AccountOperation) -> Result<String, AccountErr
 fn compile_condition(
     condition: &FilterCondition,
     op: AccountOperation,
-    cx: Context,
+    cx: Context<'_>,
 ) -> Result<String, AccountError> {
     let positive = cx.positive;
     let fragment = match condition {
@@ -436,7 +477,7 @@ fn compile_condition(
         FilterCondition::Body(value) => Ok(query_term(value)),
         FilterCondition::HasAttachment(true) => Ok("has:attachment".to_string()),
         FilterCondition::HasAttachment(false) => Ok("-has:attachment".to_string()),
-        FilterCondition::InContainer(container) => Ok(container_query(&container.0)),
+        FilterCondition::InContainer(container) => container_query(&container.0, cx.labels, op),
         FilterCondition::SizeGreaterThan(size) => Ok(format!("larger:{size}")),
         FilterCondition::SizeLessThan(size) => Ok(format!("smaller:{size}")),
         FilterCondition::DateRange { after, before } => {
@@ -514,7 +555,7 @@ fn compile_condition(
                 op,
                 Context {
                     positive: !positive,
-                    origin: cx.origin,
+                    ..cx
                 },
             )?
         )),
@@ -559,7 +600,7 @@ pub(super) fn sanitize_term(value: &str) -> String {
 /// `subject:`) an operator, a leading `-` a negation, and a bare `OR` / `AND`
 /// the keyword. A quoted phrase is the only literal form Gmail documents; it is
 /// still a phrase search, not proof that every string round-trips.
-fn query_term(value: &str) -> String {
+pub(super) fn query_term(value: &str) -> String {
     let sanitized = sanitize_term(value);
     if sanitized
         .chars()
@@ -578,17 +619,21 @@ fn query_term(value: &str) -> String {
 
 // When a label must go into `q` or stored rule criteria, prefer its documented
 // operator so a user can search or filter on the same state Gmail displays.
-// Labels without a mapped operator are sent by id (`label:Label_123`). Gmail
-// documents `label:` as taking the display name; whether REST `q` also
-// resolves an id is unverified and needs a live probe. Resolving to a name is
-// not a safe substitute: Gmail's name spelling (space and `/` become `-`) can
-// make two labels collide, and a stored rule written by name drifts on
-// rename. Refusing these positions instead would remove a search that may
-// work, which is the owner's call, not the encoder's.
-fn container_query(id: &str) -> String {
-    super::flags::container_search_operator(id)
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("label:{}", query_term(id)))
+fn container_query(
+    id: &str,
+    labels: &[GmailLabel],
+    op: AccountOperation,
+) -> Result<String, AccountError> {
+    if let Some(operator) = super::flags::container_search_operator(id) {
+        return Ok(operator.to_owned());
+    }
+    let operand = query_labels::operand(labels, id).ok_or_else(|| {
+        invalid(
+            op,
+            "Gmail label is missing, ambiguous or unsafe in query text",
+        )
+    })?;
+    Ok(format!("label:{operand}"))
 }
 
 /// Positive range sides: `After` floors and `Before` ceils to whole seconds.
@@ -628,6 +673,35 @@ mod tests {
     use super::*;
     use bifrost_types::ContainerId;
 
+    fn vocabulary() -> Vec<GmailLabel> {
+        [
+            "Label_Case",
+            "CATEGORY_UNKNOWN",
+            "Label_1",
+            "Label_2",
+            "Label_9",
+        ]
+        .into_iter()
+        .map(|id| GmailLabel {
+            id: id.into(),
+            name: format!("Name_{id}"),
+            label_type: None,
+            color: None,
+        })
+        .collect()
+    }
+
+    fn container_query(id: &str) -> String {
+        super::container_query(id, &vocabulary(), AccountOperation::Search).unwrap()
+    }
+
+    fn condition_query(
+        condition: &FilterCondition,
+        op: AccountOperation,
+    ) -> Result<String, AccountError> {
+        super::condition_query(&[], condition, op)
+    }
+
     fn filter_query(filter: &SearchFilter) -> Result<String, AccountError> {
         super::filter_query(filter, AccountOperation::Search)
     }
@@ -641,11 +715,14 @@ mod tests {
             );
         }
         assert!(container_query("Archive").starts_with("-in:inbox"));
-        assert_eq!(container_query("Label_Case"), "label:Label_Case");
+        assert_eq!(container_query("Label_Case"), "label:Name_Label_Case");
     }
 
     fn plan(filter: &SearchFilter, shape: PlanShape) -> SearchPlan {
-        search_plan(filter, AccountOperation::Search, shape).unwrap()
+        search_plan(filter, AccountOperation::Search, shape)
+            .unwrap()
+            .finish(AccountOperation::Search, &vocabulary())
+            .unwrap()
     }
 
     fn labeled(id: &str) -> SearchFilter {
@@ -663,7 +740,7 @@ mod tests {
             ("CATEGORY_PROMOTIONS", "category:promotions"),
             ("CATEGORY_UPDATES", "category:updates"),
             ("CATEGORY_FORUMS", "category:forums"),
-            ("CATEGORY_UNKNOWN", "label:CATEGORY_UNKNOWN"),
+            ("CATEGORY_UNKNOWN", "label:Name_CATEGORY_UNKNOWN"),
         ] {
             let mixed =
                 SearchFilter::And(vec![labeled(id), SearchFilter::Subject("budget".into())]);
@@ -681,7 +758,13 @@ mod tests {
             );
             let stored = FilterCondition::InContainer(ContainerId(id.into()));
             assert_eq!(
-                render(&stored, AccountOperation::FilterCreate, Origin::Stored).unwrap(),
+                render(
+                    &stored,
+                    AccountOperation::FilterCreate,
+                    Origin::Stored,
+                    &vocabulary()
+                )
+                .unwrap(),
                 term
             );
             assert_eq!(
@@ -717,7 +800,7 @@ mod tests {
             mixed.q.as_deref(),
             Some(
                 format!(
-                    "subject:budget -(label:Label_9) {}",
+                    "subject:budget -(label:Name_Label_9) {}",
                     container_query("Archive")
                 )
                 .as_str()
@@ -755,7 +838,7 @@ mod tests {
         ]);
         assert_eq!(
             plan(&redundant, PlanShape::Messages).q.as_deref(),
-            Some("((label:Label_2) OR (subject:y))")
+            Some("((label:Name_Label_2) OR (subject:y))")
         );
     }
 
@@ -782,11 +865,11 @@ mod tests {
         for (filter, q) in [
             (
                 SearchFilter::And(vec![labeled("Label_1"), SearchFilter::From("a@b.c".into())]),
-                "label:Label_1 from:a@b.c",
+                "label:Name_Label_1 from:a@b.c",
             ),
             (
                 SearchFilter::And(vec![labeled("Label_1"), labeled("Label_2")]),
-                "label:Label_1 label:Label_2",
+                "label:Name_Label_1 label:Name_Label_2",
             ),
         ] {
             assert_eq!(
@@ -867,6 +950,7 @@ mod tests {
             let cx = Context {
                 positive: true,
                 origin: Origin::Search,
+                labels: &[],
             };
             let err = compile_condition(&condition, AccountOperation::Search, cx)
                 .expect_err("constant must have been folded");

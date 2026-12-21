@@ -2,10 +2,10 @@
 
 use std::io;
 use std::pin::Pin;
+#[cfg(test)]
 use std::sync::Arc;
 
-use base64::Engine;
-use hyper_util::client::proxy::matcher::Matcher;
+use straumr_proxy::{Handshake, Proxy, Resolver, Scheme, Step, Target};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Explicit proxy routing. Empty fields select direct connections.
@@ -141,7 +141,11 @@ fn proxy_tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io:
 /// one destination even when the first hop accepts this Net's credential.
 /// Latching on [`crate::Error::ProxyAuthenticationResponse`] would then block
 /// healthy destinations that share that credential.
-pub(crate) struct Routing(Matcher, std::sync::Mutex<Rejections>);
+pub(crate) struct Routing {
+    resolver: Resolver,
+    system: bool,
+    rejections: std::sync::Mutex<Rejections>,
+}
 
 /// Refused proxy credentials, and the epoch that orders admissions against
 /// [`Routing::clear_rejections`]: a refusal latches only when the attempt was
@@ -153,25 +157,12 @@ struct Rejections {
     rejected: Vec<RouteKey>,
 }
 
-/// A proxy and the credential sent to it. The credential is the one the
-/// routing snapshot already holds; it is compared, never logged.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RouteKey {
-    proxy: String,
-    auth: http::HeaderValue,
-}
-
-impl RouteKey {
-    fn of(proxy: &hyper_util::client::proxy::matcher::Intercept) -> Option<Self> {
-        Some(Self {
-            proxy: proxy.uri().to_string(),
-            auth: proxy.basic_auth()?.clone(),
-        })
-    }
-}
+// Proxy equality includes the credential and never renders it.
+pub(crate) type RouteKey = Proxy;
 
 /// How a request URL leaves this Net.
 pub(crate) struct Route {
+    pub(crate) proxy: Proxy,
     /// The latch key, when the route carries this Net's proxy credential.
     pub(crate) key: Option<RouteKey>,
     /// A plain-http destination sent in absolute form to an HTTP(S) forward
@@ -187,40 +178,84 @@ pub(crate) struct Admission {
 }
 
 impl Routing {
-    pub(crate) fn new(config: Option<&ProxyConfig>) -> Self {
-        Self(
-            match config {
-                Some(config) => Matcher::builder()
-                    .http(config.http.clone())
-                    .https(config.https.clone())
-                    .no(config.no_proxy.clone())
-                    .build(),
-                None => Matcher::from_system(),
-            },
-            std::sync::Mutex::default(),
-        )
+    pub(crate) fn new(config: Option<&ProxyConfig>) -> Result<Self, crate::Error> {
+        let resolver = match config {
+            Some(c) => Resolver::explicit(&straumr_proxy::ProxyConfig {
+                http: c.http.clone(),
+                https: c.https.clone(),
+                no_proxy: c.no_proxy.clone(),
+                ..Default::default()
+            })
+            .map_err(|e| crate::Error::InvalidRequest {
+                field: "proxy",
+                detail: e.to_string(),
+            })?,
+            None => Resolver::builder().refresh(None).build(),
+        };
+        Ok(Self {
+            resolver,
+            system: config.is_none(),
+            rejections: Default::default(),
+        })
     }
 
-    /// Resolve how `url` is routed. `None` for a direct connection.
-    ///
-    /// A caller-supplied `Proxy-Authorization` header replaces this Net's
-    /// credential only on the forward path (reqwest keeps it on an absolute-
-    /// form request); a CONNECT always carries the configured credential, so
-    /// there the header changes nothing.
-    pub(crate) fn route(&self, url: &reqwest::Url, headers: &http::HeaderMap) -> Option<Route> {
-        let uri = url.as_str().parse::<http::Uri>().ok()?;
-        let proxy = self.0.intercept(&uri)?;
-        let forward =
-            url.scheme() == "http" && matches!(proxy.uri().scheme_str(), Some("http" | "https"));
-        let caller_credential = forward && headers.contains_key(http::header::PROXY_AUTHORIZATION);
-        Some(Route {
-            key: if caller_credential {
-                None
-            } else {
-                RouteKey::of(&proxy)
-            },
+    async fn select(&self, target: Target) -> io::Result<Option<Proxy>> {
+        let resolver = self.resolver.clone();
+        let lookup = move || resolver.lookup(&target);
+        // System discovery can run programs or evaluate a PAC script.
+        let routes = if self.system {
+            tokio::task::spawn_blocking(lookup)
+                .await
+                .map_err(io::Error::other)?
+        } else {
+            lookup()
+        }
+        .map_err(io::Error::other)?;
+        // Pin the preferred route through dispatch. Trying another proxy
+        // here would bypass that proxy's credential admission.
+        match routes.into_iter().next() {
+            Some(straumr_proxy::Route::Proxy(proxy)) => Ok(Some(proxy)),
+            Some(straumr_proxy::Route::Direct) => Ok(None),
+            None => Err(io::Error::other("no route to target")),
+        }
+    }
+
+    pub(crate) async fn route(
+        &self,
+        url: &url::Url,
+        headers: &http::HeaderMap,
+    ) -> Result<Option<Route>, crate::Error> {
+        let target = Target::from_url(url).map_err(|e| crate::Error::InvalidRequest {
+            field: "url",
+            detail: e.to_string(),
+        })?;
+        let Some(mut proxy) = self
+            .select(target)
+            .await
+            .map_err(|e| crate::Error::Network {
+                message: "proxy lookup failed".into(),
+                transmission_state: crate::TransmissionState::Unsent,
+                source: Some(Box::new(e)),
+            })?
+        else {
+            return Ok(None);
+        };
+        let forward = url.scheme() == "http" && !proxy.scheme().is_socks();
+        let mut key = proxy.has_credentials().then(|| proxy.clone());
+        if forward && let Some(auth) = headers.get(http::header::PROXY_AUTHORIZATION) {
+            proxy = proxy
+                .with_header("Proxy-Authorization", auth.as_bytes())
+                .map_err(|e| crate::Error::InvalidRequest {
+                    field: "Proxy-Authorization",
+                    detail: e.to_string(),
+                })?;
+            key = None;
+        }
+        Ok(Some(Route {
+            key,
             forward,
-        })
+            proxy,
+        }))
     }
 
     /// Whether the route's credential is latched as refused.
@@ -256,55 +291,10 @@ impl Routing {
     fn rejections(&self) -> std::sync::MutexGuard<'_, Rejections> {
         // The guarded data is plain bookkeeping with no invariant a panic
         // mid-update could break, so a poisoned lock is still usable.
-        self.1
+        self.rejections
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
-    pub(crate) fn reqwest_proxy(self: &Arc<Self>) -> reqwest::Proxy {
-        let routing = Arc::clone(self);
-        reqwest::Proxy::custom(move |url| routing.proxy_url(url))
-    }
-
-    fn proxy_url(&self, url: &reqwest::Url) -> Option<reqwest::Url> {
-        let uri = url.as_str().parse::<http::Uri>().ok()?;
-        let proxy = self.0.intercept(&uri)?;
-        let mut url = reqwest::Url::parse(&proxy.uri().to_string()).ok()?;
-        // Matcher separates credentials from the proxy URI. Put them back
-        // in the custom proxy result so reqwest retains its auth behavior.
-        // A credential that cannot be carried over must not turn into a
-        // direct connection: returning None here would bypass the proxy.
-        // Fall back to the proxy URL without credentials instead, so the
-        // proxy itself refuses the request.
-        if let Some(auth) = proxy.basic_auth()
-            && let Some((user, password)) = decode_basic(auth)
-        {
-            // URL setters preserve percent escapes. Escape literal percent
-            // bytes too, otherwise reqwest would decode credentials twice.
-            let user = percent_encoding::percent_encode(&user, percent_encoding::NON_ALPHANUMERIC)
-                .to_string();
-            let password =
-                percent_encoding::percent_encode(&password, percent_encoding::NON_ALPHANUMERIC)
-                    .to_string();
-            let mut with_auth = url.clone();
-            if with_auth.set_username(&user).is_ok()
-                && with_auth.set_password(Some(&password)).is_ok()
-            {
-                url = with_auth;
-            }
-        }
-        Some(url)
-    }
-}
-
-/// Split a `Basic` header value back into raw user and password bytes.
-fn decode_basic(auth: &http::HeaderValue) -> Option<(Vec<u8>, Vec<u8>)> {
-    let encoded = auth.as_bytes().strip_prefix(b"Basic ")?;
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    let colon = decoded.iter().position(|&b| b == b':')?;
-    Some((decoded[..colon].to_vec(), decoded[colon + 1..].to_vec()))
 }
 
 /// Async transport beneath an upgrade, possibly including TLS to a proxy.
@@ -316,14 +306,8 @@ pub type TunnelStream = Pin<Box<dyn TunnelIo>>;
 
 impl crate::AccountNet {
     /// Build upgrade TLS with the owning HTTP client's trust configuration.
-    pub fn upgrade_tls_connector(&self) -> Result<native_tls::TlsConnector, native_tls::Error> {
-        let config = &self.inner.net.inner.config;
-        let mut builder = native_tls::TlsConnector::builder();
-        builder.danger_accept_invalid_certs(config.dangerous_accept_invalid_certs);
-        for cert in &config.root_certs {
-            builder.add_root_certificate(cert.clone());
-        }
-        builder.build()
+    pub fn upgrade_tls_connector(&self) -> Result<crate::tls::TlsConnector, crate::tls::TlsError> {
+        Ok(self.inner.net.inner.tls.clone())
     }
 
     /// Open the raw connection used by a WebSocket upgrade or caller-managed
@@ -349,22 +333,17 @@ impl crate::AccountNet {
     {
         let connect = async {
             let uri = upgrade_destination(destination)?;
-            let scheme = uri.scheme_str().unwrap_or("http");
-            let host = uri
-                .host()
-                .ok_or_else(|| io::Error::other("missing upgrade host"))?;
-            let port = uri
-                .port_u16()
-                .unwrap_or(if scheme == "https" { 443 } else { 80 });
             let routing = &self.inner.net.inner.proxy;
-            let proxy = routing.0.intercept(&uri);
-            let Some(proxy) = proxy else {
-                return dial(unbracket(host).to_owned(), port).await;
+            let Some(proxy) = routing.select(uri.clone()).await? else {
+                return dial(uri.host(), uri.port()).await;
             };
+            if proxy.scheme().is_socks() {
+                return Err(io::Error::other("upgrade proxy requires HTTP or HTTPS"));
+            }
             // A latched credential is never dialed again: fail with the same
             // refusal the proxy gave, before any byte leaves.
-            let admission = match RouteKey::of(&proxy) {
-                Some(key) => match routing.admit(&key) {
+            let admission = match proxy.has_credentials().then_some(&proxy) {
+                Some(key) => match routing.admit(key) {
                     Some(admission) => Some(admission),
                     None => {
                         return Err(io::Error::other(TunnelError::ProxyAuthenticationRequired));
@@ -372,47 +351,40 @@ impl crate::AccountNet {
                 },
                 None => None,
             };
-            let proxy_uri = proxy.uri();
-            let proxy_scheme = proxy_uri.scheme_str().unwrap_or("http");
-            if !matches!(proxy_scheme, "http" | "https") {
-                return Err(io::Error::other("upgrade proxy requires HTTP or HTTPS"));
-            }
-            let proxy_host = proxy_uri
-                .host()
-                .ok_or_else(|| io::Error::other("missing proxy host"))?;
-            let proxy_port =
-                proxy_uri
-                    .port_u16()
-                    .unwrap_or(if proxy_scheme == "https" { 443 } else { 80 });
-            let tcp = dial(unbracket(proxy_host).to_owned(), proxy_port).await?;
-            let mut stream: TunnelStream = if proxy_scheme == "https" {
-                let tls = tokio_native_tls::TlsConnector::from(
-                    self.upgrade_tls_connector().map_err(proxy_tls_error)?,
-                );
-                Box::pin(
-                    tls.connect(unbracket(proxy_host), tcp)
-                        .await
-                        .map_err(proxy_tls_error)?,
-                )
-            } else {
-                tcp
-            };
-            let authority = format!("{host}:{port}");
-            if let Err(error) = establish_connect(&mut stream, &authority, proxy.basic_auth()).await
-            {
-                if let Some(admission) = &admission
-                    && matches!(
-                        error
-                            .get_ref()
-                            .and_then(|source| source.downcast_ref::<TunnelError>()),
-                        Some(TunnelError::ProxyAuthenticationRequired)
+            let mut handshake = Handshake::new(&proxy, &uri).map_err(tunnel_error)?;
+            loop {
+                let tcp = dial(proxy.host(), proxy.port()).await?;
+                let mut stream: TunnelStream = if proxy.scheme() == Scheme::Https {
+                    Box::pin(
+                        self.inner
+                            .net
+                            .inner
+                            .tls
+                            .connect(&proxy.host(), tcp)
+                            .await
+                            .map_err(proxy_tls_error)?,
                     )
-                {
-                    routing.reject(admission);
+                } else {
+                    tcp
+                };
+                match establish_connect(&mut stream, &mut handshake).await {
+                    Ok(straumr_proxy::Progress::Open) => return Ok(stream),
+                    Ok(straumr_proxy::Progress::Reconnect) => handshake.reconnected(),
+                    Err(error) => {
+                        if let Some(admission) = &admission
+                            && matches!(
+                                error
+                                    .get_ref()
+                                    .and_then(|s| s.downcast_ref::<TunnelError>()),
+                                Some(TunnelError::ProxyAuthenticationRequired)
+                            )
+                        {
+                            routing.reject(admission);
+                        }
+                        return Err(error);
+                    }
                 }
-                return Err(error);
             }
-            Ok(stream)
         };
         match self.inner.net.inner.config.connect_timeout {
             Some(timeout) => tokio::time::timeout(timeout, connect).await.map_err(|_| {
@@ -423,8 +395,8 @@ impl crate::AccountNet {
     }
 }
 
-fn upgrade_destination(destination: &str) -> io::Result<http::Uri> {
-    let mut url = reqwest::Url::parse(destination).map_err(io::Error::other)?;
+fn upgrade_destination(destination: &str) -> io::Result<Target> {
+    let mut url = url::Url::parse(destination).map_err(io::Error::other)?;
     let scheme = match url.scheme() {
         "ws" | "http" => "http",
         "wss" | "https" => "https",
@@ -432,55 +404,47 @@ fn upgrade_destination(destination: &str) -> io::Result<http::Uri> {
     };
     url.set_scheme(scheme)
         .map_err(|()| io::Error::other("invalid upgrade scheme"))?;
-    url.as_str().parse().map_err(io::Error::other)
+    Target::from_url(&url).map_err(io::Error::other)
 }
 
-fn unbracket(host: &str) -> &str {
-    host.trim_start_matches('[').trim_end_matches(']')
+fn tunnel_error(error: straumr_proxy::Error) -> io::Error {
+    use straumr_proxy::Error;
+    match error {
+        Error::AuthenticationRejected | Error::AuthenticationRequired => {
+            io::Error::other(TunnelError::ProxyAuthenticationRequired)
+        }
+        Error::Refused { status } => io::Error::other(TunnelError::ProxyRefused {
+            status: status.as_u16(),
+        }),
+        other => io::Error::other(other),
+    }
 }
 
+// Let straumr own framing, challenge parsing and read-ahead limits.
+// Drive it on the socket supplied by Dispatch, including scripted peers.
 async fn establish_connect<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    authority: &str,
-    auth: Option<&http::HeaderValue>,
-) -> io::Result<()> {
-    let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let Some(auth) = auth {
-        request.push_str("Proxy-Authorization: ");
-        request.push_str(auth.to_str().map_err(io::Error::other)?);
-        request.push_str("\r\n");
-    }
-    request.push_str("\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    stream.flush().await?;
-    // Read only through the header terminator: bytes from the tunnel must
-    // remain available to origin TLS/the upgrade, even when coalesced.
-    let mut response = Vec::new();
+    handshake: &mut Handshake,
+) -> io::Result<straumr_proxy::Progress> {
+    let mut buf = [0; 1024];
     loop {
-        if response.len() == 16 * 1024 {
-            return Err(io::Error::other("proxy CONNECT headers too large"));
-        }
-        response.push(stream.read_u8().await?);
-        if response.ends_with(b"\r\n\r\n") {
-            let line_end = response.windows(2).position(|w| w == b"\r\n").unwrap_or(0);
-            let line = std::str::from_utf8(&response[..line_end]).map_err(io::Error::other)?;
-            let mut fields = line.split_whitespace();
-            let version = fields.next();
-            let status = fields.next().and_then(|s| s.parse::<u16>().ok());
-            if !matches!(version, Some("HTTP/1.0" | "HTTP/1.1")) {
-                return Err(io::Error::other("invalid proxy CONNECT response"));
+        match handshake.step() {
+            Step::Send(bytes) => {
+                stream.write_all(bytes).await?;
+                stream.flush().await?;
+                handshake.sent(bytes.len());
             }
-            match status {
-                Some(200..=299) => return Ok(()),
-                Some(100..=199) if status != Some(101) => response.clear(),
-                Some(407) => {
-                    return Err(io::Error::other(TunnelError::ProxyAuthenticationRequired));
+            Step::Receive(max) => {
+                let len = max.min(buf.len());
+                let n = stream.read(&mut buf[..len]).await?;
+                if n == 0 {
+                    return Err(tunnel_error(handshake.eof()));
                 }
-                Some(status) => {
-                    return Err(io::Error::other(TunnelError::ProxyRefused { status }));
-                }
-                None => return Err(io::Error::other("invalid proxy CONNECT status")),
+                handshake.received(&buf[..n]).map_err(tunnel_error)?;
             }
+            Step::Open => return Ok(straumr_proxy::Progress::Open),
+            Step::Reconnect => return Ok(straumr_proxy::Progress::Reconnect),
+            Step::Failed => return Err(io::Error::other("failed CONNECT handshake")),
         }
     }
 }
@@ -490,62 +454,63 @@ mod tests {
     use super::*;
 
     fn routing() -> Arc<Routing> {
-        Arc::new(Routing::new(Some(&ProxyConfig {
-            http: "http://user:pass@proxy.test:8080".into(),
-            https: "https://user:pass@secure-proxy.test:8443".into(),
-            no_proxy: "internal.test,127.0.0.0/8,::1".into(),
-        })))
+        Arc::new(
+            Routing::new(Some(&ProxyConfig {
+                http: "http://user:pass@proxy.test:8080".into(),
+                https: "https://user:pass@secure-proxy.test:8443".into(),
+                no_proxy: "internal.test,127.0.0.0/8,::1".into(),
+            }))
+            .unwrap(),
+        )
     }
 
-    #[test]
-    fn routing_snapshot_preserves_auth_and_bypass() {
+    #[tokio::test]
+    async fn routing_snapshot_preserves_auth_and_bypass() {
         let routing = routing();
-        let http_url = routing
-            .proxy_url(&reqwest::Url::parse("http://mail.test/").unwrap())
-            .unwrap();
-        assert_eq!(http_url.as_str(), "http://user:pass@proxy.test:8080/");
-        let https_url = routing
-            .proxy_url(&reqwest::Url::parse("https://mail.test/").unwrap())
-            .unwrap();
-        assert_eq!(
-            https_url.as_str(),
-            "https://user:pass@secure-proxy.test:8443/"
-        );
-        assert!(
-            routing
-                .proxy_url(&reqwest::Url::parse("https://internal.test/").unwrap())
-                .is_none()
-        );
-        let proxy = routing
-            .0
-            .intercept(&"https://mail.test/".parse().unwrap())
-            .unwrap();
-        assert_eq!(proxy.uri().to_string(), "https://secure-proxy.test:8443/");
-        let direct = Routing::new(Some(&ProxyConfig::default()));
+        for (url, expected) in [
+            ("http://mail.test/", "http://user:pass@proxy.test:8080"),
+            (
+                "https://mail.test/",
+                "https://user:pass@secure-proxy.test:8443",
+            ),
+        ] {
+            let target = Target::parse(url).unwrap();
+            let proxy = routing.select(target).await.unwrap().unwrap();
+            assert_eq!(proxy, Proxy::parse(expected).unwrap());
+        }
+        let direct = Routing::new(Some(&ProxyConfig::default())).unwrap();
         assert!(
             direct
-                .0
-                .intercept(&"https://mail.test/".parse().unwrap())
+                .select(Target::parse("https://mail.test/").unwrap())
+                .await
+                .unwrap()
                 .is_none()
         );
-        assert_eq!(proxy.basic_auth().unwrap(), "Basic dXNlcjpwYXNz");
         for url in [
             "https://internal.test/",
             "http://127.0.0.2/",
             "https://[::1]/",
         ] {
-            assert!(routing.0.intercept(&url.parse().unwrap()).is_none());
+            assert!(
+                routing
+                    .select(Target::parse(url).unwrap())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
     /// A refusal received by an attempt admitted before the user cleared the
     /// latch cannot relatch the route; one admitted after it can.
-    #[test]
-    fn a_refusal_from_before_a_clear_does_not_relatch() {
+    #[tokio::test]
+    async fn a_refusal_from_before_a_clear_does_not_relatch() {
         let routing = routing();
-        let url = reqwest::Url::parse("https://mail.test/").unwrap();
+        let url = url::Url::parse("https://mail.test/").unwrap();
         let key = routing
             .route(&url, &http::HeaderMap::new())
+            .await
+            .unwrap()
             .and_then(|route| route.key)
             .expect("credentialed route");
         let stale = routing.admit(&key).expect("unlatched");
@@ -564,23 +529,25 @@ mod tests {
     /// Only a credential this Net sends is latched. No credential, or a
     /// caller's own Proxy-Authorization on the forward path, has no key;
     /// on CONNECT the configured credential is sent regardless of the header.
-    #[test]
-    fn only_the_nets_own_proxy_credential_is_latchable() {
+    #[tokio::test]
+    async fn only_the_nets_own_proxy_credential_is_latchable() {
         let mut caller_auth = http::HeaderMap::new();
         caller_auth.insert(
             http::header::PROXY_AUTHORIZATION,
             http::HeaderValue::from_static("Basic Y2FsbGVyOnB3"),
         );
         let routing = routing();
-        let plain = reqwest::Url::parse("http://mail.test/").unwrap();
-        let secure = reqwest::Url::parse("https://mail.test/").unwrap();
-        let forward = routing.route(&plain, &caller_auth).unwrap();
+        let plain = url::Url::parse("http://mail.test/").unwrap();
+        let secure = url::Url::parse("https://mail.test/").unwrap();
+        let forward = routing.route(&plain, &caller_auth).await.unwrap().unwrap();
         assert!(forward.forward && forward.key.is_none());
-        let connect = routing.route(&secure, &caller_auth).unwrap();
+        let connect = routing.route(&secure, &caller_auth).await.unwrap().unwrap();
         assert!(!connect.forward && connect.key.is_some());
         assert!(
             routing
                 .route(&plain, &http::HeaderMap::new())
+                .await
+                .unwrap()
                 .unwrap()
                 .key
                 .is_some()
@@ -589,10 +556,13 @@ mod tests {
         let anonymous = Routing::new(Some(&ProxyConfig {
             https: "http://proxy.test:8080".into(),
             ..ProxyConfig::default()
-        }));
+        }))
+        .unwrap();
         assert!(
             anonymous
                 .route(&secure, &http::HeaderMap::new())
+                .await
+                .unwrap()
                 .unwrap()
                 .key
                 .is_none()
@@ -659,20 +629,20 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn custom_proxy_preserves_percent_encoded_credentials() {
+    #[tokio::test]
+    async fn custom_proxy_preserves_percent_encoded_credentials() {
         let routing = Routing::new(Some(&ProxyConfig {
             http: "http://u%2540:p%2525@proxy.test:8080".into(),
             ..ProxyConfig::default()
-        }));
-        let destination = reqwest::Url::parse("http://mail.test/").unwrap();
-        let proxy_url = routing.proxy_url(&destination).unwrap();
-        let roundtrip = Matcher::builder().all(proxy_url.as_str()).build();
-        let uri = destination.as_str().parse().unwrap();
-        assert_eq!(
-            routing.0.intercept(&uri).unwrap().basic_auth(),
-            roundtrip.intercept(&uri).unwrap().basic_auth(),
-        );
+        }))
+        .unwrap();
+        let target = Target::parse("http://mail.test/").unwrap();
+        let proxy = routing.select(target.clone()).await.unwrap().unwrap();
+        let handshake = Handshake::new(&proxy, &target).unwrap();
+        let Step::Send(bytes) = handshake.step() else {
+            panic!("CONNECT expected")
+        };
+        assert!(String::from_utf8_lossy(bytes).contains("Basic dSU0MDpwJTI1"));
     }
 
     #[test]
@@ -698,8 +668,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn injected_net_owns_upgrade_routing() {
+    #[tokio::test]
+    async fn injected_net_owns_upgrade_routing() {
         let config = crate::NetConfig {
             proxy: Some(ProxyConfig {
                 http: "http://proxy.test:8080".into(),
@@ -722,20 +692,8 @@ mod tests {
             ("wss://internal.test/push", None),
         ] {
             let uri = upgrade_destination(destination).unwrap();
-            let route = account.inner.net.inner.proxy.0.intercept(&uri);
-            assert_eq!(route.map(|p| p.uri().to_string()).as_deref(), expected);
-            let http_url = reqwest::Url::parse(&uri.to_string()).unwrap();
-            assert_eq!(
-                account
-                    .inner
-                    .net
-                    .inner
-                    .proxy
-                    .proxy_url(&http_url)
-                    .map(|u| u.to_string())
-                    .as_deref(),
-                expected
-            );
+            let route = account.inner.net.inner.proxy.select(uri).await.unwrap();
+            assert_eq!(route, expected.map(|s| Proxy::parse(s).unwrap()));
         }
         assert!(upgrade_destination("ftp://mail.test/").is_err());
     }
@@ -794,10 +752,9 @@ mod tests {
     #[tokio::test]
     async fn connect_sends_only_proxy_auth_and_preserves_tunnel_bytes() {
         let (mut client, mut server) = tokio::io::duplex(1024);
-        let proxy = routing()
-            .0
-            .intercept(&"https://mail.test/".parse().unwrap())
-            .unwrap();
+        let proxy = Proxy::parse("http://user:pass@proxy.test").unwrap();
+        let mut handshake =
+            Handshake::new(&proxy, &Target::new("https", "::1", 443).unwrap()).unwrap();
         let peer = async {
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -807,7 +764,7 @@ mod tests {
             server.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection established\r\n\r\ntunnel").await.unwrap();
         };
         let caller = async {
-            establish_connect(&mut client, "[::1]:443", proxy.basic_auth())
+            establish_connect(&mut client, &mut handshake)
                 .await
                 .unwrap();
             let mut bytes = [0; 6];
@@ -833,9 +790,18 @@ mod tests {
                 server.write_all(response.as_bytes()).await.unwrap();
             };
             let caller = async {
-                let error = match establish_connect(&mut client, "mail.test:443", None).await {
+                let error = match establish_connect(
+                    &mut client,
+                    &mut Handshake::new(
+                        &Proxy::parse("http://proxy.test").unwrap(),
+                        &Target::parse("https://mail.test").unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                {
                     Err(error) => error,
-                    Ok(()) => panic!("proxy refusal unexpectedly established a tunnel"),
+                    Ok(_) => panic!("proxy refusal unexpectedly established a tunnel"),
                 };
                 let tunnel_error = error
                     .get_ref()
@@ -903,9 +869,16 @@ mod tests {
             };
             let caller = async {
                 assert!(
-                    establish_connect(&mut client, "mail.test:443", None)
-                        .await
-                        .is_err()
+                    establish_connect(
+                        &mut client,
+                        &mut Handshake::new(
+                            &Proxy::parse("http://proxy.test").unwrap(),
+                            &Target::parse("https://mail.test").unwrap()
+                        )
+                        .unwrap()
+                    )
+                    .await
+                    .is_err()
                 );
             };
             // Drop the peer after its write so a truncated reply produces EOF.

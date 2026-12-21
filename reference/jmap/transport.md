@@ -8,14 +8,13 @@ The WebSocket door is on [push.md](push.md).
 
 ## One transport
 
-There is one JMAP transport, `ReqwestTransport` over `bifrost-net`, and
+There is one JMAP transport, `HttpTransport` over `bifrost-net`, and
 `Client`, `Request`, `Account<C>` and the sync registry are concrete over it.
-A consumer chooses the HTTP stack by injecting a `bifrost_net::Net`
-(`JmapAccountFactory::with_net`); nothing else is pluggable. Tests script the
-wire beneath it (see
-[protocol.md](protocol.md#testing-over-a-scripted-wire)).
+You can inject a configured `bifrost_net::Net` with
+`JmapAccountFactory::with_net`. Tests use the
+[scripted wire](protocol.md#testing-over-a-scripted-wire) beneath it.
 
-`ReqwestTransport` uses the pooled HTTP client in `bifrost-net`. Its doors are
+`HttpTransport` uses the pooled HTTP client in `bifrost-net`. Its doors are
 `api_request` / `api_request_measured`, `upload`, `download` /
 `download_measured`, `download_stream`, `get_session` and `open_sse`. It owns
 the credential used by HTTP, SSE and WebSocket: HTTP and SSE share
@@ -40,9 +39,6 @@ values, so classification never parses a message:
   `LocalFailure::LimitExceeded` (`TransportError::limit_exceeded`) is a bound
   this crate imposes on a response the protocol leaves unbounded: the
   EventSource block cap or the blob download ceiling.
-
-There is no `From<reqwest::Error>`; reqwest errors convert at the point of
-use.
 
 ### Deadlines
 
@@ -206,7 +202,7 @@ A block whose `url` is not a valid URI, or not `ws` / `wss`, is
 API requests, and a sync engine running inventory, hydration and mutation at
 once overlaps several call sites. The HTTP transport therefore holds one
 `bifrost_net::ConcurrencyLimit` sized to the session's
-`maxConcurrentRequests`: `ReqwestTransport::set_api_concurrency` is called with
+`maxConcurrentRequests`: `HttpTransport::set_api_concurrency` is called with
 every session the client installs (`connect`, `with_transport`,
 `refresh_session`), and every `api_request` waits on it. Both the gate and
 `api_request_concurrency` read `Session::api_request_concurrency`, which reads
@@ -218,11 +214,11 @@ Time queued for a slot counts against the request's total timeout, so against
 a server advertising a small limit, a few slow calls can make queued requests
 expire as `Timeout { Unsent }` without reaching the wire. `Unsent` is the
 honest evidence and the recovery mapping replays them. Requests sent over the
-WebSocket do not go through `bifrost-net` and are not gated.
+WebSocket bypass the HTTP request pipeline and its concurrency gate.
 
 Uploads have their own gate. `Session::upload_concurrency` reads
 `maxConcurrentUpload`, one when omitted or zero; the client installs it with
-each session, and `ReqwestTransport` applies it only to upload requests, shared
+each session, and `HttpTransport` applies it only to upload requests, shared
 across tasks using the client. Downloads have no gate.
 
 Fan-outs read `factory::api_request_concurrency`: the session's
@@ -314,7 +310,7 @@ WebSocket lane and described on [push.md](push.md#push-frame-flattening).
 
 ## HTTP redirects
 
-`ReqwestTransport` delegates redirects to `bifrost-net` (the JMAP
+`HttpTransport` delegates redirects to `bifrost-net` (the JMAP
 trusted-host allowlist, five hops). Net strips `Authorization` on every
 cross-host hop, injected Basic headers included. With an empty trusted host
 list, JMAP selects net's same-origin policy, which rejects a change of scheme,

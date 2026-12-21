@@ -8,7 +8,7 @@
 //! consume token sources but never speak HTTP, must not compile an HTTP
 //! stack to name it. `Error::Status` carries the `http` crate's
 //! `StatusCode` and `HeaderMap`, which are status and header vocabulary
-//! only; reqwest re-exports the same types.
+//! only.
 
 use std::sync::Arc;
 
@@ -166,8 +166,7 @@ pub enum Error {
 
     /// Connect, reset, DNS, TLS handshake, or other transport-level
     /// failure surfaced by the underlying HTTP stack. The source is
-    /// boxed so the public surface does not leak the `hyper` /
-    /// `reqwest` error types directly.
+    /// boxed to keep the HTTP driver out of the public type.
     #[error("network error: {message}")]
     Network {
         /// Human-readable description of the underlying failure.

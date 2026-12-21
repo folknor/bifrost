@@ -42,7 +42,7 @@ the sub-microsecond level.
 
 ### SSE `Bytes` -> `Vec<u8>` copy at the parser boundary
 
-`ReqwestByteStream` in `transport_reqwest.rs` wraps net's `bytes::Bytes`
+`HttpByteStream` in `http_transport.rs` wraps net's `bytes::Bytes`
 stream and calls `.to_vec()` per chunk. The SSE parser in
 `event_source/parser.rs` consumes owned `Vec<u8>`. The other transport
 doors return `Bytes` directly; only the SSE path still copies.

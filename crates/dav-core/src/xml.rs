@@ -13,7 +13,7 @@
 
 use quick_xml::escape::unescape;
 use quick_xml::name::ResolveResult;
-use reqwest::Url;
+use url::Url;
 
 pub const DAV_NAMESPACE: &str = "DAV:";
 pub const CALDAV_NAMESPACE: &str = "urn:ietf:params:xml:ns:caldav";

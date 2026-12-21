@@ -111,18 +111,8 @@ where
     }
 }
 
-/// Hard ceiling on how long an async teardown may await `poll_shutdown`,
-/// independent of the connection's configured operation timeout.
-///
-/// `timeout(None)` means "do not limit my protocol operations" - a caller
-/// saying a large message may take as long as it takes. Reading "hang forever
-/// tearing down a connection I have finished with" out of that is the bug: past
-/// `abort()` there is nothing left to accomplish but a courtesy `close_notify`,
-/// and a peer that will not answer it has already said what it needed to say.
-/// A TLS `poll_shutdown` waits for the peer's `close_notify`, so an
-/// unresponsive peer would otherwise park the caller forever - and
-/// `Pool::shutdown` WAITS on the closes it runs concurrently, so one wedged
-/// peer would hang pool shutdown, where a hang is least recoverable.
+/// A stalled write of pending TLS records or `close_notify` must not hold
+/// pool shutdown open indefinitely, even with no operation timeout.
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Structure that implements the SMTP client
@@ -747,16 +737,8 @@ impl AsyncSmtpConnection {
 
     /// Close the connection.
     ///
-    /// Bounded by `min(configured timeout, TEARDOWN_TIMEOUT)`, unlike the
-    /// blocking half's `abort()`: `poll_shutdown` on a TLS stream sends
-    /// `close_notify` and waits for the peer's, so an unresponsive peer would
-    /// otherwise hang the caller after the timeout that already fired - and
-    /// with `timeout(None)` would hang it forever. See `TEARDOWN_TIMEOUT` for
-    /// why teardown has a cap of its own. That is the one deliberate
-    /// behavioural difference between the two adapters, and it lives here
-    /// because it is I/O rather than protocol: `Shutdown::Both` on a blocking
-    /// socket is a syscall that returns immediately, so the blocking half
-    /// already satisfies the same rule with no timeout at all.
+    /// The TLS driver drains pending records and sends `close_notify` before
+    /// shutting down the socket. Bound both by the teardown budget.
     pub(crate) async fn abort(&mut self) {
         self.stream.get_mut().set_state(ConnectionState::Broken);
         let _ = with_timeout(
@@ -2065,3 +2047,6 @@ mod transcript_tests {
         assert!(error.is_timeout(), "expected a timeout, got {error:?}");
     }
 }
+
+#[cfg(test)]
+mod tls_tests;

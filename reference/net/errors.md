@@ -9,7 +9,7 @@ status table, status-line parsing, and what diagnostics may export. The
 ## Error variants
 
 `Error` is `#[non_exhaustive]` and `thiserror`-derived. `Status` and
-`Response` carry `reqwest::StatusCode` and `HeaderMap` directly.
+`Response` carry `http::StatusCode` and `HeaderMap` directly.
 
 | Variant | Meaning |
 |---|---|

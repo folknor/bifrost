@@ -90,7 +90,7 @@ async fn container_create_succeeds_when_the_relist_fails_and_the_next_list_catch
             &mut server,
             &format!(
                 "* LIST (\\HasNoChildren) \".\" INBOX\r\n\
-                 * LIST (\\HasNoChildren) \".\" Archive\r\n\
+                 * LIST (\\Noselect) \".\" Archive\r\n\
                  {} OK LIST done\r\n",
                 tag_of(&list)
             ),
@@ -119,7 +119,7 @@ async fn container_create_succeeds_when_the_relist_fails_and_the_next_list_catch
         listed
             .containers
             .iter()
-            .any(|container| container.id.0 == "Archive"),
+            .any(|container| container.id.0 == "Archive" && !container.selectable),
         "the next listing shows the folder the failed re-LIST missed"
     );
     assert!(!account.folders.personal_stale());
@@ -406,7 +406,7 @@ async fn rename_shared_subtree(fail_first: bool) {
         respond(
             &mut server,
             &format!(
-                "* LIST () \"/\" \"Shared/New%\"\r\n{} OK shared\r\n",
+                "* LIST (\\Noselect) \"/\" \"Shared/New%\"\r\n{} OK shared\r\n",
                 tag_of(&new)
             ),
         )
@@ -454,6 +454,7 @@ async fn rename_shared_subtree(fail_first: bool) {
         .iter()
         .map(|row| {
             assert!(row.owner.is_some());
+            assert_eq!(row.selectable, row.id.0 != "Shared/New%");
             row.id.0.as_str()
         })
         .collect();

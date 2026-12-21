@@ -392,7 +392,7 @@ macro_rules! dav_error_constructors {
         pub(crate) fn status_error(
             retry_hint: Option<bifrost_types::RetryHint>,
             operation: bifrost_types::AccountOperation,
-            status: reqwest::StatusCode,
+            status: http::StatusCode,
             body: String,
         ) -> bifrost_types::AccountError {
             $crate::status_error(

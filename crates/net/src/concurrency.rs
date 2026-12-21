@@ -727,8 +727,8 @@ mod pipeline_tests {
 
     use bytes::Bytes;
     use futures::StreamExt;
-    use reqwest::StatusCode;
-    use reqwest::header::HeaderMap;
+    use http::StatusCode;
+    use http::header::HeaderMap;
 
     use super::ConcurrencyLimit;
     use super::tests::poll_with_waker;

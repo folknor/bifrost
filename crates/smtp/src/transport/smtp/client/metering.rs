@@ -22,7 +22,7 @@ pub const UNLIMITED_BANDWIDTH: u64 = u64::MAX;
 // while an absolute setup deadline includes it. A timeout around MeteredStream
 // would include both waits; replacing this adapter must preserve the separate
 // admission phase or move peer timing inside the wrapped stream. AsyncNetworkStream
-// also retains the offered grant and original retry_len across Pending native-tls
+// also retains the offered grant and original retry_len across Pending TLS
 // writes and cap retunes, then finishes and observes only successful plaintext
 // I/O. Both directions allow only one outstanding admission on each stream.
 //

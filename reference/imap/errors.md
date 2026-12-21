@@ -252,6 +252,15 @@ the APPENDLIMIT preflight guard is `Unsent`. Non-empty mailbox deletion and
 ManageSieve `ACTIVE` are `Request(PreconditionFailed)` with terminal
 `ProviderRefused`.
 
+## TLS errors
+
+IMAP and ManageSieve classify certificate and handshake failures as
+`Transport(Network)`. Handshake deadline expiry is `Transport(Timeout)`.
+A TLS 1.2 refusal for missing Extended Master Secret sets the account error's
+`native_code` to `TLS_EXTENDED_MASTER_SECRET_REQUIRED`. See
+[Configuration and connect](connection.md#configuration-and-connect) for
+the per-connector opt-out.
+
 ## OAuth token lookup
 
 IMAP and ManageSieve token lookups share `account::error::oauth_token_error`,

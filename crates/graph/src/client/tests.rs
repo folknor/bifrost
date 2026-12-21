@@ -9,8 +9,8 @@ use super::*;
 #[test]
 fn a_graph_rest_parse_failure_names_graph_json() {
     let response = RestResponse {
-        status: reqwest::StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        status: http::StatusCode::OK,
+        headers: http::header::HeaderMap::new(),
         body: Bytes::from_static(b"{not json"),
         retry_after: None,
     };
@@ -97,8 +97,8 @@ async fn outlook_credentials_survive_derivation_without_replacing_graph_credenti
         .with_outlook_base(OUTLOOK_BASE)
         .metered()
         .0;
-    let url = reqwest::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx")
-        .expect("fixture URL");
+    let url =
+        url::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx").expect("fixture URL");
     let policy = derived.outlook_auth();
     let bifrost_net::HopCredential::Bearer(selected) =
         policy.admit(None, &url).expect("configured Outlook source")
@@ -118,7 +118,7 @@ async fn outlook_credentials_survive_derivation_without_replacing_graph_credenti
         "rotated-exchange-token"
     );
     assert_eq!(client.access_token().await, "graph-token");
-    let foreign = reqwest::Url::parse("https://graph.microsoft.com/v1.0/me").expect("fixture URL");
+    let foreign = url::Url::parse("https://graph.microsoft.com/v1.0/me").expect("fixture URL");
     assert!(policy.admit(Some(&url), &foreign).is_err());
 }
 
@@ -126,16 +126,13 @@ async fn outlook_credentials_survive_derivation_without_replacing_graph_credenti
 async fn autodiscover_wire_uses_outlook_source() {
     let client = GraphClient::new("graph-token")
         .with_outlook_source(Arc::new(StaticTokenSource::new("exchange-token", None)));
-    client.script_aux([ScriptedRestResponse::text(
-        reqwest::StatusCode::OK,
-        "<root/>",
-    )]);
+    client.script_aux([ScriptedRestResponse::text(http::StatusCode::OK, "<root/>")]);
     let url = client
         .admit_outlook_target("https://outlook.office365.com/autodiscover/autodiscover.xml")
         .expect("configured origin");
     client
         .execute_aux(
-            reqwest::Method::POST,
+            http::Method::POST,
             AuxTarget::Bearer(&url),
             &[],
             Bytes::new(),
@@ -149,7 +146,7 @@ async fn autodiscover_wire_uses_outlook_source() {
     assert_eq!(
         requests[0]
             .headers
-            .get(reqwest::header::AUTHORIZATION)
+            .get(http::header::AUTHORIZATION)
             .expect("bearer"),
         "Bearer exchange-token"
     );
@@ -158,8 +155,8 @@ async fn autodiscover_wire_uses_outlook_source() {
 #[test]
 fn separate_outlook_origin_requires_its_own_source() {
     let client = GraphClient::new("graph-token");
-    let url = reqwest::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx")
-        .expect("fixture URL");
+    let url =
+        url::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx").expect("fixture URL");
     assert!(matches!(
         client.outlook_auth().admit(None, &url),
         Err(bifrost_net::Error::HopPolicy(error))
@@ -175,8 +172,8 @@ fn invalid_outlook_origin_requires_operator_configuration() {
         base: Base::parse("not a URL"),
         source: None,
     };
-    let url = reqwest::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx")
-        .expect("fixture URL");
+    let url =
+        url::Url::parse("https://outlook.office365.com/EWS/Exchange.asmx").expect("fixture URL");
     assert!(matches!(
         bifrost_net::HopPolicy::admit(&policy, None, &url),
         Err(bifrost_net::Error::HopPolicy(error))
@@ -189,8 +186,7 @@ fn invalid_outlook_origin_requires_operator_configuration() {
 #[tokio::test]
 async fn same_origin_exchange_retains_single_service_source() {
     let client = GraphClient::with_api_base("https://mail.example.com/v1.0", "single-token");
-    let url =
-        reqwest::Url::parse("https://mail.example.com/EWS/Exchange.asmx").expect("fixture URL");
+    let url = url::Url::parse("https://mail.example.com/EWS/Exchange.asmx").expect("fixture URL");
     let bifrost_net::HopCredential::Bearer(source) = client
         .outlook_auth()
         .admit(None, &url)
@@ -247,7 +243,7 @@ async fn an_unattached_client_is_an_internal_failure_on_every_send_path() {
     assert!(is_internal(
         client
             .execute_aux(
-                reqwest::Method::POST,
+                http::Method::POST,
                 AuxTarget::Bearer(&url),
                 &[],
                 Bytes::new(),
@@ -382,8 +378,8 @@ fn routed_error_context_leaves_throttle_decisions_to_classification() {
         (503, r#"{"error":{"code":"TooManyRequests"}}"#, true),
     ] {
         let source = GraphError::Response(crate::error::GraphResponseError::from_response(
-            reqwest::StatusCode::from_u16(status).unwrap(),
-            reqwest::header::HeaderMap::new(),
+            http::StatusCode::from_u16(status).unwrap(),
+            http::header::HeaderMap::new(),
             Bytes::from(body),
             None,
         ));
@@ -420,7 +416,7 @@ fn routed_error_context_leaves_throttle_decisions_to_classification() {
 /// mix mailboxes) is left as the transport shaped it.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
     let primary = GraphClient::new("token");
     primary
         .observe_primary("ME-OID", &[Some("Me@Contoso.com")])
@@ -440,7 +436,7 @@ async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
         .execute_wire(
             Resource::Outlook,
             &url,
-            reqwest::Method::GET,
+            http::Method::GET,
             None,
             RequestOptions::default(),
             None,
@@ -479,7 +475,7 @@ async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
             .execute_wire(
                 Resource::Outlook,
                 &url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None,
                 RequestOptions::default(),
                 None,
@@ -498,7 +494,7 @@ async fn a_throttle_is_tagged_with_the_mailbox_it_was_routed_to() {
                     .execute_wire(
                         Resource::Unmetered,
                         &url,
-                        reqwest::Method::GET,
+                        http::Method::GET,
                         None,
                         RequestOptions::default(),
                         None,
@@ -617,7 +613,7 @@ async fn directory_queries_bypass_a_saturated_mailbox_without_throttle_tags() {
         active.push(request);
     }
     client.script_rest([ScriptedRestResponse::empty(
-        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        http::StatusCode::TOO_MANY_REQUESTS,
     )]);
     let account = crate::account::GraphAccount::new_for_tests(
         client.clone(),
@@ -656,13 +652,13 @@ async fn opening_a_derived_factory_preserves_primary_identity() {
         .expect("first observation");
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id": "b-id", "mail": "b@contoso.com"}),
         ),
         // The bearer subject page cursors bind: the profile above names the
         // shared mailbox, not who authenticates.
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"id": "a-id"})),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []})),
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"id": "a-id"})),
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"value": []})),
     ]);
     let shared = primary
         .for_shared_mailbox("b@contoso.com")
@@ -699,13 +695,13 @@ async fn a_primary_rename_keeps_every_route_on_its_budget() {
     use bifrost_types::AccountFactory;
     let profile = |mail: &str| {
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id": "Owner-OID", "mail": mail}),
         )
     };
     // Open's capability probe after the profile read.
     let empty_page =
-        || ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []}));
+        || ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"value": []}));
     let primary = GraphClient::new("token");
     let route = primary.for_shared_mailbox("old@contoso.com");
     let factory = crate::account::GraphAccountFactory::new(primary.clone());
@@ -752,10 +748,10 @@ async fn a_reopen_that_reads_another_owner_is_refused() {
     let factory = crate::account::GraphAccountFactory::new(primary.clone());
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id": "alice-oid", "mail": "alice@contoso.com"}),
         ),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"value": []})),
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"value": []})),
     ]);
     let _first = factory
         .open(AccountId("primary".into()))
@@ -763,7 +759,7 @@ async fn a_reopen_that_reads_another_owner_is_refused() {
         .expect("first open");
     let budget = primary.mailbox_budget();
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"id": "bob-oid", "mail": "bob@contoso.com"}),
     )]);
     assert!(
@@ -779,13 +775,10 @@ async fn a_reopen_that_reads_another_owner_is_refused() {
     let shared = primary.for_shared_mailbox("team@contoso.com");
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id": "team-oid", "mail": "team@contoso.com"}),
         ),
-        ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
-            serde_json::json!({"id": "bob-oid"}),
-        ),
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"id": "bob-oid"})),
     ]);
     assert!(
         crate::account::GraphAccountFactory::new(shared)
@@ -1003,11 +996,11 @@ async fn continuation_spelling_keeps_the_walk_mailbox_on_a_throttle() {
     let primary = GraphClient::new("token");
     let shared = primary.for_shared_mailbox("shared@contoso.com");
     shared.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({
             "value": [],
             "@odata.nextLink": "https://graph.microsoft.com/v1.0/users('shared@contoso.com')/mailFolders?$skiptoken=next",
         })),
-        ScriptedRestResponse::empty(reqwest::StatusCode::TOO_MANY_REQUESTS),
+        ScriptedRestResponse::empty(http::StatusCode::TOO_MANY_REQUESTS),
     ]);
     match shared.list_mail_folders().await {
         Err(GraphError::MailboxContext { budget, .. }) => {
@@ -1037,7 +1030,7 @@ fn attach_account_uses_engine_account_id() {
 async fn attached_account_bearer_reaches_only_the_graph_origin() {
     let wire =
         bifrost_net::test_support::ScriptedDispatch::new([bifrost_net::test_support::canned(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             b"{}",
         )]);
     let mut client = GraphClient::with_api_base("https://graph.test/v1.0", "token");
@@ -1151,7 +1144,7 @@ async fn injected_graph_transport_refuses_a_second_engine_id() {
     let seed_id = AccountId("seed".into());
     let wire =
         bifrost_net::test_support::ScriptedDispatch::new([bifrost_net::test_support::canned(
-            reqwest::StatusCode::BAD_REQUEST,
+            http::StatusCode::BAD_REQUEST,
             b"{}",
         )]);
     let net = bifrost_net::test_support::scripted_net(&wire, bifrost_net::NetConfig::default());
@@ -1266,7 +1259,7 @@ fn a_discarded_reopen_leaves_the_running_transport_untouched() {
 async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"id":"ada-id","displayName":"Ada"}),
     )]);
 
@@ -1284,7 +1277,7 @@ async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response(
     assert_eq!(requests[0].prefer, None);
     assert_eq!(requests[0].body, None);
 
-    let response = ScriptedRestResponse::empty(reqwest::StatusCode::TOO_MANY_REQUESTS)
+    let response = ScriptedRestResponse::empty(http::StatusCode::TOO_MANY_REQUESTS)
         .with_header("Retry-After", "5");
     assert_eq!(response.headers["retry-after"], "5");
 }
@@ -1293,10 +1286,10 @@ async fn scripted_rest_records_the_graph_owned_request_and_returns_its_response(
 async fn bodyless_rest_requests_omit_content_type() {
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({"id":"m1"})),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, serde_json::json!({"id":"m2"})),
+        ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({"id":"m1"})),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::json(http::StatusCode::CREATED, serde_json::json!({"id":"m2"})),
     ]);
 
     let _: serde_json::Value = client
@@ -1357,7 +1350,7 @@ async fn outcome_for(
         .execute_wire(
             Resource::Outlook,
             &url,
-            reqwest::Method::GET,
+            http::Method::GET,
             None,
             RequestOptions::default(),
             None,
@@ -1373,7 +1366,7 @@ async fn outcome_for(
 /// the transport. It now drives the transport.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_scripted_status_takes_the_shape_bifrost_net_produces() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     assert!(
         outcome_for([ScriptedRestResponse::empty(StatusCode::OK)])
@@ -1451,7 +1444,7 @@ async fn a_scripted_status_takes_the_shape_bifrost_net_produces() {
 /// without ever surfacing an error.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_401_is_retried_after_a_forced_refresh_before_it_becomes_auth_lost() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let recovered = outcome_for([
         ScriptedRestResponse::empty(StatusCode::UNAUTHORIZED),
@@ -1492,7 +1485,7 @@ async fn a_401_is_retried_after_a_forced_refresh_before_it_becomes_auth_lost() {
 /// and a transient 503 the caller never sees.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_transient_5xx_is_retried_below_the_graph_funnel() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let client = GraphClient::new("token");
     client.script_rest_with_retries([
@@ -1506,7 +1499,7 @@ async fn a_transient_5xx_is_retried_below_the_graph_funnel() {
         .execute_wire(
             Resource::Outlook,
             &url,
-            reqwest::Method::GET,
+            http::Method::GET,
             None,
             RequestOptions::default(),
             None,
@@ -1541,7 +1534,7 @@ async fn a_transient_5xx_is_retried_below_the_graph_funnel() {
 async fn an_exhausted_script_fails_loudly_instead_of_reaching_the_network() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({}),
     )]);
     let _ = client.get_profile().await;
@@ -1553,7 +1546,7 @@ async fn an_exhausted_script_fails_loudly_instead_of_reaching_the_network() {
 /// error), and nothing reaches the wire before it ends.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_mailbox_429_holds_a_sibling_request_through_a_short_wait() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::empty(StatusCode::TOO_MANY_REQUESTS).with_header("Retry-After", "3"),
@@ -1580,7 +1573,7 @@ async fn a_mailbox_429_holds_a_sibling_request_through_a_short_wait() {
 /// with the mailbox that holds it.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_long_mailbox_hold_refuses_a_sibling_without_dispatch() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
     let client = GraphClient::new("token");
     client
         .script_rest([ScriptedRestResponse::empty(StatusCode::TOO_MANY_REQUESTS)
@@ -1610,7 +1603,7 @@ async fn a_long_mailbox_hold_refuses_a_sibling_without_dispatch() {
 /// classifies the item.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_batch_item_429_holds_only_its_own_mailbox() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
     let primary = GraphClient::new("token");
     let shared = primary.for_shared_mailbox("shared@contoso.com");
     // One envelope per mailbox; each answers its own leg, and the primary's
@@ -1698,7 +1691,7 @@ fn hold_mailbox(client: &GraphClient, seconds: u64) {
 /// locally and proven unsent.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_held_mailbox_withholds_only_its_own_partition() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
     let primary = GraphClient::new("token");
     let shared = primary.for_shared_mailbox("shared@contoso.com");
     primary.script_rest([ScriptedRestResponse::json(
@@ -1743,11 +1736,11 @@ async fn a_held_mailbox_withholds_only_its_own_partition() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_download_publishes_and_honours_the_mailbox_hold() {
     let client = GraphClient::new("token");
-    let mut headers = reqwest::header::HeaderMap::new();
+    let mut headers = http::header::HeaderMap::new();
     headers.insert("Retry-After", "60".parse().expect("header"));
     client.script_wire(
         [bifrost_net::test_support::Canned::Response {
-            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            status: http::StatusCode::TOO_MANY_REQUESTS,
             headers,
             body: Bytes::new(),
         }],

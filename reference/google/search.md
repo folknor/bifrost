@@ -76,12 +76,43 @@ follow [Gmail's search vocabulary](https://support.google.com/mail/answer/7190)
 so a search or rule can name the same states and categories Gmail displays.
 The mappings recognize system ids case-insensitively.
 
-Other ids in query text use `label:<id>`. Whether REST `q` resolves an id
-there is unverified against live Gmail. Rendering the display name can
-change which label a rule matches:
-Gmail's name spelling turns space and `/` into `-`, so two labels can
-collide, and a stored rule written by name drifts on rename. Refusing those
-positions would drop a search that may work, and is left to an owner ruling.
+### Label names in query text
+
+For any other structured label in query text, the encoder looks up the id
+and writes `label:` with the display name. Both
+[messages.list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list)
+and [filter criteria](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.filters)
+use Gmail search syntax. Only the list parameter takes ids.
+
+Search resolves names after folding and hoisting. Each page that needs a name
+forces one `labels.list` through the shared scope cache. Filter validation,
+creation and listing also refresh once per call when they need names. The
+ordinary five-minute snapshot can stay in use indefinitely on refresh failure.
+A stale name under negation could match every message, so these calls
+propagate refresh errors even with a warm cache. A lost lookup before filter
+creation permits retry because the POST hasn't started. Searches with only hoisted
+labels, native operators or raw text skip the lookup.
+
+Gmail Help shows label names and quoted phrases but gives no full escape
+grammar. The encoder follows the Gmail convention of replacing each ASCII
+space and path slash with a hyphen. It preserves case and quotes punctuation
+such as braces and colons, leading signs, keywords and non-ASCII text.
+It refuses double quotes, backslashes, control characters, blank names and
+outer whitespace that the term encoder would trim. Gmail reserves
+`label:encryptedmail` for client-side encryption.
+
+Interactive search and saved rules both refuse missing ids and ambiguous
+spellings. The comparison uses Unicode lowercase after substitution and
+checks exact legacy ids too. An Outlook user expects a search to exclude
+exactly the selected label, even under negation. A destructive filter must
+never choose between `a b`, `a/b` and `a-b`. Validation reports a diagnostic,
+and creation checks again before posting. Raw provider text remains under
+the caller's control.
+
+Live Gmail matching of quoted names, punctuation, Unicode and nested paths
+remains unverified. Gmail offers no atomic check between lookup and use,
+and no stable label binding for a stored query. Changes after the lookup
+can affect server-side matching.
 
 ### Body matching
 
@@ -116,10 +147,10 @@ Archive container and an `And` are several terms.
 
 ## Stored filters
 
-Gmail filters map to typed rules, with list, create and delete plus local
-validation. Direct criteria (`from`, `to`, `subject`, attachment, size) and
-native query strings surface as `FilterCondition::ProviderExpression`. Writes
-refuse names, disabled rules, stop-processing and unstorable actions. Move and
+Gmail filters map to typed rules, with list, create and delete plus
+validation. Direct criteria (`from`, `to`, `subject`, attachment, size)
+map to typed conditions. Writes refuse names, disabled rules, stop-processing
+and unstorable actions. Move and
 delete actions use the [relocation rule](mail.md#relocation-rule). Stored
 filters keep their native criteria fields, routing query fallbacks through the
 same encoder.
@@ -138,6 +169,22 @@ parenthesised: criteria join fragments with spaces, so `"invoice` and
 `urgent"` would merge into one phrase. Expressions the encoder builds itself
 (`filename:`, `label:`) are not screened, since its own escaped quote would
 fail.
+
+### Reading stored labels
+
+The reader recognizes label terms in `query` and `negatedQuery`, including
+conjunctions, grouped alternatives and negation. A unique legacy id or
+encoded name becomes `InContainer` with the stable id. Bare `Label_123`
+remains an id even after deletion. The writer quotes a name of that form.
+Unknown, ambiguous or unrecognized expressions stay intact as Gmail
+`ProviderExpression` text so you can inspect the original criterion.
+
+An open account remembers the first binding of each recognized token per
+filter on creation or listing. A missing name or a name now bound to another
+id leaves the expression native. An Outlook user expects a renamed folder
+to stay distinct from a new folder with its former name. Gmail stores no
+original id alongside the name, so reuse before first observation or across
+account reopenings cannot be detected. Listing doesn't repair rules on Gmail.
 
 ## Search cursors
 

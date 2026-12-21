@@ -26,8 +26,9 @@ bifrost-types = { workspace = true }
 bytes = { workspace = true }
 caldata = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 quick-xml = "0.42.0"
-reqwest = { workspace = true, features = ["native-tls"] }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

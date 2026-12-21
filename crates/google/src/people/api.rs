@@ -12,7 +12,7 @@ impl PeopleApi<'_> {
     pub(crate) async fn execute<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<bifrost_net::Response> {
@@ -22,7 +22,7 @@ impl PeopleApi<'_> {
     pub(crate) async fn execute_if_match<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         expected: Option<&str>,
         replay: bifrost_net::ReplayPolicy,
@@ -36,7 +36,7 @@ impl PeopleApi<'_> {
         let response = self
             .execute(
                 url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None::<&()>,
                 bifrost_net::ReplayPolicy::Idempotent,
             )
@@ -46,7 +46,7 @@ impl PeopleApi<'_> {
 
     pub(crate) async fn delete(&self, url: &str, replay: bifrost_net::ReplayPolicy) -> Result<()> {
         let response = self
-            .execute(url, reqwest::Method::DELETE, None::<&()>, replay)
+            .execute(url, http::Method::DELETE, None::<&()>, replay)
             .await?;
         check_response_status(response, ApiSurface::People).await
     }
@@ -57,7 +57,7 @@ impl PeopleApi<'_> {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let response = self
-            .execute(url, reqwest::Method::POST, Some(body), replay)
+            .execute(url, http::Method::POST, Some(body), replay)
             .await?;
         parse_json_response(response, ApiSurface::People).await
     }
@@ -68,7 +68,7 @@ impl PeopleApi<'_> {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let response = self
-            .execute(url, reqwest::Method::PATCH, Some(body), replay)
+            .execute(url, http::Method::PATCH, Some(body), replay)
             .await?;
         parse_json_response(response, ApiSurface::People).await
     }

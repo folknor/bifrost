@@ -2,7 +2,7 @@
 //!
 //! Every `crate::Error` exits the JMAP crate through
 //! [`into_account_error`]. Transport-level failures from the default
-//! reqwest transport use `bifrost_net::into_account_error_with_throttle_scope`
+//! HTTP transport use `bifrost_net::into_account_error_with_throttle_scope`
 //! with JMAP's explicit account throttle scope;
 //! parsed JMAP method errors, problem-details responses, set-error
 //! responses, and local crate errors all funnel through
@@ -494,10 +494,10 @@ pub(crate) fn into_account_error(error: crate::Error, ctx: JmapErrorContext) -> 
         .expect("valid account error classification"),
         #[cfg(feature = "websockets")]
         crate::Error::WebSocketSetup(setup) => match setup {
-            crate::WebSocketSetupError::Tls(message) => build(
+            crate::WebSocketSetupError::Tls(error) => build(
                 PrimaryCause::Transport(TransportCause::new(
                     TransportErrorKind::Tls,
-                    Some(DiagnosticText::support_only(message)),
+                    Some(DiagnosticText::support_only(websocket_tls_label(&error))),
                 )),
                 &ctx,
             )
@@ -2587,38 +2587,43 @@ fn websocket_runtime_error(label: &'static str, ctx: JmapErrorContext) -> Accoun
     .expect("valid account error classification")
 }
 
+#[cfg(feature = "websockets")]
+fn websocket_tls_label(error: &bifrost_net::tls::TlsError) -> &'static str {
+    use bifrost_net::tls::TlsErrorKind;
+    match error.kind() {
+        TlsErrorKind::Certificate => "WebSocket TLS certificate rejected",
+        TlsErrorKind::Configuration => "WebSocket TLS configuration failed",
+        TlsErrorKind::ExtendedMasterSecretRequired => "TLS 1.2 Extended Master Secret required",
+        _ => "WebSocket TLS handshake failed",
+    }
+}
+
 // Fixed categories retain structural evidence without formatting foreign sources.
 #[cfg(feature = "websockets")]
-fn websocket_error_label(err: &tokio_websockets::Error) -> &'static str {
+fn websocket_error_label(err: &straumr_ws::Error) -> &'static str {
     match err {
-        tokio_websockets::Error::AlreadyClosed => "WebSocket already closed",
-        tokio_websockets::Error::CannotResolveHost => "WebSocket DNS lookup failed",
-        tokio_websockets::Error::Io(_) => "WebSocket I/O failed",
-        tokio_websockets::Error::NativeTls(_) => "WebSocket TLS failed",
-        tokio_websockets::Error::Protocol(_) => "WebSocket protocol violation",
-        tokio_websockets::Error::PayloadTooLong { .. } => "WebSocket payload limit exceeded",
-        tokio_websockets::Error::Upgrade(_) => "WebSocket HTTP upgrade failed",
+        straumr_ws::Error::Closed => "WebSocket already closed",
+        straumr_ws::Error::Io(_) => "WebSocket I/O failed",
+        straumr_ws::Error::Protocol(
+            straumr_ws::WsError::FrameTooLarge | straumr_ws::WsError::MessageTooLarge,
+        ) => "WebSocket payload limit exceeded",
+        straumr_ws::Error::Protocol(_) => "WebSocket protocol violation",
+        straumr_ws::Error::Response(_) | straumr_ws::Error::Refused(_) => {
+            "WebSocket HTTP upgrade failed"
+        }
         _ => "WebSocket failed",
     }
 }
 
-/// A frame write to an established WebSocket's sink failed.
-///
-/// `Transport(Network)`, because the connection is gone and nothing the
-/// server said is involved: this used to share `websocket_runtime_error`,
-/// which stamps `Acknowledged` on a frame nothing acknowledged and, for a
-/// non-idempotent operation, derived a `PartialCompletionSignal` reconcile.
-/// `AlreadyClosed` is `tokio_websockets` refusing in `start_send`, before
-/// the frame is queued, so it is `Unsent`; any other error came out of the
-/// flush, after some of the frame may have been written, so it is
-/// `InFlight`. Whether an in-flight failure replays or reconciles is then
-/// the operation's idempotency, which the caller owns.
+/// Only a refusal before queueing proves that no frame bytes went out.
 #[cfg(feature = "websockets")]
-fn websocket_send_error(err: &tokio_websockets::Error, ctx: JmapErrorContext) -> AccountError {
-    let transmission = if matches!(err, tokio_websockets::Error::AlreadyClosed) {
-        TransmissionState::Unsent
-    } else {
-        TransmissionState::InFlight
+fn websocket_send_error(
+    err: &crate::client_ws::SendFailure,
+    ctx: JmapErrorContext,
+) -> AccountError {
+    let transmission = match err {
+        crate::client_ws::SendFailure::Unsent(_) => TransmissionState::Unsent,
+        crate::client_ws::SendFailure::InFlight(_) => TransmissionState::InFlight,
     };
     build(
         PrimaryCause::Transport(TransportCause::new(
@@ -2637,19 +2642,22 @@ fn websocket_send_error(err: &tokio_websockets::Error, ctx: JmapErrorContext) ->
 /// `Attempt(Unsent)`, since no bytes from the JMAP request crossed the
 /// side-effect boundary.
 #[cfg(feature = "websockets")]
-fn websocket_handshake_error(err: tokio_websockets::Error, ctx: JmapErrorContext) -> AccountError {
+fn websocket_handshake_error(err: straumr_ws::Error, ctx: JmapErrorContext) -> AccountError {
     // Foreign error sources can echo credentials; export fixed labels only.
-    let message = websocket_error_label(&err).to_string();
     let upgrade_status = match &err {
-        tokio_websockets::Error::Upgrade(
-            tokio_websockets::upgrade::Error::DidNotSwitchProtocols(status),
-        ) => Some(*status),
+        straumr_ws::Error::Refused(response) => Some(response.status().as_u16()),
         _ => None,
     };
     let tunnel_error = StdError::source(&err)
         .and_then(|source| source.downcast_ref::<std::io::Error>())
         .and_then(std::io::Error::get_ref)
         .and_then(|source| source.downcast_ref::<bifrost_net::proxy::TunnelError>());
+
+    let message = tunnel_error
+        .and_then(StdError::source)
+        .and_then(|e| e.downcast_ref::<bifrost_net::tls::TlsError>())
+        .map_or_else(|| websocket_error_label(&err), websocket_tls_label)
+        .to_string();
 
     // A typed proxy refusal is classified by net, exhaustively over its own
     // enum (a 407 is the terminal ProxyCredentialsRejected, never AuthLost: the
@@ -2699,9 +2707,7 @@ mod tests {
 
     #[cfg(feature = "websockets")]
     fn proxy_tunnel_handshake_error(tunnel_error: bifrost_net::proxy::TunnelError) -> crate::Error {
-        crate::Error::WebSocketHandshake(tokio_websockets::Error::Io(std::io::Error::other(
-            tunnel_error,
-        )))
+        crate::Error::WebSocketHandshake(straumr_ws::Error::Io(std::io::Error::other(tunnel_error)))
     }
 
     fn method_error(kind: &str) -> crate::Error {
@@ -2720,15 +2726,15 @@ mod tests {
     #[test]
     fn websocket_foreign_errors_never_enter_support_exports() {
         for error in [
-            crate::Error::WebSocketRuntime(tokio_websockets::Error::Io(std::io::Error::other(
+            crate::Error::WebSocketRuntime(straumr_ws::Error::Io(std::io::Error::other(
                 "Bearer echoed-credential",
             ))),
-            crate::Error::WebSocketHandshake(tokio_websockets::Error::Io(std::io::Error::other(
+            crate::Error::WebSocketHandshake(straumr_ws::Error::Io(std::io::Error::other(
                 "Bearer echoed-credential",
             ))),
-            crate::Error::WebSocketSend(tokio_websockets::Error::Io(std::io::Error::other(
-                "Bearer echoed-credential",
-            ))),
+            crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
+                straumr_ws::Error::Io(std::io::Error::other("Bearer echoed-credential")),
+            )),
             crate::Error::WebSocketSetup(crate::WebSocketSetupError::Subprotocol(
                 "Bearer echoed-credential".to_string(),
             )),
@@ -2739,20 +2745,25 @@ mod tests {
             );
             assert!(!format!("{:?}", error.support_internal()).contains("echoed-credential"));
         }
+        let handshake = straumr_ws::ClientHandshake::with_nonce([0; 16]);
+        let Some(straumr_ws::OpeningResponse::Refused(response)) = handshake
+            .verify(straumr_ws::Status::new(403).unwrap(), [])
+            .unwrap()
+        else {
+            panic!("expected HTTP refusal");
+        };
         let error = websocket_handshake_error(
-            tokio_websockets::Error::Upgrade(
-                tokio_websockets::upgrade::Error::DidNotSwitchProtocols(403),
-            ),
+            straumr_ws::Error::Refused(response),
             JmapErrorContext::new(AccountOperation::PushSubscribe),
         );
         assert_eq!(error.telemetry_fields().status, Some(403));
     }
 
-    fn retry_after_headers(seconds: &'static str) -> reqwest::header::HeaderMap {
-        let mut headers = reqwest::header::HeaderMap::new();
+    fn retry_after_headers(seconds: &'static str) -> http::header::HeaderMap {
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static(seconds),
+            http::header::RETRY_AFTER,
+            http::header::HeaderValue::from_static(seconds),
         );
         headers
     }
@@ -2814,7 +2825,7 @@ mod tests {
             let translate = |body| {
                 into_account_error(
                     from_net(net_status(
-                        reqwest::StatusCode::from_u16(status).unwrap(),
+                        http::StatusCode::from_u16(status).unwrap(),
                         retry_after_headers("17"),
                         bytes::Bytes::from_static(body),
                         received,
@@ -2849,8 +2860,8 @@ mod tests {
         let message = ErrorScope::Message { id: "M1".into() };
         let status = |code: u16, body: &'static [u8]| {
             from_net(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::from_u16(code).unwrap(),
-                headers: reqwest::header::HeaderMap::new(),
+                code: http::StatusCode::from_u16(code).unwrap(),
+                headers: http::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(body),
                 retry_after: None,
             })
@@ -2900,8 +2911,8 @@ mod tests {
         let translate = |body: &'static [u8], ctx: JmapErrorContext| {
             into_account_error(
                 from_net(bifrost_net::Error::Status {
-                    code: reqwest::StatusCode::GONE,
-                    headers: reqwest::header::HeaderMap::new(),
+                    code: http::StatusCode::GONE,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from_static(body),
                     retry_after: None,
                 }),
@@ -2949,8 +2960,8 @@ mod tests {
     fn generic_throttle_without_provider_uses_account_scope() {
         let error = into_account_error(
             from_net(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                headers: reqwest::header::HeaderMap::new(),
+                code: http::StatusCode::TOO_MANY_REQUESTS,
+                headers: http::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(b"proxy throttle"),
                 retry_after: None,
             }),
@@ -2972,8 +2983,8 @@ mod tests {
     /// A terminal status the way the transport builds one: its
     /// `Retry-After` anchored at `received`, the moment its headers arrived.
     fn net_status(
-        code: reqwest::StatusCode,
-        headers: reqwest::header::HeaderMap,
+        code: http::StatusCode,
+        headers: http::header::HeaderMap,
         body: bytes::Bytes,
         received: tokio::time::Instant,
     ) -> bifrost_net::Error {
@@ -3064,7 +3075,7 @@ mod tests {
         let received = tokio::time::Instant::now();
         let err = into_account_error(
             from_net(net_status(
-                reqwest::StatusCode::BAD_REQUEST,
+                http::StatusCode::BAD_REQUEST,
                 retry_after_headers("120"),
                 bytes::Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#,
@@ -3096,7 +3107,7 @@ mod tests {
         let at = std::time::UNIX_EPOCH + Duration::from_secs(784111777);
         let err = into_account_error(
             from_net(net_status(
-                reqwest::StatusCode::BAD_REQUEST,
+                http::StatusCode::BAD_REQUEST,
                 retry_after_headers(date),
                 bytes::Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#,
@@ -3118,7 +3129,7 @@ mod tests {
     fn a_retried_429_still_reaches_the_problem_details_mapping() {
         let received = tokio::time::Instant::now();
         let final_response = bifrost_net::FinalResponse::received(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             retry_after_headers("30"),
             bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
             received,
@@ -3152,7 +3163,7 @@ mod tests {
     async fn a_late_classified_429_keeps_the_wait_anchored_at_receipt() {
         let received = tokio::time::Instant::now();
         let final_response = bifrost_net::FinalResponse::received(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             retry_after_headers("30"),
             bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
             received,
@@ -3180,7 +3191,7 @@ mod tests {
         ] {
             let received = tokio::time::Instant::now();
             let final_response = bifrost_net::FinalResponse::received(
-                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                http::StatusCode::TOO_MANY_REQUESTS,
                 retry_after_headers("30"),
                 bytes::Bytes::copy_from_slice(body),
                 received,
@@ -3213,7 +3224,7 @@ mod tests {
     fn a_retry_exhausted_5xx_problem_keeps_its_final_retry_hint() {
         let received = tokio::time::Instant::now();
         let final_response = bifrost_net::FinalResponse::received(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::SERVICE_UNAVAILABLE,
             retry_after_headers("45"),
             bytes::Bytes::from_static(br#"{"type":"about:blank"}"#),
             received,
@@ -3476,7 +3487,7 @@ mod tests {
                 }))
                 .unwrap();
                 let net_error = net_status(
-                    reqwest::StatusCode::from_u16(status).unwrap(),
+                    http::StatusCode::from_u16(status).unwrap(),
                     retry_after_headers("120"),
                     body.into(),
                     tokio::time::Instant::now(),
@@ -3551,7 +3562,7 @@ mod tests {
     fn concurrent_upload_limit_overrides_http_input_error() {
         let err = into_account_error(
             from_net(net_status(
-                reqwest::StatusCode::BAD_REQUEST,
+                http::StatusCode::BAD_REQUEST,
                 retry_after_headers("120"),
                 br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentUpload"}"#
                     .as_slice()
@@ -3982,12 +3993,9 @@ mod tests {
     #[cfg(feature = "websockets")]
     #[test]
     fn websocket_handshake_classifies_as_transport_network_unsent() {
-        // Construct a `tokio_websockets::Error` indirectly via a known
-        // failure path. We can't easily build one directly, so synthesize
-        // the classification helper and assert its shape.
         let ctx = JmapErrorContext::new(AccountOperation::PushSubscribe);
         let err = websocket_handshake_error(
-            tokio_websockets::Error::Io(std::io::Error::other("handshake aborted")),
+            straumr_ws::Error::Io(std::io::Error::other("handshake aborted")),
             ctx,
         );
         assert_eq!(
@@ -4129,7 +4137,9 @@ mod tests {
     #[test]
     fn a_frame_refused_on_a_closed_websocket_is_an_unsent_transport_failure() {
         let err = into_account_error(
-            crate::Error::WebSocketSend(tokio_websockets::Error::AlreadyClosed),
+            crate::Error::WebSocketSend(crate::client_ws::SendFailure::Unsent(
+                straumr_ws::Error::Closed,
+            )),
             JmapErrorContext::new(AccountOperation::PushSubscribe),
         );
         assert_eq!(
@@ -4152,9 +4162,9 @@ mod tests {
     #[test]
     fn a_frame_write_that_failed_mid_flush_is_an_in_flight_transport_failure() {
         let err = into_account_error(
-            crate::Error::WebSocketSend(tokio_websockets::Error::Io(std::io::Error::from(
-                std::io::ErrorKind::BrokenPipe,
-            ))),
+            crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
+                straumr_ws::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            )),
             JmapErrorContext::new(AccountOperation::Send),
         );
         assert_eq!(
@@ -4740,7 +4750,7 @@ mod replay_tests {
                 source: None,
             }),
         ]);
-        let transport = crate::transport_reqwest::ReqwestTransport::scripted_with_retry(
+        let transport = crate::http_transport::HttpTransport::scripted_with_retry(
             &script,
             bifrost_net::RetryPolicy::disabled(),
         );

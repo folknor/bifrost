@@ -636,6 +636,13 @@ pub(super) fn container_from_mailbox(
         // folder-shaped JMAP that is exactly what `role` already captures,
         // so there is no hidden split to surface.
         .with_system(role.is_some())
+        // A mailbox can be listed only as a parent of one the user may read.
+        // Rights the server left out say nothing, so they do not hide it.
+        .with_selectable(
+            mailbox
+                .my_rights()
+                .is_none_or(MailboxRights::may_read_items),
+        )
         // JMAP's `Mailbox.myRights` / `Mailbox.isSubscribed` carry the
         // per-folder ACL and subscription state the shared-mailbox sidebar
         // gates submit on.
@@ -686,6 +693,23 @@ fn map_role(role: Option<&Role>) -> Option<FolderRole> {
 
 #[cfg(test)]
 mod sharing_rights_tests {
+    #[test]
+    fn an_unreadable_mailbox_is_not_selectable() {
+        for (rights, selectable) in [
+            (Some(serde_json::json!({"mayReadItems": false})), false),
+            (Some(serde_json::json!({"mayReadItems": true})), true),
+            (None, true),
+        ] {
+            let mut mailbox = serde_json::json!({"id": "M1", "name": "Parent"});
+            if let Some(rights) = rights {
+                mailbox["myRights"] = rights;
+            }
+            let mailbox = serde_json::from_value(mailbox).unwrap();
+            let container = super::container_from_mailbox(mailbox, "A1", false, None).unwrap();
+            assert_eq!(container.selectable, selectable);
+        }
+    }
+
     #[test]
     fn sharing_authority_reaches_container_rights() {
         for allowed in [true, false] {

@@ -215,7 +215,7 @@ takes the bytes accumulated since the previous one.
 ## Priority and bandwidth caps
 
 The `Account` priority and bandwidth cap setters delegate through
-`ReqwestTransport` to `bifrost-net::AccountNet`, the budget HTTP and the
+`HttpTransport` to `bifrost-net::AccountNet`, the budget HTTP and the
 WebSocket share.
 
 ## Close and reopen

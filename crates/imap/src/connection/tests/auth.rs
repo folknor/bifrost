@@ -6,7 +6,7 @@ use super::*;
 
 /// The peer-certificate handle routes through the full driver path
 /// (handle method -> `DriverCommand::PeerCertificate` -> driver-loop arm
-/// -> `WireReader` -> `ImapStream::Memory`) and returns `None` over the
+/// -> `WireReader` -> `ImapStream::Plain`) and returns `None` over the
 /// non-TLS in-memory transport. This pins the dispatch wiring: a missing
 /// driver-loop arm would hang the oneshot and the test would time out.
 #[tokio::test]
@@ -178,7 +178,10 @@ async fn starttls_rejects_an_empty_capability_snapshot_before_touching_the_drive
     // capability is not permission to attempt a downgrade-adjacent upgrade.
     let conn =
         crate::connection::test_support::detached(SessionState::NotAuthenticated, Vec::new(), &[]);
-    let connector = native_tls::TlsConnector::builder().build().unwrap();
+    let connector = crate::tls::TlsConnector::builder()
+        .platform_roots(false)
+        .build()
+        .unwrap();
 
     assert!(matches!(
         conn.starttls_with_connector(connector, Duration::from_secs(1))

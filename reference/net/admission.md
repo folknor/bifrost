@@ -242,9 +242,9 @@ seconds. Meter registrations are counted per id, so one detach cannot remove
 a concurrent reopen's entry.
 
 Outbound metering records `body.len()` when each attempt is handed to
-reqwest, headers excluded. It estimates attempted payload: reqwest does not
-expose when a body is written, so an `Unsent` connect failure can count bytes
-that never left, while counting after dispatch would miss partial writes.
+the driver, headers excluded. It estimates attempted payload. An `Unsent`
+connect failure can count bytes that never left. Counting only after
+successful dispatch would miss partial writes.
 Inbound metering is per chunk on every body the transport reads: successes,
 terminal errors, retry drains, 401 recovery and followed redirects.
 
@@ -310,7 +310,7 @@ and outstanding unlimited offers. There is no bound across unlimited
 intervals. Each sequential adapter operation holds at most one admission;
 stream adapters that reserve before a pending read pre-spend that slot,
 which can waste capacity but never blocks siblings. HTTP reserves only once
-it has a hyper chunk.
+it has a response chunk.
 
 A finite reservation advances the theoretical arrival time by its issued
 bytes over the cap, rounded up to a nanosecond, and is ready within one
@@ -379,7 +379,7 @@ IMAP and SMTP keep private `WireMetering` adapters
   transports. The blocking side delegates to `blocking_admit`; the Tokio
   stream exposes admission separately so reply peer time and write timers
   exclude it while setup deadlines include it, and it keeps an offered grant
-  and the native-tls write length across `Pending` and cap changes.
+  and the TLS write length across `Pending` and cap changes.
 
 Replacing them must keep those parser, upgrade, counter, deadline, TLS retry
 and blocking boundaries; deduplicating wrapper code is not the goal.

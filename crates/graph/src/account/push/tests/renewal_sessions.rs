@@ -31,7 +31,7 @@ async fn a_terminal_renewal_failure_names_the_scope_that_lost_coverage() {
         .mailboxes
         .primary()
         .script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::FORBIDDEN,
+            http::StatusCode::FORBIDDEN,
             serde_json::json!({"error":{"code":"ErrorAccessDenied","message":"denied"}}),
         )]);
     expiring_with(
@@ -76,7 +76,7 @@ async fn a_vanished_subscription_is_recreated_and_reconnected_on_the_next_tick()
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({"error":{"code":"ResourceNotFound","message":"gone"}}),
         ),
         super::fixtures::created("fresh"),
@@ -137,7 +137,7 @@ async fn a_missing_resource_on_recreate_terminates_the_subscription_row() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     let not_found = || {
         ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({
                 "error": { "code": "ResourceNotFound", "message": "resource is gone" }
             }),
@@ -209,7 +209,7 @@ async fn a_successful_renewal_updates_the_expiry_and_the_next_tick_finds_nothing
         .mailboxes
         .primary()
         .script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({
                 "id": "sub",
                 "resource": "/me/mailFolders/inbox/messages",
@@ -261,11 +261,11 @@ async fn a_pass_whose_only_failure_is_terminal_ends_incomplete() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::FORBIDDEN,
+            http::StatusCode::FORBIDDEN,
             serde_json::json!({"error":{"code":"ErrorAccessDenied","message":"denied"}}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id":"healthy","expirationDateTime":"2099-01-01T00:00:00Z"}),
         ),
     ]);
@@ -296,11 +296,11 @@ async fn a_failed_tick_disconnects_and_the_next_successful_tick_reconnects() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({"error":{"code":"TooManyRequests"}}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id":"old","expirationDateTime":"2099-01-01T00:00:00Z"}),
         ),
     ]);
@@ -323,8 +323,8 @@ async fn a_failed_tick_disconnects_and_the_next_successful_tick_reconnects() {
 async fn one_tick_recreating_several_subscriptions_reconnects_once() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest((0..2).flat_map(|i| [
-        ScriptedRestResponse::json(reqwest::StatusCode::NOT_FOUND, serde_json::json!({"error":{"code":"ResourceNotFound"}})),
-        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, serde_json::json!({"id":format!("new-{i}"),"expirationDateTime":"2099-01-01T00:00:00Z"})),
+        ScriptedRestResponse::json(http::StatusCode::NOT_FOUND, serde_json::json!({"error":{"code":"ResourceNotFound"}})),
+        ScriptedRestResponse::json(http::StatusCode::CREATED, serde_json::json!({"id":format!("new-{i}"),"expirationDateTime":"2099-01-01T00:00:00Z"})),
     ]));
     expiring_with(&account, "/me/events", "old-1", vec![email_scope("f0")]);
     expiring_with(&account, "/me/messages", "old-2", vec![email_scope("f1")]);
@@ -355,11 +355,11 @@ async fn a_failing_row_does_not_starve_a_healthy_row_in_the_same_pass() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({"error":{"code":"TooManyRequests"}}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id":"second","expirationDateTime":"2099-01-01T00:00:00Z"}),
         ),
     ]);
@@ -383,7 +383,7 @@ async fn every_row_failure_in_a_pass_is_reported() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest((0..2).map(|_| {
         ScriptedRestResponse::json(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             serde_json::json!({"error":{"code":"TooManyRequests"}}),
         )
     }));
@@ -427,7 +427,7 @@ async fn a_renewal_pass_waits_for_the_push_gate_before_each_row() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest((0..2).map(|_| {
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id":"renewed","expirationDateTime":"2099-01-01T00:00:00Z"}),
         )
     }));
@@ -462,7 +462,7 @@ async fn a_recreate_landing_after_its_session_dropped_is_invalidated_by_the_next
     let account = webhook_account(&crate::client::GraphClient::new("token"));
     account.mailboxes.primary().script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({"error":{"code":"ResourceNotFound","message":"gone"}}),
         ),
         super::fixtures::created("new"),
@@ -552,7 +552,7 @@ async fn the_worker_stops_on_cancellation_while_a_renewal_is_in_flight() {
 async fn a_verdict_reached_through_the_queue_ends_the_session_incomplete() {
     let client = crate::client::GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
         serde_json::json!({"error":{"code":"ErrorAccessDenied","message":"denied"}}),
     )]);
     let old = webhook_account(&client);

@@ -695,8 +695,8 @@ fn unreplayed_unavailable() -> EwsError {
     EwsError::Transport(bifrost_net::Error::AttemptHistory {
         source: Box::new(bifrost_net::Error::RetryBudgetExhausted {
             final_response: Some(bifrost_net::FinalResponse {
-                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                headers: http::header::HeaderMap::new(),
                 body: bytes::Bytes::new(),
                 retry_after: None,
             }),

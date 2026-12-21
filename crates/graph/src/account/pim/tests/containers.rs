@@ -89,7 +89,7 @@ fn shared_mailbox_folder_projects_as_shared_namespaced_container() {
 /// role and the six lookups never reach the wire.
 #[tokio::test]
 async fn shared_mailbox_roles_are_resolved_on_the_shared_client() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let primary = GraphClient::new("token");
     primary.script_rest([]);

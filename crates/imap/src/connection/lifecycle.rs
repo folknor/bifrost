@@ -11,29 +11,26 @@ impl ImapConnection {
     // Connection lifecycle
     // -----------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn connect_with_tls_connector_metered(
-        host: &str,
-        port: u16,
-        tls_mode: TlsMode,
-        tls_connector: native_tls::TlsConnector,
-        timeout: Duration,
+    pub(super) async fn dial(
+        config: &ImapConfig,
         meter_sink: Option<bifrost_net_core::MeterSinkHandle>,
         bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
-        parent: Option<&tracing::Span>,
     ) -> Result<Self, Error> {
-        let telemetry = ConnectionTrace::new(parent);
+        let telemetry = ConnectionTrace::new(config.connection_parent.as_ref());
         let span = telemetry.span.clone();
         let dispatch = tracing::Span::with_subscriber(&span, |(_, dispatch)| dispatch.clone())
             .unwrap_or_else(|| tracing::dispatcher::get_default(Clone::clone));
         async move {
             debug!(
                 connection_id = telemetry.id,
-                ?tls_mode,
+                tls_mode = ?config.tls_mode,
                 "dialing IMAP connection"
             );
 
+            let host = config.host.as_str();
+            let port = config.port;
+            let timeout = config.connect_timeout;
             let unsent = TransmissionState::Unsent;
             let tcp = tokio::time::timeout(timeout, TcpStream::connect((host, port)))
                 .await
@@ -47,36 +44,15 @@ impl ImapConnection {
                     )),
                     attempt: Some(unsent),
                 })?;
-            // Wrapped before anything is layered on it, so every octet the socket
-            // accepts - TLS handshake included - is counted for transmission
-            // evidence (`stream::Tracked`).
-            let tcp = stream::Tracked::new(tcp);
-
-            let stream = if tls_mode.uses_implicit_tls() {
-                validate_tls_server_name(host)?;
-                let connector = tokio_native_tls::TlsConnector::from(tls_connector.clone());
-                let tls_stream = tokio::time::timeout(timeout, connector.connect(host, tcp))
-                    .await
-                    .map_err(|_| Error::Transport {
-                        kind: crate::error::TransportFailure::Timeout,
-                        attempt: Some(unsent),
-                    })?
-                    .map_err(|e| Error::Transport {
-                        kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                            std::sync::Arc::new(std::io::Error::other(e)),
-                        )),
-                        attempt: Some(unsent),
-                    })?;
-                ImapStream::Tls(tls_stream)
-            } else {
-                ImapStream::Plain(tcp)
-            };
+            #[cfg(test)]
+            let tcp = crate::Socket::Left(tcp);
+            let stream = initial_stream(config, tcp).await?;
 
             Self::start_driver(
                 wire::WireReader::new_metered(stream, meter_sink, bandwidth_budget),
                 host,
-                tls_mode,
-                tls_connector,
+                config.tls_mode,
+                config.tls_connector.clone(),
                 timeout,
                 leases,
                 telemetry,
@@ -95,7 +71,7 @@ impl ImapConnection {
         wire_reader: wire::WireReader,
         host: &str,
         tls_mode: TlsMode,
-        tls_connector: native_tls::TlsConnector,
+        tls_connector: crate::tls::TlsConnector,
         timeout: Duration,
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
@@ -103,7 +79,7 @@ impl ImapConnection {
             wire_reader,
             host,
             tls_mode,
-            tls_connector,
+            Some(tls_connector),
             timeout,
             leases,
             ConnectionTrace::new(None),
@@ -115,7 +91,7 @@ impl ImapConnection {
         wire_reader: wire::WireReader,
         host: &str,
         tls_mode: TlsMode,
-        tls_connector: native_tls::TlsConnector,
+        tls_connector: Option<crate::tls::TlsConnector>,
         timeout: Duration,
         leases: &super::LeaseHandoff,
         telemetry: ConnectionTrace,
@@ -318,7 +294,7 @@ impl ImapConnection {
     /// the upgrade command and awaits the result.
     pub async fn starttls_with_connector(
         &self,
-        tls_connector: native_tls::TlsConnector,
+        tls_connector: crate::tls::TlsConnector,
         timeout: Duration,
     ) -> Result<(), Error> {
         self.admit_command(&Command::StartTls)?;
@@ -399,14 +375,31 @@ impl Drop for SetupGuard {
     }
 }
 
-/// Build the default native-tls connector.
-pub(super) fn build_default_tls_connector() -> Result<native_tls::TlsConnector, Error> {
-    native_tls::TlsConnector::new().map_err(|e| Error::Transport {
-        kind: crate::error::TransportFailure::Io(crate::error::IoFailure(Arc::new(
-            std::io::Error::other(e),
-        ))),
-        attempt: None,
-    })
+/// Count socket progress below TLS, including the handshake. Plaintext
+/// sessions never need a trust store.
+pub(super) async fn initial_stream(
+    config: &ImapConfig,
+    socket: crate::Socket,
+) -> Result<ImapStream, Error> {
+    let tcp = stream::Tracked::new(socket);
+    if !config.tls_mode.uses_implicit_tls() {
+        return Ok(ImapStream::Plain(tcp));
+    }
+    validate_tls_server_name(&config.host)?;
+    let connector = tls_connector(config.tls_connector.clone())?;
+    tokio::time::timeout(config.connect_timeout, connector.connect(&config.host, tcp))
+        .await
+        .map_err(|_| Error::timeout().with_attempt(TransmissionState::Unsent))?
+        .map(ImapStream::Tls)
+        .map_err(|e| Error::io(std::io::Error::other(e)).with_attempt(TransmissionState::Unsent))
+}
+
+pub(super) fn tls_connector(
+    custom: Option<crate::tls::TlsConnector>,
+) -> Result<crate::tls::TlsConnector, Error> {
+    custom
+        .map_or_else(crate::tls::TlsConnector::new, Ok)
+        .map_err(|e| Error::io(std::io::Error::other(e)))
 }
 
 pub(super) fn validate_tls_server_name(host: &str) -> Result<(), Error> {

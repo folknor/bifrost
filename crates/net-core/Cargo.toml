@@ -19,7 +19,7 @@ workspace = true
 # Token-refresh counters through the `metrics` facade (see reference/net/observability.md).
 metrics = ["dep:metrics"]
 
-# Deliberately free of reqwest, hyper, hyper-util and h2: bifrost-smtp and
+# Only straumr-tls belongs here. Both bifrost-smtp and
 # bifrost-imap (without its `dav` feature) depend on this crate and must not
 # compile an HTTP stack. `http` supplies only the status and header vocabulary
 # the transport error carries. scripts/check_http_free.py enforces it.
@@ -27,6 +27,7 @@ metrics = ["dep:metrics"]
 bifrost-sasl = { workspace = true }
 bifrost-types = { workspace = true }
 http = { workspace = true }
+straumr-tls = { workspace = true, features = ["tokio"] }
 bytes = { workspace = true }
 # Decodes the `claims` value of a Bearer `insufficient_claims` challenge.
 base64 = { workspace = true }

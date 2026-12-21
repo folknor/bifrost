@@ -416,20 +416,20 @@ mod tests {
             // The first API POST is redirected with a body, which the
             // redirect walk drains: request-local wire bytes the decoded
             // answer cannot see, and which the meter must still count.
-            reqwest::Method::POST if !redirected.swap(true, Ordering::SeqCst) => {
-                let mut headers = reqwest::header::HeaderMap::new();
+            http::Method::POST if !redirected.swap(true, Ordering::SeqCst) => {
+                let mut headers = http::header::HeaderMap::new();
                 headers.insert(
-                    reqwest::header::LOCATION,
-                    reqwest::header::HeaderValue::from_static("https://example.test/jmap/api"),
+                    http::header::LOCATION,
+                    http::header::HeaderValue::from_static("https://example.test/jmap/api"),
                 );
                 api_len.fetch_add(REDIRECT_BODY.len() as u64, Ordering::SeqCst);
                 bifrost_net::test_support::Canned::Response {
-                    status: reqwest::StatusCode::TEMPORARY_REDIRECT,
+                    status: http::StatusCode::TEMPORARY_REDIRECT,
                     headers,
                     body: bytes::Bytes::from_static(REDIRECT_BODY),
                 }
             }
-            reqwest::Method::POST => {
+            http::Method::POST => {
                 let call = &crate::test_wire::body_json(request)["methodCalls"][0];
                 assert_eq!(call[0], "Email/get");
                 let response = serde_json::json!({
@@ -449,9 +449,9 @@ mod tests {
                 api_len.fetch_add(response.len() as u64, Ordering::SeqCst);
                 crate::test_wire::ok(response)
             }
-            reqwest::Method::GET => bifrost_net::test_support::Canned::Stream {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+            http::Method::GET => bifrost_net::test_support::Canned::Stream {
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 chunks: RAW.chunks(5).map(bytes::Bytes::copy_from_slice).collect(),
             },
             _ => crate::test_wire::unexpected(request),
@@ -506,12 +506,12 @@ mod tests {
 
         for api_404 in [false, true] {
             let server = crate::test_wire::server(move |request| match request.method {
-                reqwest::Method::POST if api_404 => bifrost_net::test_support::Canned::Response {
-                    status: reqwest::StatusCode::NOT_FOUND,
-                    headers: reqwest::header::HeaderMap::new(),
+                http::Method::POST if api_404 => bifrost_net::test_support::Canned::Response {
+                    status: http::StatusCode::NOT_FOUND,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from_static(b"no such endpoint"),
                 },
-                reqwest::Method::POST => {
+                http::Method::POST => {
                     let call = &crate::test_wire::body_json(request)["methodCalls"][0];
                     crate::test_wire::ok(
                         serde_json::json!({
@@ -530,9 +530,9 @@ mod tests {
                         .to_string(),
                     )
                 }
-                reqwest::Method::GET => bifrost_net::test_support::Canned::Response {
-                    status: reqwest::StatusCode::NOT_FOUND,
-                    headers: reqwest::header::HeaderMap::new(),
+                http::Method::GET => bifrost_net::test_support::Canned::Response {
+                    status: http::StatusCode::NOT_FOUND,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from_static(b"no such blob"),
                 },
                 _ => crate::test_wire::unexpected(request),

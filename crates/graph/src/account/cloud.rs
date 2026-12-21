@@ -1,15 +1,9 @@
 //! OneDrive large-attachment hosting: resumable upload + sharing link.
 //!
-//! COPY-AND-ADAPTed from ratatoskr's `graph/onedrive.rs`. The pure pieces
-//! (serde structs, `encode_onedrive_path`, the chunk-range math) copy cleanly;
-//! the transport bodies are rewritten onto bifrost-net. The ratatoskr source
-//! used `reqwest::Client` directly for the chunk PUT and threaded a
-//! `db: &ReadDbState` ratatoskr handle into the session/link `client.post`
-//! calls; the rewrite drops both. The session/link POSTs route through
-//! `GraphClient::post` (AccountNet supplies the Bearer); the pre-authenticated
-//! chunk PUTs and the session cancel go through `GraphClient::execute_aux`
-//! with `AuxTarget::Anonymous`, which carries no bearer and follows no
-//! redirect.
+//! AccountNet supplies the bearer token for session and link POSTs through
+//! `GraphClient::post`. Chunk PUTs and cancellation use pre-authenticated
+//! URLs through `GraphClient::execute_aux` with `AuxTarget::Anonymous`, which
+//! sends no bearer and follows no redirect.
 //!
 //! De-brand: ratatoskr uploaded into a `"Ratatoskr Attachments"` folder. This
 //! uses a neutral, consumer-agnostic `"Attachments"` folder. A future
@@ -232,7 +226,7 @@ async fn cancel_upload_session(
         return None;
     }
     let cancel = client.execute_aux(
-        reqwest::Method::DELETE,
+        http::Method::DELETE,
         AuxTarget::Anonymous(upload_url),
         &[],
         Bytes::new(),
@@ -474,9 +468,7 @@ async fn create_upload_session(
     client: &GraphClient,
     file_name: &str,
 ) -> Result<UploadSession, GraphError> {
-    let encoded = encode_onedrive_path(file_name);
-    let prefix = client.api_path_prefix();
-    let path = format!("{prefix}/drive/root:/{ATTACHMENTS_FOLDER}/{encoded}:/createUploadSession");
+    let path = upload_session_path(&client.api_path_prefix(), file_name);
 
     let body = CreateUploadSessionRequest {
         item: DriveItemUploadable { name: file_name },
@@ -615,7 +607,7 @@ async fn upload_chunks(
         // it would leak the token to whatever host OneDrive minted.
         let headers = [("Content-Range", content_range.as_str())];
         let put = client.execute_aux(
-            reqwest::Method::PUT,
+            http::Method::PUT,
             AuxTarget::Anonymous(upload_url),
             &headers,
             chunk,
@@ -772,13 +764,11 @@ fn onedrive_scope(scope: ShareScope) -> &'static str {
     }
 }
 
-/// Percent-encode characters invalid in OneDrive path segments (`%`, `#`, `?`).
-/// Spaces are allowed in OneDrive paths and kept as-is.
-fn encode_onedrive_path(filename: &str) -> String {
-    filename
-        .replace('%', "%25")
-        .replace('#', "%23")
-        .replace('?', "%3F")
+/// Encode the filename as one segment. URL parsing alone leaves literal
+/// brackets in names like "report [Q1].pdf", which HTTP rejects in a path.
+fn upload_session_path(prefix: &str, filename: &str) -> String {
+    let encoded = bifrost_net::url::encode_path_component(filename);
+    format!("{prefix}/drive/root:/{ATTACHMENTS_FOLDER}/{encoded}:/createUploadSession")
 }
 
 /// A complete OneDrive answer that breaks the resumable-upload contract
@@ -973,14 +963,14 @@ mod tests {
         client.script_aux([
             // Accepted only the first three bytes of a five-byte chunk.
             ScriptedRestResponse::json(
-                reqwest::StatusCode::ACCEPTED,
+                http::StatusCode::ACCEPTED,
                 json!({ "nextExpectedRanges": ["3-11"] }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::ACCEPTED,
+                http::StatusCode::ACCEPTED,
                 json!({ "nextExpectedRanges": ["8-11"] }),
             ),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "drive-item-1" })),
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "drive-item-1" })),
         ]);
 
         let item = upload_chunks(
@@ -1052,7 +1042,7 @@ mod tests {
     }
 
     fn accepted(body: serde_json::Value) -> ScriptedRestResponse {
-        ScriptedRestResponse::json(reqwest::StatusCode::ACCEPTED, body)
+        ScriptedRestResponse::json(http::StatusCode::ACCEPTED, body)
     }
 
     /// A 202 is the resume signal and nothing else, so one that names no
@@ -1066,8 +1056,8 @@ mod tests {
     #[tokio::test]
     async fn a_202_without_a_parseable_offset_is_a_malformed_response() {
         for answer in [
-            ScriptedRestResponse::text(reqwest::StatusCode::ACCEPTED, ""),
-            ScriptedRestResponse::text(reqwest::StatusCode::ACCEPTED, "<html>ok</html>"),
+            ScriptedRestResponse::text(http::StatusCode::ACCEPTED, ""),
+            ScriptedRestResponse::text(http::StatusCode::ACCEPTED, "<html>ok</html>"),
             accepted(json!({})),
             accepted(json!({ "nextExpectedRanges": null })),
             accepted(json!({ "nextExpectedRanges": [5] })),
@@ -1097,7 +1087,7 @@ mod tests {
     async fn an_undecodable_drive_item_is_a_redacted_parse_failure() {
         let (error, puts) = refusal_of_first_answer(
             b"01234",
-            ScriptedRestResponse::text(reqwest::StatusCode::CREATED, "<html>ok</html>"),
+            ScriptedRestResponse::text(http::StatusCode::CREATED, "<html>ok</html>"),
         )
         .await;
         assert_eq!(puts, 1);
@@ -1182,7 +1172,7 @@ mod tests {
             accepted(json!({ "nextExpectedRanges": ["10-11"] })),
             // The final chunk (10-11): only byte 10 landed.
             accepted(json!({ "nextExpectedRanges": ["11-11"] })),
-            ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({ "id": "item" })),
+            ScriptedRestResponse::json(http::StatusCode::CREATED, json!({ "id": "item" })),
         ]);
 
         let item = upload_chunks(
@@ -1230,7 +1220,7 @@ mod tests {
         ] {
             let client = GraphClient::new("token");
             client.script_rest([ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({ "uploadUrl": upload_url, "expirationDateTime": "2099-01-01T00:00:00Z" }),
             )]);
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
@@ -1345,15 +1335,12 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({ "uploadUrl": SESSION_URL, "expirationDateTime": "2099-01-01T00:00:00Z" }),
             ),
+            ScriptedRestResponse::json(http::StatusCode::CREATED, json!({ "id": "drive-item-1" })),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::CREATED,
-                json!({ "id": "drive-item-1" }),
-            ),
-            ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({ "link": { "webUrl": "https://1drv.ms/x/abc" } }),
             ),
         ]);
@@ -1363,7 +1350,11 @@ mod tests {
         let hosted = host_attachment(
             account,
             payload.clone(),
-            CloudUploadMeta::new("report #1.pdf", "application/pdf", ShareScope::Organization),
+            CloudUploadMeta::new(
+                "report [Q1] #1.pdf",
+                "application/pdf",
+                ShareScope::Organization,
+            ),
         )
         .await
         .expect("hosting succeeds");
@@ -1374,11 +1365,9 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].method, "POST");
         assert!(
-            rest[0]
-                .url
-                // The recorded URL is the admitted one, exactly as sent: the
-                // URL parser (the same one reqwest applies) encodes the space.
-                .ends_with("/me/drive/root:/Attachments/report%20%231.pdf:/createUploadSession"),
+            rest[0].url.ends_with(
+                "/me/drive/root:/Attachments/report%20%5BQ1%5D%20%231.pdf:/createUploadSession"
+            ),
             "{}",
             rest[0].url
         );
@@ -1388,7 +1377,10 @@ mod tests {
             Some("rename"),
             "hosting must never overwrite an existing drive item"
         );
-        assert_eq!(session_body["item"]["name"].as_str(), Some("report #1.pdf"));
+        assert_eq!(
+            session_body["item"]["name"].as_str(),
+            Some("report [Q1] #1.pdf")
+        );
         assert!(
             rest[1]
                 .url
@@ -1414,7 +1406,7 @@ mod tests {
     ) -> (GraphClient, bifrost_types::AccountError) {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "uploadUrl": SESSION_URL, "expirationDateTime": "2099-01-01T00:00:00Z" }),
         )]);
         client.script_aux(aux);
@@ -1457,7 +1449,7 @@ mod tests {
     async fn a_refused_upload_cancels_its_session_and_keeps_its_own_error() {
         let (client, error) = host_with([
             accepted(json!({ "nextExpectedRanges": ["20-"] })),
-            ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ])
         .await;
         assert_eq!(
@@ -1476,7 +1468,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_absent_upload_session_is_a_successful_compensation() {
-        for status in [reqwest::StatusCode::NOT_FOUND, reqwest::StatusCode::GONE] {
+        for status in [http::StatusCode::NOT_FOUND, http::StatusCode::GONE] {
             let (client, error) = host_with([
                 accepted(json!({ "nextExpectedRanges": ["20-"] })),
                 ScriptedRestResponse::empty(status),
@@ -1515,8 +1507,8 @@ mod tests {
                 .with_header("Location", "http://elsewhere.example/landing")
         };
         let (client, error) = host_with([
-            hop(reqwest::StatusCode::TEMPORARY_REDIRECT),
-            hop(reqwest::StatusCode::PERMANENT_REDIRECT),
+            hop(http::StatusCode::TEMPORARY_REDIRECT),
+            hop(http::StatusCode::PERMANENT_REDIRECT),
         ])
         .await;
         assert_eq!(
@@ -1545,11 +1537,10 @@ mod tests {
     async fn partial_commit_upload_session_cancel_redirect_is_a_failed_compensation() {
         let (client, error) = host_with([
             accepted(json!({ "nextExpectedRanges": ["20-"] })),
-            ScriptedRestResponse::text(reqwest::StatusCode::PERMANENT_REDIRECT, "moved")
-                .with_header(
-                    "Location",
-                    "https://elsewhere.example/landing?token=preauth",
-                ),
+            ScriptedRestResponse::text(http::StatusCode::PERMANENT_REDIRECT, "moved").with_header(
+                "Location",
+                "https://elsewhere.example/landing?token=preauth",
+            ),
         ])
         .await;
         assert_cancelled_once(&client, 1);
@@ -1582,8 +1573,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_cancel_does_not_mask_the_upload_error() {
         let (client, error) = host_with([
-            ScriptedRestResponse::empty(reqwest::StatusCode::CONFLICT),
-            ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+            ScriptedRestResponse::empty(http::StatusCode::CONFLICT),
+            ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
         ])
         .await;
         // The PUT's 409, not the cancel's 403.
@@ -1603,10 +1594,10 @@ mod tests {
     async fn a_failed_cancel_compensation_does_not_carry_the_session_url() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "uploadUrl": SESSION_URL, "expirationDateTime": "2099-01-01T00:00:00Z" }),
         )]);
-        client.script_aux([ScriptedRestResponse::empty(reqwest::StatusCode::CONFLICT)]);
+        client.script_aux([ScriptedRestResponse::empty(http::StatusCode::CONFLICT)]);
         client.script_wire(
             [bifrost_net::test_support::Canned::Error(
                 bifrost_net::Error::Network {
@@ -1655,7 +1646,7 @@ mod tests {
     async fn a_failed_chunk_put_does_not_carry_the_session_url() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "uploadUrl": SESSION_URL, "expirationDateTime": "2099-01-01T00:00:00Z" }),
         )]);
         client.script_wire(
@@ -1668,7 +1659,7 @@ mod tests {
             )],
             bifrost_net::RetryPolicy::disabled(),
         );
-        client.script_aux([ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT)]);
+        client.script_aux([ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT)]);
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
         let payload = Bytes::from_static(b"0123456789AB");
         let error = host_attachment(
@@ -1698,7 +1689,7 @@ mod tests {
     #[tokio::test]
     async fn a_spent_upload_budget_still_cancels_the_session() {
         let client = GraphClient::new("token");
-        client.script_aux([ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT)]);
+        client.script_aux([ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT)]);
 
         let error = upload_or_cancel(
             &client,
@@ -1784,7 +1775,7 @@ mod tests {
     async fn an_onedrive_session_throttle_has_no_mailbox_tag() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::empty(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
         )]);
         assert!(matches!(
             create_upload_session(&client, "a.txt").await,
@@ -1800,19 +1791,22 @@ mod tests {
     }
 
     #[test]
-    fn encode_onedrive_path_escapes() {
-        assert_eq!(encode_onedrive_path("file.txt"), "file.txt");
-        assert_eq!(encode_onedrive_path("file #1.txt"), "file %231.txt");
-        assert_eq!(encode_onedrive_path("100% done?.txt"), "100%25 done%3F.txt");
+    fn upload_session_path_escapes_the_filename() {
+        for (name, encoded) in [
+            ("file.txt", "file.txt"),
+            ("file #1.txt", "file%20%231.txt"),
+            ("100% done?.txt", "100%25%20done%3F.txt"),
+        ] {
+            assert_eq!(
+                upload_session_path("/me", name),
+                format!("/me/drive/root:/Attachments/{encoded}:/createUploadSession")
+            );
+        }
     }
 
     #[test]
     fn session_path_is_debranded() {
-        // The de-branded folder must appear and the ratatoskr brand must not.
-        let path = format!(
-            "/me/drive/root:/{ATTACHMENTS_FOLDER}/{}:/createUploadSession",
-            encode_onedrive_path("report.pdf")
-        );
+        let path = upload_session_path("/me", "report.pdf");
         assert!(path.contains("/Attachments/"), "{path}");
         assert!(!path.contains("Ratatoskr"), "{path}");
     }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use bifrost_net::{AccountId as NetAccountId, StaticTokenSource, TokenSource};
-use reqwest::header;
+use http::header;
 
 use crate::{
     blob,
@@ -19,7 +19,7 @@ use crate::{
         response,
         session::{Session, URLPart},
     },
-    transport_reqwest::ReqwestTransport,
+    http_transport::HttpTransport,
 };
 
 const DEFAULT_TIMEOUT_MS: u64 = 10 * 1000;
@@ -165,7 +165,7 @@ fn parse_session_template<P: crate::core::session::URLParser>(
 /// variables in the path and query, but a template whose host label is a
 /// variable (`https://{accountId}.example/`) is still absolute after
 /// expansion and still passes. Parsing uses the same WHATWG parser the
-/// transport (reqwest) hands URLs to, so what passes here is what the
+/// HTTP transport uses, so what passes here is what the
 /// transport can address.
 fn require_absolute_http<P: crate::core::session::URLParser>(
     template: &str,
@@ -185,8 +185,7 @@ fn require_absolute_http<P: crate::core::session::URLParser>(
 /// `shown` is what the error quotes: the template a probe was expanded
 /// from, or the URL itself.
 fn require_absolute_http_url(shown: &str, url: &str) -> Result<(), String> {
-    let parsed =
-        reqwest::Url::parse(url).map_err(|e| format!("not an absolute URL ({e}): {shown}"))?;
+    let parsed = url::Url::parse(url).map_err(|e| format!("not an absolute URL ({e}): {shown}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(format!(
             "scheme '{}' is not http or https: {shown}",
@@ -286,7 +285,7 @@ struct SessionCell {
 /// Internal shared state of a [`Client`]. Stored behind an `Arc` so the
 /// client itself is cheap to clone and pass around.
 pub(crate) struct ClientInner {
-    transport: ReqwestTransport,
+    transport: HttpTransport,
     session_cell: SessionCell,
 
     pub(crate) timeout: Duration,
@@ -518,7 +517,7 @@ impl ClientBuilder {
 
         let trusted_hosts = Arc::new(self.trusted_hosts);
 
-        let transport = ReqwestTransport::new_with_net_and_retry(
+        let transport = HttpTransport::new_with_net_and_retry(
             headers.clone(),
             authorization,
             self.net_account_id,
@@ -570,7 +569,7 @@ impl ClientBuilder {
 /// authoritative even if its body later fails session decoding: neither
 /// condition establishes that the origin resource is absent.
 fn well_known_session_urls(url: &str) -> Vec<String> {
-    let Ok(base) = reqwest::Url::parse(url) else {
+    let Ok(base) = url::Url::parse(url) else {
         return vec![format!("{}/.well-known/jmap", url.trim_end_matches('/'))];
     };
     if base.cannot_be_a_base() {
@@ -598,12 +597,12 @@ fn is_not_found(error: &crate::core::transport::TransportError) -> bool {
     matches!(
         error.net(),
         Some(bifrost_net::Error::Status { code, .. })
-            if *code == reqwest::StatusCode::NOT_FOUND
+            if *code == http::StatusCode::NOT_FOUND
     )
 }
 
 async fn fetch_session(
-    transport: &ReqwestTransport,
+    transport: &HttpTransport,
     configured_base: &str,
 ) -> Result<(String, bytes::Bytes), crate::core::transport::TransportError> {
     let mut urls = well_known_session_urls(configured_base).into_iter();
@@ -1001,8 +1000,8 @@ mod session_state_tests {
     /// API request without answering it.
     fn snapshot_server(refreshed_session: String) -> Arc<ScriptedDispatch> {
         test_wire::server(move |request| match request.method {
-            reqwest::Method::GET => test_wire::ok(refreshed_session.clone()),
-            reqwest::Method::POST => test_wire::refused("the test does not need a response"),
+            http::Method::GET => test_wire::ok(refreshed_session.clone()),
+            http::Method::POST => test_wire::refused("the test does not need a response"),
             _ => test_wire::unexpected(request),
         })
     }
@@ -1012,7 +1011,7 @@ mod session_state_tests {
         script
             .requests()
             .iter()
-            .filter(|request| request.method == reqwest::Method::POST)
+            .filter(|request| request.method == http::Method::POST)
             .map(|request| (request.url.to_string(), test_wire::body_json(request)))
             .collect()
     }
@@ -1027,7 +1026,7 @@ mod session_state_tests {
         test_wire::async_server(move |request| {
             assert_eq!(
                 request.method,
-                reqwest::Method::GET,
+                http::Method::GET,
                 "only refreshes reach this server"
             );
             let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -1372,7 +1371,7 @@ mod session_state_tests {
             .requests()
             .iter()
             .map(|request| {
-                assert_eq!(request.method, reqwest::Method::GET);
+                assert_eq!(request.method, http::Method::GET);
                 request.url.to_string()
             })
             .collect()
@@ -1455,7 +1454,7 @@ impl Client {
     /// scripted net (see `crate::test_wire`).
     #[cfg(test)]
     pub(crate) fn with_transport(
-        transport: impl Into<ReqwestTransport>,
+        transport: impl Into<HttpTransport>,
         session: Session,
         session_url: impl Into<String>,
     ) -> crate::Result<Self> {
@@ -1709,7 +1708,7 @@ impl Client {
     }
 
     /// Access the underlying transport.
-    pub(crate) fn transport(&self) -> &ReqwestTransport {
+    pub(crate) fn transport(&self) -> &HttpTransport {
         &self.inner.transport
     }
 }

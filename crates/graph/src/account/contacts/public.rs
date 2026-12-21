@@ -457,8 +457,8 @@ mod tests {
 
     fn account(answers: Vec<String>) -> (Arc<ScriptedDispatch>, GraphAccount) {
         let script = ScriptedDispatch::new(answers.into_iter().map(|answer| Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from(answer),
         }));
         let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));

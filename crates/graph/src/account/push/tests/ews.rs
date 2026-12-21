@@ -70,11 +70,11 @@ async fn exchange_id_translation_posts_each_wire_chunk_and_accumulates_answers()
     let answer = |start: usize, end: usize| serde_json::json!({"value": (start..end).map(|index| serde_json::json!({"sourceId":format!("f{index}"),"targetId":format!("e{index}")})).collect::<Vec<_>>()});
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             answer(0, TRANSLATE_EXCHANGE_IDS_MAX_INPUTS),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             answer(
                 TRANSLATE_EXCHANGE_IDS_MAX_INPUTS,
                 TRANSLATE_EXCHANGE_IDS_MAX_INPUTS + 1,
@@ -514,9 +514,9 @@ async fn an_unsolicited_answer_cannot_cover_another_chunks_failure() {
             .collect::<Vec<_>>()
     });
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, first_chunk),
+        ScriptedRestResponse::json(http::StatusCode::OK, first_chunk),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
         ),
     ]);
@@ -561,9 +561,9 @@ async fn a_failed_translation_chunk_fails_only_its_own_scopes() {
             .collect::<Vec<_>>()
     });
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, first_chunk),
+        ScriptedRestResponse::json(http::StatusCode::OK, first_chunk),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
         ),
     ]);
@@ -687,7 +687,7 @@ fn a_dropped_translation_request_retries_instead_of_reconciling() {
 
 fn translate_ok() -> ScriptedRestResponse {
     ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[{"sourceId":"inbox","targetId":"ews-inbox"}]}),
     )
 }

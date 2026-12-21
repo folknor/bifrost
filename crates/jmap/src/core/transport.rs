@@ -5,7 +5,7 @@ use bytes::Bytes;
 ///
 /// Every value carries its provenance: either the `bifrost-net` error the
 /// wire produced, or a local failure this crate raised itself. There is no
-/// third, unknown-provenance state. The one transport is `ReqwestTransport`
+/// third, unknown-provenance state. The one transport is `HttpTransport`
 /// over `bifrost-net`, and tests script the wire beneath it rather than
 /// replacing it, so nothing can build an error that says neither.
 #[derive(Debug)]
@@ -92,11 +92,11 @@ impl TransportError {
     }
 
     /// A received HTTP refusal, with its status retained as evidence.
-    pub(crate) fn with_body(status: reqwest::StatusCode, body: impl Into<Bytes>) -> Self {
+    pub(crate) fn with_body(status: http::StatusCode, body: impl Into<Bytes>) -> Self {
         Self::from_net(bifrost_net::Error::Status {
             code: status,
             body: body.into(),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         })
     }

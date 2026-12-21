@@ -9,8 +9,8 @@ use std::future::Future;
 
 use bifrost_net::AccountNet;
 use bifrost_types::AccountError;
-use reqwest::StatusCode;
-use reqwest::header::AUTHORIZATION;
+use http::StatusCode;
+use http::header::AUTHORIZATION;
 
 use super::{dav_redirect, dav_script, scripted_dav_net, transcripts};
 use crate::{DavHref, DavProtocol, DavResponse};
@@ -24,7 +24,7 @@ fn response(body: String) -> DavResponse {
     DavResponse {
         retry_after: None,
         status: StatusCode::MULTI_STATUS,
-        headers: reqwest::header::HeaderMap::new(),
+        headers: http::header::HeaderMap::new(),
         body,
         url: DavHref::parse(BASE).expect("test DAV URL"),
     }

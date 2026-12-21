@@ -3,7 +3,7 @@
 `bifrost-smtp` is the SMTP and LMTP client: blocking and Tokio transports
 over one sans-I/O protocol core, connection pooling, the account submission
 facade, and a message builder with DKIM signing. It descends from lettre
-0.11.22 and has diverged substantially, and it uses native-tls only. This
+0.11.22 and uses the shared bifrost TLS connector. This
 page lists the subsystem pages and holds only the conventions every
 subsystem shares; read the page for the subsystem you are changing.
 
@@ -72,7 +72,7 @@ These hold across every subsystem:
 - `client::` is private; low-level connection and stream types are
   crate-internal.
 - `#[non_exhaustive]` is on the message-builder `error::Error`, SMTP
-  `ErrorKind`, `Mechanism`, the DKIM enums and `CertificateStore`; the SMTP
+  `ErrorKind`, `Mechanism`, the DKIM enums, `Tls`, `TlsVersion` and `CertificateStore`; the SMTP
   `Error` struct has private fields.
 - Async traits use native `impl Future + Send` return types, not
   `async-trait`.

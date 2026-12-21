@@ -7,7 +7,7 @@ use bifrost_net::test_support::Canned;
 #[cfg(test)]
 use bifrost_types::Cause;
 use bifrost_types::{RecoveryClass, RequestErrorKind, TransmissionState};
-use reqwest::{StatusCode, header::HeaderMap};
+use http::{StatusCode, header::HeaderMap};
 
 const BASE: &str = "https://dav.example.test";
 
@@ -1282,7 +1282,7 @@ async fn directory_round_three_update_prefetch_redirect_is_refused() {
     ));
     let requests = transcripts(&script);
     assert_eq!(requests.len(), 4);
-    assert_eq!(requests[3].method, reqwest::Method::GET);
+    assert_eq!(requests[3].method, http::Method::GET);
     assert_eq!(requests[3].url, format!("{BASE}/books/personal/one.vcf"));
     assert!(error.chain().iter().any(|cause| matches!(cause, Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::Acknowledged)));
 }

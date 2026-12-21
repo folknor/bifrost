@@ -12,12 +12,15 @@ pub(crate) mod error;
 mod filters;
 mod flags;
 mod inventory;
+#[cfg(test)]
+mod label_query_tests;
 mod mailbox;
 mod mutation;
 pub(crate) mod page_cursor;
 mod pim;
 mod push;
 mod query;
+mod query_labels;
 mod scopes;
 
 use std::sync::Arc;
@@ -233,6 +236,7 @@ struct GoogleAccount {
     seed_state: OpaqueChangeState,
     pubsub: Arc<PubSubControl>,
     scope_cache: ScopeCache,
+    filter_bindings: filters::Bindings,
     lifecycle_baseline: scopes::LifecycleBaseline,
     shutdown: CancellationToken,
     bulk_gate: Arc<bifrost_types::BulkAdmissionGate>,
@@ -285,6 +289,7 @@ impl GoogleAccount {
             seed_state,
             pubsub,
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
+            filter_bindings: Default::default(),
             lifecycle_baseline: Default::default(),
             shutdown,
             bulk_gate: Arc::default(),
@@ -1021,7 +1026,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         // Gmail searches threads directly (`threads.list`), so every hit
         // arrives with its thread id and none is unplaced.
-        let page = pim::search(Arc::clone(&self.client), self.page_owner.clone(), request);
+        let page = pim::search(
+            Arc::clone(&self.client),
+            Arc::clone(&self.scope_cache),
+            self.page_owner.clone(),
+            request,
+        );
         self.shutdown_future(
             AccountOperation::Search,
             Box::pin(async move { page.await.map(bifrost_types::ThreadSearchPage::placed) }),
@@ -1034,7 +1044,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::SearchMessages,
-            pim::search_messages(Arc::clone(&self.client), self.page_owner.clone(), request),
+            pim::search_messages(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                self.page_owner.clone(),
+                request,
+            ),
         )
     }
 
@@ -1144,7 +1159,11 @@ impl Account for GoogleAccount {
     fn filters_list(&self) -> AccountFuture<Result<Vec<ServerFilter>, AccountError>> {
         self.shutdown_future(
             AccountOperation::FiltersList,
-            filters::list(Arc::clone(&self.client)),
+            filters::list(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                Arc::clone(&self.filter_bindings),
+            ),
         )
     }
 
@@ -1154,7 +1173,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<bifrost_types::Created<ServerFilterId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::FilterCreate,
-            filters::create(Arc::clone(&self.client), filter),
+            filters::create(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                Arc::clone(&self.filter_bindings),
+                filter,
+            ),
         )
     }
 
@@ -1177,7 +1201,11 @@ impl Account for GoogleAccount {
     fn filter_delete(&self, filter: ServerFilterId) -> AccountFuture<Result<(), AccountError>> {
         self.shutdown_future(
             AccountOperation::FilterDelete,
-            filters::delete(Arc::clone(&self.client), filter),
+            filters::delete(
+                Arc::clone(&self.client),
+                Arc::clone(&self.filter_bindings),
+                filter,
+            ),
         )
     }
 
@@ -1185,7 +1213,14 @@ impl Account for GoogleAccount {
         &self,
         filter: ServerFilterCreate,
     ) -> AccountFuture<Result<FilterValidation, AccountError>> {
-        self.shutdown_future(AccountOperation::FilterValidate, filters::validate(filter))
+        self.shutdown_future(
+            AccountOperation::FilterValidate,
+            filters::validate(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                filter,
+            ),
+        )
     }
 
     fn address_books_list(&self) -> AccountFuture<Result<Vec<AddressBook>, AccountError>> {
@@ -1547,11 +1582,11 @@ mod tests {
 
         let empty_id = br#"{"id":"","threadId":"thread"}"#;
         let script = ScriptedDispatch::new([
-            canned(reqwest::StatusCode::OK, empty_id),
-            canned(reqwest::StatusCode::OK, empty_id),
-            canned(reqwest::StatusCode::OK, br#"{"id":"draft","message":{"id":"draft-message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"recipient@example.test"}]}}}"#),
-            canned(reqwest::StatusCode::OK, empty_id),
-            canned(reqwest::StatusCode::OK, br#"{"id":"sent","threadId":"thread"}"#),
+            canned(http::StatusCode::OK, empty_id),
+            canned(http::StatusCode::OK, empty_id),
+            canned(http::StatusCode::OK, br#"{"id":"draft","message":{"id":"draft-message","threadId":"thread","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"recipient@example.test"}]}}}"#),
+            canned(http::StatusCode::OK, empty_id),
+            canned(http::StatusCode::OK, br#"{"id":"sent","threadId":"thread"}"#),
         ]);
         let (account, _net) = scripted_account(&script);
         let raw = Bytes::from_static(b"To: recipient@example.test\r\n\r\nbody");
@@ -1613,19 +1648,19 @@ mod tests {
         use bifrost_types::{LabelId, ObjectType, ThrottleBudget, ThrottleKey, ThrottleWork};
         let script = ScriptedDispatch::new([
             canned(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 br#"{"emailAddress":"a@test","historyId":"1"}"#,
             ),
             canned(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 br#"{"emailAddress":"b@test","historyId":"1"}"#,
             ),
             canned(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 br#"{"emailAddress":"c@test","historyId":"1"}"#,
             ),
             canned(
-                reqwest::StatusCode::FORBIDDEN,
+                http::StatusCode::FORBIDDEN,
                 br#"{"error":{"errors":[{"reason":"dailyLimitExceeded"}]}}"#,
             ),
         ]);
@@ -1741,7 +1776,9 @@ mod tests {
 
     /// An account wired to a scripted transport, with one live watch
     /// handle so `close()` actually issues `users.stop`.
-    fn scripted_account(script: &Arc<ScriptedDispatch>) -> (Arc<GoogleAccount>, bifrost_net::Net) {
+    pub(super) fn scripted_account(
+        script: &Arc<ScriptedDispatch>,
+    ) -> (Arc<GoogleAccount>, bifrost_net::Net) {
         let net = scripted_net(script, NetConfig::default());
         let mut spec = AccountSpec::new(Some(Arc::new(StaticTokenSource::new("token", None))));
         spec.hosts = vec![RateLimit::new(TEST_HOST, 100.0, 1, 100)];
@@ -1773,6 +1810,7 @@ mod tests {
                 ),
             )),
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
+            filter_bindings: Default::default(),
             lifecycle_baseline: Default::default(),
             shutdown,
             bulk_gate: Arc::default(),
@@ -1813,7 +1851,7 @@ mod tests {
     async fn rebaseline_empty_gmail_is_complete_over_the_installed_scope() {
         use bifrost_net::test_support::canned;
         use bifrost_types::{CoverageDomain, PageCheckpoint, PartitionEnd};
-        use reqwest::StatusCode;
+        use http::StatusCode;
 
         let script = ScriptedDispatch::new([
             canned(
@@ -1863,7 +1901,7 @@ mod tests {
     async fn rebaseline_gmail_replays_deletion_of_a_message_added_before_the_sweep() {
         use bifrost_net::test_support::canned;
         use bifrost_types::{Checkpoint, ObjectChange, ObjectChangeKind};
-        use reqwest::StatusCode;
+        use http::StatusCode;
 
         // The installed history id is 1. The message arrives at 2, is
         // enumerated and hydrated, then is deleted before the live poll.
@@ -1938,7 +1976,7 @@ mod tests {
     #[tokio::test]
     async fn rebaseline_refuses_a_rotated_google_mailbox_at_completion() {
         use bifrost_net::test_support::canned;
-        use reqwest::StatusCode;
+        use http::StatusCode;
 
         let script = ScriptedDispatch::new([
             canned(
@@ -1962,7 +2000,7 @@ mod tests {
     #[tokio::test]
     async fn public_factory_uses_injected_net_for_open() {
         let script = ScriptedDispatch::new([bifrost_net::test_support::canned(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             br#"{"emailAddress":"user@example.com","historyId":"1"}"#,
         )]);
         let net =
@@ -2032,7 +2070,7 @@ mod tests {
     #[tokio::test]
     async fn close_after_event_move_requires_reconciliation() {
         let script = ScriptedDispatch::new([
-            bifrost_net::test_support::canned(reqwest::StatusCode::OK, br#"{"id":"event-1"}"#),
+            bifrost_net::test_support::canned(http::StatusCode::OK, br#"{"id":"event-1"}"#),
             Canned::Pending,
         ]);
         let (account, _net) = scripted_account(&script);
@@ -2057,8 +2095,8 @@ mod tests {
             2,
             "move answered; destination PATCH is pending"
         );
-        assert_eq!(requests[0].method, reqwest::Method::POST);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::POST);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert!(
             requests[1]
                 .url
@@ -2180,8 +2218,8 @@ mod tests {
     #[tokio::test]
     async fn close_completes_by_stopping_the_watch_and_detaching() {
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::NO_CONTENT,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::NO_CONTENT,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::new(),
         }]);
         let (account, net) = scripted_account(&script);
@@ -2237,8 +2275,8 @@ mod tests {
     #[tokio::test]
     async fn open_refuses_an_unparseable_profile_history_id_as_a_parse_failure() {
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(
                 br#"{"emailAddress":"user@gmail.test","historyId":"not-a-number"}"#,
             ),
@@ -2302,7 +2340,7 @@ mod replay_policy_tests {
     async fn gmail_label_modify_replays_after_a_drop() {
         let (client, script) = fixture(vec![
             dropped(),
-            canned(reqwest::StatusCode::OK, br#"{"id":"m1","threadId":"t1"}"#),
+            canned(http::StatusCode::OK, br#"{"id":"m1","threadId":"t1"}"#),
         ]);
         client
             .modify_message("m1", &["STARRED".into()], &[])
@@ -2312,7 +2350,7 @@ mod replay_policy_tests {
     }
     #[tokio::test]
     async fn people_update_reconciles_after_a_drop() {
-        let (client, script) = fixture(vec![canned(reqwest::StatusCode::OK, br#"{"resourceName":"people/c1","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"v1"}]}}"#), dropped(), canned(reqwest::StatusCode::OK, b"{}")]);
+        let (client, script) = fixture(vec![canned(http::StatusCode::OK, br#"{"resourceName":"people/c1","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"v1"}]}}"#), dropped(), canned(http::StatusCode::OK, b"{}")]);
         let patch = bifrost_types::ContactPatch {
             display_name: Some(Some("New".into())),
             ..Default::default()
@@ -2329,17 +2367,14 @@ mod replay_policy_tests {
             script
                 .requests()
                 .iter()
-                .filter(|r| r.method == reqwest::Method::PATCH)
+                .filter(|r| r.method == http::Method::PATCH)
                 .count(),
             1
         );
     }
     #[tokio::test]
     async fn calendar_delete_is_not_replayed_after_a_drop() {
-        let (client, script) = fixture(vec![
-            dropped(),
-            canned(reqwest::StatusCode::NO_CONTENT, b""),
-        ]);
+        let (client, script) = fixture(vec![dropped(), canned(http::StatusCode::NO_CONTENT, b"")]);
         let error = crate::account::calendar::delete_if_version(
             client,
             EventId("primary::e1".into()),
@@ -2355,9 +2390,9 @@ mod replay_policy_tests {
         for rsvp in [false, true] {
             let mut replies = Vec::new();
             if rsvp {
-                replies.push(canned(reqwest::StatusCode::OK, br#"{"id":"e1","attendees":[{"email":"me@example.test","self":true,"responseStatus":"needsAction"}]}"#));
+                replies.push(canned(http::StatusCode::OK, br#"{"id":"e1","attendees":[{"email":"me@example.test","self":true,"responseStatus":"needsAction"}]}"#));
             }
-            replies.extend([dropped(), canned(reqwest::StatusCode::OK, b"{}")]);
+            replies.extend([dropped(), canned(http::StatusCode::OK, b"{}")]);
             let (client, script) = fixture(replies);
             let result = if rsvp {
                 crate::account::calendar::rsvp(
@@ -2393,7 +2428,7 @@ mod replay_policy_tests {
                 script
                     .requests()
                     .iter()
-                    .filter(|r| r.method == reqwest::Method::PATCH)
+                    .filter(|r| r.method == http::Method::PATCH)
                     .count(),
                 1
             );

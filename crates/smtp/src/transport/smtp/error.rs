@@ -2,9 +2,9 @@
 
 use std::{error::Error as StdError, fmt, io};
 
+use bifrost_net_core::tls::TlsError;
 #[cfg(feature = "account-error")]
 use bifrost_types::error::AccountError;
-#[cfg(feature = "account-error")]
 use std::sync::Arc;
 
 use crate::{
@@ -22,35 +22,16 @@ use crate::{
 /// batch APIs: an Outlook user expects recipient refusals and uncertain delivery
 /// to survive alongside successful delivery, which a single direct result cannot
 /// represent. See the SMTP reference's error model for this boundary.
+#[derive(Clone)]
 pub struct Error {
     inner: Box<Inner>,
 }
 
-impl Clone for Error {
-    fn clone(&self) -> Self {
-        // BoxError is not Clone. Preserve diagnostic text as a plain string source so
-        // batch pipelines that clone an error mid-flight retain the diagnostic message.
-        let source: Option<BoxError> = self
-            .inner
-            .source
-            .as_ref()
-            .map(|e| -> BoxError { Box::new(StringError(e.to_string())) });
-        Self {
-            inner: Box::new(Inner {
-                kind: self.inner.kind.clone(),
-                source,
-                attempt: self.inner.attempt,
-                phase: self.inner.phase,
-                #[cfg(feature = "account-error")]
-                preclassified_account_error: self.inner.preclassified_account_error.clone(),
-            }),
-        }
-    }
-}
-
+// Batch recipient errors must keep the same typed TLS refusal as a direct send.
+#[derive(Clone)]
 struct Inner {
     kind: ErrorKind,
-    source: Option<BoxError>,
+    source: Option<Arc<dyn StdError + Send + Sync>>,
     attempt: Option<SmtpAttempt>,
     /// Coarse command phase at the moment this error was constructed.
     ///
@@ -152,7 +133,7 @@ impl Error {
         Error {
             inner: Box::new(Inner {
                 kind,
-                source: source.map(Into::into),
+                source: source.map(|e| Arc::from(e.into())),
                 attempt: None,
                 phase: None,
                 #[cfg(feature = "account-error")]
@@ -240,7 +221,7 @@ impl Error {
 
     /// Support-safe diagnostic string for the account-error mapper. AUTH paths
     /// already redact credentials before they reach here; this just exposes the
-    /// boxed source for support text. Local auth classification uses typed kinds,
+    /// source for support text. Local auth classification uses typed kinds,
     /// not this prose; retaining diagnostics does not make them recovery input.
     #[cfg_attr(not(feature = "account-error"), allow(dead_code))]
     pub(crate) fn diagnostic_text(&self) -> Option<String> {
@@ -342,6 +323,11 @@ impl Error {
     /// Returns true if the error is from TLS.
     pub fn is_tls(&self) -> bool {
         matches!(self.inner.kind, ErrorKind::Tls)
+    }
+
+    /// Typed connector failure, including a missing Extended Master Secret.
+    pub fn tls_error(&self) -> Option<&TlsError> {
+        self.source()?.downcast_ref()
     }
 
     /// Returns true if the error is because the transport was shut down.
@@ -487,20 +473,6 @@ pub(crate) fn status(response: Response) -> Error {
     }
 }
 
-/// Helper for `Clone` on `Error`: wraps a diagnostic string as a `BoxError`
-/// source so the cloned error retains its human-readable message while discarding
-/// the original non-Clone source.
-#[derive(Debug)]
-pub(crate) struct StringError(pub(crate) String);
-
-impl fmt::Display for StringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl StdError for StringError {}
-
 pub(crate) fn parse<E: Into<BoxError>>(e: E) -> Error {
     Error::new(ErrorKind::Parse, Some(e))
 }
@@ -569,20 +541,15 @@ pub(crate) fn tls<E: Into<BoxError>>(e: E) -> Error {
     Error::new(ErrorKind::Tls, Some(e))
 }
 
-/// A blocking TLS handshake failure. A handshake that ran into the socket's
-/// `SO_RCVTIMEO` / `SO_SNDTIMEO` is a `Timeout`, matching the async half's
-/// "TLS handshake timed out"; anything else is `Tls`. On a blocking socket a
-/// `WouldBlock` can only mean the armed timeout expired.
-pub(crate) fn tls_handshake<S>(e: native_tls::HandshakeError<S>) -> Error {
-    match e {
-        native_tls::HandshakeError::WouldBlock(_) => timeout("TLS handshake timed out"),
-        native_tls::HandshakeError::Failure(e) => {
-            if chain_has_io_timeout(&e) {
-                timeout("TLS handshake timed out")
-            } else {
-                tls(e)
-            }
-        }
+/// Socket timeouts include `WouldBlock` on a blocking socket with `SO_RCVTIMEO`.
+/// Bad local configuration needs repair before the caller retries.
+pub(crate) fn tls_handshake(e: TlsError) -> Error {
+    if e.is_configuration() {
+        invalid_input(e)
+    } else if chain_has_io_timeout(&e) {
+        Error::new(ErrorKind::Timeout, Some(e))
+    } else {
+        tls(e)
     }
 }
 
@@ -687,28 +654,36 @@ mod tests {
 
     #[test]
     fn a_tls_failure_caused_by_an_io_timeout_is_found_in_the_source_chain() {
-        #[derive(Debug)]
-        struct Wrapper(io::Error);
-        impl std::fmt::Display for Wrapper {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("handshake failed")
+        struct Peer(io::ErrorKind);
+        impl io::Read for Peer {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
             }
         }
-        impl std::error::Error for Wrapper {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
+        impl io::Write for Peer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
             }
         }
-
-        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
-            assert!(super::chain_has_io_timeout(&Wrapper(io::Error::new(
-                kind, "slow"
-            ))));
+        let connector = bifrost_net_core::tls::TlsConnector::builder()
+            .platform_roots(false)
+            .build()
+            .unwrap();
+        for (kind, expected) in [
+            (io::ErrorKind::TimedOut, ErrorKind::Timeout),
+            (io::ErrorKind::WouldBlock, ErrorKind::Timeout),
+            (io::ErrorKind::ConnectionReset, ErrorKind::Tls),
+        ] {
+            let cause = connector
+                .connect_blocking("mail.example", Peer(kind))
+                .unwrap_err();
+            let err = super::tls_handshake(cause);
+            assert_eq!(*err.kind(), expected);
+            assert!(err.tls_error().is_some());
         }
-        assert!(!super::chain_has_io_timeout(&Wrapper(io::Error::new(
-            io::ErrorKind::ConnectionReset,
-            "reset"
-        ))));
     }
 
     #[test]

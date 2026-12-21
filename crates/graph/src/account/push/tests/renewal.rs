@@ -17,7 +17,7 @@ const RESOURCE: &str = "/me/mailFolders/inbox/messages";
 
 fn not_found() -> ScriptedRestResponse {
     ScriptedRestResponse::json(
-        reqwest::StatusCode::NOT_FOUND,
+        http::StatusCode::NOT_FOUND,
         serde_json::json!({"error":{"code":"ResourceNotFound","message":"gone"}}),
     )
 }
@@ -170,7 +170,7 @@ async fn withdrawal_during_recreate_keeps_the_replacement_id_if_cleanup_fails() 
     client.script_rest([
         not_found(),
         created("fresh"),
-        ScriptedRestResponse::empty(reqwest::StatusCode::INTERNAL_SERVER_ERROR),
+        ScriptedRestResponse::empty(http::StatusCode::INTERNAL_SERVER_ERROR),
         deleted(),
     ]);
     let account = webhook_account(&client);
@@ -265,7 +265,7 @@ async fn a_recreate_begun_by_a_closing_account_still_serves_the_other_holder() {
 async fn two_accounts_renew_a_shared_row_once() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"id":"shared","expirationDateTime":"2099-01-01T00:00:00Z"}),
     )]);
     let old = webhook_account(&client);
@@ -294,7 +294,7 @@ async fn two_accounts_renew_a_shared_row_once() {
 async fn a_terminal_verdict_reaches_every_holder_until_the_row_recovers() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
         serde_json::json!({"error":{"code":"ErrorAccessDenied","message":"denied"}}),
     )]);
     let old = webhook_account(&client);

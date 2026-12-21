@@ -986,7 +986,7 @@ mod tests {
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use bytes::Bytes;
     use futures::StreamExt;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
     pub(super) fn test_session(
@@ -1070,7 +1070,7 @@ mod tests {
     fn watch_response() -> Canned {
         Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(br#"{"historyId":"12345","expiration":"1700000000000"}"#),
         }
     }
@@ -1095,7 +1095,7 @@ mod tests {
     pub(super) fn canned(status: StatusCode) -> Canned {
         Canned::Response {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::new(),
         }
     }
@@ -1434,7 +1434,7 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 1, "the test must observe the stop request");
-        assert_eq!(requests[0].method, reqwest::Method::POST);
+        assert_eq!(requests[0].method, http::Method::POST);
         assert_eq!(requests[0].url.path(), "/stop");
     }
 
@@ -1508,18 +1508,18 @@ mod tests {
         let (client, script) = scripted_client([
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(watch_body("1").into_bytes()),
             },
             canned(StatusCode::FORBIDDEN),
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(watch_body("2").into_bytes()),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(
                     format!("{{\"historyId\":\"3\",\"expiration\":\"{stable_expiration}\"}}")
                         .into_bytes(),
@@ -1591,22 +1591,22 @@ mod tests {
         let (client, script) = scripted_client([
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(watch_body("1").into_bytes()),
             },
             Canned::Response {
                 status: StatusCode::BAD_REQUEST,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"error":{"errors":[{"reason":"historyNotFound"}]}}"#),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(watch_body("2").into_bytes()),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(
                     format!("{{\"historyId\":\"3\",\"expiration\":\"{stable_expiration}\"}}")
                         .into_bytes(),
@@ -1677,7 +1677,7 @@ mod tests {
             // back to.
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"historyId":"1"}"#),
             },
             // First renewal: transient failure, arming the damper. A 503 on
@@ -1688,7 +1688,7 @@ mod tests {
             // The damped retry, five minutes later.
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"historyId":"2"}"#),
             },
         ]);
@@ -1992,7 +1992,7 @@ mod tests {
         let (client, script) = scripted_client([
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(
                     format!("{{\"historyId\":\"1\",\"expiration\":\"{now_millis}\"}}").into_bytes(),
                 ),
@@ -2000,7 +2000,7 @@ mod tests {
             // Consumed only by the bug: a renewal that fires anyway.
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(
                     format!("{{\"historyId\":\"2\",\"expiration\":\"{now_millis}\"}}").into_bytes(),
                 ),
@@ -2037,7 +2037,7 @@ mod tests {
     fn watch_ok(history_id: &str) -> Canned {
         Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(format!("{{\"historyId\":\"{history_id}\"}}").into_bytes()),
         }
     }

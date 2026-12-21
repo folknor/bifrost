@@ -46,7 +46,7 @@ async fn make_driver_test_pair() -> (ImapConnection, tokio::io::DuplexStream) {
     server.flush().await.unwrap();
 
     // --- Pre-driver phase: mirror connect_with_tls_config's init ---
-    let mut wire_reader = wire::WireReader::new(ImapStream::Memory(stream::Tracked::new(client)));
+    let mut wire_reader = wire::WireReader::new(ImapStream::Plain(stream::Tracked::memory(client)));
     let mut proto_state = state::ProtocolState::new();
     let tag_gen = tag::TagGenerator::new();
 
@@ -214,6 +214,7 @@ async fn wait_for_driver_exit(conn: &ImapConnection) {
 
 mod withdrawal;
 
+mod tls;
 /// The CAPABILITY refresh a committed LOGIN / AUTHENTICATE / UNAUTHENTICATE
 /// owes runs inside the driver arm that claimed the transition.
 mod transition_refresh;

@@ -181,7 +181,7 @@ mod tests {
     };
     use bifrost_types::{AccountOperation, Cause, Protocol, Provider, TransmissionState};
     use futures::FutureExt;
-    use reqwest::StatusCode;
+    use http::StatusCode;
     use std::time::{Duration, SystemTime};
 
     fn deadline(seconds: u64) -> HoldDeadline {
@@ -731,8 +731,8 @@ mod tests {
         impl crate::request::Dispatch for HoldingDispatch {
             fn send(
                 &self,
-                request: reqwest::RequestBuilder,
-            ) -> crate::AccountFuture<Result<reqwest::Response, Error>> {
+                request: crate::wire::Request,
+            ) -> crate::AccountFuture<Result<crate::wire::Response, Error>> {
                 let result = crate::request::Dispatch::send(&*self.script, request);
                 let gate = Arc::clone(&self.gate);
                 Box::pin(async move {
@@ -859,8 +859,8 @@ mod tests {
         impl crate::request::Dispatch for CommitDispatch {
             fn send(
                 &self,
-                request: reqwest::RequestBuilder,
-            ) -> crate::AccountFuture<Result<reqwest::Response, Error>> {
+                request: crate::wire::Request,
+            ) -> crate::AccountFuture<Result<crate::wire::Response, Error>> {
                 let result = crate::request::Dispatch::send(&*self.script, request);
                 let gate = Arc::clone(&self.gate);
                 Box::pin(async move {
@@ -881,8 +881,8 @@ mod tests {
                 crate::request::Dispatch::dial(&*self.script, host, port)
             }
         }
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::LOCATION, "/result".parse().unwrap());
+        let mut headers = http::header::HeaderMap::new();
+        headers.insert(http::header::LOCATION, "/result".parse().unwrap());
         let script = ScriptedDispatch::new([Canned::Response {
             status,
             headers,
@@ -975,7 +975,7 @@ mod tests {
     async fn review_r1_streaming(status: StatusCode, disable_redirects: bool) {
         use futures::StreamExt;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("x-response-evidence", "headers-ready".parse().unwrap());
         let script = ScriptedDispatch::new([Canned::StreamThenStall {
             status,
@@ -1069,7 +1069,7 @@ mod tests {
                 self.current()
             }
         }
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("location", "/result".parse().unwrap());
         let script = ScriptedDispatch::new([Canned::Response {
             status,
@@ -1136,7 +1136,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn final_review_retry_after_past_deadline_is_a_proven_refusal_and_retries() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("retry-after", "60".parse().unwrap());
         let script = ScriptedDispatch::new([Canned::Response {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -1174,7 +1174,7 @@ mod tests {
         assert_eq!(script.requests().len(), 1);
     }
     fn final_review_redirect(location: &str) -> Canned {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("location", location.parse().unwrap());
         Canned::Response {
             status: StatusCode::SEE_OTHER,

@@ -13,7 +13,7 @@
 // shapes are RFC-imposed and won't be renamed.
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::enum_variant_names)]
-// Boxed Send futures over deep reqwest/hyper type stacks exceed rustc's
+// Boxed Send futures over deep HTTP type stacks exceed rustc's
 // default auto-trait recursion depth (rust-lang/rust#159228, a
 // future-incompat hard error). Raising the limit is the sanctioned fix.
 #![recursion_limit = "256"]
@@ -44,6 +44,7 @@ pub(crate) mod email;
 #[cfg(feature = "mail")]
 pub(crate) mod email_submission;
 pub(crate) mod event_source;
+pub(crate) mod http_transport;
 #[cfg(feature = "mail")]
 pub(crate) mod identity;
 #[cfg(feature = "mail")]
@@ -64,7 +65,6 @@ pub(crate) mod sieve;
 pub mod sync;
 #[cfg(feature = "mail")]
 pub(crate) mod thread;
-pub(crate) mod transport_reqwest;
 #[cfg(feature = "mail")]
 pub(crate) mod vacation_response;
 
@@ -323,13 +323,13 @@ pub(crate) struct CalendarAlert {
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(feature = "websockets")]
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub(crate) enum WebSocketSetupError {
     /// The client could not construct a valid WebSocket request header.
     InvalidHeader(String),
-    /// The TLS connector could not be built before opening the socket.
-    Tls(String),
+    /// Origin TLS configuration or handshake failed.
+    Tls(bifrost_net::tls::TlsError),
     /// The server did not negotiate the JMAP WebSocket subprotocol.
     Subprotocol(String),
 }
@@ -377,7 +377,7 @@ pub(crate) enum Error {
     MissingResponseField(&'static str),
     /// Server returned an RFC 7807 problem details response. Carries
     /// the parsed `ProblemDetails` plus, when the failure flowed
-    /// through the default reqwest transport, the originating
+    /// through the default HTTP transport, the originating
     /// `TransportError` so the conversion can pull status, headers,
     /// retry hints, and trace IDs straight off `bifrost_net::Error`.
     Problem {
@@ -478,37 +478,14 @@ pub(crate) enum Error {
         capability: &'static str,
     },
     #[cfg(feature = "websockets")]
-    /// WebSocket handshake failure raised by `tokio_websockets` before
-    /// the connection is established. Classifies as
-    /// `Transport(Network)` + `Attempt(Unsent)` - no bytes have crossed
-    /// the side-effect boundary at this point. Distinct from
-    /// [`Error::WebSocketRuntime`] which models post-handshake
-    /// stream failures.
-    WebSocketHandshake(tokio_websockets::Error),
+    /// Tunnel or upgrade failure before any JMAP frame could be sent.
+    WebSocketHandshake(straumr_ws::Error),
     #[cfg(feature = "websockets")]
-    /// WebSocket READ-side failure raised after the handshake completed:
-    /// the stream the push reader consumes yielded an error. Classifies as
-    /// `Protocol(PartialResponse)` + `Attempt(Acknowledged)`. A failed
-    /// WRITE is [`Error::WebSocketSend`], never this.
-    WebSocketRuntime(tokio_websockets::Error),
+    /// Read failure on an established connection.
+    WebSocketRuntime(straumr_ws::Error),
     #[cfg(feature = "websockets")]
-    /// Writing a frame to an established connection's sink failed.
-    ///
-    /// Distinct from [`Error::WebSocketRuntime`] because nothing was
-    /// acknowledged: the frame either never left (the library refused it)
-    /// or its fate is unknown. `tokio_websockets` refuses with
-    /// `AlreadyClosed` from `start_send`, before the frame is queued, once
-    /// the stream has left its active state - which the read half does as
-    /// soon as it sees the peer's close, a read I/O error, or a protocol
-    /// error, and a previous failed write does too. Any other error is an
-    /// I/O failure while flushing, when some of the frame may have reached
-    /// the wire. Classifies as `Transport(Network)` with `Attempt(Unsent)`
-    /// for `AlreadyClosed` and `Attempt(InFlight)` otherwise.
-    ///
-    /// Every write failure leaves the stream closed for good (the library
-    /// moves it to `CloseAcknowledged`), so after one, this connection
-    /// will carry no further frame in either direction.
-    WebSocketSend(tokio_websockets::Error),
+    /// The writer records whether the frame could have reached the peer.
+    WebSocketSend(client_ws::SendFailure),
     #[cfg(feature = "websockets")]
     /// WebSocket peer closed the connection.
     WebSocketClosed,
@@ -567,7 +544,7 @@ impl From<SetError<String>> for Error {
     }
 }
 
-// No blanket `From<tokio_websockets::Error> for Error` impl: call sites
+// No blanket `From<straumr_ws::Error> for Error` impl: call sites
 // must distinguish pre-handshake (`WebSocketHandshake`) from post-
 // handshake (`WebSocketRuntime`) failures so the conversion boundary
 // can attach the correct `TransportCause` / `AttemptCause` pair. The
@@ -577,12 +554,12 @@ impl From<SetError<String>> for Error {
 
 #[cfg(feature = "websockets")]
 impl Error {
-    pub(crate) fn from_invalid_header(e: http::header::InvalidHeaderValue) -> Self {
+    pub(crate) fn from_invalid_header(e: straumr_ws::ConfigError) -> Self {
         Error::WebSocketSetup(WebSocketSetupError::InvalidHeader(e.to_string()))
     }
 
-    pub(crate) fn from_tls(e: native_tls::Error) -> Self {
-        Error::WebSocketSetup(WebSocketSetupError::Tls(e.to_string()))
+    pub(crate) fn from_tls(e: bifrost_net::tls::TlsError) -> Self {
+        Error::WebSocketSetup(WebSocketSetupError::Tls(e))
     }
 
     pub(crate) fn from_subprotocol(message: impl Into<String>) -> Self {
@@ -597,7 +574,7 @@ impl Display for WebSocketSetupError {
             WebSocketSetupError::InvalidHeader(msg) => {
                 write!(f, "invalid WebSocket header value: {msg}")
             }
-            WebSocketSetupError::Tls(msg) => write!(f, "TLS connector build failed: {msg}"),
+            WebSocketSetupError::Tls(msg) => write!(f, "WebSocket TLS failed: {msg}"),
             WebSocketSetupError::Subprotocol(msg) => write!(f, "{msg}"),
         }
     }

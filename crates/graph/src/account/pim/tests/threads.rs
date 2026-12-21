@@ -18,7 +18,7 @@ async fn foreign_thread_members_are_queried_and_requalified_on_the_owner_client(
     let shared_root = GraphClient::new("token");
     shared_root.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "value": [{
                 "id": "AAMkmsg",
                 "conversationId": "conversation-1",
@@ -26,7 +26,7 @@ async fn foreign_thread_members_are_queried_and_requalified_on_the_owner_client(
             }] }),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "value": [{ "id": "AAMkmsg" }] }),
         ),
     ]);
@@ -103,14 +103,14 @@ async fn deleting_a_shared_thread_resolves_trash_in_the_owner_mailbox() {
     let mailbox = "shared@contoso.com";
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "responses": [{ "id": "0", "status": 200 }] }),
     )]);
     let shared_root = GraphClient::new("token");
     shared_root.script_rest([
         // 1. the conversation members
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{
                     "id": "AAMkmsg",
@@ -121,10 +121,10 @@ async fn deleting_a_shared_thread_resolves_trash_in_the_owner_mailbox() {
         ),
         // 2. The shared mailbox's own Trash id. Deliberately different
         // from any primary folder id: the primary's would name nothing.
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "SharedTrash" })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "SharedTrash" })),
         // 3. the move's etag preflight
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "id": "AAMkmsg", "changeKey": "CK1" }),
         ),
     ]);
@@ -184,12 +184,12 @@ async fn trash_lookup_is_cached_per_mailbox() {
     let mailbox = "shared@contoso.com";
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "id": "PrimaryTrash" }),
     )]);
     let shared_root = GraphClient::new("token");
     shared_root.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "id": "SharedTrash" }),
     )]);
     let account = GraphAccount::new_for_tests_with_shared_clients(
@@ -239,13 +239,13 @@ async fn a_failed_trash_lookup_neither_answers_nor_caches() {
     let client = GraphClient::new("token");
     client.script_rest([
         // 1. transient failure
-        ScriptedRestResponse::empty(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+        ScriptedRestResponse::empty(http::StatusCode::SERVICE_UNAVAILABLE),
         // 2. a 200 that carries no folder id
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({})),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({})),
         // 3. a 200 that carries an empty folder id
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "" })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "" })),
         // 4. the real answer, which is the only one worth keeping
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "PrimaryTrash" })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "PrimaryTrash" })),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
 
@@ -334,7 +334,7 @@ async fn deleting_a_thread_from_trash_permanently_deletes_in_its_owner_mailbox()
         };
         owner_root.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{
                         "id": "message",
@@ -343,10 +343,10 @@ async fn deleting_a_thread_from_trash_permanently_deletes_in_its_owner_mailbox()
                     }]
                 }),
             ),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "TrashId" })),
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "TrashId" })),
         ]);
         primary.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "responses": [{ "id": "0", "status": 204 }] }),
         )]);
         let clients = if shared {
@@ -406,7 +406,7 @@ async fn deleting_a_thread_from_trash_only_destroys_members_in_trash() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [
                     {
@@ -427,9 +427,9 @@ async fn deleting_a_thread_from_trash_only_destroys_members_in_trash() {
                 ]
             }),
         ),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "id": "TrashId" })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "id": "TrashId" })),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "responses": [{ "id": "0", "status": 204 }] }),
         ),
     ]);
@@ -462,10 +462,10 @@ async fn deleting_a_thread_from_trash_only_destroys_members_in_trash() {
 async fn partial_commit_delete_thread_keeps_earlier_chunks() {
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK,json!({"value":[{"id":"a","parentFolderId":"TrashId","changeKey":"a-tag"},{"id":"b","parentFolderId":"TrashId","changeKey":"b-tag"}]})),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK,json!({"id":"TrashId"})),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK,json!({"responses":[{"id":"0","status":204}]})),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK,json!({"responses":[{"id":"0","status":403,"body":{"error":{"code":"ErrorAccessDenied"}}}]})),
+        ScriptedRestResponse::json(http::StatusCode::OK,json!({"value":[{"id":"a","parentFolderId":"TrashId","changeKey":"a-tag"},{"id":"b","parentFolderId":"TrashId","changeKey":"b-tag"}]})),
+        ScriptedRestResponse::json(http::StatusCode::OK,json!({"id":"TrashId"})),
+        ScriptedRestResponse::json(http::StatusCode::OK,json!({"responses":[{"id":"0","status":204}]})),
+        ScriptedRestResponse::json(http::StatusCode::OK,json!({"responses":[{"id":"0","status":403,"body":{"error":{"code":"ErrorAccessDenied"}}}]})),
     ]);
     let mut account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     account.capabilities.batching_policy.max_items = 1;
@@ -498,7 +498,7 @@ async fn malformed_thread_members_are_refused_before_any_write() {
     for id in ["", "shared@example.com\u{1f}item", "folder\u{1e}item"] {
         let client = GraphClient::new("token");
         let members = ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"value":[
                 {"id":"valid","parentFolderId":"TrashId","changeKey":"a-tag"},
                 {"id":id,"parentFolderId":"TrashId","changeKey":"b-tag"}

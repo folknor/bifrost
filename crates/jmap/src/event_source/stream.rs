@@ -275,12 +275,12 @@ mod tests {
     /// behaves across frame boundaries. Any other door panics.
     fn sse_server(frames: Vec<Vec<u8>>) -> Arc<ScriptedDispatch> {
         crate::test_wire::server(move |request| {
-            if request.method != reqwest::Method::GET || !request.url.path().starts_with("/es") {
+            if request.method != http::Method::GET || !request.url.path().starts_with("/es") {
                 return crate::test_wire::unexpected(request);
             }
             Canned::Stream {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 chunks: frames.iter().cloned().map(Bytes::from).collect(),
             }
         })
@@ -437,13 +437,11 @@ mod tests {
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].as_str(), "https://example.org/es/%252E%252E");
         assert_eq!(
-            reqwest::Url::parse(&opened[0]).unwrap().path(),
+            url::Url::parse(&opened[0]).unwrap().path(),
             "/es/%252E%252E"
         );
         assert_eq!(
-            reqwest::Url::parse("https://example.org/es/..")
-                .unwrap()
-                .path(),
+            url::Url::parse("https://example.org/es/..").unwrap().path(),
             "/"
         );
     }

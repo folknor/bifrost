@@ -780,12 +780,101 @@ async fn advertised_starttls_writes_the_command_before_the_handshake() {
             .await
             .expect_err("the in-process transcript stream cannot complete a TLS handshake");
         assert!(
-            error.to_string().contains("only supported on TCP"),
+            error.is_tls(),
             "expected the upgrade to fail at the handshake boundary, got: {error}"
         );
         // The STARTTLS step was consumed, and no post-upgrade EHLO was sent.
         transcript.assert_exhausted();
     }
+}
+
+async fn check_missing_ems(adapter: Adapter, implicit: bool) {
+    use crate::transport::smtp::{batch::batch_level_error, error};
+    use bifrost_types::error::{AccountErrorKind, TransportErrorKind};
+
+    let tls = TlsParameters::builder("smtp.example".to_owned())
+        .certificate_store(super::CertificateStore::None)
+        .build()
+        .unwrap();
+    let transcript = if implicit {
+        Transcript::new("")
+    } else {
+        Transcript::new("220 smtp.example\r\n")
+            .expect(HELLO, "250-smtp.example\r\n250 STARTTLS\r\n")
+            .expect("STARTTLS\r\n", "220 go ahead\r\n")
+    }
+    .expect_generated(|client| {
+        assert_eq!(client[0], 22);
+        // TLS 1.2 ServerHello with renegotiation_info but no RFC 7627 extension.
+        let mut hello = vec![22, 3, 3, 0, 49, 2, 0, 0, 45, 3, 3];
+        hello.extend([1; 32]);
+        hello.extend([0, 0xc0, 0x2f, 0, 0, 5, 0xff, 1, 0, 1, 0]);
+        hello
+    });
+    let refusal = if implicit {
+        match adapter {
+            Adapter::Blocking => super::NetworkStream::from_transcript(transcript.clone())
+                .upgrade_tls_bounded(&tls, None)
+                .unwrap_err(),
+            #[cfg(feature = "tokio")]
+            Adapter::Async => super::AsyncNetworkStream::from_transcript(transcript.clone())
+                .upgrade_tls_until(tls, super::async_net::AsyncDeadline::new(None))
+                .await
+                .unwrap_err(),
+        }
+    } else {
+        let hello = ClientId::Domain("client.example".to_owned());
+        let mut connection =
+            Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                .await
+                .unwrap();
+        let refusal = connection.starttls(&tls, &hello).await.unwrap_err();
+        assert!(connection.has_broken());
+        refusal
+    };
+    transcript.assert_exhausted();
+    assert!(
+        refusal
+            .tls_error()
+            .unwrap()
+            .is_extended_master_secret_required()
+    );
+    let submit = |error| batch_level_error(error, SmtpErrorContext::send(Dialect::Smtp));
+    let account = submit(refusal);
+    assert!(matches!(
+        account.kind(),
+        AccountErrorKind::Transport(TransportErrorKind::Tls)
+    ));
+    assert_eq!(
+        account.recovery(),
+        submit(error::tls("handshake failed")).recovery()
+    );
+    assert_eq!(
+        account.telemetry_fields().native_code,
+        Some("TLS_EXTENDED_MASTER_SECRET_REQUIRED")
+    );
+}
+
+#[tokio::test]
+async fn blocking_implicit_tls_missing_ems() {
+    check_missing_ems(Adapter::Blocking, true).await;
+}
+
+#[tokio::test]
+async fn blocking_starttls_missing_ems() {
+    check_missing_ems(Adapter::Blocking, false).await;
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn async_implicit_tls_missing_ems() {
+    check_missing_ems(Adapter::Async, true).await;
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn async_starttls_missing_ems() {
+    check_missing_ems(Adapter::Async, false).await;
 }
 
 #[tokio::test]

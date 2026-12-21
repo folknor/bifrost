@@ -17,8 +17,8 @@ impl DriveApi<'_> {
             .await
     }
 
-    pub(crate) fn admits_session(&self, url: &reqwest::Url) -> bool {
-        let Ok(base) = reqwest::Url::parse(&self.session_url()) else {
+    pub(crate) fn admits_session(&self, url: &url::Url) -> bool {
+        let Ok(base) = url::Url::parse(&self.session_url()) else {
             return false;
         };
         // A configured destination admits only its own upload subtree. Provider
@@ -60,7 +60,7 @@ impl DriveApi<'_> {
     pub(crate) async fn execute<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<bifrost_net::Response> {
@@ -70,7 +70,7 @@ impl DriveApi<'_> {
     pub(crate) async fn execute_if_match<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         expected: Option<&str>,
         replay: bifrost_net::ReplayPolicy,
@@ -84,7 +84,7 @@ impl DriveApi<'_> {
         let response = self
             .execute(
                 url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None::<&()>,
                 bifrost_net::ReplayPolicy::Idempotent,
             )
@@ -99,7 +99,7 @@ impl DriveApi<'_> {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let response = self
-            .execute(url, reqwest::Method::POST, Some(body), replay)
+            .execute(url, http::Method::POST, Some(body), replay)
             .await?;
         parse_json_response(response, ApiSurface::Drive).await
     }
@@ -126,7 +126,7 @@ mod tests {
             "https://drive.test/proxy/drive/v3/files/f1?fields=webViewLink"
         );
         assert!(api.admits_session(
-            &reqwest::Url::parse("https://drive.test/proxy/upload/drive/v3/files/session").unwrap()
+            &url::Url::parse("https://drive.test/proxy/upload/drive/v3/files/session").unwrap()
         ));
         for rejected in [
             "https://other.test/proxy/upload/drive/v3/files/session",
@@ -134,7 +134,7 @@ mod tests {
             "https://drive.test/proxy/gmail/v1/users/me",
             "https://user@drive.test/proxy/upload/drive/v3/files/session",
         ] {
-            assert!(!api.admits_session(&reqwest::Url::parse(rejected).unwrap()));
+            assert!(!api.admits_session(&url::Url::parse(rejected).unwrap()));
         }
         assert_eq!(client.api_base(), crate::client::GMAIL_API_BASE);
     }

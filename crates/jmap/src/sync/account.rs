@@ -63,7 +63,7 @@ where
     })
 }
 
-/// The account rides the one JMAP transport, `ReqwestTransport` over
+/// The account rides the one JMAP transport, `HttpTransport` over
 /// `bifrost-net`, and is driven hermetically the way a consumer builds it:
 /// `JmapAccountFactory::with_net` over a scripted `bifrost_net::Net` opens a
 /// whole account whose every HTTP door reaches a scripted server through the
@@ -2279,11 +2279,13 @@ mod tests {
     #[test]
     fn a_dead_websocket_sink_is_not_a_close_failure() {
         super::close_outcome(Err(crate::Error::WebSocketSend(
-            tokio_websockets::Error::AlreadyClosed,
+            crate::client_ws::SendFailure::Unsent(straumr_ws::Error::Closed),
         )))
         .expect("a refused frame on a closed connection");
         super::close_outcome(Err(crate::Error::WebSocketSend(
-            tokio_websockets::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            crate::client_ws::SendFailure::InFlight(straumr_ws::Error::Io(std::io::Error::from(
+                std::io::ErrorKind::BrokenPipe,
+            ))),
         )))
         .expect("a write that failed mid-flush closes the connection too");
         super::close_outcome(Err(crate::Error::WebSocketNotConnected))
@@ -2564,7 +2566,7 @@ mod tests {
         crate::test_wire::server(move |request| {
             assert_eq!(
                 request.method,
-                reqwest::Method::POST,
+                http::Method::POST,
                 "only the upload is expected"
             );
             assert!(
@@ -2580,8 +2582,8 @@ mod tests {
             assert_eq!(
                 request
                     .headers
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .map(reqwest::header::HeaderValue::as_bytes),
+                    .get(http::header::CONTENT_TYPE)
+                    .map(http::header::HeaderValue::as_bytes),
                 Some(&b"text/plain"[..])
             );
             crate::test_wire::ok_json(&serde_json::json!({

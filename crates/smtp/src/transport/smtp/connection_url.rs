@@ -23,14 +23,16 @@ pub(crate) fn from_connection_url<R>(connection_url: &str) -> Result<Builder<Smt
         }
     }
 
-    let host = connection_url
-        .host_str()
-        // `smtp://` is a non-special scheme, so WHATWG parsing yields an
-        // EMPTY host rather than none; both are the same missing host.
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| error::invalid_input("smtp host undefined"))?;
-
-    let mut builder = Builder::new(host);
+    // IPv6 brackets delimit a URL authority. Both the socket address
+    // tuple and TLS reference identity need the bare IP literal.
+    let host = match connection_url.host() {
+        None | Some(url::Host::Domain("")) => {
+            return Err(error::invalid_input("smtp host undefined"));
+        }
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        Some(host) => host.to_string(),
+    };
+    let mut builder = Builder::new(host.clone());
 
     match (connection_url.scheme(), tls.as_deref()) {
         ("smtp", None) => {
@@ -45,7 +47,7 @@ pub(crate) fn from_connection_url<R>(connection_url: &str) -> Result<Builder<Smt
                     crate::transport::smtp::Dialect::Smtp,
                     PortTls::StartTls,
                 )))
-                .tls(Tls::Required(TlsParameters::new(host.into())?));
+                .tls(Tls::Required(TlsParameters::new(host)?));
         }
         ("smtp", Some("opportunistic")) => {
             builder = builder
@@ -53,7 +55,7 @@ pub(crate) fn from_connection_url<R>(connection_url: &str) -> Result<Builder<Smt
                     crate::transport::smtp::Dialect::Smtp,
                     PortTls::StartTls,
                 )))
-                .tls(Tls::Opportunistic(TlsParameters::new(host.into())?));
+                .tls(Tls::Opportunistic(TlsParameters::new(host)?));
         }
         // Implicit TLS stays selected, but an administrator must still learn
         // about a misspelled security setting rather than have it ignored.
@@ -63,7 +65,7 @@ pub(crate) fn from_connection_url<R>(connection_url: &str) -> Result<Builder<Smt
                     crate::transport::smtp::Dialect::Smtp,
                     PortTls::Implicit,
                 )))
-                .tls(Tls::Wrapper(TlsParameters::new(host.into())?));
+                .tls(Tls::Wrapper(TlsParameters::new(host)?));
         }
         (scheme, tls) => {
             return Err(error::invalid_input(format!(
@@ -170,6 +172,18 @@ mod tests {
                         .is_invalid_input()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ipv6_url_uses_the_bare_address_for_tls_and_dialing() {
+        for url in ["smtps://[::1]", "smtp://[::1]?tls=required"] {
+            let builder = SmtpTransport::from_url(url).unwrap();
+            let (Tls::Wrapper(tls) | Tls::Required(tls)) = builder.info.tls else {
+                panic!("missing TLS policy");
+            };
+            assert_eq!(tls.domain(), "::1");
+            assert_eq!(builder.info.server, "::1");
         }
     }
 

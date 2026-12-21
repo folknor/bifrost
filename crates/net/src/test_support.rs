@@ -14,11 +14,7 @@
 //! and bandwidth metering, so a scripted test drives the real pipeline
 //! and observes whatever the real pipeline would have produced.
 //!
-//! The dispatch trait itself stays crate-private: its signature is in
-//! terms of `reqwest` types, and keeping `reqwest` out of the public
-//! API is the reason this crate's request wrapper exists at all. What
-//! is public is the scripted double and the `Net` constructor that
-//! installs it.
+//! Only the scripted double and its constructors are public.
 //!
 //! Gated behind the `test-support` feature. Consumers enable it as a
 //! dev-dependency:
@@ -34,16 +30,17 @@ use std::sync::{Arc, Mutex};
 
 use bifrost_types::{AccountFuture, AccountId};
 use bytes::Bytes;
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use http::StatusCode;
+use http::header::HeaderMap;
 
 use crate::auth::TokenSource;
 use crate::config::NetConfig;
 use crate::error::Error;
 use crate::net::{AccountNet, AccountSpec, Net};
 use crate::rate::RateLimit;
-use crate::request::{Dispatch, send_error_to_error};
+use crate::request::Dispatch;
 use crate::retry::RetryPolicy;
+use crate::wire::{Request, Response};
 
 /// One scripted wire outcome, consumed by the next dispatch.
 ///
@@ -127,9 +124,9 @@ pub enum Canned {
 #[derive(Clone)]
 pub struct RequestSnapshot {
     /// HTTP method as sent.
-    pub method: reqwest::Method,
+    pub method: http::Method,
     /// Fully resolved request URL, after any redirect hop.
-    pub url: reqwest::Url,
+    pub url: url::Url,
     /// Headers as sent, including the transport-injected
     /// `Authorization` and trace context.
     pub headers: HeaderMap,
@@ -315,10 +312,10 @@ impl ScriptedDispatch {
     }
 }
 
-fn headers_content_length(request: &reqwest::Request) -> Option<u64> {
+fn headers_content_length(request: &Request) -> Option<u64> {
     request
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
+        .headers
+        .get(http::header::CONTENT_LENGTH)
         .map(|value| {
             value
                 .to_str()
@@ -354,10 +351,7 @@ impl Dispatch for ScriptedDispatch {
         })
     }
 
-    fn send(
-        &self,
-        request: reqwest::RequestBuilder,
-    ) -> AccountFuture<Result<reqwest::Response, Error>> {
+    fn send(&self, mut request: Request) -> AccountFuture<Result<Response, Error>> {
         let steps = Arc::clone(&self.steps);
         let requests = Arc::clone(&self.requests);
         let in_flight = Arc::clone(&self.in_flight);
@@ -365,24 +359,20 @@ impl Dispatch for ScriptedDispatch {
         let yield_before_answering = self.yield_before_answering;
         let responder = self.responder.clone();
         Box::pin(async move {
-            let mut request = request.build().map_err(send_error_to_error)?;
-            // Consume the real Body so admission and framing are exercised
-            // below the retry loop, just as they are by hyper.
-            let mut body = request.body_mut().take();
-            let headers = request.headers().clone();
-            use http_body::Body as _;
-            let body_size_hint = body.as_ref().and_then(|body| body.size_hint().exact());
+            let mut body = request.body.take();
+            let headers = request.headers.clone();
+            let body_size_hint = body.as_ref().map(crate::upload::UploadBody::len);
             let (index, step) = {
                 let mut requests = requests.lock().expect("scripted request lock poisoned");
                 let index = requests.len();
                 requests.push(RequestSnapshot {
-                    method: request.method().clone(),
-                    url: request.url().clone(),
+                    method: request.method.clone(),
+                    url: request.url.clone(),
                     headers,
                     body: None,
                     body_size_hint,
                     emitted_body_bytes: 0,
-                    timeout: request.timeout().copied(),
+                    timeout: request.timeout,
                 });
                 // A responder computes its step once the body is read; an
                 // ordered script reserves its step at arrival.
@@ -401,17 +391,11 @@ impl Dispatch for ScriptedDispatch {
             };
             let _in_flight = InFlightGuard::enter(&in_flight, &peak_in_flight);
             if let Some(ref mut body) = body {
-                use http_body::Body as _;
+                use tokio::io::AsyncReadExt;
                 let mut bytes = Vec::new();
-                while let Some(frame) =
-                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx))
-                        .await
-                {
-                    let frame = frame.map_err(send_error_to_error)?;
-                    if let Ok(data) = frame.into_data() {
-                        bytes.extend_from_slice(&data);
-                    }
-                }
+                body.read_to_end(&mut bytes)
+                    .await
+                    .expect("infallible upload");
                 let emitted_body_bytes = bytes.len() as u64;
                 if let Some(expected) = body_size_hint {
                     assert_eq!(
@@ -446,31 +430,37 @@ impl Dispatch for ScriptedDispatch {
                     status,
                     headers,
                     body,
-                } => Ok(canned_response(status, &headers, body)),
+                } => Ok(canned_response(
+                    status,
+                    headers,
+                    futures::stream::iter((!body.is_empty()).then_some(Ok(body))),
+                )),
                 Canned::Stream {
                     status,
                     headers,
                     chunks,
-                } => {
-                    let body = reqwest::Body::wrap_stream(futures::stream::iter(
-                        chunks.into_iter().map(Ok::<Bytes, std::io::Error>),
-                    ));
-                    Ok(canned_response(status, &headers, body))
-                }
+                } => Ok(canned_response(
+                    status,
+                    headers,
+                    futures::stream::iter(chunks.into_iter().map(Ok)),
+                )),
                 Canned::StreamThenError {
                     status,
                     headers,
                     chunks,
                     message,
                 } => {
-                    let failure = std::io::Error::other(message);
-                    let body = reqwest::Body::wrap_stream(futures::stream::iter(
-                        chunks
-                            .into_iter()
-                            .map(Ok)
-                            .chain(std::iter::once(Err(failure))),
-                    ));
-                    Ok(canned_response(status, &headers, body))
+                    let failure = straumr_http::Error::from(std::io::Error::other(message));
+                    Ok(canned_response(
+                        status,
+                        headers,
+                        futures::stream::iter(
+                            chunks
+                                .into_iter()
+                                .map(Ok)
+                                .chain(std::iter::once(Err(crate::wire::body_error(failure)))),
+                        ),
+                    ))
                 }
                 Canned::StreamThenStall {
                     status,
@@ -478,15 +468,12 @@ impl Dispatch for ScriptedDispatch {
                     chunks,
                 } => {
                     use futures::StreamExt as _;
-
-                    let stall = futures::stream::once(futures::future::pending::<
-                        Result<Bytes, std::io::Error>,
-                    >());
-                    let body = reqwest::Body::wrap_stream(
-                        futures::stream::iter(chunks.into_iter().map(Ok::<Bytes, std::io::Error>))
-                            .chain(stall),
-                    );
-                    Ok(canned_response(status, &headers, body))
+                    Ok(canned_response(
+                        status,
+                        headers,
+                        futures::stream::iter(chunks.into_iter().map(Ok))
+                            .chain(futures::stream::pending()),
+                    ))
                 }
                 Canned::Error(error) => Err(error),
                 Canned::Pending => futures::future::pending().await,
@@ -517,21 +504,15 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Assemble a `reqwest::Response` from a canned status, headers, and
-/// any body reqwest accepts (buffered `Bytes` or a wrapped stream).
-fn canned_response<B: Into<reqwest::Body>>(
+fn canned_response(
     status: StatusCode,
-    headers: &HeaderMap,
-    body: B,
-) -> reqwest::Response {
-    let mut response = http::Response::builder().status(status);
-    for (name, value) in headers {
-        response = response.header(name, value);
-    }
+    headers: HeaderMap,
+    body: impl futures::Stream<Item = Result<Bytes, Error>> + Send + 'static,
+) -> Response {
+    let mut response = Response::new(Box::pin(body));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
     response
-        .body(body.into())
-        .expect("valid canned response")
-        .into()
 }
 
 /// A canned response with the given status and body and no headers.
@@ -573,7 +554,7 @@ pub fn canned_with_headers(status: StatusCode, headers: HeaderMap, body: &'stati
 /// token refresh - is the production pipeline.
 ///
 /// # Panics
-/// Panics if the supplied `NetConfig` cannot build a reqwest client.
+/// Panics if the supplied `NetConfig` cannot build an HTTP client.
 /// The client is still constructed (the scripted dispatcher replaces
 /// only the send call), so a config that fails here would fail in
 /// production too.
@@ -590,7 +571,7 @@ pub fn scripted_net(script: &Arc<ScriptedDispatch>, config: NetConfig) -> Net {
 /// [`scripted_net`] and attach each themselves.
 ///
 /// # Panics
-/// Panics if the supplied `NetConfig` cannot build a reqwest client.
+/// Panics if the supplied `NetConfig` cannot build an HTTP client.
 #[must_use]
 pub fn scripted_account(
     script: &Arc<ScriptedDispatch>,
@@ -616,8 +597,18 @@ mod cancellation_tests {
     #[test]
     fn unpolled_dispatch_future_consumes_neither_request_nor_step() {
         let script = ScriptedDispatch::new([canned(StatusCode::OK, b"body")]);
-        let client = reqwest::Client::new();
-        let future = Dispatch::send(&*script, client.get("https://cancel.test/"));
+        let net = scripted_net(&script, NetConfig::default());
+        let future = Dispatch::send(
+            &*script,
+            Request {
+                client: net.inner.clients.select(None),
+                method: http::Method::GET,
+                url: "https://cancel.test/".parse().unwrap(),
+                headers: HeaderMap::new(),
+                timeout: None,
+                body: None,
+            },
+        );
         drop(future);
         assert_eq!(script.remaining(), 1);
         assert!(script.requests().is_empty());
@@ -631,12 +622,17 @@ mod cancellation_tests {
             let echo = request.body.clone().expect("the body was read first");
             Box::pin(async move { canned_owned(StatusCode::CREATED, echo) })
         });
-        let client = reqwest::Client::new();
-        let response = Dispatch::send(&*script, client.post("https://respond.test/").body("ping"))
+        let account = scripted_net(&script, NetConfig::default())
+            .attach_account(AccountId("respond".into()), AccountSpec::new(None));
+        let response = account
+            .post("https://respond.test/")
+            .without_bearer_auth()
+            .body(Bytes::from_static(b"ping"))
+            .send()
             .await
             .expect("the responder answers");
         assert_eq!(response.status(), StatusCode::CREATED);
-        assert_eq!(response.bytes().await.expect("body"), "ping");
+        assert_eq!(response.body, "ping");
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].body.as_deref(), Some(&b"ping"[..]));

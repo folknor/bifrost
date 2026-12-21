@@ -143,7 +143,7 @@ pub(super) enum UpgradePayload {
     /// are re-fetched after the upgrade.
     StartTls {
         /// TLS configuration for the handshake.
-        tls_connector: native_tls::TlsConnector,
+        tls_connector: crate::tls::TlsConnector,
         /// Server name for TLS SNI and certificate verification.
         server_name: String,
         /// Shared with the connection handle so encryption state changes at
@@ -427,7 +427,7 @@ pub(super) async fn driver_task(
     state_tx: watch::Sender<ConnectionStateSnapshot>,
     mut event_sink: event_sink::DriverEventSink,
 ) {
-    loop {
+    let logged_out = loop {
         // Opportunistic drain of pending critical events (D7).
         // Ignore CallerGone  -  the cmd_rx.recv() below will also
         // observe the caller being gone via channel close.
@@ -436,7 +436,7 @@ pub(super) async fn driver_task(
         tokio::select! {
             biased;
             maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else { break; };
+                let Some(cmd) = maybe_cmd else { break false; };
                 state.framing = read_loop::Framing::Untouched;
                 match cmd {
                     DriverCommand::Run { reply } => {
@@ -500,6 +500,7 @@ pub(super) async fn driver_task(
                         {
                             result = Err(error);
                         }
+                        let logout_ok = matches!(command, Command::Logout) && result.is_ok();
                         finish_exchange(&mut state, &mut cmd_rx, result.as_ref().err());
                         publish_then_answer(
                             || {
@@ -508,6 +509,9 @@ pub(super) async fn driver_task(
                             reply,
                             result,
                         );
+                        if logout_ok {
+                            break true;
+                        }
                     }
                     #[cfg(test)]
                     DriverCommand::Upgrade { reply } => {
@@ -638,34 +642,32 @@ pub(super) async fn driver_task(
                     }
                 }
 
-                // RFC 3501 Section3.4: once the session reaches Logout state
-                // (either via BYE or tagged OK for LOGOUT), the
-                // connection is closing. Exit the driver loop so
-                // cmd_rx is dropped and subsequent submit calls
-                // observe DriverGone instead of hanging.
+                // Retirement after a failed exchange or unsolicited BYE must
+                // drop the socket. A TLS shutdown could flush queued command
+                // bytes after the caller received Unsent evidence.
                 if state.session_state() == super::SessionState::Logout {
-                    break;
+                    return;
                 }
             }
         }
-    }
+    };
+    drop(cmd_rx);
 
-    // Graceful shutdown: send LOGOUT if still authenticated.
-    // Best-effort; ignore errors. The drain is bounded: this runs on a
-    // detached task after the last handle dropped, so nothing can abort
-    // it, and an unbounded read loop against a stalled or half-open peer
-    // would leak the task and its socket for the process lifetime (the
-    // same hazard the IDLE DONE handshake bounds one layer up). On
-    // timeout the socket is simply dropped, which is an acceptable
-    // teardown for a peer that is not answering LOGOUT.
-    let _ = tokio::time::timeout(
-        LOGOUT_DRAIN_TIMEOUT,
-        logout_best_effort(&mut wire_reader, &mut state, &mut tag_gen, &mut event_sink),
-    )
+    // A detached driver must not outlive this bound, even if a peer stops
+    // reading after LOGOUT. Flush close_notify only after a successful logout.
+    let _ = tokio::time::timeout(LOGOUT_DRAIN_TIMEOUT, async {
+        if logged_out
+            || logout_best_effort(&mut wire_reader, &mut state, &mut tag_gen, &mut event_sink)
+                .await
+                .is_ok()
+        {
+            wire_reader.into_stream().shutdown_tls().await;
+        }
+    })
     .await;
 }
 
-/// Upper bound on the terminal LOGOUT write + BYE/OK drain.
+/// Upper bound on the terminal LOGOUT write, BYE/OK drain and TLS shutdown.
 const LOGOUT_DRAIN_TIMEOUT: std::time::Duration = super::LOGOUT_DRAIN_TIMEOUT;
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 //! Hermetic JMAP servers for tests, scripted at the wire.
 //!
-//! There is one JMAP transport, `ReqwestTransport` over `bifrost-net`, and
+//! There is one JMAP transport, `HttpTransport` over `bifrost-net`, and
 //! tests drive it rather than replacing it: a server double is a function
 //! from the request the wire received to the outcome the wire produces, run
 //! by `bifrost_net::test_support::ScriptedDispatch`. Everything above the
@@ -19,7 +19,7 @@ use bytes::Bytes;
 
 use crate::client::Client;
 use crate::core::session::Session;
-use crate::transport_reqwest::ReqwestTransport;
+use crate::http_transport::HttpTransport;
 
 /// The session URL every scripted client claims to have discovered.
 pub(crate) const SESSION_URL: &str = "https://jmap.test/.well-known/jmap";
@@ -67,7 +67,7 @@ impl Refused {
     /// `body`, so no method response is read.
     pub(crate) fn answered(code: u16, body: &'static str) -> Self {
         Self(bifrost_net::test_support::canned_owned(
-            reqwest::StatusCode::from_u16(code).expect("valid status"),
+            http::StatusCode::from_u16(code).expect("valid status"),
             body,
         ))
     }
@@ -115,15 +115,15 @@ pub(crate) fn serve<D: ServerDouble>(double: D) -> Arc<ScriptedDispatch> {
         let url = request.url.as_str();
         if is_api(request) {
             answered(double.api_request(url, body_bytes(request).to_vec()))
-        } else if request.method == reqwest::Method::POST {
+        } else if request.method == http::Method::POST {
             let content_type = request
                 .headers
-                .get(reqwest::header::CONTENT_TYPE)
+                .get(http::header::CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok());
             answered(double.upload(url, body_bytes(request).to_vec(), content_type))
-        } else if request.method == reqwest::Method::GET && is_session_url(request) {
+        } else if request.method == http::Method::GET && is_session_url(request) {
             answered(double.get_session(url))
-        } else if request.method == reqwest::Method::GET {
+        } else if request.method == http::Method::GET {
             answered(double.download(url))
         } else {
             unexpected(request)
@@ -139,7 +139,7 @@ fn is_session_url(request: &RequestSnapshot) -> bool {
     path.ends_with("/.well-known/jmap") || path == "/session"
 }
 
-impl<D: ServerDouble> From<D> for ReqwestTransport {
+impl<D: ServerDouble> From<D> for HttpTransport {
     fn from(double: D) -> Self {
         transport(&serve(double))
     }
@@ -150,7 +150,7 @@ impl<D: ServerDouble> From<D> for ReqwestTransport {
 /// carrying `methodCalls`, the RFC 8620 request envelope - rather than by
 /// content type, which an upload of a JSON attachment shares.
 pub(crate) fn is_api(request: &RequestSnapshot) -> bool {
-    request.method == reqwest::Method::POST
+    request.method == http::Method::POST
         && request
             .body
             .as_deref()
@@ -185,8 +185,8 @@ pub(crate) fn api_bodies(script: &ScriptedDispatch) -> Vec<serde_json::Value> {
 
 /// The production transport over `script`, with ordinary retry disabled so
 /// a scripted failure surfaces once. 401 recovery still runs.
-pub(crate) fn transport(script: &Arc<ScriptedDispatch>) -> ReqwestTransport {
-    ReqwestTransport::scripted_with_retry(script, bifrost_net::RetryPolicy::disabled())
+pub(crate) fn transport(script: &Arc<ScriptedDispatch>) -> HttpTransport {
+    HttpTransport::scripted_with_retry(script, bifrost_net::RetryPolicy::disabled())
 }
 
 /// The scripted server beneath a test client.
@@ -213,7 +213,7 @@ pub(crate) fn client_json(script: &Arc<ScriptedDispatch>, session: serde_json::V
 
 /// A 200 carrying `body`.
 pub(crate) fn ok(body: impl Into<Bytes>) -> Canned {
-    bifrost_net::test_support::canned_owned(reqwest::StatusCode::OK, body)
+    bifrost_net::test_support::canned_owned(http::StatusCode::OK, body)
 }
 
 /// A 200 carrying `value` as JSON.
@@ -224,7 +224,7 @@ pub(crate) fn ok_json(value: &serde_json::Value) -> Canned {
 /// A response with the given status and an empty body.
 pub(crate) fn status(code: u16) -> Canned {
     bifrost_net::test_support::canned_owned(
-        reqwest::StatusCode::from_u16(code).expect("valid status"),
+        http::StatusCode::from_u16(code).expect("valid status"),
         Bytes::new(),
     )
 }

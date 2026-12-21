@@ -86,17 +86,14 @@ handshake blocks on the socket:
   configured timeout itself for the handshake, or the default when none is
   configured, restored to unbounded afterwards.
 
-Both are per-read bounds, like every blocking timeout, not a shared
-deadline. The socket-free tests read back the armed timeouts on the
-transcript stream; a real stalled handshake needs a socket and stays out of
-scope.
+Both limits apply per socket operation. A platform trust check can
+outlast a socket timeout. On Tokio, straumr runs a blocking verifier on
+a separate thread. The deadline ends the wait even if that check continues.
 
-A blocking handshake that runs into the socket timeout is classified
-`Timeout` (`error::tls_handshake`), matching the async half's "TLS handshake
-timed out"; any other handshake failure stays `Tls`. On a blocking socket
-`HandshakeError::WouldBlock` can only mean the armed timeout expired. That
-arm cannot be built without a live handshake, so only the source-chain
-timeout detection is tested.
+`error::tls_handshake` checks the source chain for `TimedOut` and
+`WouldBlock`. Both map to `Timeout` because a blocking socket returns
+`WouldBlock` when the armed timeout expires. See
+[errors.md](errors.md#wire-error-type) for other TLS failures.
 
 ## Blocking address resolution
 
@@ -214,7 +211,7 @@ What the blocking ceiling cannot cut short:
 - **One syscall at a time.** Each socket timeout is armed with the time left
   when the syscall starts. A call that spans several syscalls under one arm
   can overrun the ceiling by up to that much per further syscall: a TLS
-  handshake (native-tls drives the socket itself, so it is armed once for
+  handshake (straumr-tls drives the socket itself, so it is armed once for
   the whole handshake) and a TLS record read beneath one `read`.
 - **A timed-out resolution's helper thread** stays parked in the system
   resolver until it returns (see "Blocking address resolution"); the caller
@@ -283,19 +280,14 @@ remaining peer-time budget for the whole reply:
 
 ## Teardown
 
-Teardown returns in bounded time on every path, by different means in each
-half. The async `abort()` is bounded by the operation timeout or the
-teardown cap, whichever is smaller. `poll_shutdown` on a TLS stream sends
-`close_notify` and waits for the peer's, so an unresponsive peer would
-otherwise hang the caller after the timeout that already fired, and
-`Pool::shutdown` waits for its concurrent closes. The cap
-(`TEARDOWN_TIMEOUT`, 5s, in `async_connection.rs`) is independent of the
-configured timeout because `timeout(None)` means "do not limit my protocol
-operations", not "hang forever tearing down a connection I have finished
-with".
+Async `abort()` bounds shutdown by the smaller of the operation timeout
+and `TEARDOWN_TIMEOUT` (5s). The TLS stream drains pending output, sends
+`close_notify` and shuts down the transport. A stalled write can delay
+pool shutdown, so the cap applies even with `timeout(None)`.
 
-The blocking `abort()` has no such bound and needs none: `Shutdown::Both` on
-a blocking socket is a syscall that returns immediately.
+Blocking `abort()` switches the socket to nonblocking mode for a
+best-effort `close_notify`. It shuts down the socket even if sending
+the alert would block or setting nonblocking mode failed.
 
 ## Bandwidth metering
 
@@ -318,9 +310,10 @@ rules:
 - Reads wait for admission, offer the reservation and limit the read buffer
   to its grant before touching the peer, so a fresh connection's first read
   waits behind outstanding inbound reservations.
-- Pending TLS writes keep the original offered length across retunes, as
-  native-tls retries require, clamped only to a shorter buffer the caller
-  re-polls with.
+- Pending writes keep their offered grant across cap changes. A retry
+  can shrink the offer to fit a shorter buffer. The meter counts plaintext
+  accepted by the TLS stream, even if a later flush fails. Handshake bytes,
+  TLS framing and shutdown alerts stay outside the meter.
 - Ready admission installs a grant, and polling the peer only borrows the
   inner stream, leaving the grant available for completion.
 - Async admission uses a private exhaustive inbound/outbound selector, so

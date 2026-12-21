@@ -1435,14 +1435,14 @@ mod tests {
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use bifrost_types::{AccessErrorKind, AccountErrorKind};
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
 
     fn scripted_client(body: &'static [u8]) -> (Arc<GmailClient>, Arc<ScriptedDispatch>) {
         scripted_client_steps(vec![Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(body),
         }])
     }
@@ -1468,12 +1468,12 @@ mod tests {
             let (client, script) = scripted_client_steps(vec![
                 Canned::Response {
                     status: StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::from_static(br#"{"resourceName":"people/c1","etag":"merged","metadata":{"sources":[{"type":"PROFILE","id":"p1","etag":"profile"},{"type":"CONTACT","id":"c1","etag":"source-new"}]}}"#),
                 },
                 Canned::Response {
                     status: StatusCode::BAD_REQUEST,
-                    headers: reqwest::header::HeaderMap::new(),
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::from_static(br#"{"error":{"code":400,"message":"stale","errors":[{"reason":"failedPrecondition"}]}}"#),
                 },
             ]);
@@ -1532,12 +1532,12 @@ mod tests {
             let (client, script) = scripted_client_steps(vec![
                 Canned::Response {
                     status: StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::from(get_body),
                 },
                 Canned::Response {
                     status: StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::from_static(b"{}"),
                 },
             ]);
@@ -1565,7 +1565,7 @@ mod tests {
     async fn versioned_field_update_does_not_fall_back_for_ambiguous_contact_sources() {
         let (client, script) = scripted_client_steps(vec![Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(br#"{"resourceName":"people/c1","etag":"merged","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"one"},{"type":"CONTACT","id":"c2","etag":"two"}]}}"#),
         }]);
 
@@ -1729,20 +1729,20 @@ mod tests {
 
     #[tokio::test]
     async fn photo_failure_after_field_update_preserves_permission_failure() {
-        let mut photo_error_headers = reqwest::header::HeaderMap::new();
+        let mut photo_error_headers = http::header::HeaderMap::new();
         photo_error_headers.insert(
-            reqwest::header::HeaderName::from_static("x-goog-request-id"),
-            reqwest::header::HeaderValue::from_static("people-req-9"),
+            http::header::HeaderName::from_static("x-goog-request-id"),
+            http::header::HeaderValue::from_static("people-req-9"),
         );
         let (client, script) = scripted_client_steps(vec![
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"resourceName":"people/c1","etag":"etag-1","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"source-1"}]}}"#),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"resourceName":"people/c1","etag":"etag-2"}"#),
             },
             Canned::Response {
@@ -1811,15 +1811,15 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert!(requests[2].url.path().ends_with(":updateContactPhoto"));
     }
 
     fn ok_json(body: &'static [u8]) -> Canned {
         Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(body),
         }
     }
@@ -2467,7 +2467,7 @@ mod tests {
         .expect("photo update");
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, reqwest::Method::PATCH);
+        assert_eq!(requests[0].method, http::Method::PATCH);
         assert!(
             requests[0]
                 .url
@@ -2745,7 +2745,7 @@ mod tests {
         const BODY: &[u8] = br#"{"connections":[],"otherContacts":[],"results":[],"people":[],"nextPageToken":"next"}"#;
         let ok = || Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(BODY),
         };
         let (client, script) = scripted_client_steps((0..32).map(|_| ok()).collect());
@@ -2845,7 +2845,7 @@ mod tests {
         const BODY: &[u8] = br#"{"results":[],"people":[],"nextPageToken":"next"}"#;
         let ok = || Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(BODY),
         };
         let (client, script) = scripted_client_steps((0..4).map(|_| ok()).collect());
@@ -2889,14 +2889,14 @@ mod tests {
         let (client, script) = scripted_client_steps(vec![
             Canned::Response {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(
                     br#"{"error":{"code":500,"errors":[{"reason":"backendError"}]}}"#,
                 ),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from_static(br#"{"results":[]}"#),
             },
         ]);
@@ -2916,7 +2916,7 @@ mod tests {
     async fn terminal_contact_search_warmup_failure_still_propagates() {
         let (client, script) = scripted_client_steps(vec![Canned::Response {
             status: StatusCode::FORBIDDEN,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(
                 br#"{"error":{"code":403,"errors":[{"reason":"domainPolicy"}]}}"#,
             ),
@@ -2948,7 +2948,7 @@ mod tests {
                     format!(r#"{{"error":{{"code":403,"errors":[{{"reason":"{reason}"}}]}}}}"#);
                 let (client, script) = scripted_client_steps(vec![Canned::Response {
                     status: StatusCode::FORBIDDEN,
-                    headers: reqwest::header::HeaderMap::new(),
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::from(body),
                 }]);
                 let error = directory_search(client, owner(), query.to_string(), None, None)

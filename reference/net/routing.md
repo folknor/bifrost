@@ -8,10 +8,9 @@ upgrade tunnels and the proxy latch. The request loop these hook into is in
 
 ## Redirect classification
 
-`bifrost-net` owns the redirect loop for every `Net`: `Net::new` always
-installs `reqwest::redirect::Policy::none()`, because a reqwest policy cannot
-rewrite methods, strip headers, or apply a different allowlist to each
-account sharing the client. `AccountSpec::follow_redirects` is
+`Net::new` selects `Redirect::Manual` so bifrost controls method rewriting,
+credential removal and per-account admission.
+`AccountSpec::follow_redirects` is
 `FollowRedirects::{Disabled, Enabled(RedirectPolicy)}`; the default is
 `Enabled` with `CrossOrigin::Any` and `DEFAULT_MAX_HOPS` (ten), enough for
 enterprise discovery and proxy relocation while bounding loops. `Disabled`
@@ -200,13 +199,28 @@ once and receives `%2E`, so a provider id that is literally `.` or `..` is
 unaddressable, and no correct spelling exists under WHATWG parsing.
 DAV ancestry and RFC 6764 discovery helpers are in `bifrost_dav_core::url`.
 
+`wire_url` escapes only the path and query bytes straumr rejects when
+serializing the final request. Some DAV servers return literal brackets in
+calendar and contact hrefs. You should still be able to open those items.
+Net sends `%5B` and `%5D` for the brackets and `%25` for a literal percent
+without two hex digits. It preserves valid escapes and their hex case.
+Origin checks, redirect resolution, tracing and item identity keep the
+original parsed URL. IPv6 authority brackets stay literal.
+
 ## Proxy routing
 
-`Net` snapshots hyper-util's system and environment proxy matcher at
-construction; later environment changes do not alter routing. Reqwest's own
-proxy discovery is disabled. `NetConfig::proxy` optionally supplies a
-`proxy::ProxyConfig` with HTTP and HTTPS proxy URLs (Basic credentials
-included) and a `NO_PROXY` list; an empty explicit config means direct:
+`straumr_proxy::Resolver` reads the environment at Net construction and
+caches the first successful system settings lookup. System and proxy script
+lookups run off the executor. A failed lookup stops the request. Net pins
+the first route for the attempt so admission and dispatch use the same
+proxy credential. No fallback can bypass the latch. The Net caches pools
+for up to 32 tunnel proxies, keyed by endpoint and login. Forward exchanges
+close after each request.
+
+`NetConfig::proxy` accepts an explicit `proxy::ProxyConfig` with HTTP and
+HTTPS proxy URLs, Basic credentials and a `NO_PROXY` bypass list including
+CIDR ranges. An empty explicit config means direct. For example, to proxy
+HTTPS except for local hosts, set these fields.
 
 ```rust
 let mut proxy = bifrost_net::proxy::ProxyConfig::new();
@@ -223,9 +237,10 @@ selected proxy. It sends no origin request and does no origin TLS. Proxy TLS
 and `upgrade_tls_connector` use the Net's roots and certificate policy.
 CONNECT sends proxy credentials only, caps response headers at 16 KiB,
 accepts informational responses before the final one, and leaves tunnel
-bytes unread. Setup uses the Net's connect timeout. Only HTTP and HTTPS
-proxies are supported; a SOCKS URL from `ALL_PROXY` fails closed rather than
-connecting directly.
+bytes unread. Setup uses the Net's connect timeout. An upgrade through
+SOCKS fails closed before dialing. Ordinary HTTP uses straumr's SOCKS
+routing, with local address
+lookup for SOCKS4 and SOCKS5 and remote lookup for SOCKS4a and SOCKS5h.
 
 A proxy TLS failure, a 407, or another non-2xx CONNECT answer is a
 `proxy::TunnelError` inside the returned `io::Error`; reach it with
@@ -238,14 +253,12 @@ both HTTP and WebSocket routing.
 
 ## Proxy authentication refusals
 
-Ordinary HTTPS requests tunnel through reqwest, which uses hyper-util's
-`Tunnel`. Its error type is private, so `send_error_to_error` recognizes a
-CONNECT 407 by the `Display` of the direct source of hyper-util's connect
-error; a test drives the real `Tunnel` through a reqwest connector layer to
-pin that. The result is `Error::ProxyAuthentication`, recorded `Unsent`,
-never retried (a retry resends the rejected password), and translated to
+Ordinary HTTPS uses CONNECT through HTTP and HTTPS proxies.
+`wire::send_error` maps the connector's authentication refusal to
+`Error::ProxyAuthentication`. The ledger records `Unsent`. Net never
+retries it because that resends the rejected password. It translates to
 terminal `Transport(ProxyAuthentication)` with status 407. Other CONNECT
-refusals have no status through hyper-util and stay `Network { Unsent }`.
+refusals stay `Network { Unsent }` and retain the driver error as source.
 
 A 407 answering a plain-http request sent in absolute form to this Net's
 forward proxy is `Error::ProxyAuthenticationResponse`. It is caught on
@@ -258,7 +271,7 @@ tunnel has no proxy of this Net behind it and stays `Status`.
 
 ## The proxy latch
 
-A CONNECT 407 (reqwest's tunnel or `connect_tunnel`) latches the refused
+A CONNECT 407 (HTTP or `connect_tunnel`) latches the refused
 proxy and credential on the Net's routing snapshot. Every later request or
 upgrade through that proxy with that credential fails locally with the same
 `ProxyAuthentication`, before rate admission and token lookup and again at

@@ -2,7 +2,7 @@
 //! parsers. The wire remains scripted below bifrost-net, with no listener.
 
 use bifrost_types::{AccountErrorKind, AccountOperation, ProtocolErrorKind};
-use reqwest::{StatusCode, header::HeaderMap};
+use http::{StatusCode, header::HeaderMap};
 
 use super::{dav_retried, dav_script, dav_script_yielding, scripted_dav_net, transcripts};
 use crate::collection::{

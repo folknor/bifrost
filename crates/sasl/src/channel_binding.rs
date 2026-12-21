@@ -237,9 +237,8 @@ fn signature_algorithm(cert_der: &[u8]) -> Result<(&[u8], &[u8]), SaslError> {
     }
     // `tls_server_end_point` hashes the ENTIRE input buffer, so trailing
     // bytes after the outer SEQUENCE would silently ride into the binding
-    // hash and mismatch the server's. Reject them instead: with native-tls
-    // as the only source this is theoretical, but a transport handing over
-    // padded DER must fail loudly, not bind wrongly.
+    // hash and mismatch the server's. Refuse a padded leaf even if a
+    // transport supplies it after a successful handshake.
     if !rest.is_empty() {
         return Err(SaslError::Protocol(
             "certificate DER has trailing bytes after the outer SEQUENCE".into(),

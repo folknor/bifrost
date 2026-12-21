@@ -40,11 +40,11 @@ async fn by_id_hydration_rejects_an_unrelated_body_and_validator() {
     let client = GraphClient::new("token");
     client.script_rest([
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"id": "requested", "changeKey": "original"}),
         ),
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"id": "unrelated", "changeKey": "wrong"}),
         ),
     ]);
@@ -187,8 +187,8 @@ async fn nc2a_single_id_hydration_refuses_returned_contact_after_mail_cache_hit(
   </s:Body>
 </s:Envelope>"#;
     let script = ScriptedDispatch::new([Canned::Response {
-        status: reqwest::StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        status: http::StatusCode::OK,
+        headers: http::header::HeaderMap::new(),
         body: Bytes::from(response),
     }]);
     let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
@@ -269,8 +269,8 @@ async fn get_item_answering_a_different_item_is_refused() {
 <t:ItemClass>IPM.Note</t:ItemClass><t:IsRead>true</t:IsRead></t:Message></m:Items>
 </m:GetItemResponseMessage></m:ResponseMessages></m:GetItemResponse></s:Body></s:Envelope>"#;
     let script = ScriptedDispatch::new([Canned::Response {
-        status: reqwest::StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        status: http::StatusCode::OK,
+        headers: http::header::HeaderMap::new(),
         body: Bytes::from(response),
     }]);
     let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
@@ -490,13 +490,13 @@ fn scripted_graph_account(
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
     use std::sync::Arc;
 
-    let mut headers = reqwest::header::HeaderMap::new();
+    let mut headers = http::header::HeaderMap::new();
     headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
+        http::header::CONTENT_TYPE,
+        http::header::HeaderValue::from_static("application/json"),
     );
     let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
-        status: reqwest::StatusCode::OK,
+        status: http::StatusCode::OK,
         headers: headers.clone(),
         body: Bytes::from(body.to_string()),
     }));

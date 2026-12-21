@@ -186,7 +186,7 @@ feature_unification = "package"
 # missing from it is silently skipped. Read-only, so it runs in the background
 # stage rather than in series ahead of clippy.
 # bifrost-smtp (every feature) and bifrost-imap (no default features) must not
-# reach reqwest, hyper, hyper-util or h2 over normal dependency edges: that
+# reach the straumr HTTP, proxy or WebSocket crates over normal edges: that
 # HTTP stack is bifrost-net's, and the account plumbing they share with it
 # lives in bifrost-net-core for exactly this reason.
 [[script_check]]

@@ -30,10 +30,10 @@ async fn raw_mime_import_posts_the_base64_octets_as_text_plain() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::CREATED,
+            http::StatusCode::CREATED,
             json!({"id": "draft-1", "changeKey": "ck"}),
         ),
-        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+        ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let raw = bytes::Bytes::from_static(b"Subject: hi\r\n\r\nbody");
@@ -74,8 +74,8 @@ async fn decoded_http_5xx_on_draft_send_requires_observation() {
     // A 500 already classifies as uncertain; a 501 classifies as a definite
     // refusal and is the status the submission rule changes.
     for status in [
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-        reqwest::StatusCode::NOT_IMPLEMENTED,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
+        http::StatusCode::NOT_IMPLEMENTED,
     ] {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
@@ -374,9 +374,9 @@ async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
             for succeeds in [true, false] {
                 let client = GraphClient::new("token");
                 let status = if succeeds {
-                    reqwest::StatusCode::NO_CONTENT
+                    http::StatusCode::NO_CONTENT
                 } else {
-                    reqwest::StatusCode::FORBIDDEN
+                    http::StatusCode::FORBIDDEN
                 };
                 client.script_rest([ScriptedRestResponse::empty(status)]);
                 let account = GraphAccount::new_for_tests_with_shared(
@@ -443,9 +443,9 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
         for succeeds in [true, false] {
             let client = GraphClient::new("token");
             let status = if succeeds {
-                reqwest::StatusCode::NO_CONTENT
+                http::StatusCode::NO_CONTENT
             } else {
-                reqwest::StatusCode::FORBIDDEN
+                http::StatusCode::FORBIDDEN
             };
             client.script_rest([ScriptedRestResponse::empty(status)]);
             let account = GraphAccount::new_for_tests_with_shared(
@@ -496,9 +496,9 @@ async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success(
 async fn scheduled_send_returns_a_scheduled_send_handle() {
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
-        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+        ScriptedRestResponse::json(http::StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let mut request = bifrost_types::SendRequest::default();
@@ -535,10 +535,10 @@ fn failed_send_subject(error: &bifrost_types::AccountError) -> String {
 async fn a_refused_send_is_retried_on_its_own_draft() {
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
-        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
-        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
-        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+        ScriptedRestResponse::json(http::StatusCode::CREATED, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
+        ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
+        ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
     ]);
     let account = GraphAccount::new_for_tests_with_shared(
         client.clone(),
@@ -601,10 +601,10 @@ async fn scheduled_draft_send_stamps_before_sending() {
     let at = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
-        ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"id": "draft"})),
-        ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "draft"})),
+        ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let sent = draft_send(
@@ -667,8 +667,8 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
     for raw in [true, false] {
         let client = GraphClient::new("token");
         client.script_rest([
-            ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
-            ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+            ScriptedRestResponse::json(http::StatusCode::CREATED, json!({"id": "draft"})),
+            ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
         ]);
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
         account
@@ -705,7 +705,7 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
 async fn graph_send_create_lookup_resumes_without_recreating() {
     use bifrost_net::test_support::Canned;
     use bifrost_types::{Application, DraftHandle, ReplaySafety, StepEffect, TransmissionState};
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let response = |status, body: &'static [u8]| Canned::Response {
         status,
@@ -802,7 +802,7 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
         assert_eq!(lookup, format!("send-draft:{token}"));
         for request in &requests[1..4] {
             assert_eq!(request.method, "GET");
-            let url = reqwest::Url::parse(&request.url).unwrap();
+            let url = url::Url::parse(&request.url).unwrap();
             assert!(url.path().ends_with(&format!("{prefix}/messages")));
             let filter = url
                 .query_pairs()
@@ -844,8 +844,8 @@ async fn structured_send_identity_respects_from_and_shared_mailbox() {
     ] {
         let client = GraphClient::new("token");
         client.script_rest([
-            ScriptedRestResponse::json(reqwest::StatusCode::CREATED, json!({"id": "draft"})),
-            ScriptedRestResponse::empty(reqwest::StatusCode::ACCEPTED),
+            ScriptedRestResponse::json(http::StatusCode::CREATED, json!({"id": "draft"})),
+            ScriptedRestResponse::empty(http::StatusCode::ACCEPTED),
         ]);
         let account = GraphAccount::new_for_tests_with_shared(
             client.clone(),
@@ -869,7 +869,7 @@ async fn structured_send_identity_respects_from_and_shared_mailbox() {
 async fn raw_mime_import_reports_unidentified_creation() {
     use bifrost_net::test_support::Canned;
     use bifrost_types::{Application, ReplaySafety, StepEffect, StepReplay, TransmissionState};
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let response = |status, body: &'static [u8]| Canned::Response {
         status,

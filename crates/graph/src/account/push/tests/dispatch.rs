@@ -22,7 +22,7 @@ use super::fixtures::{email_scope, ledger};
 async fn an_unresolvable_scope_is_reported_and_not_covered_by_the_handle() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::CREATED,
+        http::StatusCode::CREATED,
         serde_json::json!({"id":"first","expirationDateTime":"2099-01-01T00:00:00Z"}),
     )]);
     let mut account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
@@ -133,7 +133,7 @@ async fn unconfigured_push_is_a_request_fault_whatever_the_scopes() {
 async fn a_poll_only_public_folder_does_not_sink_its_valid_siblings() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::CREATED,
+        http::StatusCode::CREATED,
         serde_json::json!({"id":"first","expirationDateTime":"2099-01-01T00:00:00Z"}),
     )]);
     let mut account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
@@ -202,7 +202,7 @@ async fn a_public_folder_scope_is_rejected_in_both_push_modes() {
 async fn an_unsubscribable_ews_scope_does_not_sink_its_valid_siblings() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[{"sourceId":"rest-inbox","targetId":"ews-inbox"}]}),
     )]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
@@ -325,10 +325,10 @@ async fn a_ledger_that_cannot_close_leaves_nothing_registered_in_either_mode() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::CREATED,
+            http::StatusCode::CREATED,
             serde_json::json!({"id":"first","expirationDateTime":"2099-01-01T00:00:00Z"}),
         ),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
     ]);
     let mut account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     account.push_config = crate::account::PushConfig::Webhook(PushEndpoint {
@@ -371,7 +371,7 @@ async fn a_ledger_that_cannot_close_leaves_nothing_registered_in_either_mode() {
     // must simply never install the scopes, bump the topology, or spawn.
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[{"sourceId":"rest-inbox","targetId":"ews-inbox"}]}),
     )]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
@@ -409,7 +409,7 @@ async fn a_ledger_that_cannot_close_leaves_nothing_registered_in_either_mode() {
 async fn an_ews_request_whose_every_translation_is_refused_is_a_handle_less_answer() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[{
             "sourceId":"inbox",
             "errorDetails":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}
@@ -449,7 +449,7 @@ async fn an_ews_request_whose_every_translation_is_refused_is_a_handle_less_answ
 async fn an_ews_request_whose_translation_post_fails_is_a_whole_request_error() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
         serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
     )]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
@@ -486,7 +486,7 @@ async fn an_ews_request_whose_translation_post_fails_is_a_whole_request_error() 
 async fn an_ews_request_with_one_translation_and_one_operational_fault_is_an_error() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[{"sourceId":"inbox","targetId":"ews-inbox"}]}),
     )]);
     let account = GraphAccount::new_for_tests(client, PushMode::EwsStreaming);
@@ -518,7 +518,7 @@ async fn an_ews_request_with_one_translation_and_one_operational_fault_is_an_err
 async fn an_ews_request_with_one_translation_and_one_refusal_subscribes_the_translation() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"value":[
             {"sourceId":"inbox","targetId":"ews-inbox"},
             {"sourceId":"archive","errorDetails":{"code":"ErrorInvalidIdMalformed","message":"no"}}

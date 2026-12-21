@@ -1107,7 +1107,7 @@ mod tests {
     #[tokio::test]
     async fn typed_move_404_fails_if_the_source_remains() {
         use crate::client::ScriptedRestResponse;
-        use reqwest::StatusCode;
+        use http::StatusCode;
 
         let client = GraphClient::new("token");
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
@@ -1228,8 +1228,8 @@ mod replay_tests {
                         }))
                         .unwrap();
                         replies.push(bifrost_net::test_support::Canned::Response {
-                            status: reqwest::StatusCode::OK,
-                            headers: reqwest::header::HeaderMap::new(),
+                            status: http::StatusCode::OK,
+                            headers: http::header::HeaderMap::new(),
                             body: bytes::Bytes::from(body),
                         });
                     }
@@ -1242,18 +1242,18 @@ mod replay_tests {
                 }))
                 .unwrap();
                 replies.push(bifrost_net::test_support::Canned::Response {
-                    status: reqwest::StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    status: http::StatusCode::OK,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from(body),
                 });
                 if fail_later {
                     replies.push(canned(
-                        reqwest::StatusCode::FORBIDDEN,
+                        http::StatusCode::FORBIDDEN,
                         br#"{"error":{"code":"ErrorAccessDenied","message":"denied"}}"#,
                     ));
                 } else {
                     replies.push(canned(
-                        reqwest::StatusCode::OK,
+                        http::StatusCode::OK,
                         br#"{"responses":[{"id":"0","status":200,"body":{"id":"new20"}}]}"#,
                     ));
                 }
@@ -1333,8 +1333,8 @@ mod replay_tests {
             .unwrap();
             client.script_wire(
                 [bifrost_net::test_support::Canned::Response {
-                    status: reqwest::StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    status: http::StatusCode::OK,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from(body),
                 }],
                 bifrost_net::RetryPolicy::default(),
@@ -1375,10 +1375,10 @@ mod replay_tests {
     #[tokio::test]
     async fn a_503_before_a_batch_412_reconciles_without_replay() {
         let conflict = || {
-            canned(reqwest::StatusCode::OK, br#"{"responses":[{"id":"0","status":412,"body":{"error":{"code":"ErrorIrresolvableConflict","message":"stale etag"}}}]}"#)
+            canned(http::StatusCode::OK, br#"{"responses":[{"id":"0","status":412,"body":{"error":{"code":"ErrorIrresolvableConflict","message":"stale etag"}}}]}"#)
         };
         let (error, client) = patch_with_replies(vec![
-            canned(reqwest::StatusCode::SERVICE_UNAVAILABLE, b"ambiguous"),
+            canned(http::StatusCode::SERVICE_UNAVAILABLE, b"ambiguous"),
             conflict(),
         ])
         .await;
@@ -1396,11 +1396,8 @@ mod replay_tests {
     }
     #[tokio::test]
     async fn a_missing_conditional_subresponse_reconciles() {
-        let (error, _) = patch_with_replies(vec![canned(
-            reqwest::StatusCode::OK,
-            br#"{"responses":[]}"#,
-        )])
-        .await;
+        let (error, _) =
+            patch_with_replies(vec![canned(http::StatusCode::OK, br#"{"responses":[]}"#)]).await;
         assert!(
             matches!(error.recovery(), RecoveryClass::Reconcile(a) if a.guidance.actions == [ReconcileAction::CheckTarget])
         );

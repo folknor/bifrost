@@ -28,8 +28,8 @@
 
 use std::fmt;
 
-use reqwest::Url;
 use serde::Deserialize;
+use url::Url;
 
 /// A configured base URL (the Graph api-base or the Outlook origin), parsed
 /// and validated once at construction.
@@ -82,9 +82,8 @@ impl AdmittedUrl {
         Self(origins.admit(link).expect("fixture origin was trusted"))
     }
 
-    /// The serialized URL. This exact string is what goes on the wire:
-    /// a serialized `Url` reparses to itself, so the URL that was admitted
-    /// and the URL `reqwest` sends are the same.
+    /// The serialized URL that passed origin admission. The transport uses
+    /// the same parsed URL to build the request.
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }

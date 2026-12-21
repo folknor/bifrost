@@ -7,7 +7,7 @@
 #[derive(Clone, Eq, PartialEq)]
 pub struct DavHref {
     spelling: String,
-    url: reqwest::Url,
+    url: url::Url,
 }
 
 // Support needs the origin, not userinfo or tokens embedded in resource URLs.
@@ -22,13 +22,13 @@ impl std::fmt::Debug for DavHref {
 impl DavHref {
     pub fn parse(spelling: impl Into<String>) -> Result<Self, &'static str> {
         let spelling = spelling.into();
-        let url = reqwest::Url::parse(&spelling).map_err(|_| "DAV href is not an absolute URL")?;
+        let url = url::Url::parse(&spelling).map_err(|_| "DAV href is not an absolute URL")?;
         Self::validate(&url)?;
         Ok(Self { spelling, url })
     }
 
     /// Retain an already parsed effective request target.
-    pub fn from_url(url: reqwest::Url) -> Result<Self, &'static str> {
+    pub fn from_url(url: url::Url) -> Result<Self, &'static str> {
         Self::validate(&url)?;
         Ok(Self {
             spelling: url.to_string(),
@@ -36,7 +36,7 @@ impl DavHref {
         })
     }
 
-    fn validate(url: &reqwest::Url) -> Result<(), &'static str> {
+    fn validate(url: &url::Url) -> Result<(), &'static str> {
         if matches!(url.scheme(), "http" | "https") && url.host().is_some() {
             Ok(())
         } else {
@@ -52,7 +52,7 @@ impl DavHref {
 
     /// A dispatchable target, without parsing the href a second time.
     #[must_use]
-    pub fn as_url(&self) -> &reqwest::Url {
+    pub fn as_url(&self) -> &url::Url {
         &self.url
     }
 
@@ -83,7 +83,7 @@ impl std::fmt::Display for DavHref {
 /// segment, so slashes in either cannot be mistaken for path separators.
 #[must_use]
 pub fn parent_collection_url(resource_url: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(resource_url).ok()?;
+    let mut url = url::Url::parse(resource_url).ok()?;
     url.set_query(None);
     url.set_fragment(None);
     {
@@ -110,7 +110,7 @@ pub fn parent_collection_url(resource_url: &str) -> Option<String> {
 /// base.
 #[must_use]
 pub fn well_known_url(base_url: &str, service: &str) -> Option<String> {
-    let mut url = reqwest::Url::parse(base_url).ok()?;
+    let mut url = url::Url::parse(base_url).ok()?;
     if url.cannot_be_a_base() {
         return None;
     }
@@ -125,7 +125,7 @@ pub fn well_known_url(base_url: &str, service: &str) -> Option<String> {
 /// provider token. Unparseable input is omitted rather than guessed at.
 /// Credential-free HTTP(S) origin for support and Debug output.
 pub fn diagnostic_origin(raw: &str) -> String {
-    reqwest::Url::parse(raw)
+    url::Url::parse(raw)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"))
         .and_then(|url| bifrost_net::Origin::from_url(&url))

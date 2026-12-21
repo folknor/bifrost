@@ -330,7 +330,7 @@ several responses into one batch, and reads after the last batch have no
 field.
 
 Composition is the default `dav` feature, which alone brings `bifrost-net`,
-`bifrost-caldav` and `bifrost-carddav` (and so reqwest, hyper and h2) into the
+`bifrost-caldav` and `bifrost-carddav` (and so `straumr-http`) into the
 graph. Without it the config has no `carddav` or `caldav` fields, the factory
 has no `with_net`, and the crate compiles no HTTP stack;
 `scripts/check_http_free.py` enforces that and the `no-default` sweep builds

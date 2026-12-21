@@ -464,7 +464,7 @@ sweeps build and test the reduced shapes.
 
 ## Testing over a scripted wire
 
-Tests drive the production `ReqwestTransport` over
+Tests drive the production `HttpTransport` over
 `bifrost_net::test_support::scripted_net`. A server double (crate-private
 `test_wire`) answers each request with a wire outcome: a status, headers and a
 body, or a connection failure, never a transport error. Retry, replay policy,

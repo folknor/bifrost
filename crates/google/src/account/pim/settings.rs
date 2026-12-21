@@ -359,7 +359,7 @@ mod tests {
     use bifrost_net::test_support::Canned;
     use bifrost_types::FlagOp;
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     #[tokio::test]
     async fn creating_a_label_invalidates_the_vocabulary_cache() {
@@ -434,7 +434,7 @@ mod tests {
         let (client, script) = scripted_client(vec![
             Canned::Response {
                 status: StatusCode::NO_CONTENT,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
             ok_json(br#"{"labels":[]}"#),

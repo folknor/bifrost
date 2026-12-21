@@ -840,7 +840,7 @@ mod tests {
     }
 
     fn mutation_accounts(
-        transport: impl Into<crate::transport_reqwest::ReqwestTransport>,
+        transport: impl Into<crate::http_transport::HttpTransport>,
     ) -> (
         MailAccount,
         Arc<HashMap<crate::core::id::AccountId, MailAccount>>,
@@ -849,7 +849,7 @@ mod tests {
     }
 
     fn mutation_accounts_with_submission(
-        transport: impl Into<crate::transport_reqwest::ReqwestTransport>,
+        transport: impl Into<crate::http_transport::HttpTransport>,
         submission: bool,
     ) -> (
         MailAccount,
@@ -1453,7 +1453,7 @@ mod tests {
         let (transport, script) = replay_transport(
             replies
                 .iter()
-                .map(|body| canned_owned(reqwest::StatusCode::OK, body.clone()))
+                .map(|body| canned_owned(http::StatusCode::OK, body.clone()))
                 .collect(),
         );
         let (mail, _) = mutation_accounts_with_submission(transport, true);
@@ -1592,7 +1592,7 @@ mod tests {
         let (transport, script) = replay_transport(
             replies
                 .iter()
-                .map(|body| canned_owned(reqwest::StatusCode::OK, body.clone()))
+                .map(|body| canned_owned(http::StatusCode::OK, body.clone()))
                 .collect(),
         );
         let (mail, _) = mutation_accounts_with_submission(transport, true);
@@ -1648,8 +1648,8 @@ mod tests {
     async fn eligibility_refuses_unreadable_rows_and_skips_declared_absence() {
         use bifrost_net::test_support::canned;
         let (transport, script) = replay_transport(vec![
-            canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/get",{"accountId":"primary","state":"read","list":[{"id":"unreadable"},{"id":"ready","keywords":{}}],"notFound":["gone"]},"s0"]]}"#),
-            canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"read","newState":"next","destroyed":["ready"]},"s0"]]}"#),
+            canned(http::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/get",{"accountId":"primary","state":"read","list":[{"id":"unreadable"},{"id":"ready","keywords":{}}],"notFound":["gone"]},"s0"]]}"#),
+            canned(http::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"read","newState":"next","destroyed":["ready"]},"s0"]]}"#),
         ]);
         let (mail, _) = mutation_accounts(transport);
         let ids = ["unreadable", "silent", "gone", "ready"]
@@ -1700,7 +1700,7 @@ mod tests {
                 second.as_slice(),
             ]
             .into_iter()
-            .map(|body| canned(reqwest::StatusCode::OK, body))
+            .map(|body| canned(http::StatusCode::OK, body))
             .collect(),
         );
         let (mut mail, _) = mutation_accounts(transport);
@@ -2493,7 +2493,7 @@ mod tests {
     fn replay_transport(
         replies: Vec<bifrost_net::test_support::Canned>,
     ) -> (
-        crate::transport_reqwest::ReqwestTransport,
+        crate::http_transport::HttpTransport,
         Arc<bifrost_net::test_support::ScriptedDispatch>,
     ) {
         let script = bifrost_net::test_support::ScriptedDispatch::new(replies);
@@ -2502,7 +2502,7 @@ mod tests {
         policy.initial_backoff = std::time::Duration::ZERO;
         policy.max_backoff = std::time::Duration::ZERO;
         (
-            crate::transport_reqwest::ReqwestTransport::scripted_with_retry(&script, policy),
+            crate::http_transport::HttpTransport::scripted_with_retry(&script, policy),
             script,
         )
     }
@@ -2512,12 +2512,9 @@ mod tests {
         for ambiguous in [true, false] {
             let mut replies = Vec::new();
             if ambiguous {
-                replies.push(canned(
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                    b"ambiguous",
-                ));
+                replies.push(canned(http::StatusCode::SERVICE_UNAVAILABLE, b"ambiguous"));
             }
-            replies.push(canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["error",{"type":"stateMismatch"},"s0"]]}"#));
+            replies.push(canned(http::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["error",{"type":"stateMismatch"},"s0"]]}"#));
             let (transport, script) = replay_transport(replies);
             let (mail, _) = mutation_accounts(transport);
             let result = apply_batch_with_version(
@@ -2559,7 +2556,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_guarded_flag_write_with_an_omitted_id_reconciles() {
-        let (transport, script) = replay_transport(vec![bifrost_net::test_support::canned(reqwest::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"caller-old","newState":"new"},"s0"]]}"#)]);
+        let (transport, script) = replay_transport(vec![bifrost_net::test_support::canned(http::StatusCode::OK, br#"{"sessionState":"session-1","methodResponses":[["Email/set",{"accountId":"primary","oldState":"caller-old","newState":"new"},"s0"]]}"#)]);
         let (mail, _) = mutation_accounts(transport);
         let batch = apply_batch_with_version(
             &mail,

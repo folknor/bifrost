@@ -52,7 +52,7 @@ pub(crate) enum GmailEndpoint {
 }
 
 impl GmailEndpoint {
-    pub(crate) fn from_request(path: &str, method: &reqwest::Method) -> Self {
+    pub(crate) fn from_request(path: &str, method: &http::Method) -> Self {
         let path = path.split('?').next().unwrap_or(path);
         let segments = path.trim_matches('/').split('/').collect::<Vec<_>>();
 
@@ -179,7 +179,7 @@ impl GmailEndpoint {
 }
 
 #[cfg(test)]
-fn gmail_quota_cost(path: &str, method: reqwest::Method) -> u32 {
+fn gmail_quota_cost(path: &str, method: http::Method) -> u32 {
     GmailEndpoint::from_request(path, &method).quota_cost()
 }
 #[cfg(test)]
@@ -188,41 +188,38 @@ mod tests {
     use crate::transport::GOOGLE_API_BURST;
     #[test]
     fn gmail_method_costs_match_the_published_quota_table() {
-        assert_eq!(gmail_quota_cost("/profile", reqwest::Method::GET), 1);
+        assert_eq!(gmail_quota_cost("/profile", http::Method::GET), 1);
         assert_eq!(
-            gmail_quota_cost("/history?startHistoryId=1", reqwest::Method::GET),
+            gmail_quota_cost("/history?startHistoryId=1", http::Method::GET),
             2
         );
-        assert_eq!(gmail_quota_cost("/messages", reqwest::Method::GET), 5);
+        assert_eq!(gmail_quota_cost("/messages", http::Method::GET), 5);
         assert_eq!(
-            gmail_quota_cost("/messages/m1?format=metadata", reqwest::Method::GET),
+            gmail_quota_cost("/messages/m1?format=metadata", http::Method::GET),
             20
         );
         assert_eq!(
-            gmail_quota_cost("/messages/m1/attachments/a1", reqwest::Method::GET),
+            gmail_quota_cost("/messages/m1/attachments/a1", http::Method::GET),
             20
         );
-        assert_eq!(gmail_quota_cost("/threads/t1", reqwest::Method::GET), 40);
+        assert_eq!(gmail_quota_cost("/threads/t1", http::Method::GET), 40);
+        assert_eq!(gmail_quota_cost("/messages/send", http::Method::POST), 100);
         assert_eq!(
-            gmail_quota_cost("/messages/send", reqwest::Method::POST),
-            100
-        );
-        assert_eq!(
-            gmail_quota_cost("/messages/batchModify", reqwest::Method::POST),
+            gmail_quota_cost("/messages/batchModify", http::Method::POST),
             50
         );
-        assert_eq!(gmail_quota_cost("/watch", reqwest::Method::POST), 100);
-        assert_eq!(gmail_quota_cost("/stop", reqwest::Method::POST), 50);
+        assert_eq!(gmail_quota_cost("/watch", http::Method::POST), 100);
+        assert_eq!(gmail_quota_cost("/stop", http::Method::POST), 50);
     }
 
     #[test]
     fn no_method_costs_more_than_the_burst_ceiling() {
         for (path, method) in [
-            ("/messages/send", reqwest::Method::POST),
-            ("/drafts/send", reqwest::Method::POST),
-            ("/watch", reqwest::Method::POST),
-            ("/settings/sendAs/a", reqwest::Method::PATCH),
-            ("/unlisted", reqwest::Method::POST),
+            ("/messages/send", http::Method::POST),
+            ("/drafts/send", http::Method::POST),
+            ("/watch", http::Method::POST),
+            ("/settings/sendAs/a", http::Method::PATCH),
+            ("/unlisted", http::Method::POST),
         ] {
             assert!(
                 gmail_quota_cost(path, method.clone()) <= GOOGLE_API_BURST,
@@ -234,16 +231,16 @@ mod tests {
     #[test]
     fn unlisted_gmail_methods_are_billed_conservatively() {
         assert_eq!(
-            gmail_quota_cost("/messages/m1/unknownVerb", reqwest::Method::POST),
+            gmail_quota_cost("/messages/m1/unknownVerb", http::Method::POST),
             20
         );
-        assert_eq!(gmail_quota_cost("/somethingNew", reqwest::Method::GET), 20);
+        assert_eq!(gmail_quota_cost("/somethingNew", http::Method::GET), 20);
         // Cheap reads this crate actually issues stay at their real cost
         // rather than being swept into the conservative default.
-        assert_eq!(gmail_quota_cost("/labels/Label_1", reqwest::Method::GET), 1);
-        assert_eq!(gmail_quota_cost("/drafts", reqwest::Method::GET), 5);
+        assert_eq!(gmail_quota_cost("/labels/Label_1", http::Method::GET), 1);
+        assert_eq!(gmail_quota_cost("/drafts", http::Method::GET), 5);
         assert_eq!(
-            gmail_quota_cost("/settings/sendAs/a%40b.test", reqwest::Method::GET),
+            gmail_quota_cost("/settings/sendAs/a%40b.test", http::Method::GET),
             1
         );
     }

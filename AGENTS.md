@@ -7,15 +7,15 @@
 Crates present:
 
 - `crates/jmap/` → `bifrost-jmap` - JMAP client. RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14.
-- `crates/imap/` → `bifrost-imap` - IMAP client. Daaki-derived driver-task model. Tokio + native-tls only.
+- `crates/imap/` → `bifrost-imap` - IMAP client. Daaki-derived driver-task model. Tokio + straumr-tls only.
 - `crates/google/` → `bifrost-google` - Google account client. Gmail mail, People contacts, and Google Calendar are wired.
 - `crates/graph/` → `bifrost-graph` - Microsoft Graph account client.
 - `crates/carddav/` → `bifrost-carddav` - CardDAV account crate for contacts.
 - `crates/caldav/` → `bifrost-caldav` - CalDAV account crate for calendars.
-- `crates/smtp/` → `bifrost-smtp` - SMTP and LMTP client. Lettre-derived. Native-tls only.
+- `crates/smtp/` → `bifrost-smtp` - SMTP and LMTP client. Lettre-derived. TLS through straumr-tls only.
 - `crates/mime/` → `bifrost-mime` - RFC 5322 / MIME: tolerant inbound parser, header decoding, body selection, address-list parsing and the outbound renderer the account crates compose through. Depends on bifrost-types.
-- `crates/net/` → `bifrost-net` - shared HTTP transport for the HTTP protocol crates (reqwest).
-- `crates/net-core/` → `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; `scripts/check_http_free.py` keeps them off reqwest, hyper and h2.
+- `crates/net/` → `bifrost-net` - shared HTTP transport for the HTTP protocol crates, on straumr-http and straumr-proxy.
+- `crates/net-core/` → `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, the shared TLS connector over straumr-tls, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; `scripts/check_http_free.py` keeps them off the straumr HTTP, proxy and WebSocket crates.
 - `crates/sasl/` → `bifrost-sasl` - published shared SASL clients, zeroizing `Secret` credential storage and policy layer (SCRAM, CRAM-MD5 and OAuth).
 
 All crates are pre-1.0, API stabilization phase.

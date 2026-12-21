@@ -518,7 +518,7 @@ fn net_response_parts(
     terminal: &bifrost_net::Error,
 ) -> Option<(
     u16,
-    &reqwest::header::HeaderMap,
+    &http::header::HeaderMap,
     &bytes::Bytes,
     Option<RetryHint>,
 )> {
@@ -1319,8 +1319,8 @@ mod tests {
                 );
                 let plain = into_account_error(
                     Error::Net(bifrost_net::Error::Status {
-                        code: reqwest::StatusCode::from_u16(status).unwrap(),
-                        headers: reqwest::header::HeaderMap::new(),
+                        code: http::StatusCode::from_u16(status).unwrap(),
+                        headers: http::header::HeaderMap::new(),
                         body: Bytes::from_static(b"plain failure"),
                         retry_after: None,
                     }),
@@ -1436,8 +1436,8 @@ mod tests {
         ctx.throttle_scope = Some(ThrottleScope::ScopedResource);
         let error = translate_net_error(
             bifrost_net::Error::Status {
-                code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                headers: reqwest::header::HeaderMap::new(),
+                code: http::StatusCode::TOO_MANY_REQUESTS,
+                headers: http::header::HeaderMap::new(),
                 body: bytes::Bytes::from_static(b"proxy throttle"),
                 retry_after: None,
             },
@@ -1952,9 +1952,9 @@ mod tests {
         assert!(!is_batch_delete_scope_failure(&gmail_response(403, body)));
 
         let wrapped = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::FORBIDDEN,
+            code: http::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body.as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&wrapped));
@@ -1966,9 +1966,9 @@ mod tests {
             403, reasonless
         )));
         let wrapped_reasonless = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::FORBIDDEN,
+            code: http::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(reasonless.as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&wrapped_reasonless));
@@ -1976,8 +1976,8 @@ mod tests {
 
     fn final_response(status: u16, body: &str) -> bifrost_net::FinalResponse {
         bifrost_net::FinalResponse {
-            status: reqwest::StatusCode::from_u16(status).expect("status"),
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::from_u16(status).expect("status"),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::copy_from_slice(body.as_bytes()),
             retry_after: None,
         }
@@ -1986,15 +1986,15 @@ mod tests {
     fn retried_google_refusal(reason: &str, verdict: bifrost_net::CommitEvidence) -> Error {
         Error::Net(bifrost_net::Error::AttemptHistory {
             source: Box::new(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::FORBIDDEN,
-                headers: reqwest::header::HeaderMap::new(),
+                code: http::StatusCode::FORBIDDEN,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(body_with_reason(reason)),
                 retry_after: None,
             }),
             evidence: bifrost_net::RequestEvidence::new(
                 vec![bifrost_net::Error::Status {
-                    code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                    headers: reqwest::header::HeaderMap::new(),
+                    code: http::StatusCode::TOO_MANY_REQUESTS,
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::new(),
                     retry_after: None,
                 }],
@@ -2042,9 +2042,9 @@ mod tests {
         // when the retry loop didn't repackage it; the detector must look
         // through it.
         let err = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::FORBIDDEN,
+            code: http::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body_with_reason("insufficientPermissions").as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(is_batch_delete_scope_failure(&err));
@@ -2053,9 +2053,9 @@ mod tests {
     #[test]
     fn batch_delete_wrapped_net_status_403_no_body_does_not_trigger_fallback() {
         let err = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::FORBIDDEN,
+            code: http::StatusCode::FORBIDDEN,
             body: Bytes::new(),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
@@ -2086,9 +2086,9 @@ mod tests {
         // A genuine rate-limit (not a permission failure) must not be
         // misread as a scope failure.
         let err = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            code: http::StatusCode::TOO_MANY_REQUESTS,
             body: Bytes::copy_from_slice(body_with_reason("rateLimitExceeded").as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
@@ -2109,9 +2109,9 @@ mod tests {
         // A 403 whose reason is a quota signal is not a delete-scope
         // failure; only forbidden/insufficientPermissions qualify.
         let err = Error::Net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::FORBIDDEN,
+            code: http::StatusCode::FORBIDDEN,
             body: Bytes::copy_from_slice(body_with_reason("dailyLimitExceeded").as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         });
         assert!(!is_batch_delete_scope_failure(&err));
@@ -2172,10 +2172,10 @@ mod tests {
 
     #[test]
     fn request_id_header_preserved() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::HeaderName::from_static("x-goog-request-id"),
-            reqwest::header::HeaderValue::from_static("abc-123"),
+            http::header::HeaderName::from_static("x-goog-request-id"),
+            http::header::HeaderValue::from_static("abc-123"),
         );
         let resp_headers = crate::error::GmailResponseHeaders::from_headers(&headers, None);
         let resp = GmailResponseError {
@@ -2484,15 +2484,15 @@ mod tests {
     /// and surfaces as `RetryAdvice::retry_hint`.
     #[tokio::test(start_paused = true)]
     async fn retry_after_propagates_to_retry_hint() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
-            reqwest::header::HeaderValue::from_static("42"),
+            http::header::RETRY_AFTER,
+            http::header::HeaderValue::from_static("42"),
         );
         let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
         let received = tokio::time::Instant::now();
         let response = bifrost_net::FinalResponse::received(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             headers.clone(),
             bytes::Bytes::new(),
             received,

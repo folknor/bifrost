@@ -2,7 +2,7 @@
 
 This folder contains examples showing how to use Bifrost SMTP in your own projects.
 The sync examples need no crate features. The async examples require the
-`tokio` feature. TLS is always provided by native-tls, and SMTP/LMTP transports
+`tokio` feature. TLS is always provided by straumr-tls, and SMTP/LMTP transports
 always use connection pooling.
 
 ## Message builder examples

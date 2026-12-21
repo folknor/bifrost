@@ -59,8 +59,8 @@ async fn thread_search_reports_a_hit_without_a_usable_conversation_id_as_unplace
             "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=next"
         });
         primary.script_rest([
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+            ScriptedRestResponse::json(http::StatusCode::OK, page.clone()),
+            ScriptedRestResponse::json(http::StatusCode::OK, page),
         ]);
         let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
 
@@ -104,8 +104,8 @@ async fn search_refuses_hits_with_invalid_native_message_ids() {
         let primary = GraphClient::new("token");
         let page = json!({ "value": [{ "id": id, "conversationId": null }] });
         primary.script_rest([
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+            ScriptedRestResponse::json(http::StatusCode::OK, page.clone()),
+            ScriptedRestResponse::json(http::StatusCode::OK, page),
         ]);
         let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
         let thread_error = search(account.clone(), SearchRequest::default())
@@ -128,20 +128,20 @@ async fn search_walks_shared_mailboxes_and_qualifies_their_ids() {
     let primary = GraphClient::new("token");
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "primary-message", "conversationId": "primary-thread" }],
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skiptoken=primary"
             }),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "value": [{ "id": "primary-message-2", "conversationId": "primary-thread-2" }] }),
         ),
     ]);
     let shared_root = GraphClient::new("token");
     shared_root.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "shared-message", "conversationId": "shared-thread" }] }),
     )]);
     let mailbox = "shared@contoso.com";
@@ -213,31 +213,31 @@ async fn search_walks_shared_mailboxes_and_qualifies_their_ids() {
 async fn search_pages_within_and_across_three_shared_mailboxes() {
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "p1", "conversationId": "pt" }] }),
     )]);
     let a_root = GraphClient::new("token");
     a_root.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "a1", "conversationId": "at" }],
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/a%40contoso.com/messages?$skiptoken=a2"
             }),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "value": [{ "id": "a2", "conversationId": "at2" }] }),
         ),
     ]);
     let b_root = GraphClient::new("token");
     b_root.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "b1", "conversationId": "bt" }] }),
     )]);
     let c_root = GraphClient::new("token");
     c_root.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "c1", "conversationId": "ct" }] }),
     )]);
     let account = GraphAccount::new_for_tests_with_shared_clients(
@@ -323,17 +323,17 @@ async fn search_pages_within_and_across_three_shared_mailboxes() {
 async fn a_revoked_shared_mailbox_is_skipped_and_the_walk_continues() {
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "primary-message", "conversationId": "primary-thread" }] }),
     )]);
     let dead = GraphClient::new("token");
     dead.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
         json!({ "error": { "code": "AccessDenied", "message": "delegate access revoked" } }),
     )]);
     let alive = GraphClient::new("token");
     alive.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "alive-message", "conversationId": "alive-thread" }] }),
     )]);
     let account = GraphAccount::new_for_tests_with_shared_clients(
@@ -407,12 +407,12 @@ async fn a_revoked_shared_mailbox_is_skipped_and_the_walk_continues() {
 async fn a_walk_ending_in_a_revoked_mailbox_completes_and_reports_the_skip() {
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "primary-message", "conversationId": "primary-thread" }] }),
     )]);
     let dead = GraphClient::new("token");
     dead.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
         json!({ "error": { "code": "AccessDenied", "message": "delegate access revoked" } }),
     )]);
     let mailbox = "shared@contoso.com";
@@ -452,12 +452,12 @@ async fn only_a_foreign_permission_denial_is_skipped() {
     // Transient failure on the shared mailbox: propagates retryable.
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [] }),
     )]);
     let flaky = GraphClient::new("token");
     flaky.script_rest([ScriptedRestResponse::empty(
-        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        http::StatusCode::SERVICE_UNAVAILABLE,
     )]);
     let mailbox = "shared@contoso.com";
     let account = GraphAccount::new_for_tests_with_shared_clients(
@@ -479,7 +479,7 @@ async fn only_a_foreign_permission_denial_is_skipped() {
     // Permission denial on the PRIMARY mailbox: propagates terminal.
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::FORBIDDEN,
+        http::StatusCode::FORBIDDEN,
         json!({ "error": { "code": "AccessDenied", "message": "nope" } }),
     )]);
     let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
@@ -503,7 +503,7 @@ async fn only_a_foreign_permission_denial_is_skipped() {
 async fn a_search_cursor_from_another_shared_mailbox_set_is_rejected() {
     let minting_primary = GraphClient::new("token");
     minting_primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [] }),
     )]);
     let minting = GraphAccount::new_for_tests_with_shared_clients(
@@ -894,13 +894,13 @@ async fn a_search_cursor_is_bound_to_its_filter_and_query() {
     let primary = GraphClient::new("token");
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": rows(1, "a"),
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skip=1"
             }),
         ),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "value": rows(1, "b") })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "value": rows(1, "b") })),
     ]);
     let account = GraphAccount::new_for_tests_with_shared_clients(
         primary,
@@ -1025,7 +1025,7 @@ async fn a_shared_folder_scope_searches_only_its_mailbox() {
     let mailbox = "shared@contoso.com";
     let shared_root = GraphClient::new("token");
     shared_root.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({ "value": [{ "id": "m1", "conversationId": "t1" }] }),
     )]);
     // `other@` is armed empty too: it sorts before `shared@`, so a walk
@@ -1075,27 +1075,27 @@ async fn a_search_mailbox_exhausted_at_the_ceiling_is_truncated() {
     let primary = GraphClient::new("token");
     primary.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": rows(250, "a"),
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skip=250"
             }),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": rows(250, "b"),
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skip=500"
             }),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": rows(250, "c"),
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/messages?$skip=750"
             }),
         ),
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({ "value": rows(250, "d") })),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({ "value": rows(250, "d") })),
     ]);
     let account = GraphAccount::new_for_tests_with_shared_clients(
         primary,
@@ -1127,7 +1127,7 @@ async fn a_search_mailbox_exhausted_at_the_ceiling_is_truncated() {
     ] {
         let primary = GraphClient::new("token");
         primary.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({ "value": rows(count, "x") }),
         )]);
         let account = GraphAccount::new_for_tests(primary, PushMode::GraphSubscriptions);
@@ -1155,7 +1155,7 @@ async fn a_search_cursor_from_another_folder_scope_is_rejected() {
     };
     let primary = GraphClient::new("token");
     primary.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({
             "value": rows(1, "a"),
             "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages?$skip=1"

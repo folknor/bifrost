@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use http::StatusCode;
 
 /// Per-request retry policy. Used by the transport's retry loop to
 /// decide whether to retry, how long to wait, and when to surface a

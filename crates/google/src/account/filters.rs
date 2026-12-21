@@ -4,7 +4,8 @@
 //! module; it was skipped as already test-dense. A later auditor should read
 //! it fresh rather than assuming that sweep covered it.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, ContainerId, FilterAction, FilterCondition,
@@ -14,25 +15,40 @@ use bifrost_types::{
 
 use crate::client::GmailClient;
 use crate::types::{
-    GmailFilter, GmailFilterAction, GmailFilterCriteria, GmailFilterSizeComparison,
+    GmailFilter, GmailFilterAction, GmailFilterCriteria, GmailFilterSizeComparison, GmailLabel,
 };
 
 use super::error::{GmailErrorContext, into_account_error};
-use super::flags;
-use super::flags::{LABEL_STARRED, LABEL_TRASH, LABEL_UNREAD};
+use super::flags::{self, LABEL_STARRED, LABEL_TRASH, LABEL_UNREAD};
 use super::query::{condition_query, gmail_expression, refuse_blank_operands, sanitize_term};
+use super::query_labels;
+use super::scopes::ScopeCache;
+
+mod read;
+use read::History;
+pub(super) type Bindings = Arc<Mutex<HashMap<String, History>>>;
 
 pub(crate) fn list(
     client: Arc<GmailClient>,
+    cache: ScopeCache,
+    bindings: Bindings,
 ) -> AccountFuture<Result<Vec<ServerFilter>, AccountError>> {
     Box::pin(async move {
         let filters = client
             .list_filters()
             .await
             .map_err(to_acct_err(AccountOperation::FiltersList))?;
+        let needed = filters
+            .iter()
+            .any(|filter| read::needs_labels(&filter.criteria));
+        let labels =
+            query_labels::fetch(&client, &cache, AccountOperation::FiltersList, needed).await?;
+        let mut history = bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         filters
             .into_iter()
-            .map(rule_from_gmail)
+            .map(|filter| rule_from_gmail(filter, &labels, &mut history))
             .map(|result| result.map(ServerFilter::Rule))
             .collect()
     })
@@ -40,6 +56,8 @@ pub(crate) fn list(
 
 pub(crate) fn create(
     client: Arc<GmailClient>,
+    cache: ScopeCache,
+    bindings: Bindings,
     filter: ServerFilterCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<ServerFilterId>, AccountError>> {
     Box::pin(async move {
@@ -49,11 +67,27 @@ pub(crate) fn create(
                 "Gmail filters only support typed rules",
             ));
         };
-        let request = gmail_filter_from_rule(rule, AccountOperation::FilterCreate)?;
+        let op = AccountOperation::FilterCreate;
+        let labels =
+            query_labels::fetch(&client, &cache, op, query_labels::needed(&rule.condition)).await?;
+        let request = gmail_filter_from_rule(rule, op, &labels)?;
         let created = client
             .create_filter(&request)
             .await
             .map_err(to_acct_err(AccountOperation::FilterCreate))?;
+        if let Some(id) = &created.id
+            && !labels.is_empty()
+            && read::needs_labels(&request.criteria)
+        {
+            let mut history = bindings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            condition_from_criteria(
+                request.criteria,
+                &labels,
+                history.entry(id.clone()).or_default(),
+            );
+        }
         Ok(super::created::created_or_unidentified(
             created.id,
             "id",
@@ -66,24 +100,35 @@ pub(crate) fn create(
 
 pub(crate) fn delete(
     client: Arc<GmailClient>,
+    bindings: Bindings,
     filter: ServerFilterId,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
         client
             .delete_filter(&filter.0)
             .await
-            .map_err(to_acct_err(AccountOperation::FilterDelete))
+            .map_err(to_acct_err(AccountOperation::FilterDelete))?;
+        bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&filter.0);
+        Ok(())
     })
 }
 
 pub(crate) fn validate(
+    client: Arc<GmailClient>,
+    cache: ScopeCache,
     filter: ServerFilterCreate,
 ) -> AccountFuture<Result<FilterValidation, AccountError>> {
     Box::pin(async move {
         let ServerFilterCreate::Rule(rule) = filter else {
             return Ok(validation_error("Gmail filters only support typed rules"));
         };
-        match gmail_filter_from_rule(rule, AccountOperation::FilterValidate) {
+        let op = AccountOperation::FilterValidate;
+        let labels =
+            query_labels::fetch(&client, &cache, op, query_labels::needed(&rule.condition)).await?;
+        match gmail_filter_from_rule(rule, op, &labels) {
             Ok(_) => Ok(FilterValidation::default()),
             Err(error) => Ok(validation_error(error.to_string())),
         }
@@ -119,24 +164,33 @@ fn validation_error(message: impl Into<String>) -> FilterValidation {
     }
 }
 
-fn rule_from_gmail(filter: GmailFilter) -> Result<FilterRule, AccountError> {
+fn rule_from_gmail(
+    filter: GmailFilter,
+    labels: &[GmailLabel],
+    bindings: &mut HashMap<String, History>,
+) -> Result<FilterRule, AccountError> {
     let id = filter.id.ok_or_else(|| {
         into_account_error(
             crate::error::Error::missing_field("id", "listed Gmail filter has no id"),
             GmailErrorContext::base(AccountOperation::FiltersList),
         )
     })?;
+    let history = bindings.entry(id.clone()).or_default();
     Ok(FilterRule {
         id: ServerFilterId(id),
         name: None,
         is_enabled: true,
-        condition: condition_from_criteria(filter.criteria),
+        condition: condition_from_criteria(filter.criteria, labels, history),
         actions: actions_from_gmail(filter.action),
         stop_processing: false,
     })
 }
 
-fn condition_from_criteria(criteria: GmailFilterCriteria) -> FilterCondition {
+fn condition_from_criteria(
+    criteria: GmailFilterCriteria,
+    labels: &[GmailLabel],
+    history: &mut History,
+) -> FilterCondition {
     let mut conditions = Vec::new();
     if let Some(value) = criteria.from {
         conditions.push(FilterCondition::From(value));
@@ -148,18 +202,12 @@ fn condition_from_criteria(criteria: GmailFilterCriteria) -> FilterCondition {
         conditions.push(FilterCondition::Subject(value));
     }
     if let Some(value) = criteria.query {
-        conditions.push(FilterCondition::ProviderExpression {
-            provider: Provider::Gmail,
-            expression: value,
-        });
+        conditions.push(read::query(value, labels, history));
     }
     if let Some(value) = criteria.negated_query {
-        conditions.push(FilterCondition::Not(Box::new(
-            FilterCondition::ProviderExpression {
-                provider: Provider::Gmail,
-                expression: value,
-            },
-        )));
+        conditions.push(FilterCondition::Not(Box::new(read::query(
+            value, labels, history,
+        ))));
     }
     if let Some(value) = criteria.has_attachment {
         conditions.push(FilterCondition::HasAttachment(value));
@@ -201,6 +249,7 @@ fn actions_from_gmail(action: GmailFilterAction) -> Vec<FilterAction> {
 fn gmail_filter_from_rule(
     rule: FilterRuleCreate,
     op: AccountOperation,
+    labels: &[GmailLabel],
 ) -> Result<GmailFilter, AccountError> {
     if rule.name.is_some() {
         return Err(invalid(op, "Gmail filters do not store rule names"));
@@ -212,7 +261,7 @@ fn gmail_filter_from_rule(
         return Err(invalid(op, "Gmail filters do not support stop-processing"));
     }
 
-    let criteria = criteria_from_condition(&rule.condition, op)?;
+    let criteria = criteria_from_condition(&rule.condition, op, labels)?;
     let action = action_from_filter_actions(&rule.actions, op)?;
     if action.add_label_ids.is_empty()
         && action.remove_label_ids.is_empty()
@@ -240,6 +289,7 @@ struct CriteriaBuilder {
 fn criteria_from_condition(
     condition: &FilterCondition,
     op: AccountOperation,
+    labels: &[GmailLabel],
 ) -> Result<GmailFilterCriteria, AccountError> {
     // A blank operand is refused before the rule splits into native fields
     // (where `from: ""` would read as no sender restriction at all) and query
@@ -249,7 +299,7 @@ fn criteria_from_condition(
     // undocumented, and dropping it could misreport what a rule matches.
     refuse_blank_operands(condition, op)?;
     let mut builder = CriteriaBuilder::default();
-    apply_condition(&mut builder, condition, op)?;
+    apply_condition(&mut builder, condition, op, labels)?;
     // A raw expression that fills its whole native field is sent as Gmail
     // returned it, so a filter listed from Gmail (including one this crate
     // wrote, whose escaped quotes the delimiter screen refuses) recreates as
@@ -260,6 +310,7 @@ fn criteria_from_condition(
     }
     for raw in std::mem::take(&mut builder.negated_raw) {
         builder.query.push(condition_query(
+            labels,
             &FilterCondition::Not(Box::new(raw_condition(raw))),
             op,
         )?);
@@ -270,7 +321,7 @@ fn criteria_from_condition(
     for raw in std::mem::take(&mut builder.raw) {
         builder
             .query
-            .push(condition_query(&raw_condition(raw), op)?);
+            .push(condition_query(labels, &raw_condition(raw), op)?);
     }
     if !builder.query.is_empty() {
         builder.criteria.query = Some(builder.query.join(" "));
@@ -289,12 +340,13 @@ fn apply_condition(
     builder: &mut CriteriaBuilder,
     condition: &FilterCondition,
     op: AccountOperation,
+    labels: &[GmailLabel],
 ) -> Result<(), AccountError> {
     match condition {
         FilterCondition::From(value) => set_or_query(
             &mut builder.criteria.from,
             sanitize_term(value),
-            condition_query(condition, op)?,
+            condition_query(labels, condition, op)?,
             &mut builder.query,
         ),
         FilterCondition::To(value)
@@ -303,35 +355,35 @@ fn apply_condition(
             set_or_query(
                 &mut builder.criteria.to,
                 sanitize_term(value),
-                condition_query(condition, op)?,
+                condition_query(labels, condition, op)?,
                 &mut builder.query,
             );
         }
         FilterCondition::Subject(value) => set_or_query(
             &mut builder.criteria.subject,
             sanitize_term(value),
-            condition_query(condition, op)?,
+            condition_query(labels, condition, op)?,
             &mut builder.query,
         ),
         FilterCondition::HasAttachment(value) => {
             if builder.criteria.has_attachment.is_none() {
                 builder.criteria.has_attachment = Some(*value);
             } else {
-                builder.query.push(condition_query(condition, op)?);
+                builder.query.push(condition_query(labels, condition, op)?);
             }
         }
         FilterCondition::SizeGreaterThan(size) => set_size_or_query(
             &mut builder.criteria,
             *size,
             GmailFilterSizeComparison::Larger,
-            condition_query(condition, op)?,
+            condition_query(labels, condition, op)?,
             &mut builder.query,
         ),
         FilterCondition::SizeLessThan(size) => set_size_or_query(
             &mut builder.criteria,
             *size,
             GmailFilterSizeComparison::Smaller,
-            condition_query(condition, op)?,
+            condition_query(labels, condition, op)?,
             &mut builder.query,
         ),
         FilterCondition::DateRange {
@@ -341,7 +393,7 @@ fn apply_condition(
         FilterCondition::Body(_)
         | FilterCondition::InContainer(_)
         | FilterCondition::DateRange { .. }
-        | FilterCondition::Or(_) => builder.query.push(condition_query(condition, op)?),
+        | FilterCondition::Or(_) => builder.query.push(condition_query(labels, condition, op)?),
         FilterCondition::ProviderExpression {
             provider,
             expression,
@@ -353,7 +405,7 @@ fn apply_condition(
         }
         FilterCondition::And(items) => {
             for item in items {
-                apply_condition(builder, item, op)?;
+                apply_condition(builder, item, op, labels)?;
             }
         }
         FilterCondition::Not(child) => match &**child {
@@ -367,7 +419,7 @@ fn apply_condition(
             }
             // Compile the negation itself so fractional bounds round inward.
             // Compiling its child into negatedQuery would lose that polarity.
-            _ => builder.query.push(condition_query(condition, op)?),
+            _ => builder.query.push(condition_query(labels, condition, op)?),
         },
         FilterCondition::HeaderContains { .. } => {
             return Err(invalid(
@@ -472,6 +524,19 @@ fn push_unique(values: &mut Vec<String>, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    fn criteria_from_condition(
+        condition: &FilterCondition,
+        op: AccountOperation,
+    ) -> Result<GmailFilterCriteria, AccountError> {
+        super::criteria_from_condition(condition, op, &[])
+    }
+    fn condition_from_criteria(criteria: GmailFilterCriteria) -> FilterCondition {
+        super::condition_from_criteria(criteria, &[], &mut History::default())
+    }
+    fn rule_from_gmail(filter: GmailFilter) -> Result<FilterRule, AccountError> {
+        super::rule_from_gmail(filter, &[], &mut HashMap::new())
+    }
+
     use super::*;
 
     #[test]
@@ -634,7 +699,7 @@ mod tests {
             actions: vec![FilterAction::MarkRead],
             stop_processing: false,
         };
-        assert!(gmail_filter_from_rule(rule, AccountOperation::FilterCreate).is_err());
+        assert!(gmail_filter_from_rule(rule, AccountOperation::FilterCreate, &[]).is_err());
     }
 
     #[test]
@@ -655,7 +720,7 @@ mod tests {
             ],
             stop_processing: false,
         };
-        let gmail = gmail_filter_from_rule(rule, AccountOperation::FilterCreate)
+        let gmail = gmail_filter_from_rule(rule, AccountOperation::FilterCreate, &[])
             .expect("rule maps to gmail");
         assert_eq!(gmail.criteria.from.as_deref(), Some("ada@example.com"));
         assert_eq!(gmail.criteria.query.as_deref(), Some("larger:5M"));

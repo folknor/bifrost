@@ -590,7 +590,7 @@ pub(crate) fn admit_resume_url(
     client: &crate::client::GraphClient,
     link: &str,
 ) -> Result<AdmittedUrl, CursorError> {
-    if reqwest::Url::parse(link).is_err() {
+    if url::Url::parse(link).is_err() {
         return Err(CursorError::Decode(
             "persisted resume link is not an absolute URL".to_string(),
         ));

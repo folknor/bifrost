@@ -20,8 +20,8 @@ use bifrost_types::{
     CursorScope, DiagnosticText, ErrorScope, FolderId, ObjectType, PrimaryCause, Protocol,
     RequestCause, ServerCause, StateCause, TransmissionState,
 };
-use reqwest::header::CONTENT_TYPE;
-use reqwest::{Method, StatusCode};
+use http::header::CONTENT_TYPE;
+use http::{Method, StatusCode};
 
 use crate::CalDavConfig;
 use crate::ical::{cal_address, calendar_address_uri};
@@ -856,7 +856,7 @@ mod tests {
         ProtocolErrorKind, ReconcileAction, RecoveryClass, RequestErrorKind, ResourceKind,
         ServerErrorKind,
     };
-    use reqwest::header::{AUTHORIZATION, HeaderMap};
+    use http::header::{AUTHORIZATION, HeaderMap};
 
     /// Every error this crate mints is stamped CalDAV; a collection 404 names
     /// the calendar and an item 404 names the event.
@@ -1002,10 +1002,7 @@ mod tests {
 
         for expected in [Some("stale"), None] {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                "etag",
-                reqwest::header::HeaderValue::from_static("\"fresh\""),
-            );
+            headers.insert("etag", http::header::HeaderValue::from_static("\"fresh\""));
             let script = dav_script([
                 DavResponse {
                     retry_after: None,
@@ -1591,8 +1588,8 @@ mod tests {
     async fn an_if_match_update_put_reconciles_after_a_mid_flight_drop() {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::ETAG,
-            reqwest::header::HeaderValue::from_static("\"v2\""),
+            http::header::ETAG,
+            http::header::HeaderValue::from_static("\"v2\""),
         );
         let script = dav_script([
             dav_dropped_after_send(),
@@ -2920,12 +2917,9 @@ mod tests {
         .await;
     }
 
-    /// The reviewer-found hole this pins: a cross-origin hop followed inside
-    /// reqwest arrives with `Authorization` stripped and cannot get it back.
-    /// The manual re-dispatch must therefore carry fresh credentials to the
-    /// admitted target - the assertion that bites is the auth header on the
-    /// second transcript entry in the shared scenario. Its href assertion
-    /// also keeps resolution tied to the post-redirect URI.
+    /// DAV must admit the new origin before sending fresh credentials.
+    /// The second request checks authorization and the returned href checks
+    /// resolution against the final request URL.
     #[tokio::test]
     async fn cross_origin_redirect_is_redispatched_with_credentials() {
         bifrost_dav_core::test_support::discovery::redirected_home(

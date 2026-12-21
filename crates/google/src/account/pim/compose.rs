@@ -756,8 +756,8 @@ mod tests {
     #[tokio::test]
     async fn decoded_http_5xx_gates_raw_send_replay_on_observation() {
         let (client, script) = scripted_client(vec![bifrost_net::test_support::Canned::Response {
-            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::INTERNAL_SERVER_ERROR,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(br#"{"error":{"code":500,"message":"backend error"}}"#),
         }]);
         let raw = Bytes::from_static(b"To: recipient@example.test\r\n\r\nbody");
@@ -854,8 +854,8 @@ mod tests {
         let raw = b"To: recipient@example.test\r\nDate: old\r\n continued\r\n\r\nbody\r\n";
         let (client, script) = scripted_client(vec![
             Canned::Response {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::from(
                     serde_json::json!({
                         "id": "draft",
@@ -901,7 +901,7 @@ mod tests {
             ));
             let requests = script.requests();
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, reqwest::Method::GET);
+            assert_eq!(requests[0].method, http::Method::GET);
         }
     }
 
@@ -920,8 +920,8 @@ mod tests {
         );
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
-        assert_eq!(requests[1].method, reqwest::Method::POST);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(requests[1].method, http::Method::POST);
         let body: serde_json::Value =
             serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"id": "draft"}));
@@ -998,7 +998,7 @@ mod tests {
 
             let requests = script.requests();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1].method, reqwest::Method::PUT);
+            assert_eq!(requests[1].method, http::Method::PUT);
             let body: serde_json::Value =
                 serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
             let raw = URL_SAFE_NO_PAD
@@ -1036,7 +1036,7 @@ mod tests {
         );
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
+        assert_eq!(requests[0].method, http::Method::GET);
     }
 
     #[tokio::test]

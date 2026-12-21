@@ -8,8 +8,14 @@ and reconnect rules. WebSocket error classification is on
 
 ## Connection
 
-The WebSocket transport wraps its TCP or TLS stream in
-`bifrost_net::MeteredStream` and passes it to tokio-websockets `connect_on`.
+The WebSocket transport calls `AccountNet::connect_tunnel` for the session
+URL. For `wss`, it applies the owning Net's `upgrade_tls_connector` to the
+tunnel. It wraps the resulting stream in `bifrost_net::MeteredStream` and
+calls `straumr_ws::tokio::connect_with` with a fresh nonce and the `jmap`
+subprotocol. The Host header includes any non-default port. TLS takes the
+host alone, without IPv6 brackets. The request target includes the query.
+The client rejects userinfo, fragments and redirects.
+
 Both directions share the JMAP transport's `AccountNet` budget with HTTP
 under the same registry account id. Admission happens below framing: frame
 headers, control frames, payloads and the HTTP upgrade exchange are included,
@@ -19,14 +25,12 @@ charges each byte once before the library assembles messages. Library and TLS
 buffering below this boundary are outside the plaintext smoothing guarantee
 in [net/admission.md](../net/admission.md#bandwidth-cap).
 
-Net owns the construction-time proxy snapshot used by reqwest and by
-`AccountNet::connect_tunnel`: ws and wss use HTTP and HTTPS routing and bypass
-rules, with CONNECT through an HTTP(S) proxy or direct TCP when no proxy
-applies. Proxy TLS and origin TLS both use the owning Net's trust
-configuration, an injected Net's roots and certificate policy included. Proxy
-credentials are confined to CONNECT. The factory's `accept_invalid_certs`
-configures the WebSocket TLS connection; with a custom Net, its trust
-settings apply. Redirects are refused.
+Net applies its HTTP and HTTPS routing rules to ws and wss. HTTP(S)
+proxies receive CONNECT and any proxy credentials. Proxy TLS and origin
+TLS share Net's trust settings. The factory's `accept_invalid_certs`
+applies when it selects the Net. If you inject a Net, its trust settings
+apply instead, including extra roots and the TLS 1.2 Extended Master Secret
+policy.
 
 The upgrade uses the shared Net trace recorder described in
 [net/observability.md](../net/observability.md#trace-context), one exchange
@@ -36,6 +40,26 @@ attempt; a 401 and a 101 with the wrong subprotocol are answered attempts,
 the latter ending the exchange as a failed upgrade. The upgrade deadline
 records a timeout, and dropping the caller's future records cancellation. A
 successful exchange ends at upgrade establishment.
+
+### Driving an open connection
+
+Each connected stream owns a Tokio task that polls the two halves of the
+socket concurrently. Straumr answers Pings and echoes Close during receive.
+The task keeps receiving during a write, while the consumer processes a
+notification and before the consumer first polls the stream. The account
+owns keepalive. A single message can take longer than 60s under a bandwidth
+cap, so the driver sets no separate message deadline. The incoming frame
+and message limits are each 64 MiB.
+
+The task routes correlated responses directly and queues up to 16 other
+messages. If the queue fills, it closes the connection and reports
+`WebSocketClosed` after the queued messages. Reconnect uses the last
+consumed push state. A later checkpoint must never skip a lost notification.
+
+The writer accepts one frame at a time and confirms success after flush.
+A failed or cancelled write retires the connection because a queued frame
+may still go out during receive. Dropping the stream aborts the task, even
+before the first poll. The reader fails outstanding waiters on every exit.
 
 ## The request door
 
@@ -78,8 +102,8 @@ together:
   its registration. A reconnect (`begin_connection`) bumps the generation and
   fails every waiter of the replaced connection with
   `Error::WebSocketClosed`, which retries. A read stream reaching its end
-  fails only the waiters of its own generation, so an old stream drained
-  after a reconnect cannot reap a waiter of the live connection.
+  fails only the waiters of its own generation. An old stream cannot
+  answer or fail a waiter of the live connection.
 
 ## Frame decoding
 
@@ -194,8 +218,9 @@ latch.
   handle and sends no push update: an enterprise user expects those scopes
   shown as unwatched while the account stays usable. Cursor descriptions
   advertise no strategy for a departed share.
-- `WebSocketNotConnected` in `subscribe` or `unsubscribe` means no push
-  session has connected yet, and both absorb it as a deferred success.
+- `subscribe` and `unsubscribe` commit the union on `WebSocketNotConnected`
+  or `WebSocketSend`. The first means no session has connected yet. The
+  second retires the socket. The next connection applies the committed set.
 - Each handle records its accepted scopes. Withdrawal marks a scope
   ineligible and wakes the live lane; the type union shrinks only when its
   last eligible scope is withdrawn, and hints for an ineligible scope are

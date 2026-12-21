@@ -3536,8 +3536,8 @@ mod submission_status_tests {
             let transport = crate::core::transport::TransportError::from_net(
                 bifrost_net::Error::RetryBudgetExhausted {
                     final_response: Some(bifrost_net::FinalResponse {
-                        status: reqwest::StatusCode::from_u16(status).unwrap(),
-                        headers: reqwest::header::HeaderMap::new(),
+                        status: http::StatusCode::from_u16(status).unwrap(),
+                        headers: http::header::HeaderMap::new(),
                         body: serde_json::to_vec(&serde_json::json!({
                             "type": "urn:ietf:params:jmap:error:notRequest",
                             "status": reported,
@@ -3563,8 +3563,8 @@ mod submission_status_tests {
     #[test]
     fn decoded_http_5xx_leaves_submission_uncertain() {
         for (status, uncertain) in [
-            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, true),
-            (reqwest::StatusCode::FORBIDDEN, false),
+            (http::StatusCode::INTERNAL_SERVER_ERROR, true),
+            (http::StatusCode::FORBIDDEN, false),
         ] {
             let details = serde_json::json!({
                 "type": "about:blank",

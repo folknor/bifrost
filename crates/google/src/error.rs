@@ -5,9 +5,9 @@ use std::time::{Duration, SystemTime};
 
 use bifrost_types::AccountOperation;
 use bytes::Bytes;
-use reqwest::header::HeaderMap;
+use http::header::HeaderMap;
 #[cfg(test)]
-use reqwest::header::RETRY_AFTER;
+use http::header::RETRY_AFTER;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -533,12 +533,9 @@ mod tests {
         let received = tokio::time::Instant::now();
         let response = |value: &'static str| {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                RETRY_AFTER,
-                reqwest::header::HeaderValue::from_static(value),
-            );
+            headers.insert(RETRY_AFTER, http::header::HeaderValue::from_static(value));
             bifrost_net::FinalResponse::received(
-                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                http::StatusCode::TOO_MANY_REQUESTS,
                 headers,
                 Bytes::new(),
                 received,

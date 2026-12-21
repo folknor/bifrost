@@ -152,7 +152,7 @@ mod tests {
         crate::test_wire::server(|request| {
             assert_eq!(
                 request.method,
-                reqwest::Method::POST,
+                http::Method::POST,
                 "only uploads reach this server"
             );
             crate::test_wire::ok(

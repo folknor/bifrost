@@ -443,7 +443,7 @@ operation is treated idempotent). The rules at altitude (read
   Producers: JMAP's WebSocket handshake (net's own `connect_tunnel`, typed
   `proxy::TunnelError`, classified by `TunnelError::primary_cause` inside net
   so the match is exhaustive), and every ordinary HTTP request through net
-  (`bifrost_net::Error::ProxyAuthentication`, recognised from reqwest's
+  (`bifrost_net::Error::ProxyAuthentication`, recognised from the proxy's
   CONNECT 407 for an HTTPS origin, never replayed inside the request). A
   token-endpoint CONNECT 407 (`RefreshFailed` whose source, through any
   nesting of `RefreshFailed` and `AttemptHistory`, is `ProxyAuthentication`:

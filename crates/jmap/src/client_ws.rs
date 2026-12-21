@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use bifrost_net::trace::{TraceExchange, TraceOutcome};
-use bytes::Bytes;
-use futures::{SinkExt, Stream, StreamExt, stream::SplitSink};
-use http::{HeaderValue, Uri, header};
+use futures::{Stream, StreamExt};
+use http::Uri;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use tokio_websockets::{ClientBuilder, Connector, MaybeTlsStream, Message, WebSocketStream};
+use straumr_ws::{ClientHandshake, Message};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{
     DataType, PushObject, PushStateChange as WebSocketStateChange,
@@ -232,10 +233,134 @@ pub(crate) enum WebSocketMessage {
     Pong,
 }
 
-type UpgradeStream = bifrost_net::MeteredStream<MaybeTlsStream<bifrost_net::proxy::TunnelStream>>;
-
+/// One writer at a time holds the sink lock through the flush. The driver
+/// owns both halves so a failed or cancelled write retires the entire socket.
 pub(crate) struct WsStream {
-    tx: SplitSink<WebSocketStream<UpgradeStream>, Message>,
+    writes: mpsc::Sender<WriteFrame>,
+    stop: CancellationToken,
+}
+
+struct WriteFrame {
+    message: Message,
+    done: oneshot::Sender<Result<(), SendFailure>>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SendFailure {
+    Unsent(straumr_ws::Error),
+    InFlight(straumr_ws::Error),
+}
+
+impl std::fmt::Display for SendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsent(e) | Self::InFlight(e) => e.fmt(f),
+        }
+    }
+}
+
+impl WsStream {
+    async fn send(&self, message: Message) -> crate::Result<()> {
+        let (done, result) = oneshot::channel();
+        // Cancellation releases the sink lock before the driver necessarily
+        // wakes. Refuse the next sender even during that interval.
+        if self.stop.is_cancelled()
+            || self
+                .writes
+                .send(WriteFrame { message, done })
+                .await
+                .is_err()
+        {
+            return Err(crate::Error::WebSocketSend(SendFailure::Unsent(
+                straumr_ws::Error::Closed,
+            )));
+        }
+        // A cancelled push update cannot commit its local union, even if
+        // the driver already flushed it. Disarm only when the caller can
+        // commit in the same poll as observing a successful flush.
+        let cancel = self.stop.drop_guard_ref();
+        // Losing the driver after handoff can mean a partial write.
+        result
+            .await
+            .unwrap_or(Err(SendFailure::InFlight(straumr_ws::Error::Closed)))
+            .map_err(crate::Error::WebSocketSend)?;
+        cancel.disarm();
+        Ok(())
+    }
+}
+
+/// Never park the receiver behind a slow push consumer. On overflow the
+/// session reconnects from the last consumed push state, after draining the
+/// queued prefix. No later checkpoint can skip the missing notification.
+const FRAME_QUEUE: usize = 16;
+
+fn drive_socket(
+    mut writer: straumr_ws::tokio::SendHalf<
+        bifrost_net::MeteredStream<bifrost_net::proxy::TunnelStream>,
+    >,
+    frames: impl Stream<Item = crate::Result<WebSocketMessage>> + Send + 'static,
+) -> (
+    WsStream,
+    impl Stream<Item = crate::Result<WebSocketMessage>>,
+) {
+    let (writes, mut requests) = mpsc::channel::<WriteFrame>(1);
+    let (events, mut output) = mpsc::channel(FRAME_QUEUE);
+    let sink = WsStream {
+        writes,
+        stop: CancellationToken::new(),
+    };
+    let stop = sink.stop.clone();
+    let task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let read = async move {
+            let mut frames = std::pin::pin!(frames);
+            while let Some(frame) = frames.next().await {
+                let message = frame?;
+                if let Err(error) = events.try_send(message) {
+                    // Give a ready consumer a turn after a burst in one read.
+                    tokio::task::yield_now().await;
+                    events
+                        .try_send(error.into_inner())
+                        .map_err(|_| crate::Error::WebSocketClosed)?;
+                }
+            }
+            Ok(())
+        };
+        let write = async move {
+            while let Some(WriteFrame { message, done }) = requests.recv().await {
+                // feed admits the frame atomically. After that even a Closed
+                // error cannot prove that the peer saw no bytes.
+                let result = async {
+                    writer.feed(message).await.map_err(SendFailure::Unsent)?;
+                    writer.flush().await.map_err(SendFailure::InFlight)
+                }
+                .await;
+                let failed = result.is_err();
+                if done.send(result).is_err() || failed {
+                    break;
+                }
+            }
+            Err(crate::Error::WebSocketClosed)
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => Err(crate::Error::WebSocketClosed),
+            result = write => result,
+            result = read => result,
+        }
+    }));
+    // Mark the sink closed synchronously on drop. The abort handle then
+    // releases the socket, even if the stream was never polled.
+    let close = sink.stop.clone().drop_guard();
+    let stream = async_stream::stream! {
+        let _close = close;
+        while let Some(message) = output.recv().await {
+            yield Ok(message);
+        }
+        if let Err(error) = task.await.unwrap_or(Err(crate::Error::WebSocketClosed)) {
+            yield Err(error);
+        }
+    };
+    (sink, stream)
 }
 
 /// Callers waiting for a WebSocket response, keyed by the RFC 8887
@@ -323,12 +448,18 @@ impl PendingRequests {
     /// wedges nothing.
     fn resolve(
         &self,
+        generation: u64,
         id: &str,
         outcome: crate::Result<Response>,
     ) -> Result<(), crate::Result<Response>> {
-        let Some(waiter) = self.lock().waiters.remove(id) else {
+        let mut inner = self.lock();
+        if generation != inner.generation {
+            return Err(outcome);
+        }
+        let Some(waiter) = inner.waiters.remove(id) else {
             return Err(outcome);
         };
+        drop(inner);
         waiter.tx.send(outcome)
     }
 
@@ -412,12 +543,7 @@ impl Client {
     pub(crate) async fn connect_ws(
         &self,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
-        let (url, uri) = self.websocket_target()?;
-        let parsed =
-            reqwest::Url::parse(&url).map_err(|error| crate::Error::MalformedSessionUrl {
-                property: WEBSOCKET_URL_PROPERTY,
-                detail: format!("{error}: {url}"),
-            })?;
+        let parsed = self.websocket_target()?;
         let mut trace = self.transport().websocket_net().begin_trace(
             &parsed,
             &http::Method::GET,
@@ -438,7 +564,7 @@ impl Client {
                     crate::client::Authorization::Basic(_) => (self.authorization().await?, None),
                 };
                 let result = self
-                    .connect_ws_inner(&authorization, &url, &uri, &parsed, &mut trace)
+                    .connect_ws_inner(&authorization, &parsed, &mut trace)
                     .await;
                 if let Err(error) = &result {
                     trace.finish_attempt(upgrade_attempt_failure(error));
@@ -446,11 +572,8 @@ impl Client {
                 if !retried
                     && matches!(
                         &result,
-                        Err(crate::Error::WebSocketHandshake(
-                            tokio_websockets::Error::Upgrade(
-                                tokio_websockets::upgrade::Error::DidNotSwitchProtocols(401)
-                            )
-                        ))
+                        Err(crate::Error::WebSocketHandshake(straumr_ws::Error::Refused(response)))
+                            if response.status().as_u16() == 401
                     )
                     && let (crate::client::Authorization::Bearer(source), Some(used)) =
                         (self.transport().ws_authorization(), used)
@@ -477,16 +600,12 @@ impl Client {
                 // The timeout dropped just the upgrade future. The exchange
                 // still owns its pending attempt and can finish it as timed out.
                 trace.finish(TraceOutcome::Failed("timeout"));
-                Err(crate::Error::from(
-                    crate::core::transport::TransportError::from_net(bifrost_net::Error::Timeout {
-                        transmission_state: bifrost_net::TransmissionState::Unsent,
-                    }),
-                ))
+                Err(upgrade_timeout())
             }
         }
     }
 
-    fn websocket_target(&self) -> crate::Result<(String, Uri)> {
+    fn websocket_target(&self) -> crate::Result<url::Url> {
         let session = self.session();
         // Absent and malformed part company here. No websocket block is
         // "this server does not do websockets" - `WebSocketNotConnected`,
@@ -525,104 +644,111 @@ impl Client {
                 detail: format!("non-websocket scheme: {url}"),
             });
         }
-        Ok((url, uri))
+        let parsed = url::Url::parse(&url).map_err(|error| crate::Error::MalformedSessionUrl {
+            property: WEBSOCKET_URL_PROPERTY,
+            detail: format!("{error}: {url}"),
+        })?;
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(crate::Error::MalformedSessionUrl {
+                property: WEBSOCKET_URL_PROPERTY,
+                detail: "WebSocket URL contains userinfo or a fragment".to_string(),
+            });
+        }
+        Ok(parsed)
     }
 
     async fn connect_ws_inner(
         &self,
         authorization: &str,
-        url: &str,
-        uri: &Uri,
-        parsed: &reqwest::Url,
+        parsed: &url::Url,
         trace: &mut TraceExchange,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
-        let auth_value =
-            HeaderValue::from_str(authorization).map_err(crate::Error::from_invalid_header)?;
+        // A fresh nonce for each attempt, including a bearer retry. Retain
+        // the 64 MiB receive budget. Account keepalive owns liveness, since
+        // bandwidth admission can extend a single message past 60 seconds.
+        const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
+        let limits = straumr_ws::Limits::new()
+            .with_max_frame(MAX_MESSAGE)
+            .with_max_message(MAX_MESSAGE)
+            // One serialized request at a time, bounded by the session's
+            // maxSizeRequest. Do not impose another 32 MiB limit here.
+            .with_max_output(u64::MAX);
+        let mut handshake = ClientHandshake::try_new()
+            .map_err(|e| crate::Error::WebSocketHandshake(e.into()))?
+            .with_limits(limits)
+            .with_keepalive(
+                straumr_ws::Keepalive::new().with_message_timeout(std::time::Duration::MAX),
+            )
+            .with_protocols(&[JMAP_WS_SUBPROTOCOL])
+            .and_then(|h| {
+                h.with_header(
+                    "user-agent",
+                    concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION")).as_bytes(),
+                )
+            })
+            .and_then(|h| h.with_header("authorization", authorization.as_bytes()))
+            .map_err(crate::Error::from_invalid_header)?;
 
-        let connector = if uri
-            .scheme_str()
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss"))
-        {
-            Connector::NativeTls(tokio_native_tls::TlsConnector::from(
-                self.transport()
-                    .websocket_net()
-                    .upgrade_tls_connector()
+        // Derive routing, TLS identity, Host and the request target from the
+        // same session URL. Only Host includes brackets and a non-default port.
+        let net = self.transport().websocket_net();
+        let tcp = net.connect_tunnel(parsed.as_str()).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                upgrade_timeout()
+            } else {
+                // Keep the typed proxy refusal in the I/O source chain.
+                crate::Error::WebSocketHandshake(e.into())
+            }
+        })?;
+        let stream: bifrost_net::proxy::TunnelStream = if parsed.scheme() == "wss" {
+            let host = &parsed[url::Position::BeforeHost..url::Position::AfterHost];
+            let connector = net
+                .upgrade_tls_connector()
+                .map_err(crate::Error::from_tls)?;
+            Box::pin(
+                connector
+                    .connect(host.trim_matches(['[', ']']), tcp)
+                    .await
                     .map_err(crate::Error::from_tls)?,
-            ))
+            )
         } else {
-            Connector::Plain
+            tcp
         };
-
-        // Redirects are refused; routing and TLS trust belong to the HTTP Net.
-        let mut builder = ClientBuilder::from_uri(uri.clone())
-            .add_header(
-                header::USER_AGENT,
-                HeaderValue::from_static(concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION"))),
-            )
-            .map_err(crate::Error::WebSocketHandshake)?
-            .add_header(header::AUTHORIZATION, auth_value)
-            .map_err(crate::Error::WebSocketHandshake)?
-            .add_header(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_static("jmap"),
-            )
-            .map_err(crate::Error::WebSocketHandshake)?;
-        let host = uri
-            .host()
-            .ok_or_else(|| crate::Error::MalformedSessionUrl {
-                property: WEBSOCKET_URL_PROPERTY,
-                detail: format!("missing host: {url}"),
-            })?
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        // This dial bypasses net's request pipeline, so no account origin set
-        // could see it. The credential's admission here is provenance: `url`
-        // is the session capability's own WebSocket URL (see the transport
-        // constructor and reference/jmap/transport.md "Which URLs may carry the
-        // credential").
-        let tcp = self
-            .transport()
-            .websocket_net()
-            .connect_tunnel(url)
-            .await
-            .map_err(|error| {
-                // Keep the io::Error in tokio-websockets' source chain so
-                // the account boundary can inspect a typed proxy TunnelError.
-                crate::Error::WebSocketHandshake(tokio_websockets::Error::Io(error))
-            })?;
-        let stream = connector
-            .wrap(host, tcp)
-            .await
-            .map_err(crate::Error::WebSocketHandshake)?;
-        // Admission covers plaintext upgrade bytes and frame headers as well
-        // as message payloads, before the framing library buffers them.
         let stream = bifrost_net::MeteredStream::new(stream, self.transport().bandwidth_budget())
             .with_meter_sink(Some(self.transport().websocket_meter()));
-        let attempt_trace = trace.start_attempt(parsed, &http::Method::GET, 0);
-        if let Some(attempt_trace) = attempt_trace {
-            builder = builder
-                .add_header(
-                    header::HeaderName::from_static("traceparent"),
-                    HeaderValue::from_str(&attempt_trace.traceparent)
-                        .map_err(crate::Error::from_invalid_header)?,
-                )
-                .map_err(crate::Error::WebSocketHandshake)?;
-            if let Some(state) = &attempt_trace.tracestate {
-                builder = builder
-                    .add_header(
-                        header::HeaderName::from_static("tracestate"),
-                        HeaderValue::from_str(state).map_err(crate::Error::from_invalid_header)?,
-                    )
-                    .map_err(crate::Error::WebSocketHandshake)?;
+        if let Some(attempt) = trace.start_attempt(parsed, &http::Method::GET, 0) {
+            handshake = handshake
+                .with_header("traceparent", attempt.traceparent.as_bytes())
+                .map_err(crate::Error::from_invalid_header)?;
+            if let Some(state) = &attempt.tracestate {
+                handshake = handshake
+                    .with_header("tracestate", state.as_bytes())
+                    .map_err(crate::Error::from_invalid_header)?;
             }
         }
-        let (stream, response) = builder
-            .connect_on(stream)
-            .await
-            .map_err(crate::Error::WebSocketHandshake)?;
-        trace.finish_attempt(TraceOutcome::Response(response.status()));
-        validate_ws_subprotocol(&response)?;
-        let (tx, rx) = stream.split();
+        let authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+        let target = &parsed[url::Position::BeforePath..url::Position::AfterQuery];
+        let result = straumr_ws::tokio::connect_with(stream, authority, target, &handshake).await;
+        let (stream, protocol) = match result {
+            Ok(opened) => opened,
+            Err(straumr_ws::Error::Response(straumr_ws::ResponseRejected::InvalidProtocol)) => {
+                trace.finish_attempt(TraceOutcome::Response(
+                    http::StatusCode::SWITCHING_PROTOCOLS,
+                ));
+                return Err(crate::Error::from_subprotocol(
+                    "invalid WebSocket subprotocol",
+                ));
+            }
+            Err(error) => return Err(crate::Error::WebSocketHandshake(error)),
+        };
+        trace.finish_attempt(TraceOutcome::Response(
+            http::StatusCode::SWITCHING_PROTOCOLS,
+        ));
+        validate_ws_subprotocol(protocol.as_deref())?;
+        let (rx, tx) = stream.split();
 
         // Install the new sink and open the new pending-request
         // generation under the SAME lock. `send_ws` registers its waiter
@@ -636,22 +762,18 @@ impl Client {
             .connection
             .pending
             .begin_connection(|| crate::Error::WebSocketClosed);
-        *sink = WsStream { tx }.into();
-        drop(sink);
 
         // The read half must run the same session-divergence check the
         // HTTP door runs. A `Client` clone is an `Arc` bump and the stream
         // outlives this call, so the closure owns one.
         let client = self.clone();
         let pending = Arc::clone(&self.connection.pending);
-        Ok(Box::pin(frame_stream(
-            Box::pin(rx),
-            pending,
-            generation,
-            move |session_state| {
-                client.note_session_state(session_state);
-            },
-        )))
+        let frames = frame_stream(rx, pending, generation, move |session_state| {
+            client.note_session_state(session_state);
+        });
+        let (writer, stream) = drive_socket(tx, frames);
+        *sink = Some(writer);
+        Ok(Box::pin(stream))
     }
 
     /// Put a request frame on the WebSocket and return the `requestId`
@@ -665,10 +787,8 @@ impl Client {
         let mut sink = self.connection.sink.lock().await;
         sink.as_mut()
             .ok_or_else(|| crate::Error::WebSocketNotConnected)?
-            .tx
             .send(Message::text(frame))
-            .await
-            .map_err(crate::Error::WebSocketSend)?;
+            .await?;
 
         Ok(request_id)
     }
@@ -697,10 +817,7 @@ impl Client {
             .connection
             .pending
             .register(request_id, self.connection.pending.generation());
-        ws.tx
-            .send(Message::text(frame))
-            .await
-            .map_err(crate::Error::WebSocketSend)?;
+        ws.send(Message::text(frame)).await?;
 
         Ok(pending)
     }
@@ -764,10 +881,8 @@ impl Client {
             .await
             .as_mut()
             .ok_or_else(|| crate::Error::WebSocketNotConnected)?
-            .tx
             .send(Message::text(frame))
             .await
-            .map_err(crate::Error::WebSocketSend)
     }
 
     pub(crate) async fn disable_push_ws(&self) -> crate::Result<()> {
@@ -781,10 +896,8 @@ impl Client {
             .await
             .as_mut()
             .ok_or_else(|| crate::Error::WebSocketNotConnected)?
-            .tx
             .send(Message::text(frame))
             .await
-            .map_err(crate::Error::WebSocketSend)
     }
 
     pub(crate) async fn ws_ping(&self) -> crate::Result<()> {
@@ -794,10 +907,8 @@ impl Client {
             .await
             .as_mut()
             .ok_or_else(|| crate::Error::WebSocketNotConnected)?
-            .tx
-            .send(Message::ping(Bytes::new()))
+            .send(Message::Ping(Default::default()))
             .await
-            .map_err(crate::Error::WebSocketSend)
     }
 }
 
@@ -826,18 +937,27 @@ fn frame_stream<S, F>(
     mut on_session_state: F,
 ) -> impl Stream<Item = crate::Result<WebSocketMessage>> + use<S, F>
 where
-    S: Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
+    S: Stream<Item = Result<Message, straumr_ws::Error>> + Unpin,
     F: FnMut(&str),
 {
+    // A writer failure, overflow or drop can cancel the reader even before
+    // its first poll. Fail the waiters on all those paths as well as EOF.
+    struct Generation(Arc<PendingRequests>, u64);
+    impl Drop for Generation {
+        fn drop(&mut self) {
+            self.0
+                .fail_generation(self.1, || crate::Error::WebSocketClosed);
+        }
+    }
+    let guard = Generation(Arc::clone(&pending), generation);
     async_stream::stream! {
         let mut saw_close = false;
         let mut invalid_data = false;
 
         while let Some(message) = rx.next().await {
             match message {
-                Ok(message) if message.is_text() => {
-                    let payload = message.into_payload();
-                    match decode_frame(payload.as_ref()) {
+                Ok(Message::Text(payload)) => {
+                    match decode_frame(payload.as_bytes()) {
                         Ok(message) => match message {
                             WebSocketMessage_::Response(response) => {
                                 // Session divergence is checked on the frame's own
@@ -875,7 +995,7 @@ where
                                 // since reconnecting would fail every other
                                 // waiter on a socket that is still readable.
                                 let unrouted = match request_id.as_deref() {
-                                    Some(id) => pending.resolve(id, outcome).err(),
+                                    Some(id) => pending.resolve(generation, id, outcome).err(),
                                     None => Some(outcome),
                                 };
                                 if let Some(outcome) = unrouted {
@@ -914,7 +1034,7 @@ where
                                 let request_id = err.request_id.clone();
                                 let error: crate::Error = ProblemDetails::from(err).into();
                                 let unrouted = match request_id.as_deref() {
-                                    Some(id) => pending.resolve(id, Err(error)).err(),
+                                    Some(id) => pending.resolve(generation, id, Err(error)).err(),
                                     None => Some(Err(error)),
                                 };
                                 if let Some(Err(error)) = unrouted {
@@ -934,24 +1054,20 @@ where
                         }
                     }
                 }
-                Ok(message) if message.is_binary() => {
+                Ok(Message::Binary(_)) => {
                     invalid_data = true;
                     break;
                 }
-                Ok(message) if message.is_close() => {
+                Ok(Message::Close(_)) => {
                     saw_close = true;
                 }
-                Ok(message) if message.is_pong() => {
+                Ok(Message::Pong(_)) => {
                     yield Ok(WebSocketMessage::Pong);
                 }
                 Ok(_) => (),
                 // Post-handshake runtime drop. Classification is
                 // `Protocol(PartialResponse) + Attempt(Acknowledged)`.
-                // The stream yields the error and keeps reading rather than
-                // ending: recoverability is the consumer's call. The sync
-                // push session ends on the first error; a future consumer that
-                // does not must, or a persistently erroring socket that
-                // never terminates becomes a spin.
+                // The socket driver ends the session on the first error.
                 Err(err) => yield Err(crate::Error::WebSocketRuntime(err)),
             }
         }
@@ -961,7 +1077,7 @@ where
         // close rather than leaving them parked. Only this generation:
         // an old stream drained to EOF after a reconnect must not reap a
         // waiter belonging to the live connection.
-        pending.fail_generation(generation, || crate::Error::WebSocketClosed);
+        drop(guard);
 
         if saw_close || invalid_data {
             yield Err(crate::Error::WebSocketClosed);
@@ -969,11 +1085,16 @@ where
     }
 }
 
+fn upgrade_timeout() -> crate::Error {
+    crate::core::transport::TransportError::from_net(bifrost_net::Error::Timeout {
+        transmission_state: bifrost_net::TransmissionState::Unsent,
+    })
+    .into()
+}
+
 fn upgrade_attempt_failure(error: &crate::Error) -> TraceOutcome {
-    if let crate::Error::WebSocketHandshake(tokio_websockets::Error::Upgrade(
-        tokio_websockets::upgrade::Error::DidNotSwitchProtocols(status),
-    )) = error
-        && let Ok(status) = http::StatusCode::from_u16(*status)
+    if let crate::Error::WebSocketHandshake(straumr_ws::Error::Refused(response)) = error
+        && let Ok(status) = http::StatusCode::from_u16(response.status().as_u16())
     {
         return TraceOutcome::Response(status);
     }
@@ -997,23 +1118,14 @@ fn upgrade_error_kind(error: &crate::Error) -> &'static str {
     }
 }
 
-fn validate_ws_subprotocol(response: &http::Response<()>) -> crate::Result<()> {
-    let Some(protocol) = response.headers().get(header::SEC_WEBSOCKET_PROTOCOL) else {
-        return Err(crate::Error::from_subprotocol(
+fn validate_ws_subprotocol(protocol: Option<&str>) -> crate::Result<()> {
+    if protocol == Some(JMAP_WS_SUBPROTOCOL) {
+        Ok(())
+    } else {
+        Err(crate::Error::from_subprotocol(
             "server did not accept the jmap WebSocket subprotocol",
-        ));
-    };
-    let protocol = protocol.to_str().map_err(|e| {
-        crate::Error::from_subprotocol(format!("invalid Sec-WebSocket-Protocol header: {e}"))
-    })?;
-
-    if protocol.trim() == JMAP_WS_SUBPROTOCOL {
-        return Ok(());
+        ))
     }
-
-    Err(crate::Error::from_subprotocol(format!(
-        "server accepted WebSocket subprotocol {protocol:?}, expected {JMAP_WS_SUBPROTOCOL:?}"
-    )))
 }
 
 impl From<WebSocketError> for ProblemDetails {
@@ -1033,26 +1145,14 @@ impl From<WebSocketError> for ProblemDetails {
 mod tests {
     use super::*;
 
-    fn response(protocol: Option<HeaderValue>) -> http::Response<()> {
-        let mut response = http::Response::new(());
-        if let Some(protocol) = protocol {
-            response
-                .headers_mut()
-                .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
-        }
-        response
-    }
-
     #[test]
     fn accepts_jmap_subprotocol() {
-        let response = response(Some(HeaderValue::from_static("jmap")));
-
-        validate_ws_subprotocol(&response).unwrap();
+        validate_ws_subprotocol(Some("jmap")).unwrap();
     }
 
     #[test]
     fn rejects_missing_subprotocol() {
-        let err = validate_ws_subprotocol(&response(None)).unwrap_err();
+        let err = validate_ws_subprotocol(None).unwrap_err();
 
         assert!(matches!(
             err,
@@ -1062,8 +1162,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_subprotocol() {
-        let response = response(Some(HeaderValue::from_static("other")));
-        let err = validate_ws_subprotocol(&response).unwrap_err();
+        let err = validate_ws_subprotocol(Some("other")).unwrap_err();
 
         assert!(matches!(
             err,
@@ -1099,25 +1198,25 @@ mod tests {
     /// order, no socket. WebSocket frames do not cross the HTTP dispatch a
     /// scripted net replaces, so this lane keeps a stub of its own.
     struct StubWsTransport {
-        frames: Vec<Result<Message, tokio_websockets::Error>>,
+        frames: Vec<Result<Message, straumr_ws::Error>>,
     }
 
     impl StubWsTransport {
-        fn new(frames: Vec<Result<Message, tokio_websockets::Error>>) -> Self {
+        fn new(frames: Vec<Result<Message, straumr_ws::Error>>) -> Self {
             Self { frames }
         }
 
-        fn open_ws(self) -> impl Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin {
+        fn open_ws(self) -> impl Stream<Item = Result<Message, straumr_ws::Error>> + Unpin {
             futures::stream::iter(self.frames)
         }
     }
 
-    fn io_error() -> tokio_websockets::Error {
-        tokio_websockets::Error::Io(std::io::Error::other("peer reset"))
+    fn io_error() -> straumr_ws::Error {
+        straumr_ws::Error::Io(std::io::Error::other("peer reset"))
     }
 
     async fn decode(
-        frames: Vec<Result<Message, tokio_websockets::Error>>,
+        frames: Vec<Result<Message, straumr_ws::Error>>,
     ) -> Vec<crate::Result<WebSocketMessage>> {
         decode_observing(frames, |_| {}).await
     }
@@ -1125,7 +1224,7 @@ mod tests {
     /// `decode`, with the session states the frames reported handed to
     /// `observe` in arrival order.
     async fn decode_observing(
-        frames: Vec<Result<Message, tokio_websockets::Error>>,
+        frames: Vec<Result<Message, straumr_ws::Error>>,
         observe: impl FnMut(&str),
     ) -> Vec<crate::Result<WebSocketMessage>> {
         let pending = Arc::new(PendingRequests::new());
@@ -1143,7 +1242,7 @@ mod tests {
     /// `decode`, against a caller-supplied pending map so a test can
     /// register waiters and see which frames the reader routes to them.
     fn decode_with_pending(
-        frames: Vec<Result<Message, tokio_websockets::Error>>,
+        frames: Vec<Result<Message, straumr_ws::Error>>,
         pending: &Arc<PendingRequests>,
         generation: u64,
     ) -> impl std::future::Future<Output = Vec<crate::Result<WebSocketMessage>>> + use<> {
@@ -1231,7 +1330,7 @@ mod tests {
     #[tokio::test]
     async fn binary_frame_ends_the_connection_as_a_retryable_close() {
         let out = decode(vec![
-            Ok(Message::binary(Bytes::from_static(b"\x00\x01"))),
+            Ok(Message::Binary(vec![0, 1])),
             Ok(Message::text(
                 r#"{"@type":"StateChange","changed":{"u1":{"Mailbox":"s1"}}}"#.to_string(),
             )),
@@ -1245,7 +1344,7 @@ mod tests {
     #[tokio::test]
     async fn close_frame_yields_closed_only_after_the_stream_ends() {
         let out = decode(vec![
-            Ok(Message::close(None, "")),
+            Ok(Message::Close(None)),
             Ok(Message::text(
                 r#"{"@type":"StateChange","changed":{"u1":{"Mailbox":"s1"}}}"#.to_string(),
             )),
@@ -1266,7 +1365,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_end_without_close_frame_is_silent() {
-        let out = decode(vec![Ok(Message::ping(Bytes::new()))]).await;
+        let out = decode(vec![Ok(Message::Ping(Default::default()))]).await;
 
         // Ping / pong fall through the `Ok(_)` arm, and an EOF that was
         // not preceded by a close frame yields nothing at all.
@@ -1585,9 +1684,17 @@ mod tests {
         let new_generation = pending.begin_connection(|| crate::Error::WebSocketClosed);
         let live = pending.register("8".to_string(), new_generation);
 
-        // The old stream is only now drained to its end.
-        let out = decode_with_pending(vec![], &pending, old_generation).await;
-        assert!(out.is_empty());
+        // Even a frame naming the live id cannot answer across connections.
+        let out = decode_with_pending(
+            vec![Ok(response_frame(Some("8"), "stale"))],
+            &pending,
+            old_generation,
+        )
+        .await;
+        assert!(matches!(
+            out.as_slice(),
+            [Ok(WebSocketMessage::Response { .. })]
+        ));
 
         assert!(matches!(
             stale.response().await.expect_err("stale waiter failed"),
@@ -1625,8 +1732,7 @@ mod tests {
         let generation = pending.generation();
         let waiter = pending.register("7".to_string(), generation);
 
-        let out =
-            decode_with_pending(vec![Ok(Message::close(None, ""))], &pending, generation).await;
+        let out = decode_with_pending(vec![Ok(Message::Close(None))], &pending, generation).await;
 
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0], Err(crate::Error::WebSocketClosed)));
@@ -1719,7 +1825,7 @@ mod tests {
                     r#"{"@type":"StateChange","changed":{"u1":{"Mailbox":"s1"}}}"#.to_string(),
                 )),
                 Ok(response_frame(Some("7"), "s-7")),
-                Ok(Message::ping(Bytes::new())),
+                Ok(Message::Ping(Default::default())),
             ],
             &pending,
             generation,
@@ -1852,8 +1958,8 @@ mod tests {
             "state": "session-1"
         }))
         .expect("session fixture parses");
-        let transport = crate::transport_reqwest::ReqwestTransport::new(
-            reqwest::header::HeaderMap::new(),
+        let transport = crate::http_transport::HttpTransport::new(
+            http::header::HeaderMap::new(),
             crate::client::Authorization::Basic(Default::default()),
             bifrost_net::AccountId("jmap-ws-size".to_string()),
             std::time::Duration::from_secs(5),
@@ -1884,7 +1990,7 @@ mod tests {
     }
 
     /// A client whose session advertises the WebSocket capability at `url`.
-    /// Built on the real reqwest transport, which opens no connection until
+    /// Built on the real HTTP transport, which opens no connection until
     /// asked to.
     fn client_with_websocket_url(
         url: &str,
@@ -1905,8 +2011,8 @@ mod tests {
             "state": "session-1"
         }))
         .expect("session fixture parses");
-        let transport = crate::transport_reqwest::ReqwestTransport::new_with_net(
-            reqwest::header::HeaderMap::new(),
+        let transport = crate::http_transport::HttpTransport::new_with_net(
+            http::header::HeaderMap::new(),
             authorization,
             bifrost_net::AccountId("jmap-ws-url".to_string()),
             std::time::Duration::from_secs(5),
@@ -1948,6 +2054,204 @@ mod tests {
             assert!(property.contains("websocket"), "{shape}: {property}");
             assert!(detail.contains(url), "{shape}: {detail}");
         }
+    }
+
+    fn scripted_upgrade(url: &str) -> (Client, tokio::io::DuplexStream) {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+
+        let script = ScriptedDispatch::new([]);
+        let (stream, peer) = tokio::io::duplex(2048);
+        script.push_upgrade_stream(stream);
+        let mut config = bifrost_net::NetConfig::default();
+        config.proxy = Some(bifrost_net::proxy::ProxyConfig::default());
+        let client = client_with_websocket_url(
+            url,
+            crate::client::Authorization::Basic("dTpw".into()),
+            Some(scripted_net(&script, config)),
+        );
+        (client, peer)
+    }
+
+    async fn connected() -> (
+        Client,
+        Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>>>>,
+        straumr_ws::tokio::WebSocket<tokio::io::DuplexStream>,
+    ) {
+        let (client, peer) = scripted_upgrade("ws://jmap.invalid:8080/push?key=a%2Fb");
+        let policy = straumr_ws::AcceptPolicy::new()
+            .with_protocols(&["jmap"])
+            .unwrap();
+        let (stream, accepted) = tokio::join!(
+            client.connect_ws(),
+            straumr_ws::tokio::accept_with(peer, &policy),
+        );
+        let (socket, request) = accepted.unwrap();
+        assert_eq!(request.host(), "jmap.invalid:8080");
+        assert_eq!(request.target(), "/push?key=a%2Fb");
+        (client, stream.unwrap(), socket)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_answers_ping_and_releases_waiters_without_a_stream_poll() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let (client, stream, mut peer) = connected().await;
+        client.disable_push_ws().await.unwrap();
+        let disable = peer.recv().await.unwrap().unwrap();
+        assert_eq!(
+            disable.as_text(),
+            Some(r#"{"@type":"WebSocketPushDisable"}"#)
+        );
+        let payload = straumr_ws::frame::ControlPayload::new(b"echo").unwrap();
+        peer.send(Message::Ping(payload.clone())).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), peer.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::Pong(payload)
+        );
+
+        let pending = &client.connection.pending;
+        let waiter = pending.register("9".into(), pending.generation());
+        drop(stream);
+        assert!(matches!(
+            futures::poll!(Box::pin(client.ws_ping())),
+            std::task::Poll::Ready(Err(crate::Error::WebSocketSend(SendFailure::Unsent(_))))
+        ));
+        assert!(matches!(
+            timeout(Duration::from_secs(1), waiter.response())
+                .await
+                .unwrap(),
+            Err(crate::Error::WebSocketClosed)
+        ));
+        assert!(matches!(
+            client.ws_ping().await,
+            Err(crate::Error::WebSocketSend(SendFailure::Unsent(_)))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_overflow_ends_the_session_after_the_queued_prefix() {
+        let (client, mut stream, mut peer) = connected().await;
+        for _ in 0..=FRAME_QUEUE {
+            peer.send(r#"{"@type":"Unknown"}"#).await.unwrap();
+        }
+        // Wait for teardown before reading so the queue cannot drain.
+        let sink = client.connection.sink.lock().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sink.as_ref().unwrap().writes.closed(),
+        )
+        .await
+        .unwrap();
+        for _ in 0..FRAME_QUEUE {
+            assert!(matches!(
+                stream.next().await,
+                Some(Ok(WebSocketMessage::IgnoredFrame))
+            ));
+        }
+        assert!(matches!(
+            stream.next().await,
+            Some(Err(crate::Error::WebSocketClosed))
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_cancelling_a_partial_write_retires_the_socket() {
+        use tokio::io::AsyncReadExt;
+
+        let (client, mut stream, peer) = connected().await;
+        let mut wire = peer.into_inner();
+        {
+            let sink = client.connection.sink.lock().await;
+            let send = sink.as_ref().unwrap().send(Message::Text("x".repeat(8192)));
+            tokio::select! {
+                byte = wire.read_u8() => assert_eq!(byte.unwrap(), 0x81),
+                result = send => panic!("partial write completed: {result:?}"),
+            }
+        }
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await
+                .unwrap(),
+            Some(Err(crate::Error::WebSocketClosed))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_cancellation_after_flush_cannot_leave_uncommitted_push_state() {
+        let (client, mut stream, mut peer) = connected().await;
+        let mut send = Box::pin(client.disable_push_ws());
+        assert!(futures::poll!(&mut send).is_pending());
+        assert!(peer.recv().await.unwrap().unwrap().is_text());
+        // The server has the frame, but the caller has not observed the
+        // flush result and cannot commit its local subscription change.
+        drop(send);
+        // A new sender can acquire the lock before the task wakes up.
+        // It must see an unsent refusal on this connection immediately.
+        assert!(matches!(
+            futures::poll!(Box::pin(client.ws_ping())),
+            std::task::Poll::Ready(Err(crate::Error::WebSocketSend(SendFailure::Unsent(_))))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await
+                .unwrap(),
+            Some(Err(crate::Error::WebSocketClosed))
+        ));
+    }
+
+    #[tokio::test]
+    async fn driver_unoffered_protocol_is_a_capability_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut peer) = scripted_upgrade("ws://jmap.invalid/ws");
+        let serve = async {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(peer.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            let key = request
+                .lines()
+                .find_map(|line| line.strip_prefix("sec-websocket-key: "))
+                .unwrap();
+            let accept = straumr_ws::accept_key(key.as_bytes());
+            peer.write_all(format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: other\r\n\r\n",
+                accept.as_str()
+            ).as_bytes()).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client.connect_ws(), serve);
+        assert!(matches!(
+            result,
+            Err(crate::Error::WebSocketSetup(
+                crate::WebSocketSetupError::Subprotocol(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn driver_wss_negotiates_tls_before_sending_the_upgrade() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut peer) = scripted_upgrade("wss://jmap.invalid/ws");
+        let serve = async {
+            assert_eq!(peer.read_u8().await.unwrap(), 0x16);
+            peer.write_all(b"HTTP/1.1 400 Not TLS\r\n\r\n")
+                .await
+                .unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(client.connect_ws(), serve);
+        let error = result.err().expect("the origin did not speak TLS");
+        assert!(matches!(
+            error,
+            crate::Error::WebSocketSetup(crate::WebSocketSetupError::Tls(_))
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -2112,8 +2416,10 @@ mod bandwidth_tests {
         let id = bifrost_net::AccountId("websocket".to_owned());
         meter.register_account(id.clone());
         let observed = meter.account(id);
-        let mut ws = ClientBuilder::new().take_over(
+        let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
             MeteredStream::new(stream, budget).with_meter_sink(Some(observed.sink_handle())),
+            &[],
+            straumr_ws::Connection::client(),
         );
         let start = Instant::now();
         let mut send = Box::pin(ws.send(Message::text("x".repeat(64))));
@@ -2145,7 +2451,11 @@ mod bandwidth_tests {
         let (stream, mut peer) = duplex(1024);
         peer.write_all(&frame).await.unwrap();
         peer.write_all(&frame).await.unwrap();
-        let ws = ClientBuilder::new().take_over(MeteredStream::new(stream, budget.clone()));
+        let ws = straumr_ws::tokio::WebSocket::from_upgraded(
+            MeteredStream::new(stream, budget.clone()),
+            &[],
+            straumr_ws::Connection::client(),
+        );
         let pending = Arc::new(PendingRequests::new());
         let mut decoded = Box::pin(frame_stream(ws, pending, 0, |_| {}));
         let start = Instant::now();
