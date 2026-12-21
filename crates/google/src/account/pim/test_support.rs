@@ -4,7 +4,7 @@ use crate::types::{GmailLabel, GmailMessage};
 use bifrost_net::test_support::{Canned, ScriptedDispatch};
 use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
 use bytes::Bytes;
-use reqwest::StatusCode;
+use http::StatusCode;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,7 +38,7 @@ pub(super) fn scripted_client(steps: Vec<Canned>) -> (Arc<GmailClient>, Arc<Scri
 pub(super) fn ok_json(body: &'static [u8]) -> Canned {
     Canned::Response {
         status: StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        headers: http::header::HeaderMap::new(),
         body: Bytes::from_static(body),
     }
 }

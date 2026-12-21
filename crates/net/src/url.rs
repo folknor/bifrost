@@ -72,7 +72,7 @@ pub struct Origin {
 impl Origin {
     /// Extract a network origin. URLs without a host or effective port have none.
     #[must_use]
-    pub fn from_url(url: &reqwest::Url) -> Option<Self> {
+    pub fn from_url(url: &url::Url) -> Option<Self> {
         Some(Self {
             scheme: url.scheme().to_owned(),
             host: url.host_str()?.to_ascii_lowercase(),
@@ -110,7 +110,7 @@ impl TrustedOrigins {
     }
 
     /// Admit an already parsed target without reinterpreting its serialization.
-    pub fn admit_url(&self, url: &reqwest::Url) -> Result<AdmittedUrl, crate::Error> {
+    pub fn admit_url(&self, url: &url::Url) -> Result<AdmittedUrl, crate::Error> {
         validate_credential_url(url)?;
         if !Origin::from_url(url).is_some_and(|origin| self.0.contains(&origin)) {
             return Err(crate::Error::InvalidRequest {
@@ -125,12 +125,12 @@ impl TrustedOrigins {
 /// A URL minted by net's exact-origin credential admission.
 /// This proves membership in the minting policy, not in another account's set.
 #[derive(Clone, PartialEq, Eq)]
-pub struct AdmittedUrl(reqwest::Url);
+pub struct AdmittedUrl(url::Url);
 
 impl AdmittedUrl {
     /// The parsed target admitted by this policy.
     #[must_use]
-    pub fn as_url(&self) -> &reqwest::Url {
+    pub fn as_url(&self) -> &url::Url {
         &self.0
     }
 
@@ -148,12 +148,12 @@ impl std::fmt::Debug for AdmittedUrl {
     }
 }
 
-fn credential_url(raw: &str) -> Result<reqwest::Url, crate::Error> {
+fn credential_url(raw: &str) -> Result<url::Url, crate::Error> {
     let refuse = || crate::Error::InvalidRequest {
         field: "url",
         detail: "credential destination must be an absolute HTTP(S) URL without userinfo".into(),
     };
-    let url = reqwest::Url::parse(raw).map_err(|_| refuse())?;
+    let url = url::Url::parse(raw).map_err(|_| refuse())?;
     if has_userinfo(raw) {
         return Err(refuse());
     }
@@ -169,7 +169,7 @@ pub(crate) fn has_userinfo(raw: &str) -> bool {
     })
 }
 
-pub(crate) fn validate_credential_url(url: &reqwest::Url) -> Result<(), crate::Error> {
+pub(crate) fn validate_credential_url(url: &url::Url) -> Result<(), crate::Error> {
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn origin_identity_excludes_resource_text_and_keeps_ipv6_and_ports() {
-        let origin = |raw: &str| super::Origin::from_url(&reqwest::Url::parse(raw).unwrap());
+        let origin = |raw: &str| super::Origin::from_url(&url::Url::parse(raw).unwrap());
         assert_eq!(
             origin("https://user:password@[::1]:443/a?q=secret#fragment"),
             origin("https://[::1]/different"),
@@ -293,7 +293,7 @@ mod tests {
     fn complete_dot_segments_cannot_navigate_the_parsed_url() {
         assert_eq!(encode_path_component("."), "%252E");
         assert_eq!(encode_path_component(".."), "%252E%252E");
-        let resolved = reqwest::Url::parse("https://h.example/a/b/")
+        let resolved = url::Url::parse("https://h.example/a/b/")
             .expect("base parses")
             .join(&encode_path_component(".."))
             .expect("join succeeds");

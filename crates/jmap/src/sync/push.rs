@@ -180,10 +180,8 @@ impl Default for ReconnectPolicy {
 
 /// The client operations a push session awaits outside its read loop.
 ///
-/// WebSocket push remains the reqwest production specialization, so this
-/// narrow trait makes the session's stop, shutdown and timeout behavior
-/// testable without a socket. It carries nothing the session does not
-/// already call.
+/// This narrow trait lets tests exercise stop, shutdown and timeout
+/// behavior without a socket.
 pub(crate) trait PushTransport: Send + Sync + 'static {
     type Stream: futures::Stream<Item = crate::Result<crate::client_ws::WebSocketMessage>>
         + Send
@@ -339,16 +337,9 @@ pub(crate) fn subscribe<T: PushTransport>(
             // could exhaust `restart_account`'s attempts and pause the
             // account, HTTP sync included.
             //
-            // A dead sink (`WebSocketSend`) is the same deferred success. In
-            // tokio-websockets every send error leaves the stream closed for
-            // good: `start_send` fails only with `AlreadyClosed`, and a
-            // failed flush sets `CloseAcknowledged`, which nothing resets to
-            // `Active`. The writer's failure does not wake the reader, but
-            // its keepalive ping then fails and it reconnects, re-applying
-            // the committed `enabled` set under the same guard ordering as
-            // above. The cost is that push for this subscription can start up
-            // to one keepalive interval late. Re-verify this if
-            // tokio-websockets is bumped.
+            // A failed sink write also defers the change. The socket
+            // driver retires both halves on failure, so no live connection
+            // can retain a stale union. Reconnect applies the committed set.
             Err(crate::Error::WebSocketNotConnected | crate::Error::WebSocketSend(_)) => {}
             Err(err) => return Err(push_set_error(err)),
         }
@@ -1507,13 +1498,15 @@ mod tests {
     }
 
     fn sink_refused() -> crate::Error {
-        crate::Error::WebSocketSend(tokio_websockets::Error::AlreadyClosed)
+        crate::Error::WebSocketSend(crate::client_ws::SendFailure::Unsent(
+            straumr_ws::Error::Closed,
+        ))
     }
 
     fn sink_failed_mid_flush() -> crate::Error {
-        crate::Error::WebSocketSend(tokio_websockets::Error::Io(std::io::Error::from(
-            std::io::ErrorKind::BrokenPipe,
-        )))
+        crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
+            straumr_ws::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+        ))
     }
 
     fn unrelated_failure() -> crate::Error {
@@ -1523,7 +1516,7 @@ mod tests {
     /// A subscribe whose frame hit a dead sink is a deferred success, like
     /// one before the first connect. Failing it let a WebSocket that died
     /// during the engine's reopen abort the reopen and pause the account.
-    /// The dead stream never revives, so the reader's keepalive fails, it
+    /// The socket driver retires the failed stream. The reader
     /// reconnects, and the re-enable applies the committed set.
     #[tokio::test]
     async fn a_subscribe_on_a_dead_sink_commits_and_the_next_connection_applies_it() {
@@ -2324,7 +2317,7 @@ mod tests {
                 // link died between handshake and subscribe, and the
                 // library refuses the frame on the closed stream.
                 Err(crate::Error::WebSocketSend(
-                    tokio_websockets::Error::AlreadyClosed,
+                    crate::client_ws::SendFailure::Unsent(straumr_ws::Error::Closed),
                 ))
             }
         }

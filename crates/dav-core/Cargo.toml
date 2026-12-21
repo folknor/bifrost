@@ -21,10 +21,11 @@ bifrost-net = { workspace = true }
 bifrost-types = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 quick-xml = "0.42.0"
-tokio = { workspace = true, features = ["rt", "time"] }
-reqwest = { workspace = true, features = ["native-tls"] }
 sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt", "time"] }
+url = { workspace = true }
 
 [features]
 # Scripted DAV wire seam for the CalDAV and CardDAV test suites.

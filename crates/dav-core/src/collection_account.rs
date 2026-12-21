@@ -143,7 +143,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
             return Err(
                 match failure
                     .status
-                    .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                    .and_then(|code| http::StatusCode::from_u16(code).ok())
                 {
                     Some(status) => crate::status_error(
                         None,
@@ -796,7 +796,7 @@ fn changed_elsewhere<D: Dialect>(operation: AccountOperation) -> AccountError {
 }
 
 pub fn resource_file_name(url: &str, fallback: impl FnOnce() -> String) -> String {
-    reqwest::Url::parse(url)
+    url::Url::parse(url)
         .ok()
         .and_then(|parsed| {
             parsed
@@ -903,7 +903,7 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 },
                 error: match failure
                     .status
-                    .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                    .and_then(|code| http::StatusCode::from_u16(code).ok())
                 {
                     Some(status) => crate::status_error(
                         None,

@@ -4,7 +4,7 @@
 //! string-facing helpers as adapters for XML snapshots and HTTP callers; they
 //! do not maintain a second strong/weak parser.
 
-use reqwest::header::HeaderMap;
+use http::header::HeaderMap;
 
 pub use bifrost_types::{EntityTag, StrongTag};
 

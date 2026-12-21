@@ -229,8 +229,8 @@ impl ByteTally {
 /// when the request ends in an error, and a response-carried count does
 /// not.
 pub(crate) struct RestResponse {
-    pub(crate) status: reqwest::StatusCode,
-    pub(crate) headers: reqwest::header::HeaderMap,
+    pub(crate) status: http::StatusCode,
+    pub(crate) headers: http::header::HeaderMap,
     pub(crate) body: Bytes,
     /// The `Retry-After` bifrost-net anchored at receipt.
     pub(crate) retry_after: Option<bifrost_types::RetryHint>,
@@ -1059,7 +1059,7 @@ impl GraphClient {
         self.request::<T, ()>(
             resource,
             url,
-            reqwest::Method::GET,
+            http::Method::GET,
             None,
             bifrost_net::ReplayPolicy::Idempotent,
         )
@@ -1076,7 +1076,7 @@ impl GraphClient {
             .execute_wire(
                 resource,
                 url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None,
                 RequestOptions {
                     prefer: None,
@@ -1098,7 +1098,7 @@ impl GraphClient {
         self.request_prefer::<T, ()>(
             resource,
             url,
-            reqwest::Method::GET,
+            http::Method::GET,
             prefer,
             None,
             bifrost_net::ReplayPolicy::Idempotent,
@@ -1114,7 +1114,7 @@ impl GraphClient {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T, GraphError> {
         let url = self.api_url(path)?;
-        self.request(resource, &url, reqwest::Method::POST, Some(body), replay)
+        self.request(resource, &url, http::Method::POST, Some(body), replay)
             .await
     }
 
@@ -1126,7 +1126,7 @@ impl GraphClient {
     ) -> Result<(), GraphError> {
         let url = self.api_url(path)?;
         let response = self
-            .execute(resource, &url, reqwest::Method::POST, None::<&()>, replay)
+            .execute(resource, &url, http::Method::POST, None::<&()>, replay)
             .await?;
         check_response_status(response)
     }
@@ -1140,7 +1140,7 @@ impl GraphClient {
     ) -> Result<(), GraphError> {
         let url = self.api_url(path)?;
         let response = self
-            .execute(resource, &url, reqwest::Method::POST, Some(body), replay)
+            .execute(resource, &url, http::Method::POST, Some(body), replay)
             .await?;
         check_response_status(response)
     }
@@ -1162,7 +1162,7 @@ impl GraphClient {
             .execute_wire(
                 resource,
                 &url,
-                reqwest::Method::POST,
+                http::Method::POST,
                 None,
                 RequestOptions::default(),
                 Some(WireBody::mime(base64_mime)),
@@ -1186,7 +1186,7 @@ impl GraphClient {
             .execute_wire(
                 resource,
                 &url,
-                reqwest::Method::PUT,
+                http::Method::PUT,
                 None,
                 RequestOptions::default(),
                 Some(WireBody::jpeg(jpeg)),
@@ -1204,13 +1204,13 @@ impl GraphClient {
         &self,
         resource: Resource,
         path: &str,
-    ) -> Result<(reqwest::StatusCode, Bytes, Option<String>), GraphError> {
+    ) -> Result<(http::StatusCode, Bytes, Option<String>), GraphError> {
         let url = self.api_url(path)?;
         let response = self
             .execute_wire(
                 resource,
                 &url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None,
                 RequestOptions::default(),
                 None,
@@ -1227,7 +1227,7 @@ impl GraphClient {
         }
         let content_type = response
             .headers
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         Ok((response.status, response.body, content_type))
@@ -1242,7 +1242,7 @@ impl GraphClient {
     ) -> Result<(), GraphError> {
         let url = self.api_url(path)?;
         let response = self
-            .execute(resource, &url, reqwest::Method::PATCH, Some(body), replay)
+            .execute(resource, &url, http::Method::PATCH, Some(body), replay)
             .await?;
         check_response_status(response)
     }
@@ -1260,7 +1260,7 @@ impl GraphClient {
             .execute_if_match(
                 resource,
                 &url,
-                reqwest::Method::PATCH,
+                http::Method::PATCH,
                 etag,
                 Some(body),
                 replay,
@@ -1284,7 +1284,7 @@ impl GraphClient {
             .execute_if_match(
                 resource,
                 &url,
-                reqwest::Method::PATCH,
+                http::Method::PATCH,
                 etag,
                 Some(body),
                 replay,
@@ -1301,7 +1301,7 @@ impl GraphClient {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T, GraphError> {
         let url = self.api_url(path)?;
-        self.request(resource, &url, reqwest::Method::PATCH, Some(body), replay)
+        self.request(resource, &url, http::Method::PATCH, Some(body), replay)
             .await
     }
 
@@ -1313,7 +1313,7 @@ impl GraphClient {
     ) -> Result<(), GraphError> {
         let url = self.api_url(path)?;
         let response = self
-            .execute(resource, &url, reqwest::Method::DELETE, None::<&()>, replay)
+            .execute(resource, &url, http::Method::DELETE, None::<&()>, replay)
             .await?;
         check_response_status(response)
     }
@@ -1330,7 +1330,7 @@ impl GraphClient {
             .execute_if_match(
                 resource,
                 &url,
-                reqwest::Method::DELETE,
+                http::Method::DELETE,
                 etag,
                 None::<&()>,
                 replay,
@@ -1352,7 +1352,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T, GraphError> {
@@ -1364,7 +1364,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         prefer: &str,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
@@ -1379,7 +1379,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<RestResponse, GraphError> {
@@ -1391,7 +1391,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         etag: &GraphETag,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
@@ -1405,7 +1405,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         if_match: Option<&GraphETag>,
         prefer: Option<&str>,
         body: Option<&B>,
@@ -1442,7 +1442,7 @@ impl GraphClient {
         &self,
         resource: Resource,
         url: &AdmittedUrl,
-        method: reqwest::Method,
+        method: http::Method,
         if_match: Option<&GraphETag>,
         options: RequestOptions<'_>,
         body: Option<WireBody>,
@@ -1542,7 +1542,7 @@ impl GraphClient {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_aux(
         &self,
-        method: reqwest::Method,
+        method: http::Method,
         target: AuxTarget<'_>,
         headers: &[(&str, &str)],
         body: Bytes,
@@ -1867,8 +1867,8 @@ fn outlook_configuration_refusal(reason: String) -> bifrost_net::Error {
 impl bifrost_net::HopPolicy for OutlookAuth {
     fn admit(
         &self,
-        _prior: Option<&reqwest::Url>,
-        next: &reqwest::Url,
+        _prior: Option<&url::Url>,
+        next: &url::Url,
     ) -> Result<bifrost_net::HopCredential, bifrost_net::Error> {
         self.base
             .admit(next.as_str())

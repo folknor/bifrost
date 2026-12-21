@@ -1,11 +1,8 @@
 //! Google Drive large-attachment hosting: resumable upload + sharing link.
 //!
-//! COPY-AND-ADAPTed from ratatoskr's `gmail/gdrive.rs`. The pure pieces (serde
-//! structs, chunk-range math, the scope vocabulary) copy cleanly; the transport
-//! bodies are rewritten onto bifrost-net's `RequestBuilder`/`Response` - no bare
-//! `reqwest::Client`, no hand-built `Authorization: Bearer` headers (the
-//! AccountNet token source supplies them; the pre-authenticated chunk PUT skips
-//! auth through `AccountNet::session_request`).
+//! AccountNet supplies the bearer token for Drive API requests. Chunk PUTs
+//! and cancellation use `AccountNet::session_request` because the session URL
+//! already authenticates the caller.
 //!
 //! The whole flow is one call: upload the bytes via the resumable session, then
 //! create a sharing permission and read the `webViewLink`. It returns only when
@@ -384,7 +381,7 @@ async fn cancel_upload_session(
     client: &GmailClient,
     upload_url: &str,
 ) -> Result<(), Option<Error>> {
-    if !reqwest::Url::parse(upload_url).is_ok_and(|url| client.drive().admits_session(&url)) {
+    if !url::Url::parse(upload_url).is_ok_and(|url| client.drive().admits_session(&url)) {
         return Err(None);
     }
     // Not followed, for the same reason as the chunk PUT: the session URI is
@@ -484,7 +481,7 @@ async fn create_upload_session(
     let text = location
         .to_str()
         .map_err(|_| unparseable("is not valid text"))?;
-    let url = reqwest::Url::parse(text).map_err(|_| unparseable("is not an absolute URL"))?;
+    let url = url::Url::parse(text).map_err(|_| unparseable("is not an absolute URL"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return Err(unparseable("is not an http(s) URL with a host"));
     }
@@ -528,7 +525,7 @@ async fn upload_file_chunked_progress(
     final_chunk: &mut bool,
     chunks: &mut usize,
 ) -> Result<String, Error> {
-    if !reqwest::Url::parse(upload_url).is_ok_and(|url| client.drive().admits_session(&url)) {
+    if !url::Url::parse(upload_url).is_ok_and(|url| client.drive().admits_session(&url)) {
         return Err(Error::provider_response(
             ProviderFault::ContractViolation,
             "upload session is outside the Drive upload surface",
@@ -661,7 +658,7 @@ fn redirect_refused(leg: &str, status: u16) -> Error {
 /// bytes have been received, so it reads as zero; the caller's progress check
 /// then refuses it, and it can never skip a gap. A present header that does not
 /// parse is an error, never a guess.
-fn parse_resume_offset(headers: &reqwest::header::HeaderMap) -> Result<usize, Error> {
+fn parse_resume_offset(headers: &http::header::HeaderMap) -> Result<usize, Error> {
     let Some(value) = headers.get("range") else {
         return Ok(0);
     };
@@ -739,7 +736,7 @@ fn account_domain(account_email: &str) -> Result<String, Error> {
 }
 
 fn response_error(
-    headers: &reqwest::header::HeaderMap,
+    headers: &http::header::HeaderMap,
     retry_after: Option<bifrost_types::RetryHint>,
     status: u16,
     body: Bytes,
@@ -769,11 +766,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn review_r1_drive_session_redirect_to_held_gmail_is_rejected() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("location", "https://gmail.test/profile".parse().unwrap());
         let script = ScriptedDispatch::new([
             Canned::Response {
-                status: reqwest::StatusCode::TEMPORARY_REDIRECT,
+                status: http::StatusCode::TEMPORARY_REDIRECT,
                 headers,
                 body: Bytes::new(),
             },
@@ -824,16 +821,16 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn final_review_successful_session_cannot_name_gmail() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert("location", "https://gmail.test/session".parse().unwrap());
         let script = ScriptedDispatch::new([
             Canned::Response {
-                status: reqwest::StatusCode::OK,
+                status: http::StatusCode::OK,
                 headers,
                 body: Bytes::new(),
             },
             Canned::Response {
-                status: reqwest::StatusCode::OK,
+                status: http::StatusCode::OK,
                 headers: Default::default(),
                 body: Bytes::from_static(br#"{"id":"wrong"}"#),
             },
@@ -856,7 +853,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn final_review_chunk_rejects_non_drive_surface() {
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::OK,
+            status: http::StatusCode::OK,
             headers: Default::default(),
             body: Bytes::from_static(br#"{"id":"wrong"}"#),
         }]);
@@ -888,7 +885,7 @@ mod tests {
     }
 
     fn session_created() -> Canned {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
             "location",
             "https://www.googleapis.com/upload/drive/v3/files/session/abc"
@@ -896,7 +893,7 @@ mod tests {
                 .expect("valid URL"),
         );
         Canned::Response {
-            status: reqwest::StatusCode::OK,
+            status: http::StatusCode::OK,
             headers,
             body: Bytes::new(),
         }
@@ -926,13 +923,13 @@ mod tests {
     }
 
     fn resume_response(last_byte: usize) -> Canned {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
             "range",
             format!("bytes=0-{last_byte}").parse().expect("valid Range"),
         );
         Canned::Response {
-            status: reqwest::StatusCode::PERMANENT_REDIRECT,
+            status: http::StatusCode::PERMANENT_REDIRECT,
             headers,
             body: Bytes::new(),
         }
@@ -1022,7 +1019,7 @@ mod tests {
 
     #[test]
     fn resume_offset_parses_range_header() {
-        let mut h = reqwest::header::HeaderMap::new();
+        let mut h = http::header::HeaderMap::new();
         h.insert("range", "bytes=0-1048575".parse().unwrap());
         assert_eq!(parse_resume_offset(&h).unwrap(), 1_048_576);
     }
@@ -1034,11 +1031,11 @@ mod tests {
         // silently skip a gap if the server accepted fewer bytes than were
         // sent). The chunk loop then refuses it as no progress; see
         // `an_absent_range_after_progress_is_refused_without_skipping_a_gap`.
-        let empty = reqwest::header::HeaderMap::new();
+        let empty = http::header::HeaderMap::new();
         assert_eq!(parse_resume_offset(&empty).unwrap(), 0);
 
         // A present-but-garbage Range header must fail.
-        let mut garbage = reqwest::header::HeaderMap::new();
+        let mut garbage = http::header::HeaderMap::new();
         garbage.insert("range", "bytes=garbage".parse().unwrap());
         assert!(parse_resume_offset(&garbage).is_err());
     }
@@ -1150,7 +1147,7 @@ mod tests {
         assert!(upload.await.is_err());
         let requests = script.requests();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[2].method, reqwest::Method::DELETE);
+        assert_eq!(requests[2].method, http::Method::DELETE);
         assert_eq!(script.remaining(), 0);
     }
 
@@ -1182,8 +1179,8 @@ mod tests {
         assert!(upload.await.is_err());
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::POST);
-        assert_eq!(requests[1].method, reqwest::Method::DELETE);
+        assert_eq!(requests[0].method, http::Method::POST);
+        assert_eq!(requests[1].method, http::Method::DELETE);
     }
 
     /// A `Net` failure mid-upload must clean up the resumable session.
@@ -1193,8 +1190,8 @@ mod tests {
             session_created(),
             network_failure(),
             Canned::Response {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
         ]);
@@ -1217,7 +1214,7 @@ mod tests {
         );
         assert_eq!(
             requests[2].method,
-            reqwest::Method::DELETE,
+            http::Method::DELETE,
             "the session is cancelled with a DELETE"
         );
         assert_eq!(
@@ -1229,7 +1226,7 @@ mod tests {
         assert!(
             !requests[2]
                 .headers
-                .contains_key(reqwest::header::AUTHORIZATION),
+                .contains_key(http::header::AUTHORIZATION),
             "the session URI is pre-authenticated, like the chunk PUT"
         );
 
@@ -1257,8 +1254,8 @@ mod tests {
                 source: None,
             }),
             Canned::Response {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
         ]);
@@ -1304,8 +1301,8 @@ mod tests {
         for (cancel, failed) in [
             (
                 Canned::Response {
-                    status: reqwest::StatusCode::FORBIDDEN,
-                    headers: reqwest::header::HeaderMap::new(),
+                    status: http::StatusCode::FORBIDDEN,
+                    headers: http::header::HeaderMap::new(),
                     body: Bytes::new(),
                 },
                 true,
@@ -1354,8 +1351,8 @@ mod tests {
             session_created(),
             network_failure(),
             Canned::Response {
-                status: reqwest::StatusCode::from_u16(499).expect("valid status"),
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::from_u16(499).expect("valid status"),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
         ]);
@@ -1388,8 +1385,8 @@ mod tests {
             session_created(),
             network_failure(),
             Canned::Response {
-                status: reqwest::StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::OK,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
         ]);
@@ -1441,12 +1438,12 @@ mod tests {
     }
 
     fn resume_with(range: Option<&str>) -> Canned {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         if let Some(range) = range {
             headers.insert("range", range.parse().expect("valid Range"));
         }
         Canned::Response {
-            status: reqwest::StatusCode::PERMANENT_REDIRECT,
+            status: http::StatusCode::PERMANENT_REDIRECT,
             headers,
             body: Bytes::new(),
         }
@@ -1454,8 +1451,8 @@ mod tests {
 
     fn cancel_accepted() -> Canned {
         Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::new(),
         }
     }
@@ -1518,16 +1515,16 @@ mod tests {
     /// parse; it was not missing.
     #[tokio::test]
     async fn a_session_location_that_is_not_text_is_a_provider_parse_failure() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
             "location",
-            reqwest::header::HeaderValue::from_bytes(
+            http::header::HeaderValue::from_bytes(
                 b"https://www.googleapis.com/upload/drive/v3/files/session/\xff",
             )
             .expect("obs-text is a legal header value"),
         );
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::OK,
+            status: http::StatusCode::OK,
             headers,
             body: Bytes::new(),
         }]);
@@ -1547,14 +1544,14 @@ mod tests {
             "ftp://upload.test/session",
             "file:///session",
         ] {
-            let mut headers = reqwest::header::HeaderMap::new();
+            let mut headers = http::header::HeaderMap::new();
             headers.insert(
                 "location",
-                reqwest::header::HeaderValue::from_str(location).expect("valid header value"),
+                http::header::HeaderValue::from_str(location).expect("valid header value"),
             );
             let script = ScriptedDispatch::new([
                 Canned::Response {
-                    status: reqwest::StatusCode::OK,
+                    status: http::StatusCode::OK,
                     headers,
                     body: Bytes::new(),
                 },
@@ -1583,8 +1580,8 @@ mod tests {
         }
     }
 
-    fn redirect_to_elsewhere(status: reqwest::StatusCode) -> Canned {
-        let mut headers = reqwest::header::HeaderMap::new();
+    fn redirect_to_elsewhere(status: http::StatusCode) -> Canned {
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
             "location",
             "https://elsewhere.test/steal?token=secret"
@@ -1605,8 +1602,8 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_on_a_chunk_put_is_not_followed_and_is_a_contract_violation() {
         for status in [
-            reqwest::StatusCode::TEMPORARY_REDIRECT,
-            reqwest::StatusCode::PERMANENT_REDIRECT,
+            http::StatusCode::TEMPORARY_REDIRECT,
+            http::StatusCode::PERMANENT_REDIRECT,
         ] {
             let script = ScriptedDispatch::new([
                 session_created(),
@@ -1625,7 +1622,7 @@ mod tests {
             );
             assert_provider_fault(&error, bifrost_types::ProtocolErrorKind::ContractViolation);
             assert_eq!(requests.len(), 3, "session, the redirected PUT, cancel");
-            assert_eq!(requests[2].method, reqwest::Method::DELETE);
+            assert_eq!(requests[2].method, http::Method::DELETE);
             assert_eq!(requests[2].url.host_str(), Some("www.googleapis.com"));
             let consented = error.support_consented();
             assert!(
@@ -1647,7 +1644,7 @@ mod tests {
         let script = ScriptedDispatch::new([
             session_created(),
             network_failure(),
-            redirect_to_elsewhere(reqwest::StatusCode::TEMPORARY_REDIRECT),
+            redirect_to_elsewhere(http::StatusCode::TEMPORARY_REDIRECT),
             cancel_accepted(),
         ]);
         let error = failed_upload(&script).await;
@@ -1751,7 +1748,7 @@ mod tests {
             Some("bytes 3-6/7"),
             "the second chunk resumed exactly where Drive said it stood"
         );
-        assert_eq!(requests[3].method, reqwest::Method::DELETE);
+        assert_eq!(requests[3].method, http::Method::DELETE);
     }
 
     /// A 308 reporting every byte is a 308 that should have been a 200/201.
@@ -1827,8 +1824,8 @@ mod tests {
     }
     fn json_ok(body: &'static [u8]) -> Canned {
         Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(body),
         }
     }

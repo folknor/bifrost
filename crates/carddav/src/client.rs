@@ -13,9 +13,9 @@ use bifrost_net::AccountId;
 #[cfg(test)]
 use bifrost_net::AccountNet;
 use bifrost_types::{AccountError, AccountOperation, ErrorScope};
-use reqwest::Method;
+use http::Method;
 #[cfg(test)]
-use reqwest::header::ETAG;
+use http::header::ETAG;
 
 use crate::CardDavConfig;
 use crate::parse::{
@@ -71,7 +71,7 @@ impl DirectoryGuard {
     }
 
     fn contains_url(&self, url: &str) -> bool {
-        let Ok(mut url) = reqwest::Url::parse(url) else {
+        let Ok(mut url) = url::Url::parse(url) else {
             return false;
         };
         // Queries do not change collection membership. Compare whole ancestor
@@ -83,7 +83,7 @@ impl DirectoryGuard {
             .expect("directory lock poisoned")
             .iter()
             .any(|gateway| {
-                let Ok(mut gateway) = reqwest::Url::parse(gateway) else {
+                let Ok(mut gateway) = url::Url::parse(gateway) else {
                     return false;
                 };
                 gateway.set_query(None);
@@ -738,7 +738,7 @@ const PROPFIND_CONTACTS: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use bifrost_types::{
         AccountErrorKind, Protocol, ProtocolErrorKind, RecoveryClass, RequestErrorKind,
@@ -797,7 +797,7 @@ mod tests {
     use bifrost_types::ReconcileAction;
     use std::sync::Arc;
 
-    use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+    use http::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
     #[tokio::test]
     async fn unenforceable_contact_versions_are_refused_before_io() {
@@ -1025,10 +1025,7 @@ mod tests {
 
         for expected in [Some("stale"), None] {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                "etag",
-                reqwest::header::HeaderValue::from_static("\"fresh\""),
-            );
+            headers.insert("etag", http::header::HeaderValue::from_static("\"fresh\""));
             let script = dav_script([
                 DavResponse {
                     retry_after: None,
@@ -2232,12 +2229,9 @@ mod tests {
         .await;
     }
 
-    /// The reviewer-found hole this pins: a cross-origin hop followed inside
-    /// reqwest arrives with `Authorization` stripped and cannot get it back.
-    /// The manual re-dispatch must therefore carry fresh credentials to the
-    /// admitted target - the assertion that bites is the auth header on the
-    /// second transcript entry in the shared scenario. Its href assertion
-    /// also keeps resolution tied to the post-redirect URI.
+    /// DAV must admit the new origin before sending fresh credentials.
+    /// The second request checks authorization and the returned href checks
+    /// resolution against the final request URL.
     #[tokio::test]
     async fn cross_origin_redirect_is_redispatched_with_credentials() {
         bifrost_dav_core::test_support::discovery::redirected_home(
@@ -2802,7 +2796,7 @@ mod directory_guard_contract_tests {
     use super::*;
     use bifrost_dav_core::DavResponse;
     use bifrost_dav_core::test_support::{dav_script, scripted_dav_net, transcripts};
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     #[tokio::test]
     async fn directory_round_three_every_account_operation_is_guarded_by_default() {

@@ -18,12 +18,12 @@ use std::{
 use tokio::time::Instant;
 
 use bifrost_net_core::BandwidthDirection;
+use bifrost_net_core::tls::TlsStream;
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(unix)]
 use tokio::net::UnixStream as TokioUnixStream;
 use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs};
-use tokio_native_tls::TlsStream as TokioTlsStream;
 
 use super::DEFAULT_TLS_HANDSHAKE_TIMEOUT;
 use super::metering::{Reservation, WireMetering};
@@ -181,14 +181,10 @@ pub(crate) struct AsyncNetworkStream {
     out_grant: Option<Reservation>,
     in_admission: Option<Admission>,
     out_admission: Option<Admission>,
-    /// Pending TLS writes must be retried with their original offered length.
+    /// A pending write keeps its original offer across budget changes.
     retry_len: Option<usize>,
-    /// Test-injected peer-certificate DER, returned by
-    /// [`Self::peer_certificate_der`] ahead of the TLS session's. The
-    /// transcript harness is an in-memory duplex with no TLS, so without this
-    /// seam no hermetic test can make a certificate exist, and the
-    /// connection-level channel-binding gate (`plus_candidate` in `auth`)
-    /// would be untestable in both directions.
+    /// Scripted AUTH tests can supply a malformed or missing leaf without
+    /// having to complete a handshake with that certificate.
     #[cfg(test)]
     test_peer_certificate_der: Option<Vec<u8>>,
 }
@@ -207,6 +203,8 @@ pub(crate) trait AsyncTokioStream:
 }
 
 impl AsyncTokioStream for TcpStream {}
+#[cfg(test)]
+impl AsyncTokioStream for tokio::io::DuplexStream {}
 #[cfg(unix)]
 impl AsyncTokioStream for TokioUnixStream {}
 #[cfg(any(test, feature = "test-support"))]
@@ -219,9 +217,6 @@ impl AsyncTokioStream for crate::transport::smtp::test_support::SlowLinePeer {}
 impl AsyncTokioStream for crate::transport::smtp::test_support::SlowSinkPeer {}
 
 /// Represents the different types of underlying network streams
-// usually only one TLS backend at a time is going to be enabled,
-// so clippy::large_enum_variant doesn't make sense here
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 enum InnerAsyncNetworkStream {
     /// Plain Tokio 1.x TCP stream
@@ -230,11 +225,11 @@ enum InnerAsyncNetworkStream {
     #[cfg(unix)]
     TokioUnix(Box<dyn AsyncTokioStream>),
     /// Encrypted Tokio 1.x TCP stream
-    TokioNativeTls(TokioTlsStream<Box<dyn AsyncTokioStream>>),
+    Tls(Box<TlsStream<Box<dyn AsyncTokioStream>>>),
     /// Test-only scripted in-process peer.
     #[cfg(any(test, feature = "test-support"))]
     Transcript(Box<dyn AsyncTokioStream>),
-    /// Can't be built
+    /// The handshake owns the socket or has failed.
     None,
 }
 
@@ -329,6 +324,11 @@ impl AsyncNetworkStream {
         )))
     }
 
+    #[cfg(test)]
+    pub(super) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
+        Self::new(InnerAsyncNetworkStream::TokioTcp(Box::new(stream)))
+    }
+
     /// Wrap an arbitrary scripted stream. For peers a `Transcript` cannot
     /// express; see `AsyncSmtpConnection::from_raw_stream_for_test`.
     #[cfg(test)]
@@ -345,16 +345,8 @@ impl AsyncNetworkStream {
         self.state = state;
     }
 
-    /// Accepted coverage gap: this dial path has no hermetic test, for the
-    /// same reason as its blocking twin - reaching it needs a peer on a real
-    /// socket, which the crate's testing rules put out of scope, and the
-    /// in-process `Transcript` harness enters below the dial. The parts that
-    /// can be separated from the socket are pinned without one: the setup
-    /// deadline is driven against `StalledPeer` under paused tokio time,
-    /// including the TLS handshake leg through `upgrade_tls_stream`, and the
-    /// STARTTLS exchange is pinned up to the handshake boundary. A real TLS
-    /// handshake stays out of scope; closing that would need a production seam
-    /// substituting the connector, not another test.
+    /// The in-process tests enter after TCP connect and drive both forms
+    /// of TLS over a duplex stream.
     pub(super) async fn connect_until<T: ToSocketAddrs>(
         server: T,
         deadline: AsyncDeadline,
@@ -448,44 +440,36 @@ impl AsyncNetworkStream {
         self.state.verify()?;
         let deadline = deadline.or_bounded(DEFAULT_TLS_HANDSHAKE_TIMEOUT);
 
-        match &self.inner {
-            InnerAsyncNetworkStream::TokioTcp(_) => {
-                self.state = ConnectionState::Broken;
-
-                // get owned TcpStream
-                let tcp_stream = mem::replace(&mut self.inner, InnerAsyncNetworkStream::None);
-                let InnerAsyncNetworkStream::TokioTcp(tcp_stream) = tcp_stream else {
-                    return Err(error::internal("TCP stream missing during TLS upgrade"));
-                };
-
-                self.inner = Self::upgrade_tls_stream(tcp_stream, tls_parameters, deadline).await?;
-                self.state = ConnectionState::Ok;
-                Ok(())
+        let stream = match mem::replace(&mut self.inner, InnerAsyncNetworkStream::None) {
+            InnerAsyncNetworkStream::TokioTcp(stream) => stream,
+            #[cfg(test)]
+            InnerAsyncNetworkStream::Transcript(stream) => stream,
+            other => {
+                self.inner = other;
+                return Err(error::invalid_input(
+                    "STARTTLS is only supported on TCP connections",
+                ));
             }
-            _ => Err(error::invalid_input(
-                "STARTTLS is only supported on TCP connections",
-            )),
-        }
+        };
+        self.state = ConnectionState::Broken;
+        self.inner = Self::upgrade_tls_stream(stream, tls_parameters, deadline).await?;
+        self.state = ConnectionState::Ok;
+        Ok(())
     }
 
-    #[allow(unused_variables)]
     async fn upgrade_tls_stream(
         tcp_stream: Box<dyn AsyncTokioStream>,
         tls_parameters: TlsParameters,
         deadline: AsyncDeadline,
     ) -> Result<InnerAsyncNetworkStream, Error> {
-        let domain = tls_parameters.domain().to_owned();
-
-        use tokio_native_tls::TlsConnector;
-
-        let connector = TlsConnector::from(tls_parameters.connector);
-        let handshake = connector.connect(&domain, tcp_stream);
+        let handshake = tls_parameters
+            .connector
+            .connect(tls_parameters.domain(), tcp_stream);
         let stream = deadline
             .timeout("TLS handshake timed out", handshake)
-            .await?;
-        Ok(InnerAsyncNetworkStream::TokioNativeTls(
-            stream.map_err(error::tls)?,
-        ))
+            .await?
+            .map_err(error::tls_handshake)?;
+        Ok(InnerAsyncNetworkStream::Tls(Box::new(stream)))
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
@@ -493,33 +477,21 @@ impl AsyncNetworkStream {
             InnerAsyncNetworkStream::TokioTcp(_) => false,
             #[cfg(unix)]
             InnerAsyncNetworkStream::TokioUnix(_) => false,
-            InnerAsyncNetworkStream::TokioNativeTls(_) => true,
+            InnerAsyncNetworkStream::Tls(_) => true,
             #[cfg(any(test, feature = "test-support"))]
             InnerAsyncNetworkStream::Transcript(_) => false,
             InnerAsyncNetworkStream::None => false,
         }
     }
 
-    /// DER of the peer (server) certificate when the connection is TLS.
-    ///
-    /// See `NetworkStream::peer_certificate_der` for the contract; this is
-    /// the Tokio sibling reaching the same native-tls session through
-    /// `tokio_native_tls::TlsStream::get_ref`.
-    // Plumbing for SCRAM-PLUS channel binding; the first consumer is the
-    // SASL layer, so there is no in-crate caller yet.
-    #[allow(dead_code)]
+    /// Leaf DER for RFC 5929 channel binding.
     pub(crate) fn peer_certificate_der(&self) -> Option<Vec<u8>> {
         #[cfg(test)]
         if let Some(der) = &self.test_peer_certificate_der {
             return Some(der.clone());
         }
         match &self.inner {
-            InnerAsyncNetworkStream::TokioNativeTls(s) => s
-                .get_ref()
-                .peer_certificate()
-                .ok()
-                .flatten()
-                .and_then(|c| c.to_der().ok()),
+            InnerAsyncNetworkStream::Tls(s) => s.peer_certificate_der(),
             _ => None,
         }
     }
@@ -550,7 +522,7 @@ impl AsyncRead for AsyncNetworkStream {
             InnerAsyncNetworkStream::TokioTcp(s) => Pin::new(s).poll_read(cx, buf_for_peer),
             #[cfg(unix)]
             InnerAsyncNetworkStream::TokioUnix(s) => Pin::new(s).poll_read(cx, buf_for_peer),
-            InnerAsyncNetworkStream::TokioNativeTls(s) => Pin::new(s).poll_read(cx, buf_for_peer),
+            InnerAsyncNetworkStream::Tls(s) => Pin::new(s).poll_read(cx, buf_for_peer),
             #[cfg(any(test, feature = "test-support"))]
             InnerAsyncNetworkStream::Transcript(s) => Pin::new(s).poll_read(cx, buf_for_peer),
             InnerAsyncNetworkStream::None => {
@@ -584,10 +556,8 @@ impl AsyncWrite for AsyncNetworkStream {
         // Ready admission installs out_grant, including on a retry. Only this
         // method consumes it, after polling inner; Pending retains the grant.
         std::task::ready!(this.poll_admission(cx, AdmissionDirection::Outbound, buf.len()));
-        // A retry keeps its pending length, but never past the buffer it is
-        // handed: `AsyncWrite` lets a caller re-poll with a shorter buffer,
-        // and slicing past it would panic. A TLS session that refuses the
-        // shorter retry reports an error; that is the caller's contract.
+        // Never offer more than the original reservation on a retry.
+        // AsyncWrite permits a re-poll with a shorter buffer.
         let offer = this.retry_len.map_or_else(
             || {
                 this.out_grant
@@ -603,7 +573,7 @@ impl AsyncWrite for AsyncNetworkStream {
             InnerAsyncNetworkStream::TokioTcp(s) => Pin::new(s).poll_write(cx, buf),
             #[cfg(unix)]
             InnerAsyncNetworkStream::TokioUnix(s) => Pin::new(s).poll_write(cx, buf),
-            InnerAsyncNetworkStream::TokioNativeTls(s) => Pin::new(s).poll_write(cx, buf),
+            InnerAsyncNetworkStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
             #[cfg(any(test, feature = "test-support"))]
             InnerAsyncNetworkStream::Transcript(s) => Pin::new(s).poll_write(cx, buf),
             InnerAsyncNetworkStream::None => {
@@ -634,7 +604,7 @@ impl AsyncWrite for AsyncNetworkStream {
             InnerAsyncNetworkStream::TokioTcp(s) => Pin::new(s).poll_flush(cx),
             #[cfg(unix)]
             InnerAsyncNetworkStream::TokioUnix(s) => Pin::new(s).poll_flush(cx),
-            InnerAsyncNetworkStream::TokioNativeTls(s) => Pin::new(s).poll_flush(cx),
+            InnerAsyncNetworkStream::Tls(s) => Pin::new(s).poll_flush(cx),
             #[cfg(any(test, feature = "test-support"))]
             InnerAsyncNetworkStream::Transcript(s) => Pin::new(s).poll_flush(cx),
             InnerAsyncNetworkStream::None => {
@@ -651,13 +621,10 @@ impl AsyncWrite for AsyncNetworkStream {
             InnerAsyncNetworkStream::TokioTcp(s) => Pin::new(s).poll_shutdown(cx),
             #[cfg(unix)]
             InnerAsyncNetworkStream::TokioUnix(s) => Pin::new(s).poll_shutdown(cx),
-            InnerAsyncNetworkStream::TokioNativeTls(s) => Pin::new(s).poll_shutdown(cx),
+            InnerAsyncNetworkStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
             #[cfg(any(test, feature = "test-support"))]
             InnerAsyncNetworkStream::Transcript(s) => Pin::new(s).poll_shutdown(cx),
-            InnerAsyncNetworkStream::None => {
-                debug_assert!(false, "InnerAsyncNetworkStream::None must never be built");
-                Poll::Ready(Ok(()))
-            }
+            InnerAsyncNetworkStream::None => Poll::Ready(Ok(())),
         }
     }
 }
@@ -879,11 +846,8 @@ mod tokio_test {
     }
 
     /// A write that returned `Pending` is retried at its original length, even
-    /// when a cap is imposed in between. OpenSSL refuses a retry after
-    /// `WANT_WRITE` that is shorter than the pending write, so re-clamping the
-    /// retry to the new cap - as the per-poll clamp used to - would fail the
-    /// write instead of throttling it. The unlimited offer remains tracked at
-    /// its issued length, bounded by `MAX_OFFER`.
+    /// when a cap changes in between. The grant already offered to the
+    /// peer belongs to the original reservation, bounded by `MAX_OFFER`.
     #[tokio::test(crate = "tokio", start_paused = true)]
     async fn a_pending_retry_keeps_its_length_when_a_cap_is_imposed() {
         use crate::transport::smtp::client::metering::WireMetering;

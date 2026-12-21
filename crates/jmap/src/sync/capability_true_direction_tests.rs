@@ -329,13 +329,13 @@ async fn open(families: Families) -> Opened {
     let script = crate::test_wire::server(move |request| {
         let path = request.url.path();
         let number = server_wire.begin_request();
-        if request.method == reqwest::Method::GET && path == "/.well-known/jmap" {
+        if request.method == http::Method::GET && path == "/.well-known/jmap" {
             server_wire.session_fetch();
             return crate::test_wire::ok_json(&session);
         }
         // Blob doors are matched by verb as well as path: a GET to the
         // upload URL or a POST to a download URL is not that door.
-        if request.method == reqwest::Method::POST
+        if request.method == http::Method::POST
             && let Some(rest) = path.strip_prefix("/upload/")
             && !crate::test_wire::is_api(request)
         {
@@ -347,7 +347,7 @@ async fn open(families: Families) -> Opened {
                 Reply::CancelIntentReadback => unreachable!("resolved by the scripted wire"),
             };
         }
-        if request.method == reqwest::Method::GET
+        if request.method == http::Method::GET
             && let Some(rest) = path.strip_prefix("/download/")
         {
             let account = rest.split('/').next().unwrap_or_default().to_owned();

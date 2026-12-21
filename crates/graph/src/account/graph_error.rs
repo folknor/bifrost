@@ -18,8 +18,8 @@ use bifrost_types::{
     ProtocolErrorKind, Provider, RequestCause, ResourceKind, RetryHint, ServerCause, StateCause,
     ThrottleScope, TransmissionState, WireCause,
 };
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use http::StatusCode;
+use http::header::HeaderMap;
 
 use crate::error::{GraphError, GraphInnerError, GraphResponseError};
 use crate::ews::{EwsError, SoapFaultCode};
@@ -375,9 +375,9 @@ fn ews_transport_is_endpoint_missing(error: &bifrost_net::Error) -> bool {
         bifrost_net::Error::AttemptHistory { source, .. } => {
             ews_transport_is_endpoint_missing(source)
         }
-        bifrost_net::Error::Status { code, .. } => *code == reqwest::StatusCode::NOT_FOUND,
+        bifrost_net::Error::Status { code, .. } => *code == http::StatusCode::NOT_FOUND,
         bifrost_net::Error::UnexpectedResponse { response } => {
-            response.status == reqwest::StatusCode::NOT_FOUND
+            response.status == http::StatusCode::NOT_FOUND
         }
         _ => false,
     }
@@ -393,7 +393,7 @@ pub(crate) fn ews_error_to_account_error(error: EwsError, ctx: GraphErrorContext
     debug_assert!(matches!(ctx.protocol, Protocol::Ews));
     let endpoint_missing = match &error {
         EwsError::Transport(error) => ews_transport_is_endpoint_missing(error),
-        EwsError::HttpStatus { status, .. } => *status == reqwest::StatusCode::NOT_FOUND,
+        EwsError::HttpStatus { status, .. } => *status == http::StatusCode::NOT_FOUND,
         _ => false,
     };
     // HTTP addresses the EWS endpoint. GetItem's SOAP reply owns item absence.

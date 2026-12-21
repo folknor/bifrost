@@ -7,7 +7,7 @@
 use bifrost_net::ReplayPolicy;
 use bifrost_types::WorkClass;
 use bytes::Bytes;
-use reqwest::{Method, header::HeaderMap};
+use http::{Method, header::HeaderMap};
 
 use crate::client::{GraphClient, Resource};
 use crate::error::GraphError;
@@ -43,8 +43,8 @@ impl BatchLeg {
         let mut headers = HeaderMap::new();
         if let Some(entries) = &item.headers {
             for (name, value) in entries {
-                let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
-                let value = reqwest::header::HeaderValue::from_str(value).ok()?;
+                let name = http::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+                let value = http::header::HeaderValue::from_str(value).ok()?;
                 // Case aliases must not overwrite a guard in HashMap iteration
                 // order. Presence of any precondition prevents replay.
                 headers.append(name, value);
@@ -338,8 +338,8 @@ pub(crate) fn response_parts(
     if let Some(entries) = &item.headers {
         for (name, value) in entries {
             if let (Ok(name), Ok(value)) = (
-                reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-                reqwest::header::HeaderValue::from_str(value),
+                http::header::HeaderName::from_bytes(name.as_bytes()),
+                http::header::HeaderValue::from_str(value),
             ) {
                 headers.append(name, value);
             }

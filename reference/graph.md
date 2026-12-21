@@ -57,7 +57,7 @@ to stop without hiding the outcome of an already admitted write. What
 Every request declares its `ReplayPolicy` at the call site; Graph's choices
 are on [graph/mail-writes.md](graph/mail-writes.md#replay-policy) and, for
 EWS streaming, [graph/push.md](graph/push.md#ews-streaming-mode). REST and
-auxiliary funnels take `reqwest::Method` through net's typed request
+auxiliary funnels take `http::Method` through net's typed request
 builder, and REST header options are named `RequestOptions` fields (`prefer`,
 `eventual_consistency`). Auxiliary requests are intrinsically unmetered and
 take no `Resource` argument. Generic net translation receives

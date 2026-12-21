@@ -216,7 +216,7 @@ impl GmailApi {
         let response = self
             .execute(
                 &url,
-                reqwest::Method::GET,
+                http::Method::GET,
                 None::<&()>,
                 bifrost_net::ReplayPolicy::Idempotent,
             )

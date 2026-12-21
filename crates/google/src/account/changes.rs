@@ -345,7 +345,7 @@ mod tests {
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use bytes::Bytes;
     use futures::StreamExt;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
     use serde_json::json;
@@ -594,7 +594,7 @@ mod tests {
     fn ok_json(value: serde_json::Value) -> Canned {
         Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(serde_json::to_vec(&value).expect("fixture serializes")),
         }
     }

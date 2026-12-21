@@ -29,10 +29,13 @@ metrics = ["dep:metrics", "bifrost-net-core/metrics"]
 bifrost-net-core = { workspace = true }
 bifrost-sasl = { workspace = true }
 bifrost-types = { workspace = true }
-reqwest = { workspace = true, features = ["native-tls", "stream", "json", "http2"] }
-native-tls = { workspace = true }
+straumr-tls = { workspace = true, features = ["tokio"] }
+straumr-http = { workspace = true }
+# ForwardProxy::response names the core status type.
+straumr-http-core = { workspace = true }
+straumr-proxy = { workspace = true }
+url = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "net", "io-util"] }
-tokio-util = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 thiserror = { workspace = true }
@@ -44,20 +47,12 @@ serde_json = { workspace = true }
 zeroize = { workspace = true }
 uuid = { workspace = true }
 http = { workspace = true }
-http-body = { workspace = true }
-h2 = { workspace = true }
 
-hyper-util = { version = "0.1.21", features = ["client-proxy", "client-legacy"] }
-tokio-native-tls = { workspace = true }
-base64 = { workspace = true }
 metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio-util = { workspace = true, features = ["compat"] }
 tracing-subscriber = { workspace = true }
 metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "io-util"] }
 http = { workspace = true }
-# Drive hyper-util's real CONNECT tunnel through a reqwest connector layer, so
-# the proxy-407 recognition is pinned against the wrapping reqwest applies.
-hyper-util = { version = "0.1.21", features = ["client-proxy", "client-legacy", "tokio"] }
-tower = { version = "0.5.3", default-features = false }

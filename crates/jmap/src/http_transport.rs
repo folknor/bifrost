@@ -7,7 +7,7 @@ use bifrost_net::{
     RedirectPolicy,
 };
 use bytes::Bytes;
-use reqwest::header;
+use http::header;
 
 use crate::client::Authorization;
 use crate::core::transport::TransportError;
@@ -25,7 +25,7 @@ enum HttpMethod {
 ///
 /// Routes through the shared HTTP pipeline for retry, metering, and
 /// token handling.
-pub(crate) struct ReqwestTransport {
+pub(crate) struct HttpTransport {
     net: AccountNet,
     headers: header::HeaderMap,
     authorization: Authorization,
@@ -43,7 +43,7 @@ pub(crate) struct ReqwestTransport {
     pub(crate) script: Option<Arc<bifrost_net::test_support::ScriptedDispatch>>,
 }
 
-impl ReqwestTransport {
+impl HttpTransport {
     #[cfg(feature = "websockets")]
     pub(crate) fn ws_authorization(&self) -> &Authorization {
         // The transport is the credential owner for HTTP, SSE and WebSocket.
@@ -157,7 +157,7 @@ impl ReqwestTransport {
         spec.execution_timeout = Some(timeout);
         spec.user_agent = concat!("bifrost-jmap/", env!("CARGO_PKG_VERSION")).to_string();
         spec.follow_redirects = FollowRedirects::Enabled(redirect_policy);
-        // TLS trust belongs to the Net's reqwest client, not AccountSpec.
+        // TLS trust belongs to the Net's HTTP client, not AccountSpec.
         // Without an injected Net, choose the process-shared client matching
         // the factory's TLS setting. With one, the supplied Net owns HTTP
         // trust and process coordination, including WebSocket routing and TLS.
@@ -319,7 +319,7 @@ impl ReqwestTransport {
     }
 
     fn handle_response(
-        status: reqwest::StatusCode,
+        status: http::StatusCode,
         body: bytes::Bytes,
     ) -> Result<bytes::Bytes, TransportError> {
         if status.is_success() {
@@ -338,7 +338,7 @@ impl ReqwestTransport {
     }
 }
 
-impl ReqwestTransport {
+impl HttpTransport {
     /// Unmeasured shorthand for tests; production reads the byte count.
     #[cfg(test)]
     pub(crate) async fn api_request(
@@ -452,7 +452,7 @@ impl ReqwestTransport {
     }
 }
 
-impl ReqwestTransport {
+impl HttpTransport {
     pub(crate) async fn download_stream(
         &self,
         url: &str,
@@ -524,12 +524,12 @@ where
     Bytes::from(body)
 }
 
-impl ReqwestTransport {
+impl HttpTransport {
     pub(crate) async fn open_sse(
         &self,
         url: &str,
         last_event_id: Option<&str>,
-    ) -> Result<ReqwestByteStream, TransportError> {
+    ) -> Result<HttpByteStream, TransportError> {
         let mut request = self
             .net
             .get(url)
@@ -546,7 +546,7 @@ impl ReqwestTransport {
             .map_err(transport_error_from_net)?;
 
         if response.status().is_success() {
-            return Ok(ReqwestByteStream {
+            return Ok(HttpByteStream {
                 inner: response.body,
             });
         }
@@ -578,17 +578,17 @@ impl ReqwestTransport {
     }
 }
 
-/// Adapter that converts reqwest's `Bytes` stream into `Vec<u8>` chunks.
+/// Adapter that converts bifrost-net's `Bytes` stream into `Vec<u8>` chunks.
 ///
 /// Constructed only by `open_sse`, which the Account impl does not
 /// currently drive: EventSource is built and tested as the RFC 8620
 /// mandatory push channel ahead of being wired as the sync-layer fallback.
 #[allow(dead_code)]
-pub(crate) struct ReqwestByteStream {
+pub(crate) struct HttpByteStream {
     inner: bifrost_net::ByteStream,
 }
 
-impl Stream for ReqwestByteStream {
+impl Stream for HttpByteStream {
     type Item = Result<Vec<u8>, TransportError>;
 
     fn poll_next(
@@ -605,7 +605,7 @@ impl Stream for ReqwestByteStream {
     }
 }
 
-impl Unpin for ReqwestByteStream {}
+impl Unpin for HttpByteStream {}
 
 fn transport_error_from_net(error: bifrost_net::Error) -> TransportError {
     // Preserve the original net error so the JMAP conversion boundary
@@ -644,7 +644,7 @@ mod tests {
     #[tokio::test]
     async fn basic_auth_attaches_without_a_bearer_token_source() {
         let net = Net::new(bifrost_net::NetConfig::default()).expect("test net builds");
-        let transport = ReqwestTransport::new_with_net(
+        let transport = HttpTransport::new_with_net(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("user", "password")),
             AccountId("basic-without-token-source".to_owned()),
@@ -662,7 +662,7 @@ mod tests {
     async fn blobs_bypass_json_buffer_limit_and_keep_streaming_and_buffered_doors() {
         use futures::StreamExt;
         let script = ScriptedDispatch::new((0..3).map(|_| Canned::Stream {
-            status: reqwest::StatusCode::OK,
+            status: http::StatusCode::OK,
             headers: header::HeaderMap::new(),
             chunks: vec![Bytes::from_static(b"ab"), Bytes::from_static(b"cd")],
         }));
@@ -701,7 +701,7 @@ mod tests {
 
     #[test]
     fn independently_built_transports_share_the_process_net() {
-        let first = ReqwestTransport::new(
+        let first = HttpTransport::new(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("one", "secret")),
             AccountId("first".to_owned()),
@@ -710,7 +710,7 @@ mod tests {
             Arc::new(HashSet::new()),
         )
         .expect("first transport builds");
-        let second = ReqwestTransport::new(
+        let second = HttpTransport::new(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("two", "secret")),
             AccountId("second".to_owned()),
@@ -731,7 +731,7 @@ mod tests {
             AccountSpec::new(None),
         );
         let account_id = AccountId("jmap-injected".to_owned());
-        let transport = ReqwestTransport::new_with_net(
+        let transport = HttpTransport::new_with_net(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("user", "secret")),
             account_id.clone(),
@@ -748,8 +748,8 @@ mod tests {
         assert!(transport.websocket_net().shares_transport_with(&witness));
     }
 
-    fn scripted_transport(script: &Arc<ScriptedDispatch>) -> ReqwestTransport {
-        ReqwestTransport::scripted_with_retry(script, bifrost_net::RetryPolicy::default())
+    fn scripted_transport(script: &Arc<ScriptedDispatch>) -> HttpTransport {
+        HttpTransport::scripted_with_retry(script, bifrost_net::RetryPolicy::default())
     }
 
     /// The session's `maxConcurrentRequests` bounds API requests across
@@ -758,7 +758,7 @@ mod tests {
     /// before answering, so an ungated burst is genuinely concurrent.
     #[tokio::test]
     async fn session_limits_gate_api_and_upload_requests_separately() {
-        let ok = || bifrost_net::test_support::canned(reqwest::StatusCode::OK, b"{}");
+        let ok = || bifrost_net::test_support::canned(http::StatusCode::OK, b"{}");
 
         let api_script = ScriptedDispatch::yielding((0..4).map(|_| ok()));
         let api = scripted_transport(&api_script);
@@ -812,7 +812,7 @@ mod tests {
     #[tokio::test]
     async fn blob_requests_disable_the_total_deadline() {
         let script = ScriptedDispatch::new(
-            (0..5).map(|_| bifrost_net::test_support::canned(reqwest::StatusCode::OK, b"{}")),
+            (0..5).map(|_| bifrost_net::test_support::canned(http::StatusCode::OK, b"{}")),
         );
         let transport = scripted_transport(&script);
 
@@ -876,7 +876,7 @@ mod tests {
     #[tokio::test]
     async fn event_source_suppresses_the_ordinary_request_deadline() {
         let script = ScriptedDispatch::new([Canned::Stream {
-            status: reqwest::StatusCode::OK,
+            status: http::StatusCode::OK,
             headers: header::HeaderMap::new(),
             chunks: Vec::new(),
         }]);
@@ -884,7 +884,7 @@ mod tests {
         spec.execution_timeout = Some(Duration::from_secs(30));
         let account = scripted_net(&script, bifrost_net::NetConfig::default())
             .attach_account(AccountId("sse-timeout".to_owned()), spec);
-        let transport = ReqwestTransport {
+        let transport = HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
             authorization: Authorization::from_credentials_for_test(Credentials::basic(
@@ -916,14 +916,14 @@ mod tests {
             header::HeaderValue::from_static("application/json"),
         );
         let script = ScriptedDispatch::new([Canned::Stream {
-            status: reqwest::StatusCode::PERMANENT_REDIRECT,
+            status: http::StatusCode::PERMANENT_REDIRECT,
             headers,
             chunks: vec![bytes::Bytes::from_static(b"{\"why\":\"gone\"}")],
         }]);
         let spec = AccountSpec::new(Some(Arc::new(StaticTokenSource::new("token", None))));
         let account = scripted_net(&script, bifrost_net::NetConfig::default())
             .attach_account(AccountId("sse-3xx-body".to_owned()), spec);
-        let transport = ReqwestTransport {
+        let transport = HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
             authorization: Authorization::from_credentials_for_test(Credentials::basic(
@@ -953,7 +953,7 @@ mod tests {
     fn passed_through_problem_body_keeps_shared_classification() {
         let error = TransportError::from_net(bifrost_net::Error::UnexpectedResponse {
             response: bifrost_net::error::FinalResponse {
-                status: reqwest::StatusCode::NOT_MODIFIED,
+                status: http::StatusCode::NOT_MODIFIED,
                 headers: header::HeaderMap::new(),
                 body: Bytes::from_static(
                     br#"{"type":"urn:ietf:params:jmap:error:limit","status":429}"#,
@@ -990,7 +990,7 @@ mod tests {
 }
 
 #[cfg(test)]
-impl ReqwestTransport {
+impl HttpTransport {
     /// A Basic-auth transport over a scripted net whose account default retry
     /// policy is `policy`. Fetches no session.
     pub(crate) fn scripted_with_retry(
@@ -1005,7 +1005,7 @@ impl ReqwestTransport {
         let account =
             bifrost_net::test_support::scripted_net(script, bifrost_net::NetConfig::default())
                 .attach_account(AccountId("api-limit".to_owned()), spec);
-        ReqwestTransport {
+        HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
             authorization: Authorization::from_credentials_for_test(
@@ -1049,13 +1049,13 @@ mod replay_tests {
                     transmission_state: bifrost_net::TransmissionState::InFlight,
                     source: None,
                 }),
-                canned(reqwest::StatusCode::OK, b"{}"),
+                canned(http::StatusCode::OK, b"{}"),
             ]);
             let mut policy = bifrost_net::RetryPolicy::default();
             policy.max_attempts = 2;
             policy.initial_backoff = Duration::ZERO;
             policy.max_backoff = Duration::ZERO;
-            let transport = ReqwestTransport::scripted_with_retry(&script, policy);
+            let transport = HttpTransport::scripted_with_retry(&script, policy);
             let result = transport
                 .api_request("https://jmap.test/api", vec![], replay)
                 .await;

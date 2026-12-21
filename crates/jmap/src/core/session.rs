@@ -1225,7 +1225,7 @@ mod tests {
         for (value, escaped) in [(".", "%252E"), ("..", "%252E%252E")] {
             let prefix = "https://example.test/download/account/blob/";
             let expanded = format!("{prefix}{}", super::encode_template_value_at(value, prefix));
-            let parsed = reqwest::Url::parse(&expanded).unwrap();
+            let parsed = url::Url::parse(&expanded).unwrap();
             assert_eq!(parsed.path(), format!("/download/account/blob/{escaped}"));
             assert_eq!(
                 super::encode_template_value_at(value, "https://example.test/?name="),

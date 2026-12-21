@@ -784,7 +784,7 @@ END:VCARD</C:address-data>
         assert_eq!(
             report.classify(),
             MultigetOutcome::CompleteFailure {
-                status: reqwest::StatusCode::UNAUTHORIZED
+                status: http::StatusCode::UNAUTHORIZED
             }
         );
     }

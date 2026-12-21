@@ -37,7 +37,7 @@ fn shared_account() -> GraphAccount {
 async fn an_extended_property_clear_evicts_the_message_etag() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({
             "responses": [
                 {"id":"0", "status":204},
@@ -76,7 +76,7 @@ async fn an_extended_property_clear_evicts_the_message_etag() {
 async fn write_batch_drains_past_a_failure_to_evict_a_later_destroy_etag() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         json!({
             "responses": [
                 {"id":"0", "status":400, "body":{"error":{"code":"BadRequest"}}},
@@ -132,11 +132,11 @@ async fn a_foreign_message_write_rides_the_primary_clients_script() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"id": "AAMkmsg", "changeKey": "ck"}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"responses": [{"id": "0", "status": 200}]}),
         ),
     ]);
@@ -301,7 +301,7 @@ fn setting_an_ordinary_category_is_a_read_modify_write_over_the_existing_array()
 #[tokio::test]
 async fn partial_commit_batch_keeps_success_refusal_and_missing_siblings() {
     let client = GraphClient::new("token");
-    client.script_rest([ScriptedRestResponse::json(reqwest::StatusCode::OK, json!({"responses":[
+    client.script_rest([ScriptedRestResponse::json(http::StatusCode::OK, json!({"responses":[
         {"id":"1", "status":403, "body":{"error":{"code":"ErrorAccessDenied","message":"denied"}}},
         {"id":"0", "status":200, "body":{"id":"new-a"}}
     ]}))]);
@@ -459,11 +459,11 @@ async fn successful_pim_patches_discard_the_pre_write_validator() {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "m1", "changeKey": "before"}),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"responses": [{"id": "0", "status": status}]}),
             ),
         ]);

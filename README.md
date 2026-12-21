@@ -15,7 +15,7 @@ Each of these implements the shared `Account` trait from `bifrost-types`, so a c
 | Crate | Description |
 |---|---|
 | [`bifrost-jmap`](crates/jmap) | JMAP mail, contacts, calendars and sieve (RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14) |
-| [`bifrost-imap`](crates/imap) | IMAP mail (daaki-derived, tokio + native-tls), with ManageSieve filters and optional CalDAV / CardDAV composition |
+| [`bifrost-imap`](crates/imap) | IMAP mail (daaki-derived, tokio + straumr-tls), with ManageSieve filters and optional CalDAV / CardDAV composition |
 | [`bifrost-google`](crates/google) | Gmail, Google Calendar and People contacts |
 | [`bifrost-graph`](crates/graph) | Microsoft Graph mail, calendars and contacts, with Exchange Web Services and Autodiscover where Graph falls short |
 | [`bifrost-caldav`](crates/caldav) | CalDAV calendars |
@@ -25,7 +25,7 @@ Each of these implements the shared `Account` trait from `bifrost-types`, so a c
 
 | Crate | Description |
 |---|---|
-| [`bifrost-smtp`](crates/smtp) | SMTP submission and LMTP (lettre-derived, native-tls) |
+| [`bifrost-smtp`](crates/smtp) | SMTP submission and LMTP (lettre-derived, straumr-tls) |
 | [`bifrost-sync`](crates/sync) | Sync engine over any `Account`: scheduling, backfill, push reconciliation, mutation pipeline |
 | [`bifrost-types`](crates/types) | The `Account` trait, sync events, capabilities and the shared error model |
 | [`bifrost-mime`](crates/mime) | RFC 5322 / MIME parsing, header decoding, body selection and message rendering |
@@ -60,4 +60,4 @@ This product includes software originally developed by the lettre authors as the
 
 The `bifrost-smtp` crate descends from that work.
 
-This product includes software originally developed by Anees Iqbal as the [`daaki-imap`](https://github.com/steelbrain/daaki) crate, licensed under MIT. The `bifrost-imap` crate descends from daaki commit `e81a169c52afee65eb8a2fdfd252f8ebaacdb997`; local changes include bifrost workspace metadata, a tokio plus native-tls transport policy, and parser migration work for nom 8.
+This product includes software originally developed by Anees Iqbal as the [`daaki-imap`](https://github.com/steelbrain/daaki) crate, licensed under MIT. The `bifrost-imap` crate descends from daaki commit `e81a169c52afee65eb8a2fdfd252f8ebaacdb997`; local changes include bifrost workspace metadata, a tokio plus straumr-tls transport policy, and parser migration work for nom 8.

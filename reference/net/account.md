@@ -26,6 +26,7 @@ crates/net/src/
   rate.rs          RateLimitGovernor + HostBucket
   registry_key.rs  HoldKey, LimitKey, QuotaScope
   retry.rs         RetryPolicy
+  wire.rs          straumr pools, single-attempt HTTP and error mapping
   upload.rs        exact-sized UploadBody + admission-aware header clock
   pagination.rs    check_next walk admission
   resumable.rs     UploadDriver chunk windows
@@ -49,6 +50,7 @@ crates/net-core/src/
   http_status.rs   StatusPolicy + classify_status
   metered_stream.rs MeteredStream
   precedence.rs    work-class queue ordering
+  tls.rs           shared TLS connector and stream adapters
   retry_after.rs   Retry-After parsing anchored at receipt
 ```
 
@@ -71,18 +73,32 @@ single-flight refresher at attach time ([auth.md](auth.md#coordinated-sources));
 with `without_bearer_auth()`. Leaving bearer auth enabled without a token
 source fails locally as `InvalidRequest` before dispatch.
 
-`Net::new` returns `Error::InvalidRequest` for bad TLS or client data:
-corrupt root cert DER, reqwest rejecting the re-encoded DER, or a
-client-builder failure. These map to `Request(Malformed)`, not a retryable
-transport setup failure.
+`Net::new` returns `Error::InvalidRequest` for invalid TLS, explicit proxy or
+pool settings. These map to `Request(Malformed)`.
 
 ## Shared clients and TLS trust
 
-TLS is `native-tls` only; no crate depends on `rustls`. `NetConfig` takes a
-`Vec<native_tls::Certificate>` of extra roots (`with_root_cert` pushes one
-and returns `self`) and a `dangerous_accept_invalid_certs` flag for
-self-signed fixtures. These belong to the shared reqwest client, so they
-cannot vary per account; they decide which shared client an account joins.
+`bifrost_net::tls` re-exports the net-core TLS module. `TlsConnector` wraps
+straumr-tls and accepts DNS names and bare IP addresses. Its builder selects
+platform roots, extra roots, client identity, minimum version (TLS 1.2 or
+1.3), certificate policy and Extended Master Secret policy. `connect` and
+`connect_blocking` wrap caller-owned streams. Callers set the deadline.
+
+`NetConfig::root_certs` adds `tls::RootCertificate` values to platform trust.
+Use `from_der` or `from_pem` and chain `with_root_cert` for each private CA.
+`dangerous_accept_invalid_certs` bypasses verification for fixtures.
+`require_extended_master_secret` defaults to true. Set it to false only for
+a deployment with TLS 1.2 peers that lack RFC 7627 support.
+`is_extended_master_secret_required` recognizes that HTTP refusal, including
+through attempt history. For upgrade handshakes use the same method on
+`tls::TlsError`.
+
+Every account on a Net shares its TLS connector. HTTP offers HTTP/2 with
+HTTP/1.1 fallback over TLS and uses HTTP/1.1 for cleartext. The HTTPS proxy
+and origin each authenticate with the Net's policy. The direct pool and
+each proxy pool allow 1024 origins, 1024 live connections, 256 connections
+per host and 128 streams per HTTP/2 connection. A zero idle timeout or idle
+count disables reuse. A zero ping interval disables keepalives at HTTP/2.
 
 `Net::shared_default()` is a process-wide `OnceLock<Net>` from
 `NetConfig::default()`, the registration target for protocol constructors
@@ -153,9 +169,9 @@ keeps a frozen counter snapshot while new lookups return zero.
 ## Dispatch seam and test support
 
 The request loop sends through a crate-private `Dispatch` trait. Production
-delegates to reqwest; tests install a scripted dispatcher that takes real
-reqwest request builders and returns in-process responses or typed transport
-errors. That covers retry, authentication, redirect, range, metering and
+uses `straumr_http::Client`. Tests install a scripted dispatcher that
+consumes the same upload reader and returns in-process responses or typed
+transport errors. That covers retry, authentication, redirect, range, metering and
 cancellation without sockets. `Dispatch::dial` owns the raw TCP dial beneath
 `connect_tunnel` (the origin when routed directly, the proxy otherwise). It
 is a required method, so a double that replaces `send` cannot inherit a path
@@ -169,8 +185,10 @@ streamed response, a body that fails or stalls, a transport error, or no
 answer), `ScriptedDispatch`, the `canned`, `canned_owned` and
 `canned_with_headers` constructors, and the `scripted_net` and
 `scripted_account` builders. Consumers enable it as a dev-dependency. The
-trait stays private because its signature is in reqwest types, and keeping
-reqwest out of the public API is why `RequestBuilder` exists.
+trait stays private. Scripted Nets default to direct routing so tests never
+read desktop settings or fetch a proxy script. Set an explicit proxy to
+exercise routing. Scripted accounts share the default TLS connector within
+a test process to avoid reparsing the platform store for each fixture.
 
 Account crates cannot construct a `Response`, so without this double each
 grew its own above `AccountNet` and re-derived the status contract, where a
@@ -199,8 +217,8 @@ through it.
 Request snapshots record the exact body size hint and the emitted byte count
 separately; the dispatcher checks they agree and checks an explicit
 `Content-Length` against the emitted bytes. It does not synthesize
-`Content-Length`. Production uses `Body::wrap(UploadBody)` because the exact
-size hint is hyper's framing input, which `Body::wrap_stream` would lose.
+`Content-Length`. Production passes the exact reader length to
+`straumr_http::Body::tokio` for framing.
 Outcomes are consumed at arrival under the snapshot lock, even when the
 dispatch is later cancelled.
 

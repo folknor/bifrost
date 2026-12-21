@@ -550,7 +550,7 @@ mod replay_tests {
                     source: None,
                 }),
                 bifrost_net::test_support::canned(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     br#"{"value":[{"sourceId":"f1","targetId":"ews-f1"}]}"#,
                 ),
             ],

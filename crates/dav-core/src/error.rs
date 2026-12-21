@@ -13,7 +13,7 @@ use bifrost_types::{
     RequestErrorKind, ResourceKind, RetryHint, ServerErrorKind, TransmissionState, TransportCause,
     TransportErrorKind, WireCause,
 };
-use reqwest::StatusCode;
+use http::StatusCode;
 
 /// Which DAV dialect an error is being minted for.
 ///
@@ -623,9 +623,9 @@ mod tests {
     #[test]
     fn status_headers_preserve_retry_timing_and_account_throttle_scope() {
         use bifrost_types::ThrottleScope;
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         headers.insert(
-            reqwest::header::RETRY_AFTER,
+            http::header::RETRY_AFTER,
             "300".parse().expect("valid header"),
         );
         // bifrost-net anchors a delta when the response arrives; the ladder
@@ -683,9 +683,9 @@ mod tests {
             ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
             ("Fri, 01 Jan 2100 00:00:00 GMT", 4_102_444_800),
         ] {
-            let mut headers = reqwest::header::HeaderMap::new();
+            let mut headers = http::header::HeaderMap::new();
             headers.insert(
-                reqwest::header::RETRY_AFTER,
+                http::header::RETRY_AFTER,
                 value.parse().expect("valid header"),
             );
             let hint = Some(RetryHint::At(
@@ -1253,7 +1253,7 @@ mod net_policy_tests {
                     bifrost_net::Error::RetryBudgetExhausted {
                         final_response: Some(bifrost_net::FinalResponse {
                             status: code,
-                            headers: reqwest::header::HeaderMap::new(),
+                            headers: http::header::HeaderMap::new(),
                             body: bytes::Bytes::new(),
                             retry_after: None,
                         }),
@@ -1291,8 +1291,8 @@ mod net_policy_tests {
         for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
             let error = net_account_error(
                 bifrost_net::Error::Status {
-                    code: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                    headers: reqwest::header::HeaderMap::new(),
+                    code: http::StatusCode::TOO_MANY_REQUESTS,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::new(),
                     retry_after: None,
                 },

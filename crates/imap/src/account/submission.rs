@@ -65,7 +65,7 @@ pub struct SmtpSubmissionConfig {
     pub sent_filing_deadline: Option<Duration>,
     /// Caller-built TLS connector for the submission transport, set with
     /// [`SmtpSubmissionConfig::with_tls_connector`].
-    pub(crate) tls_connector: Option<native_tls::TlsConnector>,
+    pub(crate) tls_connector: Option<crate::tls::TlsConnector>,
 }
 
 impl SmtpSubmissionConfig {
@@ -122,7 +122,7 @@ impl SmtpSubmissionConfig {
         self
     }
 
-    /// Use a caller-built `native_tls::TlsConnector` for the submission
+    /// Use a caller-built `crate::tls::TlsConnector` for the submission
     /// TLS handshake, mirroring `ImapConfig::with_tls_connector`. This is
     /// how a consumer trusts an extra root certificate (a development
     /// relay's self-signed certificate, a corporate CA) without disabling
@@ -132,7 +132,7 @@ impl SmtpSubmissionConfig {
     /// `SubmissionTls::StartTls` (STARTTLS stays required); with
     /// `SubmissionTls::None` there is no handshake and it is unused.
     #[must_use]
-    pub fn with_tls_connector(mut self, connector: native_tls::TlsConnector) -> Self {
+    pub fn with_tls_connector(mut self, connector: crate::tls::TlsConnector) -> Self {
         self.tls_connector = Some(connector);
         self
     }
@@ -255,9 +255,15 @@ impl SubmissionTransport {
                 e.to_string().into(),
             ))
         };
-        let mut builder = bifrost_smtp::submission::SubmissionConfig::new(&cfg.host, cfg.tls)
-            .map_err(smtp_config_err)?
-            .transport;
+        // A private trust store must work even if the platform store cannot
+        // be loaded. Install the caller's TLS mode before building the pool.
+        let mut builder = if let Some(tls) = custom_tls(cfg) {
+            bifrost_smtp::AsyncSmtpTransport::builder_dangerous(&cfg.host).tls(tls)
+        } else {
+            bifrost_smtp::submission::SubmissionConfig::new(&cfg.host, cfg.tls)
+                .map_err(smtp_config_err)?
+                .transport
+        };
 
         // Submission and IMAP share one account budget in each direction.
         builder = builder
@@ -269,9 +275,6 @@ impl SubmissionTransport {
         }
         if let Some(pool) = &cfg.pool {
             builder = builder.pool_config(pool.clone());
-        }
-        if let Some(tls) = custom_tls(cfg) {
-            builder = builder.tls(tls);
         }
 
         #[cfg(test)]
@@ -958,7 +961,10 @@ mod tests {
     #[tokio::test]
     async fn a_custom_tls_connector_keeps_the_configured_tls_mode() {
         use bifrost_smtp::transport::smtp::Tls;
-        let connector = native_tls::TlsConnector::builder().build().unwrap();
+        let connector = crate::tls::TlsConnector::builder()
+            .platform_roots(false)
+            .build()
+            .unwrap();
         let cfg = |tls| {
             SmtpSubmissionConfig::new(
                 "smtp.example.com",

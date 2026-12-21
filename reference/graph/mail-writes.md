@@ -541,10 +541,13 @@ validates the resource. The 206 and `Content-Range` contract is net's (see
 ## Hosting attachments on OneDrive
 
 `host_attachment` (`cloud.rs`) runs a resumable upload and `createLink` in
-one call. Session and link POSTs go through `GraphClient::post` (conflict
-`rename`); chunk PUTs and the session cancel go through `execute_aux` with
-`AuxTarget::Anonymous` (no bearer, redirects disabled), through
-`AccountNet::session_request`, which also redacts URL diagnostics.
+one call. The session POST encodes the filename as one URL path segment
+and preserves its original spelling in the JSON body. Both POSTs use
+`GraphClient::post`. Session creation requests `rename` on conflict.
+
+Chunk PUTs and the session cancel use `execute_aux` with
+`AuxTarget::Anonymous`. This selects `AccountNet::session_request`, which
+omits the bearer, disables redirects and redacts URL diagnostics.
 `bifrost_net::resumable::UploadDriver` owns chunk windows and
 `Content-Range` (see
 [net/request.md "Page walks and resumable uploads"](../net/request.md#page-walks-and-resumable-uploads)).

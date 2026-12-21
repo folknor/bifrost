@@ -4,7 +4,7 @@
 `bifrost-google`, `bifrost-graph` and, through `bifrost-dav-core`,
 `bifrost-caldav` and `bifrost-carddav`. It owns the HTTP/2 connection pool,
 OAuth bearer refresh, the retry budget, per-host rate limits, concurrency
-claims, bandwidth metering and caps, native-tls, proxy routing, W3C Trace
+claims, bandwidth metering and caps, TLS, proxy routing, W3C Trace
 Context propagation and request telemetry. `bifrost-net-core` sits beneath it
 with the account plumbing every protocol shares. This page lists the
 subsystem pages and holds only the contracts every subsystem shares; read the
@@ -43,13 +43,14 @@ Each page covers one subsystem:
 without an HTTP client: `Credentials` and the TLS mode vocabulary,
 `TokenSource` and `OAuthRefresher`, the bandwidth budget, registry, meter and
 `MeteredStream`, hold values, the attempt ledger, the `Error` type with its
-status policy and `AccountError` projection, and `Retry-After` parsing. It
-depends on `http` for status and header vocabulary only. `bifrost-net`
+status policy and `AccountError` projection, `Retry-After` parsing and the
+shared [TLS connector](net/account.md#shared-clients-and-tls-trust). It
+uses `http` only for status and header vocabulary. `bifrost-net`
 re-exports those modules under the same paths (`bifrost_net::auth`,
 `bifrost_net::error`), so both spellings name one definition.
 
 The split keeps `bifrost-smtp` and `bifrost-imap`, which have their own
-TCP/TLS stacks, off reqwest, hyper and h2. They depend on net-core only; IMAP
+TCP/TLS stacks, off the HTTP, proxy and WebSocket crates. IMAP
 reaches `bifrost-net` only through its optional `dav` feature for composed
 CardDAV and CalDAV. `scripts/check_http_free.py` enforces it.
 
@@ -62,7 +63,7 @@ let net = Net::new(NetConfig::default())?;          // process-wide
 let account = net.attach_account(account_id, spec);  // per-account
 ```
 
-- **`Net`**: the reqwest client, the rate governor, the bandwidth meter and
+- **`Net`**: the straumr HTTP pools, the rate governor, the bandwidth meter and
   registry, the hold registry and the proxy snapshot. Cloning it is one
   `Arc` bump. Accounts on one `Net` share host quotas, so several Gmail or
   Graph accounts coordinate.

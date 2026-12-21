@@ -103,9 +103,9 @@ async fn direct_draft_writes_evict_only_after_success() {
         for succeeds in [true, false] {
             let client = GraphClient::new("token");
             let status = if succeeds {
-                reqwest::StatusCode::NO_CONTENT
+                http::StatusCode::NO_CONTENT
             } else {
-                reqwest::StatusCode::FORBIDDEN
+                http::StatusCode::FORBIDDEN
             };
             client.script_rest([ScriptedRestResponse::empty(status)]);
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
@@ -172,7 +172,7 @@ fn threading_of(body: &Value) -> Vec<(String, String)> {
 async fn a_structured_reply_carries_its_threading_on_every_door() {
     use super::super::drafts::{IN_REPLY_TO_PROPERTY_ID, REFERENCES_PROPERTY_ID, draft_create};
     use super::super::send::send_message;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let client = GraphClient::new("token");
     client.script_rest([
@@ -269,7 +269,7 @@ async fn a_references_entry_holding_whitespace_is_refused_before_any_write() {
 
 #[tokio::test]
 async fn a_threading_clear_deletes_the_properties_after_the_patch() {
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let clear = |patch: &mut DraftPatch| {
         patch.in_reply_to = Some(None);
@@ -331,7 +331,7 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
         .zip(["String 0x1042", "String 0x1039"])
     {
         assert_eq!(request.method, "DELETE");
-        let url = reqwest::Url::parse(&request.url).unwrap();
+        let url = url::Url::parse(&request.url).unwrap();
         let path = url.path().replace("%20", " ");
         assert!(
             path.ends_with(&format!(
@@ -366,7 +366,7 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
 async fn graph_draft_saves_use_identity_as_from_unless_explicit() {
     use super::super::drafts::draft_create;
     use bifrost_types::{Address, DraftHandle, IdentityId};
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     let client = GraphClient::new("token");
     client.script_rest([

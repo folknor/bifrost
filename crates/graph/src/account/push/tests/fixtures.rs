@@ -137,13 +137,13 @@ pub(super) fn webhook_account(client: &GraphClient) -> GraphAccount {
 
 pub(super) fn created(id: &str) -> ScriptedRestResponse {
     ScriptedRestResponse::json(
-        reqwest::StatusCode::CREATED,
+        http::StatusCode::CREATED,
         serde_json::json!({"id": id, "expirationDateTime": "2099-01-01T00:00:00Z"}),
     )
 }
 
 pub(super) fn deleted() -> ScriptedRestResponse {
-    ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT)
+    ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT)
 }
 
 /// Yield to the spawned work until `done` holds, bounded so a regression

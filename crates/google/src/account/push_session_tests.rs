@@ -1,6 +1,6 @@
 use bifrost_net::test_support::{Canned, ScriptedDispatch};
 use bytes::Bytes;
-use reqwest::StatusCode;
+use http::StatusCode;
 use futures::StreamExt;
 // Pull sessions exercise the actor directly, including lost replies and gaps.
 use super::*;

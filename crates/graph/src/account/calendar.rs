@@ -3202,7 +3202,7 @@ mod tests {
         let account =
             GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
         client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"value": [
                 {"id": "master", "type": "seriesMaster"},
                 {"id": "occ", "type": "occurrence", "seriesMasterId": "master",
@@ -3254,7 +3254,7 @@ mod tests {
         let link =
             "https://graph.microsoft.com/v1.0/me/calendars/calendar/calendarView?$skiptoken=two";
         client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"value": [], "@odata.nextLink": link}),
         )]);
         let cursor = events_in_range(account.clone(), january(None))
@@ -3291,7 +3291,7 @@ mod tests {
         }
 
         client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"value": []}),
         )]);
         let mut same = january(Some(cursor));
@@ -3348,10 +3348,10 @@ mod tests {
             account.capabilities.mutation.concurrency = concurrency;
             client.script_rest([
                 crate::client::ScriptedRestResponse::json(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     serde_json::json!({"id": "one", "changeKey": "fresh"}),
                 ),
-                crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+                crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
             ]);
             let error = update(
                 account,
@@ -3386,7 +3386,7 @@ mod tests {
                 bifrost_types::VersionedDoors::NONE,
             );
         client.script_rest([crate::client::ScriptedRestResponse::empty(
-            reqwest::StatusCode::NO_CONTENT,
+            http::StatusCode::NO_CONTENT,
         )]);
         let error = delete_if_version(
             account,
@@ -3419,14 +3419,14 @@ mod tests {
             if expected.is_none() {
                 client.script_rest([
                     crate::client::ScriptedRestResponse::json(
-                        reqwest::StatusCode::OK,
+                        http::StatusCode::OK,
                         serde_json::json!({"id": "one", "@odata.etag": "W/\"fresh\"", "changeKey": "fresh"}),
                     ),
-                    crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+                    crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
                 ]);
             } else {
                 client.script_rest([crate::client::ScriptedRestResponse::empty(
-                    reqwest::StatusCode::PRECONDITION_FAILED,
+                    http::StatusCode::PRECONDITION_FAILED,
                 )]);
             }
             let result = account
@@ -3463,13 +3463,13 @@ mod tests {
             let client = crate::client::GraphClient::new("token");
             client.script_rest([
                 crate::client::ScriptedRestResponse::json(
-                    reqwest::StatusCode::OK,
+                    http::StatusCode::OK,
                     serde_json::json!({"id": "event-1", "changeKey": "fresh"}),
                 ),
                 crate::client::ScriptedRestResponse::empty(if expected.is_some() {
-                    reqwest::StatusCode::PRECONDITION_FAILED
+                    http::StatusCode::PRECONDITION_FAILED
                 } else {
-                    reqwest::StatusCode::NO_CONTENT
+                    http::StatusCode::NO_CONTENT
                 }),
             ]);
             let account = GraphAccount::new_for_tests(
@@ -3514,7 +3514,7 @@ mod tests {
     async fn event_update_preflight_failure_names_the_update_operation() {
         let client = crate::client::GraphClient::new("token");
         client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({
                 "error": { "code": "ErrorItemNotFound", "message": "missing" }
             }),
@@ -5921,7 +5921,7 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1].method, reqwest::Method::PATCH);
+        assert_eq!(requests[1].method, http::Method::PATCH);
         assert_eq!(
             requests[1]
                 .headers
@@ -6023,7 +6023,7 @@ mod tests {
                 .expect("recurrence edit succeeds");
             let requests = script.requests();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1].method, reqwest::Method::PATCH);
+            assert_eq!(requests[1].method, http::Method::PATCH);
             assert_eq!(requests[1].headers["if-match"], "W/\"ck1\"");
             let body: Value =
                 serde_json::from_slice(requests[1].body.as_ref().expect("body")).expect("json");
@@ -7047,7 +7047,7 @@ mod tests {
                 .expect("an unguarded delete");
             let requests = script.requests();
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1].method, reqwest::Method::DELETE);
+            assert_eq!(requests[1].method, http::Method::DELETE);
             assert!(requests[1].headers.get("if-match").is_none());
         }
         for key in ["a\"b", "ck 1"] {
@@ -7076,13 +7076,13 @@ mod tests {
     async fn event_delete_of_a_gone_event_is_scoped_not_found_at_either_leg() {
         let gone = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::NOT_FOUND,
+                http::StatusCode::NOT_FOUND,
                 json!({"error": {"code": "ErrorItemNotFound"}}),
             )
         };
         let read = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "e1", "changeKey": "ck1"}),
             )
         };
@@ -7126,8 +7126,8 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
-        assert_eq!(requests[1].method, reqwest::Method::DELETE);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(requests[1].method, http::Method::DELETE);
         assert_eq!(
             requests[1]
                 .headers
@@ -7712,8 +7712,8 @@ mod tests {
         use std::sync::Arc;
 
         let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from(body.to_string()),
         }));
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));

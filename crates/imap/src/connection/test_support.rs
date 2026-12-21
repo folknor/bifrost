@@ -193,7 +193,7 @@ async fn driver_pair_with_capacity_and_budget(
     server.flush().await.unwrap();
 
     let mut wire_reader = wire::WireReader::new_metered(
-        ImapStream::Memory(stream::Tracked::new(client)),
+        ImapStream::Plain(stream::Tracked::memory(client)),
         None,
         Some(budget),
     );
@@ -283,7 +283,7 @@ pub(crate) fn preauth_greeting(caps: &str) -> Vec<u8> {
 /// Reads a byte at a time so the caller can interleave line reads with
 /// exact-length literal reads without an intermediate buffer stealing
 /// bytes that belong to the next read.
-pub(crate) async fn read_line(server: &mut tokio::io::DuplexStream) -> String {
+pub(crate) async fn read_line(server: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -309,7 +309,7 @@ pub(crate) fn tag_of(line: &str) -> &str {
 }
 
 /// Write a canned server transcript chunk and flush it.
-pub(crate) async fn respond(server: &mut tokio::io::DuplexStream, bytes: &str) {
+pub(crate) async fn respond(server: &mut (impl tokio::io::AsyncWrite + Unpin), bytes: &str) {
     server.write_all(bytes.as_bytes()).await.unwrap();
     server.flush().await.unwrap();
 }
@@ -327,4 +327,44 @@ pub(crate) async fn driver_pair_leased(
         leases,
     )
     .await
+}
+
+/// A private trust store containing only this duplex peer's certificate.
+pub(crate) fn tls_peer() -> (
+    crate::tls::TlsConnector,
+    straumr_tls::tls::Connection,
+    Vec<u8>,
+) {
+    use straumr_tls::{
+        ec::{BoxedEcdsaPrivateKey, CurveId},
+        rng::OsRng,
+        tls::{Config, Connection, SigningKey},
+        x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+    };
+
+    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let cert = Certificate::self_signed_general(
+        &CertSigner::Ecdsa(&key),
+        &DistinguishedName::common_name("mail.test"),
+        &Validity::new(
+            Time::utc(2020, 1, 1, 0, 0, 0),
+            Time::utc(2049, 1, 1, 0, 0, 0),
+        ),
+        1,
+        false,
+        &["mail.test"],
+    )
+    .unwrap();
+    let der = cert.to_der().to_vec();
+    let server = Config::builder()
+        .os_rng()
+        .identity(vec![der.clone()], SigningKey::Ecdsa(key))
+        .build()
+        .unwrap();
+    let connector = crate::tls::TlsConnector::builder()
+        .platform_roots(false)
+        .add_root_certificate(crate::tls::RootCertificate::from_der(&der).unwrap())
+        .build()
+        .unwrap();
+    (connector, Connection::server(&server).unwrap(), der)
 }

@@ -213,7 +213,7 @@ struct DirectoryCursor {
 
 /// Admit the decoded position onto this client's API origin before using its bearer.
 pub(crate) fn admit_cursor_url(client: &GraphClient, url: &str) -> Result<AdmittedUrl, String> {
-    if !url.starts_with('/') && reqwest::Url::parse(url).is_err() {
+    if !url.starts_with('/') && url::Url::parse(url).is_err() {
         return Err("page cursor url is neither absolute nor a path".to_string());
     }
     client
@@ -275,7 +275,7 @@ pub(crate) fn decode_link_cursor(
     cursor
         .map(|cursor| {
             let text: String = decode_cursor(&cursor, owner, operation)?;
-            if reqwest::Url::parse(&text).is_err() {
+            if url::Url::parse(&text).is_err() {
                 return Err("page cursor is not an absolute URL".to_string());
             }
             admit_cursor_url(client, &text)
@@ -328,7 +328,7 @@ pub(crate) fn decode_bound_link_cursor<B: serde::de::DeserializeOwned + PartialE
             if &minted != walk {
                 return Err("page cursor was minted by a walk with other criteria".to_string());
             }
-            if reqwest::Url::parse(&url).is_err() {
+            if url::Url::parse(&url).is_err() {
                 return Err("page cursor is not an absolute URL".to_string());
             }
             admit_cursor_url(client, &url)

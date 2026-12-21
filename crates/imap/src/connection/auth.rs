@@ -524,7 +524,7 @@ impl ImapConnection {
     /// connection: fetch the peer certificate DER once and hash it.
     ///
     /// Returns `Ok(None)` only when there is no peer certificate at all
-    /// (plaintext, dead driver, or native-tls produced no DER); that absence is
+    /// (plaintext, dead driver, or TLS session has no peer certificate); that absence is
     /// the sole binding-skip signal, and the caller turns it into a
     /// `ChannelBindingUnavailable` rejection.
     ///

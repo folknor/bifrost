@@ -52,6 +52,11 @@ cursor and XML serialization stay strings, so resources keep their identity;
 [collection.md](collection.md#href-identity)) rather than changing the saved
 spelling.
 
+The HTTP driver checks the request target separately. A server can return
+an href that `url::Url` parses but the driver refuses, such as a path with
+literal square brackets or an incomplete percent escape. DAV preserves the
+server's spelling in the id even when it cannot send that target.
+
 `DavRequest::header` is a fluent builder and cannot return a `Result`. A name
 or value the HTTP grammar rejects is recorded on the request
 (`invalid_header`) and raised by `dispatch_once` as a local

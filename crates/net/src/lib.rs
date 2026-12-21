@@ -11,7 +11,7 @@
 //!
 //! `bifrost-net` owns the HTTP/2 connection pool, bearer-token injection,
 //! retry budget with `Retry-After` honor, per-host token bucket rate
-//! limiter, native-tls configuration, W3C Trace Context propagation (see
+//! limiter, TLS configuration, W3C Trace Context propagation (see
 //! [`trace`]: a consumer's ambient context forwarded intact, else one
 //! generated trace per logical exchange), and the request telemetry (the
 //! `bifrost.net.request` span, per-attempt events, and the optional `metrics`
@@ -31,7 +31,7 @@
 // admit against `BandwidthBudget`), and one definition means one type
 // identity across every crate.
 pub use bifrost_net_core::{
-    account_error, attempt, auth, bandwidth, budget, claims, credentials, error, http_status,
+    account_error, attempt, auth, bandwidth, budget, claims, credentials, error, http_status, tls,
 };
 pub use credentials::{Credentials, IntoSecretString};
 pub mod concurrency;
@@ -57,6 +57,8 @@ mod telemetry;
 pub mod test_support;
 pub mod trace;
 mod upload;
+mod wire;
+pub use wire::is_extended_master_secret_required;
 pub mod url;
 pub use url::{AdmittedUrl, Origin, TrustedOrigins};
 

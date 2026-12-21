@@ -580,7 +580,7 @@ pub(super) fn decode_search_cursor(
     if cursor
         .next_link
         .as_deref()
-        .is_some_and(|link| reqwest::Url::parse(link).is_err())
+        .is_some_and(|link| url::Url::parse(link).is_err())
     {
         return Err(AccountError::invalid_page_cursor(
             operation,

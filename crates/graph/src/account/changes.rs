@@ -224,14 +224,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{ "id": "event-1", "changeKey": "ck1" }],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/next?page=2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=done"
@@ -540,14 +540,14 @@ mod tests {
         let shared = GraphClient::new("shared-token").for_shared_mailbox("shared@contoso.com");
         shared.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [{ "id": "m1", "changeKey": "ck1" }],
                     "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/shared%40contoso.com/delta?$skiptoken=p2"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({
                     "value": [],
                     "@odata.deltaLink": "https://graph.microsoft.com/v1.0/users/shared%40contoso.com/delta?$deltatoken=d1"
@@ -603,7 +603,7 @@ mod tests {
     async fn a_new_delta_value_uses_updated_when_graph_does_not_identify_creation() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "new-to-this-scope" }],
                 "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta?token=next"
@@ -647,7 +647,7 @@ mod tests {
         primary.script_rest([]);
         let shared = GraphClient::new("shared-token").for_shared_mailbox(mailbox);
         shared.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "m1" }],
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/users/shared%40contoso.com/delta?$skiptoken=p2"
@@ -697,7 +697,7 @@ mod tests {
     async fn a_repeated_next_link_refuses_the_changes_delta_walk() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "m1", "changeKey": "ck1" }],
                 "@odata.nextLink": "https://graph.microsoft.com/v1.0/delta"
@@ -743,7 +743,7 @@ mod tests {
     async fn an_unusable_delta_identity_terminates_without_crossing_the_page() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [
                     { "id": "m1", "changeKey": "ck1" },
@@ -839,7 +839,7 @@ mod tests {
     async fn a_foreign_delta_link_is_refused_at_receipt() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({
                 "value": [{ "id": "m1", "changeKey": "ck1" }],
                 "@odata.deltaLink": "https://elsewhere.example/v1.0/delta?token=next"

@@ -131,7 +131,7 @@ pub(crate) async fn renew_subscription(
 pub(crate) fn subscription_is_gone(error: &GraphError) -> bool {
     matches!(
         error.response_status(),
-        Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE)
+        Some(http::StatusCode::NOT_FOUND | http::StatusCode::GONE)
     )
 }
 
@@ -234,10 +234,10 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({"id":"opaque", "expirationDateTime":"2099-01-01T00:00:00Z"}),
             ),
-            ScriptedRestResponse::json(reqwest::StatusCode::OK, serde_json::json!({})),
+            ScriptedRestResponse::json(http::StatusCode::OK, serde_json::json!({})),
         ]);
         let id = "a/b?query#fragment%";
         renew_subscription(&client, id, None).await.unwrap();
@@ -393,14 +393,14 @@ mod tests {
         let client = GraphClient::new("token");
         client.script_rest([
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "id": "sub-created",
                     "expirationDateTime": "2099-01-01T00:00:00Z"
                 }),
             ),
             ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "id": "sub-renewed",
                     "expirationDateTime": "2099-01-01T00:00:00Z"
@@ -449,19 +449,19 @@ mod tests {
         let gone = |status| {
             GraphError::Response(crate::error::GraphResponseError::from_response(
                 status,
-                reqwest::header::HeaderMap::new(),
+                http::header::HeaderMap::new(),
                 bytes::Bytes::new(),
                 None,
             ))
         };
-        assert!(subscription_is_gone(&gone(reqwest::StatusCode::NOT_FOUND)));
-        assert!(subscription_is_gone(&gone(reqwest::StatusCode::GONE)));
+        assert!(subscription_is_gone(&gone(http::StatusCode::NOT_FOUND)));
+        assert!(subscription_is_gone(&gone(http::StatusCode::GONE)));
         for still_there in [
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
-            reqwest::StatusCode::UNAUTHORIZED,
-            reqwest::StatusCode::FORBIDDEN,
-            reqwest::StatusCode::SERVICE_UNAVAILABLE,
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::UNAUTHORIZED,
+            http::StatusCode::FORBIDDEN,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
         ] {
             assert!(!subscription_is_gone(&gone(still_there)), "{still_there}");
         }
@@ -481,16 +481,14 @@ mod tests {
             GraphError::Net(bifrost_net::Error::Status {
                 code: status,
                 body: bytes::Bytes::new(),
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 retry_after: None,
             })
         };
-        assert!(subscription_is_gone(&net_gone(
-            reqwest::StatusCode::NOT_FOUND
-        )));
-        assert!(subscription_is_gone(&net_gone(reqwest::StatusCode::GONE)));
+        assert!(subscription_is_gone(&net_gone(http::StatusCode::NOT_FOUND)));
+        assert!(subscription_is_gone(&net_gone(http::StatusCode::GONE)));
         assert!(!subscription_is_gone(&net_gone(
-            reqwest::StatusCode::FORBIDDEN
+            http::StatusCode::FORBIDDEN
         )));
     }
 
@@ -499,14 +497,14 @@ mod tests {
         let gone = |status| {
             GraphError::Response(crate::error::GraphResponseError::from_response(
                 status,
-                reqwest::header::HeaderMap::new(),
+                http::header::HeaderMap::new(),
                 bytes::Bytes::new(),
                 None,
             ))
         };
 
-        assert!(subscription_is_gone(&gone(reqwest::StatusCode::NOT_FOUND)));
-        assert!(subscription_is_gone(&gone(reqwest::StatusCode::GONE)));
+        assert!(subscription_is_gone(&gone(http::StatusCode::NOT_FOUND)));
+        assert!(subscription_is_gone(&gone(http::StatusCode::GONE)));
     }
 
     /// `clientState` is the only thing an out-of-process receiver can

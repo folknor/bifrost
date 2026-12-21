@@ -22,6 +22,39 @@ needed. The format otherwise follows
 - Implements the shared `References` reader and writer.
 - Validates the grammar of a caller-chosen Message-ID.
 
+### bifrost-net-core
+
+#### Added
+
+- `tls`: the TLS connector, root certificate, client identity and error types
+  every crate now takes, in place of native-tls types. Trust is the operating
+  system's store plus caller-supplied roots.
+
+#### Changed
+
+- TLS comes from straumr-tls. TLS 1.0 and 1.1 are gone, and a TLS 1.2 server
+  without Extended Master Secret is refused unless
+  `require_extended_master_secret(false)` is set.
+- On Windows and macOS, accepting invalid hostnames cannot be combined with the
+  system trust store. Supply the roots explicitly instead.
+
+### bifrost-net
+
+#### Changed
+
+- HTTP, proxying and tunnels run on straumr-http and straumr-proxy instead of
+  reqwest and hyper.
+- `NetConfig::root_certs` and `with_root_cert` take `tls::RootCertificate`, and
+  `upgrade_tls_connector` returns `tls::TlsConnector`.
+- `AccountNet::request` takes `impl AsRef<str>` for the URL.
+- URLs with embedded credentials are refused, and an invalid proxy setting fails
+  when the `Net` is built.
+- A stray percent sign in a request target is sent as `%25`.
+
+#### Fixed
+
+- A request too large for the transport fails at once instead of being retried.
+
 ### bifrost-dav-core
 
 #### Fixed
@@ -75,9 +108,15 @@ needed. The format otherwise follows
 #### Changed
 
 - Reads and writes `References` through the shared contract.
+- `with_tls_connector` on the IMAP, ManageSieve and submission configs takes
+  `bifrost_imap::tls::TlsConnector`.
+- A refusal for missing Extended Master Secret carries the native code
+  `TLS_EXTENDED_MASTER_SECRET_REQUIRED`.
 
 #### Fixed
 
+- ManageSieve reads the capabilities the server sends after STARTTLS instead of
+  asking again, so a leftover reply cannot hide a failed login.
 - Message search is bounded to UID windows.
 - An ESEARCH answer that may omit matches on the search page says so.
 
@@ -86,11 +125,28 @@ needed. The format otherwise follows
 #### Changed
 
 - Reads and writes `References` through the shared contract.
-
-### bifrost-smtp
+- WebSocket push runs on straumr-ws and answers pings while the consumer is
+  idle. A consumer that falls too far behind is reconnected from its last push
+  state.
 
 #### Fixed
 
+- A late response on a replaced WebSocket cannot answer a request made on the
+  new one.
+
+### bifrost-smtp
+
+#### Changed
+
+- `TlsParameters`, `Certificate` and `Identity` convert from the shared `tls`
+  types instead of native-tls types.
+- `TlsVersion::Tlsv10` and `Tlsv11` are removed. `Tlsv13` works as a minimum.
+- A refusal for missing Extended Master Secret carries the native code
+  `TLS_EXTENDED_MASTER_SECRET_REQUIRED`.
+
+#### Fixed
+
+- Bracketed IPv6 server addresses connect.
 - Malformed custom envelope parameters are rejected.
 
 ## 0.1.0

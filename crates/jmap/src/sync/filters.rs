@@ -546,10 +546,10 @@ mod tests {
                         None => crate::test_wire::refused("api script exhausted"),
                     };
                 }
-                if request.method == reqwest::Method::POST {
+                if request.method == http::Method::POST {
                     let content_type = request
                         .headers
-                        .get(reqwest::header::CONTENT_TYPE)
+                        .get(http::header::CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())
                         .unwrap_or("application/octet-stream")
                         .to_owned();

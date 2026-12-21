@@ -26,7 +26,7 @@ let response = account.post(url)
 `AccountNet` has `get`, `post`, `put`, `patch`, `delete` and
 `request(http::Method, url)` for extension methods such as WebDAV's
 `PROPFIND`, `REPORT` and `MKCALENDAR`. All route into one `RequestBuilder`,
-which consumes `self` on every setter and never exposes reqwest. Setters of
+which consumes `self` on every setter and hides the driver. Setters of
 note beyond the example:
 
 - **`body(Bytes)`**: raw payloads where `json()` is the wrong encoding
@@ -42,11 +42,16 @@ note beyond the example:
 
 URL text is parsed at construction; a malformed URL is a deferred
 `InvalidRequest` raised before admission or credential lookup. `request` also
-accepts an owned `reqwest::Url`, and hops carry parsed URLs through admission,
-quota resolution and wire construction without reparsing. `json`,
-`header` and builder-policy failures are deferred the same way so setters
-stay chainable; the first deferred error wins and both send paths return it
+accepts an owned `url::Url` via `AsRef<str>`. Hops keep parsed URLs through
+admission and quota resolution. The driver parses the canonical URL for
+wire construction ([wire escaping](routing.md#url-component-encoding)).
+`json`, `header` and builder-policy failures are deferred the same way so
+setters stay chainable. Both send paths return the first deferred error
 before admission.
+
+The HTTP driver rejects nonempty URL userinfo. For Basic authentication
+use `without_bearer_auth()` and an explicit `Authorization` header so the
+exchange can apply its credential policy to each hop.
 
 `send` buffers the body; `send_streaming` hands it up as a `ByteStream`. Both
 share `send_streaming_inner`, and each retry is a fresh wire request: rate
@@ -140,7 +145,7 @@ does not drain a stream or detect read failures.
 ## Timeouts and deadlines
 
 `NetConfig::connect_timeout` (10s) bounds DNS, TCP and TLS setup on the shared
-client; reqwest owns that timer, so expiry is `Unsent` and a POST can be
+client. The driver owns that timer, so expiry is `Unsent` and a POST can be
 replayed. Per account, `AccountSpec::response_headers_timeout`
 (`ResponseHeadersTimeout::{Unbounded, Bounded}`, 10s) is the only
 response-header bound, and `read_timeout` (30s) bounds inactivity between
@@ -195,18 +200,24 @@ stream, or `send()` would return a prefix as the whole payload.
 
 Every response body goes through one delivery adapter: buffered and
 streaming successes, downloads, status diagnostics, redirect drains and
-pre-retry discards. It holds the current hyper chunk, meters it, admits
+pre-retry discards. It holds the current driver chunk, meters it, admits
 bounded slices against the account's inbound bandwidth budget, and checks the
 deadline before each slice is delivered, including after a suspended
-consumer resumes. Inactivity is timed only while awaiting hyper, so a
+consumer resumes. Inactivity is timed only while awaiting the driver, so a
 bandwidth wait cannot look like a stalled peer.
 
-Unselected error statuses drain through
-`read_capped_response_body(response, account, deadline)`, never
-`reqwest::Response::bytes()`: a server that stalls mid-body after 4xx headers
-would otherwise block forever on a door without a total deadline, and
-`bytes()` buffers everything before any cap. The drain stops after
-`STATUS_BODY_CAP` plus one byte; the rest of that hyper chunk was fetched and
+The driver leaves content coding intact. It adds `Accept-Encoding: identity`
+for Range if absent and otherwise adds no `Accept-Encoding`. Both driver
+byte limits use `u64::MAX`. The head, idle and default total timers use a
+30-year horizon. Tokio rounds
+timer deadlines up, so the last representable instant would overflow.
+An explicit total deadline also bounds each driver attempt by the remaining
+budget.
+
+`read_capped_response_body` drains unselected error responses incrementally.
+A server that stalls after the headers still faces the inactivity timeout,
+even without a total deadline. The drain stops after
+`STATUS_BODY_CAP` plus one byte; the rest of that driver chunk was fetched and
 metered but not admitted. Diagnostic evidence marks the cap, an inactivity or
 overall timeout, and a connection failure distinctly.
 
@@ -219,8 +230,12 @@ the caller owns backpressure. The DAV dispatcher converts
 `ResponseTooLarge` into `Protocol(PartialResponse)`.
 
 Each attempt and body-preserving redirect gets a fresh `UploadBody` whose
-exact size hint keeps `Content-Length` framing. It reserves bandwidth before
-yielding each bounded slice: cancellation before a yield refunds only a
+exact length sets framing for nonempty bodies. The driver can omit framing
+for an empty body. Net checks an explicit `Content-Length` against the
+reader and delegates framing to the driver. It maps `Expect: 100-continue`
+to the driver option. The driver rejects reserved routing and hop-by-hop
+headers. The reader reserves bandwidth before yielding each bounded
+slice. Cancellation before a yield refunds only a
 current tail, and a yielded slice stays charged, because this is admission,
 not transmission evidence. Retries pay again. The response-header timer
 excludes request-body admission waits while the absolute deadline runs on;
@@ -233,12 +248,12 @@ The retry loop treats each outcome by its kind:
 | Outcome | Action |
 |---|---|
 | 2xx | return |
-| 3xx | redirect walk ([routing.md](routing.md#redirect-classification)); reqwest never follows |
+| 3xx | redirect walk ([routing.md](routing.md#redirect-classification)); driver never follows |
 | 4xx not in `policy.statuses`, not 401 | terminal `Error::Status` |
 | 401 | force one refresh ([auth.md](auth.md#target-401-recovery)), separate from `max_attempts`; a second 401 is `AuthLost` |
 | 5xx or in `policy.statuses` | retry candidate, gated by replay policy |
 | 429 | retry candidate when in `policy.statuses`; keeps its rate debit |
-| network, timeout, decode | retry if `policy.network_errors`, attempts remain, and the failure is replayable |
+| network or timeout | retry if `policy.network_errors`, attempts remain, and the failure is replayable |
 | attempts spent or replay forbids | `RetryBudgetExhausted`, or `RateLimited` for a 429 |
 
 `policy.statuses` adds to the unconditional 5xx set. A surfacing 3xx means
@@ -291,12 +306,19 @@ and explicit `Idempotent` wins over guards. A method-rewriting redirect clears
 the declaration so the new GET gets its method default; earlier commit
 evidence stays.
 
+The driver rejects oversized request URLs and header lists before writing.
+Net treats these and other deterministic local encoding failures as
+`InvalidRequest`. Repeating the same input would fail again. A busy
+origin pool can free a slot and remains retryable. A limit while reading
+the peer's response retains the attempt's transmission evidence.
+
 Transport retries need `Unsent` evidence or a replayable request; past
-`Unsent` an unreplayable request's side effect may already exist. A remote
-HTTP/2 `REFUSED_STREAM` guarantees the stream was not processed (RFC 9113
-section 8.7), so `send_error_to_error` classifies it `Network { Unsent }`;
-other non-connect, non-timeout failures are `Network { InFlight }`. The loop
-rebuilds the upload body each attempt because reqwest cannot clone it.
+`Unsent` an unreplayable request's side effect may already exist. `wire::send_error`
+trusts the driver's `Dispatch::NotSent` on the single hop. HTTP/2
+`REFUSED_STREAM` and a GOAWAY excluding the stream also prove
+non-processing (RFC 9113 section 8.7). Both map to `Network { Unsent }`
+even when the driver wrote bytes. Other failures after a possible write
+keep `InFlight`. Body errors after headers always keep `Acknowledged`.
 
 Status retries on an unreplayable request are allowed only for the proven
 refusals ([errors.md](errors.md#attempt-ledger-and-refusal)); a generic 5xx

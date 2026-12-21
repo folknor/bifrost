@@ -303,7 +303,7 @@ mod tests {
     use bifrost_net::test_support::{Canned, ScriptedDispatch};
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use futures::StreamExt;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
     use serde_json::json;
@@ -315,7 +315,7 @@ mod tests {
     fn scripted_client(body: Vec<u8>) -> Arc<GmailClient> {
         let script = ScriptedDispatch::new([Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(body),
         }]);
         let net = bifrost_net::test_support::scripted_account(

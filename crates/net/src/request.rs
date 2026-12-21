@@ -1,11 +1,10 @@
 //! Per-request builder, finished response shapes, and the streaming
 //! body adapter.
 //!
-//! Protocol crates never see a `reqwest::RequestBuilder` directly.
+//! Protocol crates never see the HTTP driver directly.
 //! Everything routes through this wrapper so the underlying HTTP
 //! stack can be swapped without touching call sites.
 
-use std::error::Error as StdError;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,7 +13,7 @@ use std::time::Duration;
 use bifrost_types::{AccountFuture, TransmissionState};
 use bytes::Bytes;
 use futures::Stream;
-use reqwest::{
+use http::{
     StatusCode,
     header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue},
 };
@@ -56,10 +55,10 @@ impl ReplayPolicy {
     /// HEAD, OPTIONS, TRACE) are `Idempotent`, PUT and DELETE are
     /// `IdempotentUnlessConditional`, everything else is `Never`.
     #[must_use]
-    pub fn for_method(method: &reqwest::Method) -> Self {
+    pub fn for_method(method: &http::Method) -> Self {
         if method.is_safe() {
             Self::Idempotent
-        } else if matches!(*method, reqwest::Method::PUT | reqwest::Method::DELETE) {
+        } else if matches!(*method, http::Method::PUT | http::Method::DELETE) {
             Self::IdempotentUnlessConditional
         } else {
             Self::Never
@@ -68,7 +67,7 @@ impl ReplayPolicy {
 
     /// Resolve the policy against the request as it will be sent.
     #[must_use]
-    pub fn permits_replay(self, method: &reqwest::Method, headers: &HeaderMap) -> bool {
+    pub fn permits_replay(self, method: &http::Method, headers: &HeaderMap) -> bool {
         match self {
             Self::Idempotent => true,
             Self::Never => false,
@@ -102,7 +101,7 @@ fn carries_precondition(headers: &HeaderMap) -> bool {
 #[must_use]
 pub fn request_is_replayable(
     declared: Option<ReplayPolicy>,
-    method: &reqwest::Method,
+    method: &http::Method,
     headers: &HeaderMap,
 ) -> bool {
     declared
@@ -189,15 +188,15 @@ impl RedirectBudget {
 }
 
 /// Erased byte-chunk stream, as returned by `AccountNet::download_stream`.
-/// One element per chunk reqwest yields off the underlying socket;
+/// One element per chunk the HTTP driver yields off the underlying socket;
 /// bandwidth metering wraps every chunk.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, Error>> + Send + 'static>>;
 
 pub(crate) trait Dispatch: Send + Sync + 'static {
     fn send(
         &self,
-        request: reqwest::RequestBuilder,
-    ) -> AccountFuture<Result<reqwest::Response, Error>>;
+        request: crate::wire::Request,
+    ) -> AccountFuture<Result<crate::wire::Response, Error>>;
 
     /// Open the raw TCP connection beneath an upgrade tunnel: the WebSocket
     /// origin when routed directly, the proxy when one is selected. Proxy
@@ -213,14 +212,14 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
     ) -> AccountFuture<std::io::Result<crate::proxy::TunnelStream>>;
 }
 
-pub(crate) struct ReqwestDispatch;
+pub(crate) struct HttpDispatch;
 
-impl Dispatch for ReqwestDispatch {
+impl Dispatch for HttpDispatch {
     fn send(
         &self,
-        request: reqwest::RequestBuilder,
-    ) -> AccountFuture<Result<reqwest::Response, Error>> {
-        Box::pin(async move { request.send().await.map_err(send_error_to_error) })
+        request: crate::wire::Request,
+    ) -> AccountFuture<Result<crate::wire::Response, Error>> {
+        Box::pin(request.send())
     }
 
     fn dial(
@@ -295,19 +294,19 @@ pub struct RequestBuilder {
 
 type ErrorObserver = Arc<dyn Fn(&FinalResponse) + Send + Sync>;
 type DispatchGuard = Arc<dyn Fn() -> bool + Send + Sync>;
-type RedirectGuard = Arc<dyn Fn(&reqwest::Url, &reqwest::Url) -> bool + Send + Sync>;
+type RedirectGuard = Arc<dyn Fn(&url::Url, &url::Url) -> bool + Send + Sync>;
 
 /// Backing state for the builder. Kept private so the request
 /// pipeline can replace the representation without touching call
 /// sites.
 struct RequestBuilderInner {
-    /// Account-scoped transport handle. Carries the reqwest client,
+    /// Account-scoped transport handle. Carries the HTTP client,
     /// token source, default retry, governor, and bandwidth meter.
     account: AccountNet,
     /// HTTP method.
-    method: reqwest::Method,
+    method: http::Method,
     /// Target URL.
-    url: Result<reqwest::Url, Error>,
+    url: Result<url::Url, Error>,
     /// Preserve lexical userinfo rejection before URL parsing discards empty `@`.
     credential_origin_error: Option<Error>,
     /// Caller-provided headers. Merged with transport-injected
@@ -416,7 +415,7 @@ impl RequestBuilder {
     #[must_use]
     pub fn redirect_guard(
         mut self,
-        guard: impl Fn(&reqwest::Url, &reqwest::Url) -> bool + Send + Sync + 'static,
+        guard: impl Fn(&url::Url, &url::Url) -> bool + Send + Sync + 'static,
     ) -> Self {
         self.inner.redirect_guard = Some(Arc::new(guard));
         self
@@ -526,15 +525,12 @@ impl RequestBuilder {
     /// Construct a builder from an account-scoped transport, method,
     /// and URL. The account-scoped wrappers (`AccountNet::get` etc.)
     /// call this.
-    pub(crate) fn new(
-        account: AccountNet,
-        method: reqwest::Method,
-        url: impl reqwest::IntoUrl,
-    ) -> Self {
+    pub(crate) fn new(account: AccountNet, method: http::Method, url: impl AsRef<str>) -> Self {
         // Admission remains conditional on authentication at send time. Retain
         // lexical refusals here because the parser erases empty userinfo.
-        let has_userinfo = crate::url::has_userinfo(url.as_str());
-        let url = url.into_url().map_err(|error| Error::InvalidRequest {
+        let text = url.as_ref();
+        let has_userinfo = crate::url::has_userinfo(text);
+        let url = url::Url::parse(text).map_err(|error| Error::InvalidRequest {
             field: "url",
             detail: error.to_string(),
         });
@@ -632,8 +628,7 @@ impl RequestBuilder {
     }
 
     /// Set a header. Multiple calls with the same key append rather
-    /// than overwriting; this matches `reqwest::RequestBuilder::header`
-    /// semantics and is what callers expect for `Cookie` and
+    /// than overwriting. This preserves `Cookie` and
     /// `Set-Cookie`-style multi-valued headers.
     #[must_use]
     pub fn header(mut self, key: &str, value: &str) -> Self {
@@ -838,9 +833,7 @@ impl RequestBuilder {
         // Wraps the whole request, body buffering included, so no `?` on
         // any path returns an unredacted error.
         if self.inner.credential_url {
-            self.send_buffered()
-                .await
-                .map_err(Error::redact_request_text)
+            self.send_buffered().await.map_err(crate::wire::redact)
         } else {
             self.send_buffered().await
         }
@@ -918,7 +911,7 @@ impl RequestBuilder {
         let method = self.inner.method.clone();
         let internal = send_streaming_inner(self, false).await.map_err(|error| {
             if credential_url {
-                error.redact_request_text()
+                crate::wire::redact(error)
             } else {
                 error
             }
@@ -937,7 +930,7 @@ impl RequestBuilder {
         let mut body = internal.evidence.wrap_stream(metered);
         if credential_url {
             use futures::TryStreamExt;
-            body = Box::pin(body.map_err(Error::redact_request_text));
+            body = Box::pin(body.map_err(crate::wire::redact));
         }
         Ok(StreamingResponse {
             status: internal.status,
@@ -1458,14 +1451,14 @@ async fn exchange(
     );
     let mut deadline = clock.deadline();
     let mut permit: Option<Vec<ConcurrencyPermit>> = None;
-    if !headers.contains_key(reqwest::header::USER_AGENT) {
-        let value = reqwest::header::HeaderValue::from_str(account.user_agent()).map_err(|e| {
+    if !headers.contains_key(http::header::USER_AGENT) {
+        let value = http::header::HeaderValue::from_str(account.user_agent()).map_err(|e| {
             Error::InvalidRequest {
                 field: "user_agent",
                 detail: format!("invalid User-Agent header: {e}"),
             }
         })?;
-        headers.insert(reqwest::header::USER_AGENT, value);
+        headers.insert(http::header::USER_AGENT, value);
     }
     let mut hop = Hop {
         method,
@@ -1608,7 +1601,9 @@ async fn exchange(
             // admission and token lookup, so a known refusal neither waits on
             // a governor nor starts an issuer call; and again at dispatch.
             let routing = &account.net().inner.proxy;
-            let route = routing.route(&hop.url, &hop.headers);
+            let route = deadline
+                .bound(routing.route(&hop.url, &hop.headers))
+                .await??;
             let route_key = route.as_ref().and_then(|route| route.key.clone());
             if route_key
                 .as_ref()
@@ -1909,8 +1904,8 @@ async fn exchange(
             let attempt_span_id = attempt_trace
                 .as_ref()
                 .and_then(|attempt| attempt.span_id.clone());
-            let request = build_reqwest(
-                account.net().client(),
+            let request = build_request(
+                account.net().inner.clients.select(route.as_ref()),
                 &hop.method,
                 &hop.url,
                 &hop.headers,
@@ -2350,15 +2345,12 @@ async fn exchange(
     }
 }
 
-/// Build the underlying `reqwest::RequestBuilder` from the captured
-/// pieces. Injects `Authorization`, `traceparent`, and the per-request
-/// timeout. Body is cloned from `Bytes` so each retry attempt sends
-/// the same payload.
+/// Inject credentials and trace context into a fresh attempt.
 #[allow(clippy::too_many_arguments)]
-fn build_reqwest(
-    client: &reqwest::Client,
-    method: &reqwest::Method,
-    url: &reqwest::Url,
+fn build_request(
+    client: straumr_http::Client,
+    method: &http::Method,
+    url: &url::Url,
     headers: &HeaderMap,
     body: &Option<Bytes>,
     token: Option<&AccessToken>,
@@ -2366,43 +2358,43 @@ fn build_reqwest(
     account: &AccountNet,
     clock: &Arc<crate::upload::HeaderClock>,
     trace: Option<&crate::trace::AttemptTrace>,
-) -> reqwest::RequestBuilder {
-    let mut req = client.request(method.clone(), url.clone());
-    for (k, v) in headers {
-        req = req.header(k.clone(), v.clone());
-    }
+) -> crate::wire::Request {
+    let mut headers = headers.clone();
     // Authorization: Bearer <token>. The token may be empty if the
     // protocol crate is on no-auth mode; we still emit the header
     // so call sites don't see undocumented gaps.
     if let Some(token) = token
         && let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
     {
-        req = req.header(AUTHORIZATION, val);
+        headers.append(AUTHORIZATION, val);
     }
     // W3C trace context: the exchange's pair for this attempt, already
     // cleared for this hop's origin. The header map never holds either name
     // (`ExchangeTrace::begin` took them out), so this is the only value sent.
     if let Some(trace) = trace {
         if let Ok(val) = HeaderValue::from_str(&trace.traceparent) {
-            req = req.header(crate::trace::TRACEPARENT, val);
+            headers.append(crate::trace::TRACEPARENT, val);
         }
         if let Some(state) = &trace.tracestate
             && let Ok(val) = HeaderValue::from_str(state)
         {
-            req = req.header(crate::trace::TRACESTATE, val);
+            headers.append(crate::trace::TRACESTATE, val);
         }
     }
-    if let Some(t) = timeout {
-        req = req.timeout(t);
+    crate::wire::Request {
+        client,
+        method: method.clone(),
+        url: url.clone(),
+        headers,
+        timeout,
+        body: body.as_ref().map(|b| {
+            crate::upload::UploadBody::new(
+                b.clone(),
+                account.bandwidth_budget().clone(),
+                Arc::clone(clock),
+            )
+        }),
     }
-    if let Some(b) = body {
-        req = req.body(reqwest::Body::wrap(crate::upload::UploadBody::new(
-            b.clone(),
-            account.bandwidth_budget().clone(),
-            Arc::clone(clock),
-        )));
-    }
-    req
 }
 
 /// Whether a retry-candidate status may be followed by another attempt.
@@ -2425,7 +2417,7 @@ fn status_error_is_replayable(status: StatusCode, replayable: bool) -> bool {
 ///
 /// A variant carrying no transmission evidence is not replayable here:
 /// `InvalidRequest` and the rest are local failures a retry cannot fix.
-fn transport_error_is_replayable(error: &Error, idempotent: bool) -> bool {
+pub(crate) fn transport_error_is_replayable(error: &Error, idempotent: bool) -> bool {
     let state = match error {
         Error::Network {
             transmission_state, ..
@@ -2439,108 +2431,6 @@ fn transport_error_is_replayable(error: &Error, idempotent: bool) -> bool {
         _ => return false,
     };
     idempotent || *state == TransmissionState::Unsent
-}
-
-pub(crate) fn send_error_to_error(e: reqwest::Error) -> Error {
-    let message = format!("{e}");
-    if e.is_builder() {
-        // Builder failures become `InvalidRequest`; the retry loop's
-        // typed retry guard excludes that variant.
-        return Error::InvalidRequest {
-            field: "request",
-            detail: message,
-        };
-    }
-    if connect_proxy_authentication_refused(&e) {
-        return Error::ProxyAuthentication;
-    }
-    if native_tls_error_in_source_chain(&e) {
-        return Error::Tls {
-            message,
-            transmission_state: TransmissionState::Unsent,
-        };
-    }
-    if e.is_timeout() && e.is_connect() {
-        return Error::Timeout {
-            transmission_state: TransmissionState::Unsent,
-        };
-    }
-    if e.is_timeout() {
-        return Error::Timeout {
-            transmission_state: TransmissionState::InFlight,
-        };
-    }
-    if e.is_connect() || refused_stream_in_source_chain(&e) {
-        return Error::Network {
-            message,
-            transmission_state: TransmissionState::Unsent,
-            source: Some(Box::new(e)),
-        };
-    }
-    Error::Network {
-        message,
-        transmission_state: TransmissionState::InFlight,
-        source: Some(Box::new(e)),
-    }
-}
-
-/// The text hyper-util renders for its CONNECT 407 tunnel error.
-///
-/// reqwest tunnels an HTTPS origin through an HTTP proxy with hyper-util's
-/// `Tunnel`, whose `TunnelError::ProxyAuthRequired` lives in a private module:
-/// the type is unnameable, so it cannot be downcast and its `Display` is the
-/// only handle. `connect_407_through_reqwest_is_proxy_authentication` drives
-/// the real `Tunnel` through a real reqwest client, so a hyper-util upgrade
-/// that rewords this fails that test rather than silently reclassifying a
-/// rejected proxy password as a transient network error.
-const HYPER_UTIL_TUNNEL_407: &str = "tunnel error: proxy authorization required";
-
-/// Whether reqwest's connect failure is the selected proxy refusing CONNECT
-/// with 407. Only the direct source of hyper-util's typed connect error is
-/// compared, so a matching string elsewhere in an unrelated connector chain
-/// does not qualify.
-fn connect_proxy_authentication_refused(e: &reqwest::Error) -> bool {
-    if !e.is_connect() {
-        return false;
-    }
-    let mut current: Option<&(dyn StdError + 'static)> = Some(e);
-    while let Some(err) = current {
-        if let Some(client) = err.downcast_ref::<hyper_util::client::legacy::Error>() {
-            return client.is_connect()
-                && StdError::source(client)
-                    .is_some_and(|source| source.to_string() == HYPER_UTIL_TUNNEL_407);
-        }
-        current = err.source();
-    }
-    false
-}
-
-// RFC 9113 section 8.7: REFUSED_STREAM guarantees no processing. Wrapped
-// upload bodies cannot be cloned by reqwest, so our retry loop rebuilds them.
-fn refused_stream_in_source_chain(e: &(dyn StdError + 'static)) -> bool {
-    let mut current = Some(e);
-    while let Some(err) = current {
-        if let Some(h2) = err.downcast_ref::<h2::Error>()
-            && h2.is_reset()
-            && h2.is_remote()
-            && h2.reason() == Some(h2::Reason::REFUSED_STREAM)
-        {
-            return true;
-        }
-        current = err.source();
-    }
-    false
-}
-
-fn native_tls_error_in_source_chain(e: &reqwest::Error) -> bool {
-    let mut current: Option<&(dyn StdError + 'static)> = Some(e);
-    while let Some(err) = current {
-        if err.downcast_ref::<native_tls::Error>().is_some() {
-            return true;
-        }
-        current = err.source();
-    }
-    false
 }
 
 fn status_evidence(response: FinalResponse) -> Error {
@@ -2570,7 +2460,7 @@ fn is_conflict_status(status: StatusCode) -> bool {
 /// would be another timer on a path whose only job is to say why a request
 /// failed. Revisit if the cap ever grows to payload size.
 async fn read_capped_response_body(
-    response: reqwest::Response,
+    response: crate::wire::Response,
     evidence: &mut FinalResponse,
     account: &AccountNet,
     deadline: RequestDeadline,
@@ -2718,7 +2608,7 @@ mod tests {
     use crate::rate::{RateLimit, RateLimitGovernor};
     use crate::redirect::FollowRedirects;
     use crate::test_support::{Canned, ScriptedDispatch, canned, canned_with_headers};
-    use reqwest::header::{LOCATION, RETRY_AFTER};
+    use http::header::{LOCATION, RETRY_AFTER};
     use std::sync::Arc;
 
     // The scripted double these tests drive is the published one in
@@ -3030,7 +2920,7 @@ mod tests {
         let account = scripted_account(&script, NetConfig::default(), Vec::new(), two_attempts());
         let builder: RequestBuilder = account
             .session_request(
-                reqwest::Method::PUT,
+                http::Method::PUT,
                 &crate::SessionUrl::new("https://session.test/upload"),
             )
             .body(Bytes::from_static(b"payload"))
@@ -3052,7 +2942,7 @@ mod tests {
         );
         let builder: RequestBuilder = account
             .session_request(
-                reqwest::Method::PUT,
+                http::Method::PUT,
                 &crate::SessionUrl::new("https://session.test/upload"),
             )
             .into();
@@ -3248,135 +3138,6 @@ mod tests {
             max_backoff: Duration::ZERO,
             ..RetryPolicy::default()
         }
-    }
-
-    type BoxError = Box<dyn StdError + Send + Sync>;
-
-    /// Hands hyper-util's `Tunnel` one end of an in-memory duplex.
-    #[derive(Clone)]
-    struct DuplexConnector(Arc<std::sync::Mutex<Option<tokio::io::DuplexStream>>>);
-
-    impl tower::Service<http::Uri> for DuplexConnector {
-        type Response = hyper_util::rt::TokioIo<tokio::io::DuplexStream>;
-        type Error = std::io::Error;
-        type Future = std::future::Ready<Result<Self::Response, std::io::Error>>;
-
-        fn poll_ready(
-            &mut self,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), std::io::Error>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _: http::Uri) -> Self::Future {
-            let io = self.0.lock().unwrap().take().expect("one CONNECT per test");
-            std::future::ready(Ok(hyper_util::rt::TokioIo::new(io)))
-        }
-    }
-
-    /// The error hyper-util's real CONNECT tunnel returns when the proxy
-    /// answers `answer`. Its type is private to hyper-util, so it is only
-    /// ever handled boxed - exactly as reqwest handles it.
-    async fn hyper_util_tunnel_error(answer: &'static [u8]) -> BoxError {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (client, mut proxy) = tokio::io::duplex(4096);
-        tokio::spawn(async move {
-            let _ = proxy.write_all(answer).await;
-            let mut sink = Vec::new();
-            let _ = proxy.read_to_end(&mut sink).await;
-        });
-        let mut tunnel = hyper_util::client::legacy::connect::proxy::Tunnel::new(
-            http::Uri::from_static("http://proxy.test:3128"),
-            DuplexConnector(Arc::new(std::sync::Mutex::new(Some(client)))),
-        );
-        match tower::Service::call(&mut tunnel, http::Uri::from_static("https://origin.test/"))
-            .await
-        {
-            Ok(_) => panic!("the proxy refused CONNECT"),
-            Err(error) => Box::new(error),
-        }
-    }
-
-    /// A reqwest connector layer that never dials: it fails every connect
-    /// with the real hyper-util tunnel error for `answer`, so reqwest wraps
-    /// it the way its own proxy path does. Generic over the inner service so
-    /// the response type is reqwest's unnameable connection type.
-    #[derive(Clone)]
-    struct FailingConnect<S> {
-        _inner: S,
-        answer: &'static [u8],
-        ran: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl<S, R> tower::Service<R> for FailingConnect<S>
-    where
-        S: tower::Service<R>,
-        S::Response: Send + 'static,
-    {
-        type Response = S::Response;
-        type Error = BoxError;
-        type Future = std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<S::Response, BoxError>> + Send>,
-        >;
-
-        fn poll_ready(
-            &mut self,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), BoxError>> {
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _: R) -> Self::Future {
-            let answer = self.answer;
-            let ran = Arc::clone(&self.ran);
-            Box::pin(async move {
-                ran.store(true, Ordering::SeqCst);
-                Err(hyper_util_tunnel_error(answer).await)
-            })
-        }
-    }
-
-    async fn reqwest_connect_failure(answer: &'static [u8]) -> reqwest::Error {
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let layer_ran = Arc::clone(&ran);
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connector_layer(tower::layer::layer_fn(move |inner| FailingConnect {
-                _inner: inner,
-                answer,
-                ran: Arc::clone(&layer_ran),
-            }))
-            .build()
-            .expect("client");
-        let error = client
-            .get("https://origin.test/")
-            .send()
-            .await
-            .expect_err("the connector refuses");
-        assert!(ran.load(Ordering::SeqCst), "the injected connector ran");
-        error
-    }
-
-    /// The bite test for `HYPER_UTIL_TUNNEL_407`: hyper-util's own tunnel,
-    /// wrapped by reqwest, must classify as the terminal proxy refusal, and
-    /// any other CONNECT refusal must stay an ordinary connect failure.
-    #[tokio::test]
-    async fn connect_407_through_reqwest_is_proxy_authentication() {
-        let refused =
-            reqwest_connect_failure(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await;
-        assert!(matches!(
-            send_error_to_error(refused),
-            Error::ProxyAuthentication
-        ));
-
-        let failed = reqwest_connect_failure(b"HTTP/1.1 500 Internal Server Error\r\n\r\n").await;
-        assert!(matches!(
-            send_error_to_error(failed),
-            Error::Network {
-                transmission_state: TransmissionState::Unsent,
-                ..
-            }
-        ));
     }
 
     /// A retry would re-send the rejected proxy password, so a CONNECT 407
@@ -3668,13 +3429,8 @@ mod tests {
     /// of the returned stream, past the point the request's own error was
     /// redacted; for `send` it comes out of body buffering. Under
     /// `credential_url` both are redacted, earlier-attempt history
-    /// included. The marker rides the I/O error the scripted body fails
-    /// with: `into_byte_stream` keeps the reqwest error, and through it that
-    /// I/O error, as the `Network` source, which the debug rendering quotes
-    /// and redaction must drop. reqwest attaches no URL to a body read
-    /// error and the body `Network` message is fixed text here, so this
-    /// pins the dropped source and the redacted history; message
-    /// replacement itself is pinned by `redact_request_text`'s own test.
+    /// included. The marker is in the nested I/O error. Redaction must
+    /// drop this source as well as the URL from the earlier attempt.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_credential_url_request_withholds_the_url_from_its_body_error() {
         use futures::StreamExt;
@@ -3754,13 +3510,8 @@ mod tests {
         }
     }
 
-    /// The duplicate-send bug. `send_error_to_error` classifies every
-    /// non-connect, non-timeout reqwest failure as
-    /// `Network { InFlight }` - the side effect may already have landed
-    /// - and the loop used to replay it anyway, three times, before
-    /// `into_account_error_with_throttle_scope` ever ran. Against Gmail's
-    /// `/messages/send` that is a duplicate delivered message; against
-    /// JMAP's `Email/set` it is a duplicate create.
+    /// Replaying an ambiguous POST can deliver a message twice on
+    /// Gmail or duplicate a JMAP Email/set creation.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn an_in_flight_failure_on_a_post_is_not_replayed() {
         let script = ScriptedDispatch::new([in_flight_reset(), canned(StatusCode::OK, b"second")]);
@@ -4246,7 +3997,7 @@ mod tests {
 
         for retry_status in [false, true] {
             let mut headers = HeaderMap::new();
-            headers.insert(reqwest::header::ETAG, hv(r#""v2""#));
+            headers.insert(http::header::ETAG, hv(r#""v2""#));
             let script = ScriptedDispatch::new([Canned::StreamThenStall {
                 status,
                 headers,
@@ -4277,7 +4028,7 @@ mod tests {
                 panic!("expected the conflict status, got {error:?}");
             };
             assert_eq!(*code, status);
-            assert_eq!(headers[reqwest::header::ETAG], hv(r#""v2""#));
+            assert_eq!(headers[http::header::ETAG], hv(r#""v2""#));
             assert_eq!(body.as_ref(), b"partial ... (body read timed out)");
             assert_eq!(started.elapsed(), Duration::from_secs(5));
             assert_eq!(script.requests().len(), 1);
@@ -4302,7 +4053,7 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(
-                reqwest::header::WWW_AUTHENTICATE,
+                http::header::WWW_AUTHENTICATE,
                 hv(r#"Bearer error="insufficient_claims", claims="e30=""#),
             );
             let script = ScriptedDispatch::new([Canned::StreamThenStall {
@@ -4639,7 +4390,7 @@ mod tests {
     async fn scripted_second_401_preserves_auth_lost_response() {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::WWW_AUTHENTICATE,
+            http::header::WWW_AUTHENTICATE,
             HeaderValue::from_static("Bearer"),
         );
         let script = ScriptedDispatch::new([
@@ -4671,7 +4422,7 @@ mod tests {
         assert!(
             final_response
                 .headers
-                .contains_key(reqwest::header::WWW_AUTHENTICATE)
+                .contains_key(http::header::WWW_AUTHENTICATE)
         );
     }
 
@@ -4679,7 +4430,7 @@ mod tests {
     async fn scripted_first_401_claims_survive_a_bare_second_401() {
         let mut challenged = HeaderMap::new();
         challenged.insert(
-            reqwest::header::WWW_AUTHENTICATE,
+            http::header::WWW_AUTHENTICATE,
             HeaderValue::from_static(r#"Bearer error="insufficient_claims", claims="e30=""#),
         );
         let script = ScriptedDispatch::new([
@@ -4738,10 +4489,10 @@ mod tests {
         assert_eq!(response.body, Bytes::from_static(b"done"));
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].method, reqwest::Method::POST);
+        assert_eq!(requests[0].method, http::Method::POST);
         assert_eq!(requests[0].body, Some(Bytes::from_static(b"body")));
         assert!(requests[0].headers.contains_key(AUTHORIZATION));
-        assert_eq!(requests[1].method, reqwest::Method::GET);
+        assert_eq!(requests[1].method, http::Method::GET);
         assert_eq!(requests[1].url.as_str(), "https://target.test/final");
         assert_eq!(requests[1].body, None);
         assert!(!requests[1].headers.contains_key(AUTHORIZATION));
@@ -4756,8 +4507,8 @@ mod tests {
         impl crate::HopPolicy for OpenPolicy {
             fn admit(
                 &self,
-                _prior: Option<&reqwest::Url>,
-                _next: &reqwest::Url,
+                _prior: Option<&url::Url>,
+                _next: &url::Url,
             ) -> Result<crate::HopCredential, Error> {
                 Ok(crate::HopCredential::None)
             }
@@ -4781,9 +4532,9 @@ mod tests {
             );
             let mut builder = account
                 .get("https://origin.test/start")
-                .header(reqwest::header::COOKIE.as_str(), "session=origin-only")
+                .header(http::header::COOKIE.as_str(), "session=origin-only")
                 .header(
-                    reqwest::header::PROXY_AUTHORIZATION.as_str(),
+                    http::header::PROXY_AUTHORIZATION.as_str(),
                     "Basic proxy-secret",
                 );
             if with_policy {
@@ -4793,22 +4544,22 @@ mod tests {
             let requests = script.requests();
             assert_eq!(requests.len(), 3);
             for same_origin in &requests[..2] {
-                assert!(same_origin.headers.contains_key(reqwest::header::COOKIE));
+                assert!(same_origin.headers.contains_key(http::header::COOKIE));
                 assert!(
                     same_origin
                         .headers
-                        .contains_key(reqwest::header::PROXY_AUTHORIZATION)
+                        .contains_key(http::header::PROXY_AUTHORIZATION)
                 );
             }
             assert_eq!(requests[2].url.as_str(), "https://target.test/final");
             assert!(
-                !requests[2].headers.contains_key(reqwest::header::COOKIE),
+                !requests[2].headers.contains_key(http::header::COOKIE),
                 "policy={with_policy}: cookie crossed origins"
             );
             assert!(
                 !requests[2]
                     .headers
-                    .contains_key(reqwest::header::PROXY_AUTHORIZATION),
+                    .contains_key(http::header::PROXY_AUTHORIZATION),
                 "policy={with_policy}: proxy credential crossed origins"
             );
         }
@@ -5409,7 +5160,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::CONTENT_RANGE,
+            http::header::CONTENT_RANGE,
             HeaderValue::from_static("bytes 0-49/50"),
         );
         let script = ScriptedDispatch::new([Canned::Response {
@@ -5742,7 +5493,7 @@ mod tests {
 
     /// `RequestBuilder::header` defers a rejected header name or value
     /// to send time rather than returning `Result` from the setter.
-    /// Pin the underlying reqwest rejections the deferred-error arms
+    /// Pin the header parser rejections the deferred-error arms
     /// key off, so a future header crate that starts accepting these
     /// silently does not turn the deferral into dead code.
     #[test]
@@ -6067,59 +5818,6 @@ mod tests {
             .expect("script response");
     }
 
-    #[tokio::test]
-    async fn refused_stream_is_unsent_and_post_replayable() {
-        use http_body::Body as _;
-        for (reason, expected) in [
-            (h2::Reason::REFUSED_STREAM, TransmissionState::Unsent),
-            (h2::Reason::CANCEL, TransmissionState::InFlight),
-            (h2::Reason::INTERNAL_ERROR, TransmissionState::InFlight),
-        ] {
-            let (client_io, server_io) = tokio::io::duplex(4096);
-            let server = tokio::spawn(async move {
-                let mut connection = h2::server::handshake(server_io)
-                    .await
-                    .expect("server handshake");
-                let (_, mut response) = connection
-                    .accept()
-                    .await
-                    .expect("request")
-                    .expect("valid request");
-                response.send_reset(reason);
-                let _ = connection.accept().await;
-            });
-            let (mut client, connection) = h2::client::handshake(client_io)
-                .await
-                .expect("client handshake");
-            let driver = tokio::spawn(connection);
-            let request = http::Request::builder()
-                .method("POST")
-                .uri("https://upload.test/body")
-                .body(())
-                .expect("request");
-            let (response, _) = client.send_request(request, true).expect("send request");
-            let reset = response.await.expect_err("remote reset");
-            assert!(reset.is_reset() && reset.is_remote());
-            server.abort();
-            driver.abort();
-            let mut body =
-                reqwest::Body::wrap_stream(futures::stream::once(
-                    async move { Err::<Bytes, _>(reset) },
-                ));
-            let frame = futures::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx))
-                .await
-                .expect("error frame");
-            let error = send_error_to_error(frame.expect_err("transport error"));
-            assert!(
-                matches!(&error, Error::Network { transmission_state, .. } if *transmission_state == expected)
-            );
-            assert_eq!(
-                transport_error_is_replayable(&error, false),
-                expected == TransmissionState::Unsent
-            );
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn refused_stream_post_replays_full_body_and_pays_admission_again() {
         let script = ScriptedDispatch::new([
@@ -6147,7 +5845,7 @@ mod tests {
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
         for request in requests {
-            assert_eq!(request.method, reqwest::Method::POST);
+            assert_eq!(request.method, http::Method::POST);
             assert_eq!(request.body.as_ref(), Some(&payload));
             assert_eq!(request.emitted_body_bytes, 20);
         }
@@ -6220,8 +5918,7 @@ mod tests {
             .expect("admission does not consume header timeout");
         assert_eq!(started.elapsed(), Duration::from_secs(3));
         let requests = script.requests();
-        // Body::wrap preserves UploadBody's exact hint for hyper framing;
-        // Body::wrap_stream would lose this body-length contract.
+        // The driver frames this reader by its exact byte count.
         assert_eq!(
             requests[0].body_size_hint,
             Some(requests[0].emitted_body_bytes)
@@ -6308,7 +6005,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn diagnostics_pay_only_the_delivered_prefix_of_a_large_hyper_chunk() {
+    async fn diagnostics_pay_only_the_delivered_prefix_of_a_large_driver_chunk() {
         let script = ScriptedDispatch::new([Canned::Response {
             status: StatusCode::NOT_FOUND,
             headers: HeaderMap::new(),
@@ -6397,7 +6094,7 @@ mod tests {
     }
     #[test]
     fn replay_policy_resolves_methods_preconditions_and_explicit_declarations() {
-        use reqwest::Method;
+        use http::Method;
         for method in [
             Method::GET,
             Method::HEAD,
@@ -6502,10 +6199,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_method_rewriting_redirect_restores_the_method_default() {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::LOCATION,
-            HeaderValue::from_static("/result"),
-        );
+        headers.insert(http::header::LOCATION, HeaderValue::from_static("/result"));
         let script = ScriptedDispatch::new([
             Canned::Response {
                 status: StatusCode::SEE_OTHER,
@@ -6523,7 +6217,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(script.requests().len(), 3);
-        assert_eq!(script.requests()[1].method, reqwest::Method::GET);
+        assert_eq!(script.requests()[1].method, http::Method::GET);
     }
 
     #[tokio::test]
@@ -6536,8 +6230,8 @@ mod tests {
 
             fn admit(
                 &self,
-                _prior: Option<&reqwest::Url>,
-                next: &reqwest::Url,
+                _prior: Option<&url::Url>,
+                next: &url::Url,
             ) -> Result<crate::HopCredential, Error> {
                 let value = match next.host_str() {
                     Some("first.test") => "Basic first-only",
@@ -6555,10 +6249,7 @@ mod tests {
         }
         let redirect = |location: &'static str| {
             let mut headers = HeaderMap::new();
-            headers.insert(
-                reqwest::header::LOCATION,
-                HeaderValue::from_static(location),
-            );
+            headers.insert(http::header::LOCATION, HeaderValue::from_static(location));
             Canned::Response {
                 status: StatusCode::FOUND,
                 headers,
@@ -6585,7 +6276,7 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].headers[AUTHORIZATION], "Basic first-only");
         assert_eq!(requests[1].headers[AUTHORIZATION], "Basic second-only");
-        assert_eq!(requests[1].method, reqwest::Method::POST);
+        assert_eq!(requests[1].method, http::Method::POST);
         assert_eq!(requests[1].body.as_deref(), Some(b"write".as_slice()));
         assert!(matches!(
             error,
@@ -6607,16 +6298,16 @@ mod tests {
 
             fn admit(
                 &self,
-                _prior: Option<&reqwest::Url>,
-                _next: &reqwest::Url,
+                _prior: Option<&url::Url>,
+                _next: &url::Url,
             ) -> Result<crate::HopCredential, Error> {
                 Ok(crate::HopCredential::None)
             }
 
             fn check_target(
                 &self,
-                _method: &reqwest::Method,
-                url: &reqwest::Url,
+                _method: &http::Method,
+                url: &url::Url,
                 _headers: &HeaderMap,
             ) -> Result<(), Error> {
                 if url.path() == "/excluded" {
@@ -6629,7 +6320,7 @@ mod tests {
         }
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::LOCATION,
+            http::header::LOCATION,
             HeaderValue::from_static("/excluded"),
         );
         let script = ScriptedDispatch::new([Canned::Response {
@@ -6706,21 +6397,21 @@ mod tests {
     async fn ambiguous_status_retries_obey_the_resolved_request_policy() {
         for code in [500, 502, 503, 504, 599, 409] {
             for (method, declared, conditional) in [
-                (reqwest::Method::POST, Some(ReplayPolicy::Never), false),
-                (reqwest::Method::POST, None, false),
-                (reqwest::Method::PUT, None, true),
-                (reqwest::Method::DELETE, None, true),
+                (http::Method::POST, Some(ReplayPolicy::Never), false),
+                (http::Method::POST, None, false),
+                (http::Method::PUT, None, true),
+                (http::Method::DELETE, None, true),
                 (
-                    reqwest::Method::PUT,
+                    http::Method::PUT,
                     Some(ReplayPolicy::IdempotentUnlessConditional),
                     true,
                 ),
                 (
-                    reqwest::Method::DELETE,
+                    http::Method::DELETE,
                     Some(ReplayPolicy::IdempotentUnlessConditional),
                     true,
                 ),
-                (reqwest::Method::GET, Some(ReplayPolicy::Never), false),
+                (http::Method::GET, Some(ReplayPolicy::Never), false),
             ] {
                 for control in [false, true] {
                     let status = StatusCode::from_u16(code).unwrap();

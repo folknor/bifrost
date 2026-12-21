@@ -503,7 +503,7 @@ mod tests {
     use bifrost_net::test_support::{Canned, ScriptedDispatch};
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
     use serde_json::json;
 
     use super::*;
@@ -613,7 +613,7 @@ mod tests {
     fn ok_json(value: serde_json::Value) -> Canned {
         Canned::Response {
             status: StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(serde_json::to_vec(&value).expect("fixture serializes")),
         }
     }
@@ -636,7 +636,7 @@ mod tests {
     fn unavailable() -> Canned {
         Canned::Response {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::new(),
         }
     }

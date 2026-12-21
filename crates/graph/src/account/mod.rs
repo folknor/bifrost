@@ -1807,8 +1807,8 @@ mod tests {
                 budget: budget_of("a@contoso.com"),
                 source: Box::new(crate::error::GraphError::Response(
                     crate::error::GraphResponseError::from_response(
-                        reqwest::StatusCode::TOO_MANY_REQUESTS,
-                        reqwest::header::HeaderMap::new(),
+                        http::StatusCode::TOO_MANY_REQUESTS,
+                        http::header::HeaderMap::new(),
                         Bytes::from_static(br#"{"error":{"code":"TooManyRequests"}}"#),
                         None,
                     ),
@@ -1941,8 +1941,8 @@ mod tests {
     async fn close_deletes_every_registered_webhook_subscription() {
         let client = GraphClient::new("token");
         client.script_rest([
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ]);
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
         let handle = bifrost_types::SubscriptionHandle("h".to_string());

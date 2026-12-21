@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::task::AtomicWaker;
-use http_body::{Body, Frame, SizeHint};
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::Instant;
 
 use crate::budget::{BandwidthBudget, BandwidthDirection, Reservation};
@@ -119,10 +119,7 @@ pub(crate) struct UploadBody {
     remaining: Bytes,
     budget: BandwidthBudget,
     clock: Arc<HeaderClock>,
-    // Reqwest requires Body: Sync. Only poll_frame accesses this future,
-    // through &mut self; the mutex supplies Sync without requiring the
-    // admission future itself to be Sync.
-    admission: Mutex<Option<AccountFuture<Reservation>>>,
+    admission: Option<AccountFuture<Reservation>>,
 }
 
 impl UploadBody {
@@ -131,30 +128,29 @@ impl UploadBody {
             remaining,
             budget,
             clock,
-            admission: Mutex::new(None),
+            admission: None,
         }
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.remaining.len() as u64
     }
 }
 
-impl Body for UploadBody {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
+impl AsyncRead for UploadBody {
+    fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.remaining.is_empty() {
-            return Poll::Ready(None);
+        if this.remaining.is_empty() || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
         }
-        let admission = this
-            .admission
-            .get_mut()
-            .expect("upload admission lock poisoned");
+        let admission = &mut this.admission;
         if admission.is_none() {
             let budget = this.budget.clone();
-            let len = this.remaining.len();
+            let len = this.remaining.len().min(buf.remaining());
             let clock = Arc::clone(&this.clock);
             *admission = Some(Box::pin(async move {
                 let _pause = clock.pause();
@@ -175,26 +171,20 @@ impl Body for UploadBody {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let len = grant.granted();
+        let len = grant.granted().min(buf.remaining());
         let bytes = this.remaining.split_to(len);
-        // Yield is admission, not transmission evidence. Once yielded, the
-        // entire slice stays charged even if hyper later abandons it.
+        // The caller may resume a pending read with a smaller buffer.
+        // Charge only what the driver receives, even if it later aborts.
+        buf.put_slice(&bytes);
         grant.finish(len);
-        Poll::Ready(Some(Ok(Frame::data(bytes))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.remaining.is_empty()
-    }
-
-    fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.remaining.len() as u64)
+        Poll::Ready(Ok(()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[tokio::test(start_paused = true)]
     async fn exhausted_header_time_cannot_be_paused_by_late_admission() {
@@ -220,29 +210,16 @@ mod tests {
     async fn exact_remaining_hint_and_bounded_frames_survive_admission_pending() {
         let budget = BandwidthBudget::new(Some(2));
         let mut body = UploadBody::new(Bytes::from_static(b"abcde"), budget, HeaderClock::new());
-        assert_eq!(body.size_hint().exact(), Some(5));
-        let first = futures::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
-            .await
-            .expect("first frame")
-            .expect("infallible")
-            .into_data()
-            .expect("data");
-        assert_eq!(first, Bytes::from_static(b"ab"));
-        assert_eq!(body.size_hint().exact(), Some(3));
-        let mut next = Box::pin(futures::future::poll_fn(|cx| {
-            Pin::new(&mut body).poll_frame(cx)
-        }));
-        assert!(futures::FutureExt::now_or_never(next.as_mut()).is_none());
-        drop(next);
-        assert_eq!(body.size_hint().exact(), Some(3));
-        let second = futures::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
-            .await
-            .expect("second frame")
-            .expect("infallible")
-            .into_data()
-            .expect("data");
-        assert_eq!(second, Bytes::from_static(b"cd"));
-        assert_eq!(body.size_hint().exact(), Some(1));
+        let mut data = [0; 5];
+        assert_eq!(body.len(), 5);
+        assert_eq!(body.read(&mut data).await.unwrap(), 2);
+        assert_eq!(&data[..2], b"ab");
+        assert_eq!(body.len(), 3);
+        assert!(futures::FutureExt::now_or_never(body.read(&mut data)).is_none());
+        assert_eq!(body.len(), 3);
+        assert_eq!(body.read(&mut data).await.unwrap(), 2);
+        assert_eq!(&data[..2], b"cd");
+        assert_eq!(body.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -254,11 +231,7 @@ mod tests {
             .finish(1);
         let mut body =
             UploadBody::new(Bytes::from_static(b"x"), budget.clone(), HeaderClock::new());
-        let mut next = Box::pin(futures::future::poll_fn(|cx| {
-            Pin::new(&mut body).poll_frame(cx)
-        }));
-        assert!(futures::FutureExt::now_or_never(next.as_mut()).is_none());
-        drop(next);
+        assert!(futures::FutureExt::now_or_never(body.read(&mut [0])).is_none());
         drop(body);
         assert_eq!(
             budget.reserve(BandwidthDirection::Outbound, 1).ready_at(),

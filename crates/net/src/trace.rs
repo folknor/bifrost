@@ -31,8 +31,8 @@ use std::collections::HashSet;
 
 use bifrost_types::TraceContext;
 use bifrost_types::trace_context::{encode_hex, format_traceparent};
-use reqwest::header::{HeaderMap, HeaderName};
-use reqwest::{Method, StatusCode};
+use http::header::{HeaderMap, HeaderName};
+use http::{Method, StatusCode};
 use uuid::Uuid;
 
 /// The `traceparent` header name.
@@ -115,7 +115,7 @@ pub struct TraceExchange {
 
 impl TraceExchange {
     pub(crate) fn begin(
-        url: &reqwest::Url,
+        url: &url::Url,
         headers: &mut HeaderMap,
         method: &Method,
         recorder: Option<&dyn TraceRecorder>,
@@ -165,7 +165,7 @@ impl TraceExchange {
     /// Panics if a previous recorded attempt is still pending.
     pub fn start_attempt(
         &mut self,
-        url: &reqwest::Url,
+        url: &url::Url,
         method: &Method,
         hop: u16,
     ) -> Option<AttemptTrace> {
@@ -308,7 +308,7 @@ struct Origin {
 }
 
 impl Origin {
-    fn of(url: &reqwest::Url) -> Option<Self> {
+    fn of(url: &url::Url) -> Option<Self> {
         Some(Self {
             scheme: url.scheme().to_ascii_lowercase(),
             host: url.host_str()?.to_ascii_lowercase(),
@@ -321,7 +321,7 @@ impl ExchangeTrace {
     /// Start an exchange to `first_hop`, taking any explicit `traceparent` /
     /// `tracestate` out of `headers` (they are this exchange's to emit), else
     /// inheriting the ambient [`TraceContext`], else generating a root.
-    pub fn begin(first_hop: &reqwest::Url, headers: &mut HeaderMap) -> Self {
+    pub fn begin(first_hop: &url::Url, headers: &mut HeaderMap) -> Self {
         let explicit_parents: Vec<_> = headers.get_all(&TRACEPARENT).iter().cloned().collect();
         let explicit_states: Vec<_> = headers.get_all(&TRACESTATE).iter().cloned().collect();
         headers.remove(&TRACEPARENT);
@@ -364,7 +364,7 @@ impl ExchangeTrace {
 
     /// Start an exchange with no explicit headers (a WebSocket upgrade).
     #[must_use]
-    pub fn begin_for(first_hop: &reqwest::Url) -> Self {
+    pub fn begin_for(first_hop: &url::Url) -> Self {
         Self::begin(first_hop, &mut HeaderMap::new())
     }
 
@@ -389,7 +389,7 @@ impl ExchangeTrace {
     /// The headers for one wire attempt to `url`, or `None` when nothing may
     /// be sent there (declined, or a hop off the first-hop origin).
     #[must_use]
-    pub fn attempt(&self, url: &reqwest::Url) -> Option<AttemptTrace> {
+    pub fn attempt(&self, url: &url::Url) -> Option<AttemptTrace> {
         if !self.admits(url) {
             return None;
         }
@@ -411,7 +411,7 @@ impl ExchangeTrace {
         }
     }
 
-    fn admits(&self, url: &reqwest::Url) -> bool {
+    fn admits(&self, url: &url::Url) -> bool {
         self.origin.is_some() && Origin::of(url) == self.origin
     }
 }
@@ -439,12 +439,12 @@ fn fresh_span_id() -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::HeaderValue;
+    use http::header::HeaderValue;
 
     const PARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
-    fn url(text: &str) -> reqwest::Url {
-        reqwest::Url::parse(text).expect("url")
+    fn url(text: &str) -> url::Url {
+        url::Url::parse(text).expect("url")
     }
 
     #[test]

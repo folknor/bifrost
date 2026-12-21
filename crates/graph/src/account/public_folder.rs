@@ -3595,8 +3595,8 @@ mod tests {
             find_item_response(empty),
             find_item_response(empty),
             bifrost_net::test_support::Canned::Response {
-                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                headers: reqwest::header::HeaderMap::new(),
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                headers: http::header::HeaderMap::new(),
                 body: bytes::Bytes::new(),
             },
         ]);
@@ -4305,8 +4305,8 @@ mod tests {
 
         let response = "<Envelope/>";
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(response),
         }]);
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
@@ -4359,8 +4359,8 @@ mod tests {
 
         let body = "<fault-detail/>";
         let script = ScriptedDispatch::new([Canned::Response {
-            status: reqwest::StatusCode::FORBIDDEN,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::FORBIDDEN,
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(body),
         }]);
         let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
@@ -4962,8 +4962,8 @@ mod tests {
 
     fn ews_response(response: String) -> bifrost_net::test_support::Canned {
         bifrost_net::test_support::Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from(response),
         }
     }

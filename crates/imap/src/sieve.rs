@@ -78,7 +78,7 @@ pub struct ManageSieveConfig {
     tls_mode: ManageSieveTlsMode,
     connect_timeout: Duration,
     command_timeout: Duration,
-    tls_connector: Option<native_tls::TlsConnector>,
+    tls_connector: Option<crate::tls::TlsConnector>,
 }
 
 impl ManageSieveConfig {
@@ -123,7 +123,7 @@ impl ManageSieveConfig {
         self
     }
 
-    pub fn with_tls_connector(mut self, connector: native_tls::TlsConnector) -> Self {
+    pub fn with_tls_connector(mut self, connector: crate::tls::TlsConnector) -> Self {
         self.tls_connector = Some(connector);
         self
     }
@@ -202,6 +202,19 @@ impl ManageSieveClient {
         )
         .await
         .map_err(|_| Error::Timeout)??;
+        #[cfg(test)]
+        let tcp = crate::Socket::Left(tcp);
+        Self::open(config, credentials, policy, budget, sink, tcp).await
+    }
+
+    async fn open(
+        config: &ManageSieveConfig,
+        credentials: &Credentials,
+        policy: &AuthPolicy,
+        budget: bifrost_net_core::BandwidthBudget,
+        sink: Option<bifrost_net_core::MeterSinkHandle>,
+        tcp: crate::Socket,
+    ) -> Result<Self, Error> {
         let transport = if config.tls_mode.uses_implicit_tls() {
             SieveTransport::Tls(Box::new(tls_connect(config, tcp).await?))
         } else {
@@ -230,14 +243,18 @@ impl ManageSieveClient {
                 SieveTransport::Plain(tcp) => {
                     SieveTransport::Tls(Box::new(tls_connect(config, tcp).await?))
                 }
-                #[cfg(test)]
-                SieveTransport::Memory(_) => unreachable!("memory streams cannot negotiate TLS"),
                 SieveTransport::Tls(_) => {
                     return Err(Error::Internal("STARTTLS on TLS stream".into()));
                 }
             };
             tls_active = true;
-            capabilities = request_capability(&mut stream, config.command_timeout).await?;
+            // RFC 5804 section 2.2 requires a fresh greeting over TLS.
+            // Sending CAPABILITY here would leave an extra OK queued for
+            // AUTHENTICATE and could hide a rejection.
+            capabilities = read_response(&mut stream, config.command_timeout)
+                .await?
+                .ensure_ok()?
+                .capabilities()?;
         }
 
         authenticate(
@@ -264,7 +281,7 @@ impl ManageSieveClient {
     pub(crate) fn in_memory(renames: bool) -> (Self, tokio::io::DuplexStream) {
         let (client, peer) = tokio::io::duplex(256 * 1024);
         let stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
@@ -415,17 +432,6 @@ fn validation_outcome(status: SieveStatus) -> Result<FilterValidation, Error> {
     }
 }
 
-async fn request_capability(
-    stream: &mut SieveStream,
-    timeout: Duration,
-) -> Result<SieveCapabilities, Error> {
-    write_command(stream, timeout, b"CAPABILITY\r\n").await?;
-    read_response(stream, timeout)
-        .await?
-        .ensure_ok()?
-        .capabilities()
-}
-
 // Base64 uses no quoted-string metacharacters. Keep both credential-bearing
 // allocations zeroizing without passing them through ordinary string escaping.
 fn authentication_command(
@@ -473,12 +479,7 @@ async fn authenticate(
             .any(|m| m.scram().is_some() && supports_mechanism(&offered, m.name()))
     {
         let der = match &stream.transport {
-            SieveTransport::Tls(tls) => tls
-                .get_ref()
-                .peer_certificate()
-                .map_err(io_error)?
-                .map(|cert| cert.to_der().map_err(io_error))
-                .transpose()?,
+            SieveTransport::Tls(tls) => tls.peer_certificate_der(),
             _ => None,
         };
         bifrost_sasl::binding_from_peer_certificate(der.as_deref())?
@@ -658,13 +659,12 @@ fn supports_mechanism(offered: &[String], mechanism: &str) -> bool {
 
 async fn tls_connect(
     config: &ManageSieveConfig,
-    tcp: TcpStream,
-) -> Result<tokio_native_tls::TlsStream<TcpStream>, Error> {
+    tcp: crate::Socket,
+) -> Result<crate::tls::TlsStream<crate::Socket>, Error> {
     let connector = match &config.tls_connector {
         Some(connector) => connector.clone(),
-        None => native_tls::TlsConnector::new().map_err(io_error)?,
+        None => crate::tls::TlsConnector::new().map_err(io_error)?,
     };
-    let connector = tokio_native_tls::TlsConnector::from(connector);
     tokio::time::timeout(config.connect_timeout, connector.connect(&config.host, tcp))
         .await
         .map_err(|_| Error::Timeout)?
@@ -698,10 +698,8 @@ struct SieveStream {
 }
 
 enum SieveTransport {
-    Plain(TcpStream),
-    #[cfg(test)]
-    Memory(tokio::io::DuplexStream),
-    Tls(Box<tokio_native_tls::TlsStream<TcpStream>>),
+    Plain(crate::Socket),
+    Tls(Box<crate::tls::TlsStream<crate::Socket>>),
 }
 
 impl AsyncRead for SieveTransport {
@@ -713,8 +711,6 @@ impl AsyncRead for SieveTransport {
         match &mut *self {
             Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
             Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
-            #[cfg(test)]
-            Self::Memory(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
@@ -728,8 +724,6 @@ impl AsyncWrite for SieveTransport {
         match &mut *self {
             Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
             Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
-            #[cfg(test)]
-            Self::Memory(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -737,8 +731,6 @@ impl AsyncWrite for SieveTransport {
         match &mut *self {
             Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
             Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
-            #[cfg(test)]
-            Self::Memory(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -746,8 +738,6 @@ impl AsyncWrite for SieveTransport {
         match &mut *self {
             Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
             Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
-            #[cfg(test)]
-            Self::Memory(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
@@ -1878,6 +1868,57 @@ fn literal_command(command: &str, name: Option<&str>, body: &str) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn tls_duplex_sieve_uses_encrypted_greeting_and_channel_binding() {
+        use crate::connection::test_support::{read_line, respond, tls_peer};
+
+        for starttls in [true, false] {
+            let (connector, server, _) = tls_peer();
+            let config = if starttls {
+                ManageSieveConfig::starttls("mail.test")
+            } else {
+                ManageSieveConfig::tls("mail.test")
+            }
+            .with_tls_connector(connector);
+            let (client, mut peer) = tokio::io::duplex(8192);
+            let script = async {
+                if starttls {
+                    respond(&mut peer, "\"STARTTLS\"\r\n\"SASL\" \"PLAIN\"\r\nOK\r\n").await;
+                    assert_eq!(read_line(&mut peer).await, "STARTTLS\r\n");
+                    respond(&mut peer, "OK\r\n").await;
+                }
+                let mut tls = straumr_tls::TlsStream::new_async(peer, server)
+                    .await
+                    .unwrap();
+                respond(&mut tls, "\"SASL\" \"SCRAM-SHA-256-PLUS PLAIN\"\r\nOK\r\n").await;
+                let command = read_line(&mut tls).await;
+                assert!(
+                    command.starts_with("AUTHENTICATE \"SCRAM-SHA-256-PLUS\" \""),
+                    "{command}"
+                );
+                respond(&mut tls, "NO \"refused\"\r\n").await;
+            };
+            let credentials = Credentials::password("user", "password");
+            let policy = AuthPolicy::default();
+            let setup = ManageSieveClient::open(
+                &config,
+                &credentials,
+                &policy,
+                bifrost_net_core::BandwidthBudget::default(),
+                None,
+                crate::Socket::Right(client),
+            );
+            let (result, ()) = tokio::join!(setup, script);
+            assert!(matches!(
+                result,
+                Err(Error::Auth {
+                    mechanism: AuthMechanism::ScramSha256Plus,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn authentication_payloads_use_shared_framing_and_refuse_nul_locally() {
         for (credentials, mechanism, expected) in [
             (
@@ -1897,7 +1938,7 @@ mod tests {
         ] {
             let (client, mut peer) = tokio::io::duplex(4096);
             let mut stream = SieveStream {
-                transport: SieveTransport::Memory(client),
+                transport: SieveTransport::Plain(crate::Socket::Right(client)),
                 budget: bifrost_net_core::BandwidthBudget::default(),
                 sink: None,
             };
@@ -1956,7 +1997,7 @@ mod tests {
                 let mechanism = hash.mechanism_name(bifrost_sasl::ChannelBinding::None);
                 let (client, mut peer) = tokio::io::duplex(4096);
                 let mut stream = SieveStream {
-                    transport: SieveTransport::Memory(client),
+                    transport: SieveTransport::Plain(crate::Socket::Right(client)),
                     budget: bifrost_net_core::BandwidthBudget::default(),
                     sink: None,
                 };
@@ -2038,7 +2079,7 @@ mod tests {
     async fn oauthbearer_error_continuation_is_acknowledged_before_refusal() {
         let (client, mut peer) = tokio::io::duplex(4096);
         let mut stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
@@ -2088,7 +2129,7 @@ mod tests {
         budget.admit(BandwidthDirection::Inbound, 4).await.finish(4);
         let (client, mut peer) = tokio::io::duplex(64);
         let mut stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: budget.clone(),
             sink: Some(observed.sink_handle()),
         };
@@ -2123,7 +2164,7 @@ mod tests {
         use tokio::time::Instant;
         let (client, mut peer) = tokio::io::duplex(64);
         let mut stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
@@ -2177,7 +2218,7 @@ mod tests {
     async fn read_wire(wire: &[u8]) -> (Result<SieveStatus, Error>, Vec<u8>) {
         let (client, mut peer) = tokio::io::duplex(256 * 1024);
         let mut stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
@@ -2187,7 +2228,7 @@ mod tests {
             .await
             .map(|response| response.status);
         let mut rest = Vec::new();
-        if let SieveTransport::Memory(client) = &mut stream.transport {
+        if let SieveTransport::Plain(client) = &mut stream.transport {
             client.read_to_end(&mut rest).await.unwrap();
         }
         (result, rest)
@@ -2508,7 +2549,7 @@ mod tests {
     ) -> (Result<SieveResponse, Error>, Vec<u8>) {
         let (client, mut peer) = tokio::io::duplex(256 * 1024);
         let mut stream = SieveStream {
-            transport: SieveTransport::Memory(client),
+            transport: SieveTransport::Plain(crate::Socket::Right(client)),
             budget: bifrost_net_core::BandwidthBudget::default(),
             sink: None,
         };
@@ -2516,7 +2557,7 @@ mod tests {
         drop(peer);
         let result = read_response_within(&mut stream, Duration::from_secs(5), limits).await;
         let mut rest = Vec::new();
-        if let SieveTransport::Memory(client) = &mut stream.transport {
+        if let SieveTransport::Plain(client) = &mut stream.transport {
             client.read_to_end(&mut rest).await.unwrap();
         }
         (result, rest)

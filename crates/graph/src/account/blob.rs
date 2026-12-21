@@ -454,7 +454,7 @@ enum BlobFetchError {
 impl From<crate::error::GraphError> for BlobFetchError {
     fn from(error: crate::error::GraphError) -> Self {
         // Mailbox routing context must not hide a range-method refusal.
-        if error.response_status() == Some(reqwest::StatusCode::METHOD_NOT_ALLOWED) {
+        if error.response_status() == Some(http::StatusCode::METHOD_NOT_ALLOWED) {
             Self::MethodNotAllowed
         } else {
             Self::Failed(Box::new(error))
@@ -748,7 +748,7 @@ mod tests {
         // the account then classifies is produced by the transport, not
         // hand-built here.
         client.script_downloads([crate::client::ScriptedDownload::FailedStatus(
-            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            http::StatusCode::METHOD_NOT_ALLOWED,
         )]);
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
         let message = ObjectId("AAMkmsg".to_string());

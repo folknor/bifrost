@@ -13,7 +13,7 @@ fn deflate_no_progress_is_a_write_zero_error() {
 #[tokio::test]
 async fn compressed_stream_writes_a_raw_deflate_byte_stream() {
     let (client, mut server) = tokio::io::duplex(1024);
-    let mut stream = CompressedStream::new(InnerStream::Memory(Tracked::new(client)));
+    let mut stream = CompressedStream::new(InnerStream::Plain(Tracked::memory(client)));
     let plaintext = b"P001 NOOP\r\n";
 
     stream.write_all(plaintext).await.expect("compressed write");
@@ -38,7 +38,7 @@ async fn compressed_stream_writes_a_raw_deflate_byte_stream() {
 #[tokio::test]
 async fn compressed_stream_reuses_deflate_scratch_storage_across_writes() {
     let (client, _server) = tokio::io::duplex(1024);
-    let mut stream = CompressedStream::new(InnerStream::Memory(Tracked::new(client)));
+    let mut stream = CompressedStream::new(InnerStream::Plain(Tracked::memory(client)));
     let scratch = stream.deflate_buf.as_ptr();
 
     stream

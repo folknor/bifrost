@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::path::Path;
 
-use native_tls::TlsStream;
+use bifrost_net_core::tls::TlsStream;
 #[cfg(unix)]
 use socket2::SockAddr;
 use socket2::{Domain, Protocol, Type};
@@ -42,9 +42,6 @@ pub(crate) struct NetworkStream {
 }
 
 /// Represents the different types of underlying network streams
-// usually only one TLS backend at a time is going to be enabled,
-// so clippy::large_enum_variant doesn't make sense here
-#[allow(clippy::large_enum_variant)]
 enum InnerNetworkStream {
     /// Plain TCP stream
     Tcp(TcpStream),
@@ -52,7 +49,7 @@ enum InnerNetworkStream {
     #[cfg(unix)]
     Unix(UnixStream),
     /// Encrypted TCP stream
-    NativeTls(TlsStream<TcpStream>),
+    Tls(Box<TlsStream<TcpStream>>),
     /// Test-only scripted in-process peer.
     #[cfg(any(test, feature = "test-support"))]
     Transcript(crate::transport::smtp::test_support::TranscriptStream),
@@ -97,27 +94,26 @@ impl NetworkStream {
     pub(crate) fn shutdown(&mut self, how: Shutdown) -> io::Result<()> {
         self.state = ConnectionState::Closed;
 
-        match self.inner.as_ref() {
+        match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(s)) => s.shutdown(how),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(s)) => s.shutdown(how),
-            Some(InnerNetworkStream::NativeTls(s)) => s.get_ref().shutdown(how),
+            Some(InnerNetworkStream::Tls(s)) => {
+                // Teardown must never park the pool on a stalled relay. The
+                // socket is about to close, so try the alert without waiting.
+                if s.get_ref().set_nonblocking(true).is_ok() {
+                    let _ = s.close();
+                }
+                s.get_ref().shutdown(how)
+            }
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(_)) => Ok(()),
             None => Ok(()),
         }
     }
 
-    /// Accepted coverage gap: this dial path, and the TLS handshake
-    /// `upgrade_tls` performs on it, have no hermetic test. Reaching either
-    /// needs a peer on a real socket - a listener and a port - which the
-    /// crate's testing rules put out of scope, and the in-process `Transcript`
-    /// harness enters below the dial by construction. Everything above the
-    /// socket is covered instead: address filtering is pinned directly through
-    /// `resolved_address_filter`, and the STARTTLS command exchange is pinned
-    /// up to the handshake boundary. Closing the gap would require a
-    /// production seam that lets a test substitute the connector, not a new
-    /// test.
+    /// Socket-free tests exercise address filtering and the TLS connector
+    /// separately. Dialing and socket options require a real TCP peer.
     ///
     /// Setup budgets, none of them a shared deadline: address resolution gets
     /// `timeout` (see `resolve_within`), each candidate address then gets
@@ -195,7 +191,7 @@ impl NetworkStream {
     /// the handshake as a whole. With no configured timeout the default
     /// handshake bound is armed for the handshake alone and the unbounded
     /// setting put back afterwards.
-    fn upgrade_tls_bounded(
+    pub(super) fn upgrade_tls_bounded(
         &mut self,
         tls_parameters: &TlsParameters,
         configured: Option<Duration>,
@@ -245,7 +241,7 @@ impl NetworkStream {
     pub(crate) fn upgrade_tls(&mut self, tls_parameters: &TlsParameters) -> Result<(), Error> {
         self.state.verify()?;
 
-        match self.inner.as_ref() {
+        match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(_)) => {
                 self.state = ConnectionState::Broken;
 
@@ -253,9 +249,17 @@ impl NetworkStream {
                     return Err(error::internal("TCP stream missing during TLS upgrade"));
                 };
 
-                self.inner = Some(Self::upgrade_tls_impl(tcp_stream, tls_parameters)?);
+                let tls = Self::upgrade_tls_impl(tcp_stream, tls_parameters)?;
+                self.inner = Some(InnerNetworkStream::Tls(Box::new(tls)));
                 self.state = ConnectionState::Ok;
                 Ok(())
+            }
+            #[cfg(test)]
+            Some(InnerNetworkStream::Transcript(stream)) => {
+                // A scripted peer can refuse the handshake before key exchange.
+                self.state = ConnectionState::Broken;
+                Self::upgrade_tls_impl(stream, tls_parameters)?;
+                Err(error::internal("scripted peer completed a TLS handshake"))
             }
             _ => Err(error::invalid_input(
                 "STARTTLS is only supported on TCP connections",
@@ -263,15 +267,14 @@ impl NetworkStream {
         }
     }
 
-    fn upgrade_tls_impl(
-        tcp_stream: TcpStream,
+    fn upgrade_tls_impl<S: Read + Write>(
+        stream: S,
         tls_parameters: &TlsParameters,
-    ) -> Result<InnerNetworkStream, Error> {
-        let stream = tls_parameters
+    ) -> Result<TlsStream<S>, Error> {
+        tls_parameters
             .connector
-            .connect(tls_parameters.domain(), tcp_stream)
-            .map_err(error::tls_handshake)?;
-        Ok(InnerNetworkStream::NativeTls(stream))
+            .connect_blocking(tls_parameters.domain(), stream)
+            .map_err(error::tls_handshake)
     }
 
     pub(crate) fn is_encrypted(&self) -> bool {
@@ -279,30 +282,17 @@ impl NetworkStream {
             Some(InnerNetworkStream::Tcp(_)) => false,
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(_)) => false,
-            Some(InnerNetworkStream::NativeTls(_)) => true,
+            Some(InnerNetworkStream::Tls(_)) => true,
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(_)) => false,
             None => false,
         }
     }
 
-    /// DER of the peer (server) certificate when the connection is TLS.
-    ///
-    /// Returns `None` on plaintext, Unix-domain, and disconnected
-    /// streams, and when native-tls cannot produce the certificate DER.
-    /// The DER is the input to RFC 5929 `tls-server-end-point` channel
-    /// binding; computing the binding is the SASL layer's job, not this
-    /// accessor's.
-    // Plumbing for SCRAM-PLUS channel binding; the first consumer is the
-    // SASL layer, so there is no in-crate caller yet.
-    #[allow(dead_code)]
+    /// Leaf DER for RFC 5929 channel binding.
     pub(crate) fn peer_certificate_der(&self) -> Option<Vec<u8>> {
         match self.inner.as_ref() {
-            Some(InnerNetworkStream::NativeTls(s)) => s
-                .peer_certificate()
-                .ok()
-                .flatten()
-                .and_then(|c| c.to_der().ok()),
+            Some(InnerNetworkStream::Tls(s)) => s.peer_certificate_der(),
             _ => None,
         }
     }
@@ -312,9 +302,7 @@ impl NetworkStream {
             Some(InnerNetworkStream::Tcp(stream)) => stream.set_read_timeout(duration),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(stream)) => stream.set_read_timeout(duration),
-            Some(InnerNetworkStream::NativeTls(stream)) => {
-                stream.get_ref().set_read_timeout(duration)
-            }
+            Some(InnerNetworkStream::Tls(stream)) => stream.get_ref().set_read_timeout(duration),
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => {
                 // No clock to enforce it against, but recording what the
@@ -343,9 +331,7 @@ impl NetworkStream {
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(stream)) => stream.set_write_timeout(duration),
 
-            Some(InnerNetworkStream::NativeTls(stream)) => {
-                stream.get_ref().set_write_timeout(duration)
-            }
+            Some(InnerNetworkStream::Tls(stream)) => stream.get_ref().set_write_timeout(duration),
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => {
                 #[cfg(test)]
@@ -382,7 +368,7 @@ impl Read for NetworkStream {
             Some(InnerNetworkStream::Tcp(s)) => s.read(buf),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(s)) => s.read(buf),
-            Some(InnerNetworkStream::NativeTls(s)) => s.read(buf),
+            Some(InnerNetworkStream::Tls(s)) => s.read(buf),
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => s.read(buf),
             None => Err(not_connected()),
@@ -422,7 +408,7 @@ impl Write for NetworkStream {
             Some(InnerNetworkStream::Tcp(s)) => s.write(buf),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(s)) => s.write(buf),
-            Some(InnerNetworkStream::NativeTls(s)) => s.write(buf),
+            Some(InnerNetworkStream::Tls(s)) => s.write(buf),
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => s.write(buf),
             None => Err(not_connected()),
@@ -443,7 +429,7 @@ impl Write for NetworkStream {
             Some(InnerNetworkStream::Tcp(s)) => s.flush(),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(s)) => s.flush(),
-            Some(InnerNetworkStream::NativeTls(s)) => s.flush(),
+            Some(InnerNetworkStream::Tls(s)) => s.flush(),
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => s.flush(),
             None => Err(not_connected()),

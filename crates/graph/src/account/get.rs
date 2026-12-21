@@ -10,9 +10,9 @@ use bifrost_types::{
 use bytes::Bytes;
 use futures::StreamExt;
 #[cfg(test)]
-use reqwest::StatusCode;
+use http::StatusCode;
 #[cfg(test)]
-use reqwest::header::HeaderMap;
+use http::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 

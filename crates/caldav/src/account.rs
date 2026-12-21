@@ -2009,8 +2009,8 @@ mod tests {
     use bifrost_dav_core::test_support::{
         dav_script, dav_script_empty, scripted_dav_net, transcripts,
     };
-    use reqwest::StatusCode;
-    use reqwest::header::HeaderMap;
+    use http::StatusCode;
+    use http::header::HeaderMap;
 
     #[tokio::test]
     async fn accepted_relocation_write_stops_before_follow_up() {
@@ -2052,7 +2052,7 @@ mod tests {
                 .collect();
             let mut expected = vec![bifrost_dav_core::MOVE.clone()];
             if fallback {
-                expected.push(reqwest::Method::PUT);
+                expected.push(http::Method::PUT);
             }
             assert_eq!(methods, expected, "a pending write must stop relocation");
             let Err(RelocateFailure::Before(error)) = result else {
@@ -2078,7 +2078,7 @@ mod tests {
         let effective_source = "https://dav.example.test/alias/event.ics";
         let destination = "https://dav.example.test/other/event.ics";
         let mut headers = HeaderMap::new();
-        headers.insert(reqwest::header::ETAG, r#""v1""#.parse().unwrap());
+        headers.insert(http::header::ETAG, r#""v1""#.parse().unwrap());
         let response = |status, body: &str, headers| DavResponse {
             retry_after: None,
             status,
@@ -2134,9 +2134,9 @@ mod tests {
         );
         let requests = transcripts(&script);
         assert_eq!(requests.len(), 5);
-        assert_eq!(requests[3].method, reqwest::Method::DELETE);
+        assert_eq!(requests[3].method, http::Method::DELETE);
         assert_eq!(requests[4].url, effective_source);
-        assert_eq!(requests[4].headers[reqwest::header::IF_MATCH], r#""v1""#);
+        assert_eq!(requests[4].headers[http::header::IF_MATCH], r#""v1""#);
     }
 
     #[tokio::test]
@@ -2221,7 +2221,7 @@ mod tests {
             .into_iter()
             .map(|request| request.method)
             .collect();
-        assert_eq!(methods, [reqwest::Method::GET, reqwest::Method::POST]);
+        assert_eq!(methods, [http::Method::GET, http::Method::POST]);
         let error = result.expect_err("an acknowledgement leaves the RSVP unresolved");
         assert!(error.partial_commit().is_none());
         assert_eq!(error.scope().and_then(ErrorScope::object_id), Some(url));
@@ -2314,7 +2314,7 @@ mod tests {
                 .await;
             let requests = transcripts(&script);
             assert_eq!(requests.len(), if updates { 3 } else { 2 }, "{code}");
-            assert_eq!(requests[1].method, reqwest::Method::POST);
+            assert_eq!(requests[1].method, http::Method::POST);
             assert_eq!(requests[1].headers["Originator"], "urn:uuid:me");
             let expected_recipient = if updates {
                 organizer
@@ -2328,7 +2328,7 @@ mod tests {
             assert!(!reply.contains("guest@example.test"));
             if updates {
                 result.expect("successful organizer delivery");
-                assert_eq!(requests[2].method, reqwest::Method::PUT);
+                assert_eq!(requests[2].method, http::Method::PUT);
                 assert!(requests[2].body.contains("PARTSTAT=ACCEPTED:urn:uuid:me"));
                 assert!(
                     requests[2]
@@ -2384,13 +2384,8 @@ mod tests {
         }
     }
 
-    /// `set_priority` and `set_bandwidth_cap` reach the account's transport.
-    ///
-    /// Both were silent no-ops for as long as this crate ran its own reqwest
-    /// client: an IMAP-shaped account composed `with_caldav` and given a
-    /// bandwidth cap did not cap its DAV legs, and nothing said so. This is the
-    /// door dav-B9 exists to open, so it is pinned at the door rather than
-    /// inferred from the transport swap.
+    /// An IMAP account delegates priority and bandwidth changes to its DAV
+    /// legs. Each leg must apply both controls to its own transport.
     #[tokio::test]
     async fn the_priority_and_bandwidth_doors_reach_the_transport() {
         let net = scripted_dav_net(&dav_script_empty());
@@ -2613,7 +2608,7 @@ mod tests {
             let mut fetched = response(StatusCode::OK, source.clone());
             fetched
                 .headers
-                .insert(reqwest::header::ETAG, "\"v1\"".parse().unwrap());
+                .insert(http::header::ETAG, "\"v1\"".parse().unwrap());
             let script = dav_script([fetched, response(StatusCode::NO_CONTENT, String::new())]);
             let client = CalDavClient::with_account_net(
                 "https://dav.example.test",
@@ -2634,9 +2629,9 @@ mod tests {
 
             let requests = transcripts(&script);
             assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0].method, reqwest::Method::GET);
-            assert_eq!(requests[1].method, reqwest::Method::PUT);
-            assert_eq!(requests[1].headers[reqwest::header::IF_MATCH], "\"v1\"");
+            assert_eq!(requests[0].method, http::Method::GET);
+            assert_eq!(requests[1].method, http::Method::PUT);
+            assert_eq!(requests[1].headers[http::header::IF_MATCH], "\"v1\"");
             assert!(requests[1].body.contains(expected_rule));
             assert!(requests[1].body.contains(exdate));
         }
@@ -4169,7 +4164,7 @@ mod tests {
         let error = crate::client::status_error(
             None,
             AccountOperation::EventSearch,
-            reqwest::StatusCode::UNAUTHORIZED,
+            http::StatusCode::UNAUTHORIZED,
             "refused".to_string(),
         );
         let recovery = error.recovery().clone();
@@ -5387,8 +5382,8 @@ mod tests {
         let listing_bytes = listing_response.body.len() as u64;
         let refusal = DavResponse {
             retry_after: None,
-            status: reqwest::StatusCode::METHOD_NOT_ALLOWED,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::METHOD_NOT_ALLOWED,
+            headers: http::header::HeaderMap::new(),
             body: "x".repeat(5000),
             url: bifrost_dav_core::DavHref::parse("https://dav.example.test/")
                 .expect("test DAV URL"),
@@ -5543,8 +5538,8 @@ mod tests {
     async fn a_truncated_sync_report_is_drained_before_the_cursor_advances() {
         use bifrost_dav_core::DavResponse;
         use bifrost_dav_core::test_support::{dav_script, transcripts};
-        use reqwest::StatusCode;
-        use reqwest::header::HeaderMap;
+        use http::StatusCode;
+        use http::header::HeaderMap;
 
         let multistatus = |body: &str| DavResponse {
             retry_after: None,
@@ -5611,8 +5606,8 @@ mod tests {
     async fn changes_batch_counts_every_drained_report_body() {
         use bifrost_dav_core::DavResponse;
         use bifrost_dav_core::test_support::dav_script;
-        use reqwest::StatusCode;
-        use reqwest::header::HeaderMap;
+        use http::StatusCode;
+        use http::header::HeaderMap;
 
         let first_body = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/cal/</D:href><D:status>HTTP/1.1 507 Insufficient Storage</D:status></D:response><D:sync-token>partial</D:sync-token></D:multistatus>";
         let second_body = "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>/cal/one.ics</D:href><D:propstat><D:prop><D:getetag>\"a\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:sync-token>complete</D:sync-token></D:multistatus>";

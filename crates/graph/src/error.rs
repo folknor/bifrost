@@ -11,8 +11,8 @@
 
 use bifrost_types::GraphSignal;
 use bytes::Bytes;
-use reqwest::StatusCode;
-use reqwest::header::HeaderMap;
+use http::StatusCode;
+use http::header::HeaderMap;
 use serde::Deserialize;
 
 /// Top-level Graph error. Either the request never received a

@@ -1007,7 +1007,7 @@ mod tests {
     use bifrost_net::{NetConfig, test_support};
     use bifrost_types::FolderId;
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
     use std::time::Instant;
 
     use futures::stream;
@@ -1103,7 +1103,7 @@ mod tests {
     fn canned(status: StatusCode) -> Canned {
         Canned::Response {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: if status == StatusCode::NOT_FOUND {
                 Bytes::from_static(br#"{"error":{"code":404,"status":"NOT_FOUND"}}"#)
             } else {
@@ -1115,7 +1115,7 @@ mod tests {
     fn canned_json(status: StatusCode, body: &'static [u8]) -> Canned {
         Canned::Response {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(body),
         }
     }
@@ -1282,7 +1282,7 @@ mod tests {
     async fn cancelled_trash_fallback_preserves_downgraded_sub_batch() {
         let forbidden = Canned::Response {
             status: StatusCode::FORBIDDEN,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(
                 br#"{"error":{"code":403,"errors":[{"reason":"forbidden"}]}}"#,
             ),
@@ -1577,7 +1577,7 @@ mod tests {
     async fn generic_batch_invalid_argument_is_not_bisected() {
         let bad_request = Canned::Response {
             status: StatusCode::BAD_REQUEST,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(
                 br#"{"error":{"code":400,"errors":[{"reason":"invalidArgument","message":"invalid request"}]}}"#,
             ),
@@ -2032,7 +2032,7 @@ mod tests {
     async fn destroy_scope_failure_sends_trash_fallback_and_reports_downgraded() {
         let forbidden = Canned::Response {
             status: StatusCode::FORBIDDEN,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from_static(
                 br#"{"error":{"code":403,"errors":[{"reason":"forbidden"}]}}"#,
             ),

@@ -1,7 +1,6 @@
 #![allow(clippy::wildcard_imports)]
 use tracing::Instrument;
 
-use super::lifecycle::build_default_tls_connector;
 use super::*;
 
 /// Connection configuration for [`ImapConnection`].
@@ -20,8 +19,8 @@ pub struct ImapConfig {
     pub(crate) command_timeout: Duration,
     /// Optional TCP keepalive configuration.
     pub(crate) keepalive: Option<TcpKeepalive>,
-    /// Optional custom native-tls connector.
-    pub(crate) tls_connector: Option<native_tls::TlsConnector>,
+    /// Optional custom TLS connector.
+    pub(crate) tls_connector: Option<crate::tls::TlsConnector>,
     pub(crate) connection_parent: Option<tracing::Span>,
 }
 
@@ -85,8 +84,8 @@ impl ImapConfig {
         self
     }
 
-    /// Use a custom native-tls connector.
-    pub fn with_tls_connector(mut self, connector: native_tls::TlsConnector) -> Self {
+    /// Use a custom TLS connector.
+    pub fn with_tls_connector(mut self, connector: crate::tls::TlsConnector) -> Self {
         self.tls_connector = Some(connector);
         self
     }
@@ -134,33 +133,7 @@ impl ImapConnection {
         bandwidth_budget: Option<bifrost_net_core::BandwidthBudget>,
         leases: &super::LeaseHandoff,
     ) -> Result<Self, Error> {
-        let conn = if let Some(connector) = &config.tls_connector {
-            Self::connect_with_tls_connector_metered(
-                &config.host,
-                config.port,
-                config.tls_mode,
-                connector.clone(),
-                config.connect_timeout,
-                meter_sink,
-                bandwidth_budget,
-                leases,
-                config.connection_parent.as_ref(),
-            )
-            .await?
-        } else {
-            Self::connect_with_tls_connector_metered(
-                &config.host,
-                config.port,
-                config.tls_mode,
-                build_default_tls_connector()?,
-                config.connect_timeout,
-                meter_sink,
-                bandwidth_budget,
-                leases,
-                config.connection_parent.as_ref(),
-            )
-            .await?
-        };
+        let conn = Self::dial(config, meter_sink, bandwidth_budget, leases).await?;
 
         if let Some(keepalive) = config.keepalive {
             setup_keepalive_cancel_safe(

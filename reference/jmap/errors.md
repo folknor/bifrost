@@ -34,8 +34,8 @@ Decode provenance is explicit at the source: `EnvelopeDecode` covers HTTP
 envelopes, session and upload documents and correlated WebSocket envelopes,
 and `ResultDecode` keeps the call id from typed extraction. There is no
 blanket `From<serde_json::Error>`; outbound serialization uses
-`RequestEncode`. There is no `From<tokio_websockets::Error>`; call sites map
-explicitly.
+`RequestEncode`. WebSocket call sites distinguish handshake, read and
+write failures when converting `straumr_ws::Error`.
 
 ## Error translation
 
@@ -155,10 +155,11 @@ evidence. Mail-set specific outcomes are on [mail.md](mail.md#per-id-outcomes).
 | Proxy CONNECT 407 | `Transport(ProxyAuthentication)` | Terminal `ProxyCredentialsRejected`, `CheckProxySettings` |
 | Proxy TLS | `Transport(Tls)` | Retried as the same unsent request |
 | Other CONNECT refusal | `Server(Error { status })` | |
-| `WebSocketHandshake` | `Transport(Network)`, `Attempt(Unsent)` | |
+| Tunnel or upgrade timeout | `Transport(Timeout)`, `Attempt(Unsent)` | No JMAP frame sent |
+| `WebSocketHandshake` | `Transport(Network)`, `Attempt(Unsent)` | Keeps the HTTP refusal status |
 | `WebSocketRuntime`, `WebSocketClosed` | `Protocol(PartialResponse)`, `Attempt(Acknowledged)` | |
-| `WebSocketSend`, `AlreadyClosed` | `Transport(Network)`, `Attempt(Unsent)` | Raised before the frame was queued |
-| `WebSocketSend`, other | `Transport(Network)`, `Attempt(InFlight)` | From the flush; never `Acknowledged` |
+| `WebSocketSend`, `SendFailure::Unsent` | `Transport(Network)`, `Attempt(Unsent)` | Writer gone before handoff or `feed` refused the frame |
+| `WebSocketSend`, `SendFailure::InFlight` | `Transport(Network)`, `Attempt(InFlight)` | Flush failed or the driver ended after handoff |
 | `WebSocketSetup` | `Tls`: `Transport(Tls)`, `Unsent`; `InvalidHeader`: `Request(Malformed)`; `Subprotocol`: `SyncState(CapabilityChanged)` | |
 | `WebSocketNotConnected` | `Unsupported(operation)` | Push subscribe and unsubscribe absorb it instead |
 | `NoPrimaryAccount` | `Unsupported(operation)`, capability in the diagnostic | |
@@ -310,7 +311,8 @@ and method formatting omits raw descriptions and unknown identifiers, and
 decode diagnostics keep JSON positions and categories without rejected
 values. WebSocket runtime, frame-write and handshake diagnostics use fixed
 categories rather than formatting foreign errors, keeping the handshake
-refusal status and typed proxy classification; subprotocol mismatches omit
-the returned header text. Enterprise users expect support consent to protect
+refusal status and typed proxy classification. TLS diagnostics distinguish
+certificate, configuration and Extended Master Secret failures from other
+handshake failures. Subprotocol mismatches omit the returned header text. Enterprise users expect support consent to protect
 credentials echoed by a server or peer while keeping typed failure and retry
 evidence.

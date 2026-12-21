@@ -26,12 +26,13 @@ bifrost-types = { workspace = true }
 bytes = { workspace = true }
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 futures = { workspace = true }
-reqwest = { workspace = true, features = ["json", "native-tls"] }
+http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]

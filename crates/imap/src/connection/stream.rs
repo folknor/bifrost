@@ -2,10 +2,9 @@ use bytes::{BufMut, BytesMut};
 #[cfg(test)]
 use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_native_tls::TlsStream;
 
 use crate::error::Error;
+use crate::tls::TlsStream;
 
 use super::TcpKeepalive;
 
@@ -14,13 +13,10 @@ use super::TcpKeepalive;
 ///
 /// This is the only reliable evidence of whether any byte of a command left
 /// this process. It wraps the SOCKET, below TLS and below COMPRESS, because
-/// neither layer above reports its own partial progress: OpenSSL can push part
-/// of an encrypted record to TCP before its `poll_write` returns `Pending`, and
-/// a later poll can then fail without ever having returned `Ok(n)`, so a count
-/// of successful plaintext writes would read zero while ciphertext of the
-/// command was already on the wire. Counting here also includes TLS handshake
-/// and control traffic, which can only overstate a command's progress - the
-/// conservative direction for transmission evidence.
+/// the TLS engine can accept plaintext before the socket has accepted any
+/// ciphertext. A later flush can fail after part of a record reached the peer.
+/// TLS handshake and control traffic can only overstate command progress,
+/// the conservative direction for transmission evidence.
 ///
 /// The counter saturates rather than wraps, and [`Tracked::written`] is read
 /// by callers that treat a saturated counter as "progress made", so neither
@@ -90,7 +86,14 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Tracked<S> {
 
 /// The socket every transport variant is built on, wrapped for progress
 /// counting.
-pub(super) type TrackedTcp = Tracked<TcpStream>;
+pub(super) type TrackedTcp = Tracked<crate::Socket>;
+
+#[cfg(test)]
+impl TrackedTcp {
+    pub(super) fn memory(stream: tokio::io::DuplexStream) -> Self {
+        Self::new(crate::Socket::Right(stream))
+    }
+}
 
 /// The inner transport stream: either plain TCP or TLS over TCP.
 ///
@@ -102,11 +105,6 @@ pub(super) type TrackedTcp = Tracked<TcpStream>;
 pub(super) enum InnerStream {
     Plain(TrackedTcp),
     Tls(TlsStream<TrackedTcp>),
-    /// In-memory byte stream used to test COMPRESS=DEFLATE without a socket.
-    /// It has the same ordered byte-stream behavior as the production inner
-    /// transports, unlike a mock that could invent impossible I/O results.
-    #[cfg(test)]
-    Memory(Tracked<tokio::io::DuplexStream>),
 }
 
 #[cfg(test)]
@@ -115,9 +113,7 @@ impl InnerStream {
     fn written(&self) -> u64 {
         match self {
             Self::Plain(s) => s.written(),
-            Self::Tls(s) => s.get_ref().get_ref().get_ref().written(),
-            #[cfg(test)]
-            Self::Memory(s) => s.written(),
+            Self::Tls(s) => s.get_ref().written(),
         }
     }
 
@@ -125,8 +121,6 @@ impl InnerStream {
         match self {
             Self::Plain(s) => s.read_buf(buf).await,
             Self::Tls(s) => s.read_buf(buf).await,
-            #[cfg(test)]
-            Self::Memory(s) => s.read_buf(buf).await,
         }
     }
 
@@ -134,8 +128,6 @@ impl InnerStream {
         match self {
             Self::Plain(s) => s.write_all(data).await,
             Self::Tls(s) => s.write_all(data).await,
-            #[cfg(test)]
-            Self::Memory(s) => s.write_all(data).await,
         }
     }
 
@@ -143,8 +135,6 @@ impl InnerStream {
         match self {
             Self::Plain(s) => s.flush().await,
             Self::Tls(s) => s.flush().await,
-            #[cfg(test)]
-            Self::Memory(s) => s.flush().await,
         }
     }
 }
@@ -373,13 +363,6 @@ pub(super) enum ImapStream {
     /// the enforcement of I9 (atomic upgrades).
     /// RFC 3501 Section6.2.1 / RFC 4978.
     Poisoned,
-    /// In-memory transport used by the test harness. Backed by
-    /// [`tokio::io::DuplexStream`] so unit tests do not need to bind a real
-    /// loopback socket. Restricted environments (sandboxes, hardened CI
-    /// runners) can disallow `TcpListener::bind("127.0.0.1:0")`. Gated to
-    /// `cfg(test)` so production builds carry zero overhead.
-    #[cfg(test)]
-    Memory(Tracked<tokio::io::DuplexStream>),
 }
 
 impl ImapStream {
@@ -393,12 +376,10 @@ impl ImapStream {
     pub(super) fn written(&self) -> u64 {
         match self {
             Self::Plain(s) => s.written(),
-            Self::Tls(s) => s.get_ref().get_ref().get_ref().written(),
+            Self::Tls(s) => s.get_ref().written(),
             #[cfg(test)]
             Self::Compressed(s) => s.inner.written(),
             Self::Poisoned => u64::MAX,
-            #[cfg(test)]
-            Self::Memory(s) => s.written(),
         }
     }
 
@@ -415,8 +396,6 @@ impl ImapStream {
             #[cfg(test)]
             Self::Compressed(s) => s.read_buf_limited(buf, limit).await,
             Self::Poisoned => Err(std::io::Error::other("stream poisoned during upgrade")),
-            #[cfg(test)]
-            Self::Memory(s) => s.read_buf(&mut bounded).await,
         }
     }
 
@@ -432,8 +411,6 @@ impl ImapStream {
                 Ok(data.len())
             }
             Self::Poisoned => Err(std::io::Error::other("stream poisoned during upgrade")),
-            #[cfg(test)]
-            Self::Memory(s) => s.write(data).await,
         }
     }
 
@@ -445,8 +422,6 @@ impl ImapStream {
             #[cfg(test)]
             Self::Compressed(s) => s.write_all(data).await,
             Self::Poisoned => Err(std::io::Error::other("stream poisoned during upgrade")),
-            #[cfg(test)]
-            Self::Memory(s) => s.write_all(data).await,
         }
     }
 
@@ -457,103 +432,64 @@ impl ImapStream {
             #[cfg(test)]
             Self::Compressed(s) => s.flush().await,
             Self::Poisoned => Err(std::io::Error::other("stream poisoned during upgrade")),
-            #[cfg(test)]
-            Self::Memory(s) => s.flush().await,
         }
     }
 
-    /// Set TCP keepalive on the underlying socket (RFC 1122 Section 4.2.3.6).
-    ///
-    /// Configures the operating system's TCP keepalive probes via
-    /// `setsockopt(2)`. Works on plain TCP, TLS (reaches through to the
-    /// inner `TcpStream`), and compressed streams. Returns an error for
-    /// `Poisoned` (upgrade in progress) and `Memory` (test-only) streams.
-    pub(super) fn set_keepalive(&self, ka: &TcpKeepalive) -> Result<(), Error> {
-        use socket2::SockRef;
+    /// Best effort after a completed LOGOUT, inside the driver's drain deadline.
+    pub(super) async fn shutdown_tls(self) {
+        let mut tls = match self {
+            Self::Tls(tls) => tls,
+            #[cfg(test)]
+            Self::Compressed(c) => match c.inner {
+                InnerStream::Tls(tls) => tls,
+                InnerStream::Plain(_) => return,
+            },
+            Self::Plain(_) | Self::Poisoned => return,
+        };
+        let _ = tls.shutdown().await;
+    }
 
+    /// Set TCP keepalive below TLS and COMPRESS (RFC 1122 section 4.2.3.6).
+    pub(super) fn set_keepalive(&self, ka: &TcpKeepalive) -> Result<(), Error> {
+        let tcp = match self {
+            Self::Plain(tcp) => tcp,
+            Self::Tls(tls) => tls.get_ref(),
+            #[cfg(test)]
+            Self::Compressed(c) => match &c.inner {
+                InnerStream::Plain(tcp) => tcp,
+                InnerStream::Tls(tls) => tls.get_ref(),
+            },
+            Self::Poisoned => {
+                return Err(std::io::Error::other(
+                    "cannot set keepalive: stream is in upgrade transition",
+                )
+                .into());
+            }
+        };
+        let socket = tcp.get_ref();
+        #[cfg(test)]
+        let crate::Socket::Left(socket) = socket else {
+            return Err(std::io::Error::other("keepalive not supported on memory streams").into());
+        };
         let sock_ka = socket2::TcpKeepalive::new()
             .with_time(ka.time)
             .with_interval(ka.interval);
-
-        let result = match self {
-            Self::Plain(tcp) => SockRef::from(tcp.get_ref()).set_tcp_keepalive(&sock_ka),
-            Self::Tls(tls) => SockRef::from(tls.get_ref().get_ref().get_ref().get_ref())
-                .set_tcp_keepalive(&sock_ka),
-            #[cfg(test)]
-            Self::Compressed(c) => match &c.inner {
-                InnerStream::Plain(tcp) => SockRef::from(tcp.get_ref()).set_tcp_keepalive(&sock_ka),
-                InnerStream::Tls(tls) => SockRef::from(tls.get_ref().get_ref().get_ref().get_ref())
-                    .set_tcp_keepalive(&sock_ka),
-                #[cfg(test)]
-                InnerStream::Memory(_) => {
-                    return Err(Error::Transport {
-                        kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                            std::sync::Arc::new(std::io::Error::other(
-                                "keepalive not supported on memory streams",
-                            )),
-                        )),
-                        attempt: None,
-                    });
-                }
-            },
-            Self::Poisoned => {
-                return Err(Error::Transport {
-                    kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                        std::sync::Arc::new(std::io::Error::other(
-                            "cannot set keepalive: stream is in upgrade transition",
-                        )),
-                    )),
-                    attempt: None,
-                });
-            }
-            #[cfg(test)]
-            Self::Memory(_) => {
-                return Err(Error::Transport {
-                    kind: crate::error::TransportFailure::Io(crate::error::IoFailure(
-                        std::sync::Arc::new(std::io::Error::other(
-                            "keepalive not supported on memory streams",
-                        )),
-                    )),
-                    attempt: None,
-                });
-            }
-        };
-        result.map_err(|e| Error::Transport {
-            kind: crate::error::TransportFailure::Io(crate::error::IoFailure(std::sync::Arc::new(
-                e,
-            ))),
-            attempt: None,
-        })
+        socket2::SockRef::from(socket)
+            .set_tcp_keepalive(&sock_ka)
+            .map_err(Error::from)
     }
 
-    /// DER of the peer (server) certificate when the underlying transport
-    /// is TLS (directly or beneath COMPRESS=DEFLATE).
-    ///
-    /// Returns `None` for plain TCP, the poisoned upgrade sentinel, and
-    /// in-memory test streams, and when native-tls cannot produce the
-    /// certificate DER. The DER is the RFC 5929 `tls-server-end-point`
-    /// input; the SASL layer computes the binding.
+    /// The SASL layer computes the RFC 5929 binding from the TLS leaf DER.
     pub(super) fn peer_certificate_der(&self) -> Option<Vec<u8>> {
-        let tls = match self {
-            Self::Tls(s) => Some(s),
+        match self {
+            Self::Tls(tls) => tls.peer_certificate_der(),
             #[cfg(test)]
             Self::Compressed(c) => match &c.inner {
-                InnerStream::Tls(s) => Some(s),
+                InnerStream::Tls(tls) => tls.peer_certificate_der(),
                 InnerStream::Plain(_) => None,
-                #[cfg(test)]
-                InnerStream::Memory(_) => None,
             },
             Self::Plain(_) | Self::Poisoned => None,
-            #[cfg(test)]
-            Self::Memory(_) => None,
-        };
-        tls.and_then(|s| {
-            s.get_ref()
-                .peer_certificate()
-                .ok()
-                .flatten()
-                .and_then(|c| c.to_der().ok())
-        })
+        }
     }
 
     /// Extract the underlying socket for STARTTLS upgrade.
@@ -567,19 +503,6 @@ impl ImapStream {
             Self::Tls(_) | Self::Poisoned => Option::None,
             #[cfg(test)]
             Self::Compressed(_) => Option::None,
-            #[cfg(test)]
-            // Memory streams cannot upgrade to TLS: STARTTLS tests must
-            // use the real transport.
-            //
-            // Accepted limit, ruled deliberately: this `None` is why the
-            // STARTTLS upgrade path has no hermetic test. Covering it would
-            // mean a fake TLS handshake over the in-memory duplex - a second
-            // transport implementation plus a scripted handshake - which was
-            // judged heavier machinery than the risk it retires, since the
-            // upgrade is a stream swap around a single `TlsConnector` call and
-            // its failure modes are structural rather than protocol-shaped.
-            // Revisit only if the upgrade grows real logic of its own.
-            Self::Memory(_) => Option::None,
         }
     }
 }

@@ -27,9 +27,9 @@ bytes = { workspace = true }
 caldata = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }
+http = { workspace = true }
 percent-encoding = { workspace = true }
 quick-xml = "0.42.0"
-reqwest = { workspace = true, features = ["native-tls"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 

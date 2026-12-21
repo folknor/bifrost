@@ -492,7 +492,7 @@ mod tests {
     async fn a_mixed_reaction_batch_posts_its_surviving_graph_id() {
         let client = GraphClient::new("token");
         client.script_rest([ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({
                 "responses": [{"id":"0", "status":200, "body":{"value":[]}}]
             }),

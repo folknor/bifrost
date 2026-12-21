@@ -229,7 +229,7 @@ pub use self::surface::{
 };
 // pub: callers configure SMTP TLS roots and client identities explicitly.
 pub use self::client::{Certificate, Identity};
-// pub: callers choose SMTP TLS mode, SNI, and native-tls parameters.
+// pub: callers choose SMTP TLS mode, SNI, and TLS parameters.
 pub use self::client::{CertificateStore, Tls, TlsParameters, TlsParametersBuilder, TlsVersion};
 // pub: callers tune connection pooling on transport builders.
 pub use self::pool::PoolConfig;

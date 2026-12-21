@@ -113,7 +113,7 @@ struct ClientInner {
 /// malformed override degrades to metering the real host rather than silently
 /// registering no limit at all.
 fn host_of(base: &str, fallback: &str) -> String {
-    reqwest::Url::parse(base)
+    url::Url::parse(base)
         .ok()
         .and_then(|url| url.host_str().map(ToString::to_string))
         .unwrap_or_else(|| fallback.to_string())
@@ -373,7 +373,7 @@ impl GmailApi {
         let url = self.api_url(path);
         self.request::<T, ()>(
             &url,
-            reqwest::Method::GET,
+            http::Method::GET,
             None,
             bifrost_net::ReplayPolicy::Idempotent,
         )
@@ -387,7 +387,7 @@ impl GmailApi {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let url = self.api_url(path);
-        self.request(&url, reqwest::Method::POST, Some(body), replay)
+        self.request(&url, http::Method::POST, Some(body), replay)
             .await
     }
 
@@ -398,7 +398,7 @@ impl GmailApi {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let url = self.api_url(path);
-        self.request(&url, reqwest::Method::PUT, Some(body), replay)
+        self.request(&url, http::Method::PUT, Some(body), replay)
             .await
     }
 
@@ -409,7 +409,7 @@ impl GmailApi {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
         let url = self.api_url(path);
-        self.request(&url, reqwest::Method::PATCH, Some(body), replay)
+        self.request(&url, http::Method::PATCH, Some(body), replay)
             .await
     }
 
@@ -426,7 +426,7 @@ impl GmailApi {
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<()> {
         let response = self
-            .execute(url, reqwest::Method::DELETE, None::<&()>, replay)
+            .execute(url, http::Method::DELETE, None::<&()>, replay)
             .await?;
         check_response_status(response, service).await
     }
@@ -439,7 +439,7 @@ impl GmailApi {
     ) -> Result<()> {
         let url = self.api_url(path);
         let response = self
-            .execute(&url, reqwest::Method::POST, Some(body), replay)
+            .execute(&url, http::Method::POST, Some(body), replay)
             .await?;
         check_response_status(response, crate::quota::ApiSurface::Gmail).await
     }
@@ -457,7 +457,7 @@ impl GmailApi {
     async fn request<T: DeserializeOwned, B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<T> {
@@ -468,7 +468,7 @@ impl GmailApi {
     pub(crate) async fn execute<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         replay: bifrost_net::ReplayPolicy,
     ) -> Result<Response> {
@@ -478,7 +478,7 @@ impl GmailApi {
     pub(crate) async fn execute_if_match<B: Serialize>(
         &self,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         expected: Option<&str>,
         replay: bifrost_net::ReplayPolicy,
@@ -498,7 +498,7 @@ impl GmailApi {
         &self,
         surface: crate::quota::ApiSurface,
         url: &str,
-        method: reqwest::Method,
+        method: http::Method,
         body: Option<&B>,
         expected: Option<&str>,
         replay: bifrost_net::ReplayPolicy,
@@ -539,7 +539,7 @@ impl GmailApi {
         self.inner
             .gmail_limit
             .get_or_init(|| {
-                let origin = reqwest::Url::parse(self.api_base()).map_or_else(
+                let origin = url::Url::parse(self.api_base()).map_or_else(
                     |_| self.api_base().to_string(),
                     |url| url.origin().ascii_serialization(),
                 );
@@ -558,7 +558,7 @@ impl GmailApi {
     /// keeps that surface's `cost_default`. Raw Gmail builders must apply
     /// this cost explicitly; production Gmail mutations use the typed funnel.
     #[cfg(test)]
-    pub(crate) fn gmail_quota_cost(&self, url: &str, method: reqwest::Method) -> Option<u32> {
+    pub(crate) fn gmail_quota_cost(&self, url: &str, method: http::Method) -> Option<u32> {
         if self.surface_for_url(url) != crate::quota::ApiSurface::Gmail {
             return None;
         }
@@ -566,7 +566,7 @@ impl GmailApi {
             .map(GmailEndpoint::quota_cost)
     }
 
-    fn gmail_endpoint(&self, url: &str, method: &reqwest::Method) -> Option<GmailEndpoint> {
+    fn gmail_endpoint(&self, url: &str, method: &http::Method) -> Option<GmailEndpoint> {
         let path = url.strip_prefix(self.api_base())?;
         Some(GmailEndpoint::from_request(path, method))
     }
@@ -860,7 +860,7 @@ mod tests {
 
     use bifrost_net::test_support::{Canned, ScriptedDispatch};
     use bytes::Bytes;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     use super::*;
 
@@ -897,7 +897,7 @@ mod tests {
                     client
                         .execute(
                             "https://gmail.test/messages/m",
-                            reqwest::Method::GET,
+                            http::Method::GET,
                             None::<&()>,
                             bifrost_net::ReplayPolicy::Idempotent,
                         )
@@ -917,7 +917,7 @@ mod tests {
         assert_eq!(script.requests().len(), 32);
         let mut typed = Box::pin(client.execute(
             "https://gmail.test/profile",
-            reqwest::Method::GET,
+            http::Method::GET,
             None::<&()>,
             bifrost_net::ReplayPolicy::Idempotent,
         ));
@@ -1018,12 +1018,12 @@ mod tests {
         let script = ScriptedDispatch::new([
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
             Canned::Response {
                 status: StatusCode::OK,
-                headers: reqwest::header::HeaderMap::new(),
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
             },
         ]);
@@ -1046,7 +1046,7 @@ mod tests {
         client
             .execute(
                 "https://gmail.test/messages/send",
-                reqwest::Method::POST,
+                http::Method::POST,
                 Some(&serde_json::json!({})),
                 bifrost_net::ReplayPolicy::Never,
             )
@@ -1057,7 +1057,7 @@ mod tests {
             second_client
                 .execute(
                     "https://gmail.test/profile",
-                    reqwest::Method::GET,
+                    http::Method::GET,
                     None::<&()>,
                     bifrost_net::ReplayPolicy::Idempotent,
                 )
@@ -1089,7 +1089,7 @@ mod tests {
         let body = "{\"error\":{\"code\":403}}";
         let script = ScriptedDispatch::new([Canned::Response {
             status: StatusCode::FORBIDDEN,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(body),
         }]);
         let net = bifrost_net::test_support::scripted_account(
@@ -1105,7 +1105,7 @@ mod tests {
         let result = client
             .execute(
                 "https://gmail.test/messages/batchModify",
-                reqwest::Method::POST,
+                http::Method::POST,
                 Some(&serde_json::json!({})),
                 bifrost_net::ReplayPolicy::Never,
             )
@@ -1244,7 +1244,7 @@ mod injected_net_tests {
     async fn the_account_bearer_reaches_only_the_configured_bases() {
         let wire =
             bifrost_net::test_support::ScriptedDispatch::new([bifrost_net::test_support::canned(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 b"{}",
             )]);
         let net = bifrost_net::test_support::scripted_net(&wire, bifrost_net::NetConfig::default());

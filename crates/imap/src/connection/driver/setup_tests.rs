@@ -9,13 +9,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use super::*;
 use crate::connection::{ImapConnection, ImapStream, LeaseHandoff, stream, test_support};
 
-fn connector() -> native_tls::TlsConnector {
-    native_tls::TlsConnector::new().unwrap()
+fn connector() -> crate::tls::TlsConnector {
+    crate::tls::TlsConnector::builder()
+        .platform_roots(false)
+        .build()
+        .unwrap()
 }
 
 fn reader(client: tokio::io::DuplexStream, budget: BandwidthBudget) -> wire::WireReader {
     wire::WireReader::new_metered(
-        ImapStream::Memory(stream::Tracked::new(client)),
+        ImapStream::Plain(stream::Tracked::memory(client)),
         None,
         Some(budget),
     )
@@ -137,7 +140,7 @@ async fn setup_peer_case(capability: bool) {
         Setup {
             host: "imap.invalid".into(),
             tls_mode: TlsMode::None,
-            tls_connector: connector(),
+            tls_connector: Some(connector()),
             timeout: Duration::from_millis(100),
             tls_active: Arc::default(),
         },
@@ -328,7 +331,7 @@ async fn setup_panic_before_readiness_reclaims_transport_and_lease() {
         Setup {
             host: "imap.invalid".into(),
             tls_mode: TlsMode::None,
-            tls_connector: connector(),
+            tls_connector: Some(connector()),
             timeout: Duration::from_secs(1),
             tls_active: Arc::default(),
         },

@@ -16,7 +16,9 @@ The driver model is what makes cancellation safety, atomic stream upgrades
 (STARTTLS, COMPRESS), typed event draining without contending with command
 I/O, and streaming FETCH without raw stream access possible. There is no
 boxed-transport escape hatch: the transport is `tokio::net::TcpStream` plus
-an optional `tokio_native_tls::TlsStream`.
+an optional `bifrost_net_core::tls::TlsStream`. In tests a duplex can
+replace the socket below TLS, including for COMPRESS, which the crate
+compiles only in tests.
 
 `DriverTask` keeps its join handle for close and an exit slot for retained
 session leases. `DriverScope` destroys the driver future and transport before
@@ -344,9 +346,9 @@ what a view is and how the account pins one is on
 Evidence for a failed write comes from socket progress, not from which write
 failed. Every transport socket is wrapped at construction in
 `stream::Tracked`, which counts the octets the socket accepts. It sits below
-TLS and COMPRESS, because neither layer reports its own partial progress
-(OpenSSL can push part of a record before `poll_write` returns `Pending`, and
-a later poll can fail without ever returning `Ok(n)`).
+TLS and COMPRESS. The TLS engine can accept plaintext before the socket
+accepts any ciphertext. A flush can fail after the socket accepts part
+of a record.
 
 The sender reads the counter when a command begins (for a coalesced pipeline
 batch, when the batch begins, never reset between its commands) and stamps a
@@ -439,6 +441,11 @@ drain against a stalled peer would leak the task and socket. The pool keeps a
 join handle for each registered driver after its connection handle is gone;
 `Pool::close` waits for the LOGOUT, then aborts and joins on expiry, dropping
 the transport without the graceful exchange.
+
+After a successful explicit or best-effort LOGOUT, the driver attempts TLS
+`close_notify` within the drain bound. On exchange failure it drops the
+socket directly. Flushing queued ciphertext after reporting `Unsent` could
+deliver a command the caller will retry.
 
 From the commit onward, cancellation safety comes from socket ownership:
 dropping a caller's future does not cancel the wire exchange, and the driver
@@ -750,10 +757,17 @@ themselves are on [protocol.md "Streaming FETCH"](protocol.md#streaming-fetch).
 ## Configuration and connect
 
 `ImapConfig` centralizes TLS mode (Implicit, StartTls, None), connect and
-command timeouts, keepalive and an optional native-tls connector. Ports
+command timeouts, keepalive and an optional `tls::TlsConnector`. Ports
 default per mode (993, 143, 143). Public constructors are `tls`, `starttls`
 and `plaintext`; builders cover port, timeouts, keepalive disablement and
 custom connectors. Session caps are on [account.md](account.md#session-pool).
+
+Implicit TLS completes under its own connect timeout before the greeting.
+The default connector uses platform trust and requires TLS 1.2 or newer.
+For a legacy TLS 1.2 endpoint without Extended Master Secret (RFC 7627),
+you can pass a connector built with `require_extended_master_secret(false)`.
+There is no automatic fallback. See [TLS errors](errors.md#tls-errors)
+for the refusal code. Plaintext connections skip trust store setup.
 
 Internally, `connect_authenticated_metered(credentials, policy, meter,
 budget)` composes connect, STARTTLS if needed and `authenticate_best` for the
@@ -779,7 +793,10 @@ Connect-time STARTTLS requires an unauthenticated greeting and an advertised
 before any command, since RFC 9051 requires closing an already authenticated
 cleartext session. It maps to `Authorization(PolicyBlocked)`, with a
 diagnostic that the required upgrade is unavailable in this session, covering
-both causes. `is_encrypted()` updates when the TLS stream is installed.
+both causes. After the tagged OK, the driver rejects any buffered plaintext
+and installs a poison sentinel before starting the handshake. Cancellation
+or failure leaves the connection unusable. `is_encrypted()` updates when
+the driver installs the TLS stream.
 
 ### Session transitions refresh capabilities
 

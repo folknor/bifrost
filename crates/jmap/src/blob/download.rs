@@ -163,8 +163,8 @@ mod tests {
         use futures::StreamExt;
         let source = Box::pin(futures::stream::iter([
             Err(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::BAD_REQUEST,
-                headers: reqwest::header::HeaderMap::new(),
+                code: http::StatusCode::BAD_REQUEST,
+                headers: http::header::HeaderMap::new(),
                 body: Bytes::new(),
                 retry_after: None,
             }),
@@ -208,7 +208,7 @@ mod tests {
 
         let requests = script.requests();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, reqwest::Method::GET);
+        assert_eq!(requests[0].method, http::Method::GET);
         assert_eq!(
             requests[0].url.as_str(),
             "https://example.test/dl/a%20c%21count/b%3Blob%401\

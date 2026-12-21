@@ -23,16 +23,16 @@ pub(crate) struct RestRequest {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ScriptedRestResponse {
-    status: reqwest::StatusCode,
-    pub(super) headers: reqwest::header::HeaderMap,
+    status: http::StatusCode,
+    pub(super) headers: http::header::HeaderMap,
     body: Bytes,
 }
 
 impl ScriptedRestResponse {
-    pub(crate) fn json(status: reqwest::StatusCode, body: serde_json::Value) -> Self {
+    pub(crate) fn json(status: http::StatusCode, body: serde_json::Value) -> Self {
         Self {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(serde_json::to_vec(&body).expect("JSON response serializes")),
         }
     }
@@ -50,35 +50,35 @@ impl ScriptedRestResponse {
     }
 
     /// A non-JSON body: the Autodiscover surfaces answer XML, not JSON.
-    pub(crate) fn text(status: reqwest::StatusCode, body: &str) -> Self {
+    pub(crate) fn text(status: http::StatusCode, body: &str) -> Self {
         Self {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::from(body.to_string()),
         }
     }
 
     /// A binary body (a photo `$value` read).
-    pub(crate) fn bytes(status: reqwest::StatusCode, body: &[u8]) -> Self {
+    pub(crate) fn bytes(status: http::StatusCode, body: &[u8]) -> Self {
         Self {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::copy_from_slice(body),
         }
     }
 
-    pub(crate) fn empty(status: reqwest::StatusCode) -> Self {
+    pub(crate) fn empty(status: http::StatusCode) -> Self {
         Self {
             status,
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             body: Bytes::new(),
         }
     }
 
     pub(crate) fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.insert(
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("valid test header"),
-            reqwest::header::HeaderValue::from_str(value).expect("valid test header value"),
+            http::header::HeaderName::from_bytes(name.as_bytes()).expect("valid test header"),
+            http::header::HeaderValue::from_str(value).expect("valid test header value"),
         );
         self
     }
@@ -179,17 +179,17 @@ pub(crate) enum ScriptedDownload {
     ChunksThenError(Vec<Bytes>, String),
     /// A failing status at open. The typed error the caller sees is
     /// produced by the transport from this status, not stated here.
-    FailedStatus(reqwest::StatusCode),
+    FailedStatus(http::StatusCode),
 }
 
 impl ScriptedDownload {
     fn into_canned(self) -> bifrost_net::test_support::Canned {
         use bifrost_net::test_support::Canned;
-        use reqwest::header::HeaderMap;
+        use http::header::HeaderMap;
 
         match self {
             Self::Chunks(chunks) => Canned::Stream {
-                status: reqwest::StatusCode::OK,
+                status: http::StatusCode::OK,
                 headers: HeaderMap::new(),
                 chunks,
             },
@@ -199,17 +199,17 @@ impl ScriptedDownload {
             } => {
                 let mut headers = HeaderMap::new();
                 headers.insert(
-                    reqwest::header::CONTENT_RANGE,
-                    reqwest::header::HeaderValue::from_static(content_range),
+                    http::header::CONTENT_RANGE,
+                    http::header::HeaderValue::from_static(content_range),
                 );
                 Canned::Stream {
-                    status: reqwest::StatusCode::PARTIAL_CONTENT,
+                    status: http::StatusCode::PARTIAL_CONTENT,
                     headers,
                     chunks,
                 }
             }
             Self::ChunksThenError(chunks, message) => Canned::StreamThenError {
-                status: reqwest::StatusCode::OK,
+                status: http::StatusCode::OK,
                 headers: HeaderMap::new(),
                 chunks,
                 message,

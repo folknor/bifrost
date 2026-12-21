@@ -148,7 +148,7 @@ pub(crate) enum EwsError {
     /// The HTTP request completed with a non-success status. Carries
     /// the status code and the response body for diagnostics.
     HttpStatus {
-        status: reqwest::StatusCode,
+        status: http::StatusCode,
         body: bytes::Bytes,
     },
 

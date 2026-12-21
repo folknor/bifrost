@@ -1,7 +1,7 @@
 //! The top-level `Net` handle and the per-account `AccountNet` view.
 //!
 //! Protocol crates hold an `AccountNet` and never see the underlying
-//! `reqwest::Client`. `Net` itself is process-wide; one instance is
+//! `straumr_http::Client`. `Net` itself is process-wide; one instance is
 //! shared across every account so connection pooling, rate limiting,
 //! and bandwidth metering can coordinate across accounts that share a
 //! host.
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use bifrost_types::TransmissionState;
 use futures::StreamExt;
-use reqwest::header::RANGE;
+use http::header::RANGE;
 
 use crate::auth::{CoordinatedTokenSource, DEFAULT_TOKEN_MAX_AGE, TokenSource};
 use crate::bandwidth::{AccountMeter, BandwidthMeter};
@@ -25,7 +25,7 @@ use crate::config::NetConfig;
 use crate::error::{Error, RangeFailureKind};
 use crate::rate::{RateKey, RateLimit, RateLimitGovernor};
 use crate::request::{
-    ByteStream, Dispatch, InternalStreaming, RequestBuilder, ReqwestDispatch, send_streaming_inner,
+    ByteStream, Dispatch, HttpDispatch, InternalStreaming, RequestBuilder, send_streaming_inner,
 };
 use crate::retry::RetryPolicy;
 use crate::{AccountId, ByteRange, Priority};
@@ -38,7 +38,7 @@ type SharedNetResources = (
     Arc<crate::hold::HoldRegistry>,
 );
 
-/// Process-wide HTTP transport. Holds the shared reqwest client, the
+/// Process-wide HTTP transport. Holds the shared HTTP client, the
 /// per-host rate-limit governor, and the bandwidth meter. Cheap to
 /// clone via the inner `Arc`.
 #[derive(Clone)]
@@ -52,11 +52,11 @@ pub(crate) struct NetInner {
     /// Caller-supplied configuration. Snapshotted at construction;
     /// runtime mutations go through the per-account handles.
     pub(crate) config: NetConfig,
-    /// Shared reqwest client built from `config` at `Net::new`.
-    pub(crate) client: reqwest::Client,
+    pub(crate) clients: crate::wire::Clients,
+    pub(crate) tls: crate::tls::TlsConnector,
     pub(crate) proxy: Arc<crate::proxy::Routing>,
     /// Crate-private wire dispatch seam. Production delegates to
-    /// reqwest; unit tests install a scripted in-process dispatcher.
+    /// HTTP; unit tests install a scripted in-process dispatcher.
     pub(crate) dispatch: Arc<dyn Dispatch>,
     /// Per-host rate-limit governor. Shared across every account so
     /// multi-account quota sharing on Gmail / Graph works out of the
@@ -112,18 +112,12 @@ impl Net {
     }
 
     /// Construct a `Net` from a `NetConfig`. Builds the shared
-    /// `reqwest::Client` with the requested pool, HTTP/2 keepalive,
+    /// `straumr_http::Client` with the requested pool, HTTP/2 keepalive,
     /// TCP keepalive and trust-store settings. Request timeouts,
     /// User-Agent, and redirect behavior are account-scoped.
-    /// Native-tls only.
     ///
     /// # Errors
-    /// Returns `Error::InvalidRequest` if `native_tls` rejects a
-    /// supplied root certificate, if `reqwest::Certificate::from_der`
-    /// rejects the DER re-encoding, or if `reqwest::ClientBuilder::build`
-    /// itself fails. The same `NetConfig` would fail again, so these
-    /// are local configuration failures rather than retryable
-    /// transport setup failures.
+    /// Returns `Error::InvalidRequest` for invalid TLS, proxy or pool settings.
     // `Error` is a wide enum (boxed `dyn Error`, `Bytes`, `HeaderMap`)
     // and a one-shot constructor returning it trips
     // `result_large_err`. Boxing the `Err` here would force the rest
@@ -131,15 +125,33 @@ impl Net {
     // for a process-wide constructor that runs once at startup.
     #[allow(clippy::result_large_err)]
     pub fn new(config: NetConfig) -> Result<Self, Error> {
-        Self::new_with_dispatch(config, Arc::new(ReqwestDispatch))
+        Self::with_bandwidth_registry(config, Arc::new(BandwidthRegistry::new()))
     }
 
-    #[allow(clippy::result_large_err)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn new_with_dispatch(
-        config: NetConfig,
+        mut config: NetConfig,
         dispatch: Arc<dyn Dispatch>,
     ) -> Result<Self, Error> {
-        Self::build(config, dispatch, Arc::new(BandwidthRegistry::new()))
+        // Scripted exchanges must never read desktop settings or fetch PAC.
+        config.proxy.get_or_insert_with(Default::default);
+        // Thousands of scripted accounts share the default trust settings.
+        // Read and parse the platform store once per test binary.
+        static DEFAULT_TLS: OnceLock<crate::tls::TlsConnector> = OnceLock::new();
+        let tls = if config.root_certs.is_empty()
+            && !config.dangerous_accept_invalid_certs
+            && config.require_extended_master_secret
+        {
+            if let Some(tls) = DEFAULT_TLS.get() {
+                tls.clone()
+            } else {
+                let tls = Self::build_tls(&config)?;
+                DEFAULT_TLS.get_or_init(|| tls).clone()
+            }
+        } else {
+            Self::build_tls(&config)?
+        };
+        Self::build(config, tls, dispatch, Arc::new(BandwidthRegistry::new()))
     }
 
     /// Build with an injected registry shared with the engine and stream
@@ -148,7 +160,8 @@ impl Net {
         config: NetConfig,
         registry: Arc<BandwidthRegistry>,
     ) -> Result<Self, Error> {
-        Self::build(config, Arc::new(ReqwestDispatch), registry)
+        let tls = Self::build_tls(&config)?;
+        Self::build(config, tls, Arc::new(HttpDispatch), registry)
     }
 
     /// Registry used by all accounts attached to this transport.
@@ -157,59 +170,32 @@ impl Net {
         &self.inner.bandwidth_registry
     }
 
+    fn build_tls(config: &NetConfig) -> Result<crate::tls::TlsConnector, Error> {
+        let mut builder = crate::tls::TlsConnector::builder()
+            .danger_accept_invalid_certs(config.dangerous_accept_invalid_certs)
+            .require_extended_master_secret(config.require_extended_master_secret);
+        for root in &config.root_certs {
+            builder = builder.add_root_certificate(root.clone());
+        }
+        builder.build().map_err(|e| Error::InvalidRequest {
+            field: "tls",
+            detail: e.to_string(),
+        })
+    }
+
     fn build(
         config: NetConfig,
+        tls: crate::tls::TlsConnector,
         dispatch: Arc<dyn Dispatch>,
         bandwidth_registry: Arc<BandwidthRegistry>,
     ) -> Result<Self, Error> {
-        let proxy = Arc::new(crate::proxy::Routing::new(config.proxy.as_ref()));
-        let mut builder = reqwest::ClientBuilder::new()
-            .no_proxy()
-            .proxy(proxy.reqwest_proxy())
-            .pool_idle_timeout(config.pool_idle_timeout)
-            .pool_max_idle_per_host(config.pool_max_idle_per_host)
-            .http2_keep_alive_interval(config.http2_keep_alive_interval)
-            .http2_keep_alive_timeout(config.http2_keep_alive_timeout)
-            .tcp_keepalive(Some(config.tcp_keepalive))
-            .danger_accept_invalid_certs(config.dangerous_accept_invalid_certs);
-        if let Some(connect_timeout) = config.connect_timeout {
-            builder = builder.connect_timeout(connect_timeout);
-        }
-
-        // bifrost-net owns the redirect loop unconditionally. Reqwest's
-        // default policy follows 3xx but without RFC 7231 method
-        // rewriting or a trusted-host allowlist; our loop in
-        // `redirect.rs` plus `request.rs::send_streaming_inner` enforces
-        // both. Installing `Policy::none()` here is the only handoff
-        // point - everything else is bifrost-net code.
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-
-        for cert in &config.root_certs {
-            // `native_tls::Certificate` -> `reqwest::Certificate` via
-            // DER round-trip; both backends share the same DER format
-            // so this is lossless under normal conditions. A failure
-            // here means the caller handed us a corrupt cert.
-            let der = cert.to_der().map_err(|e| Error::InvalidRequest {
-                field: "root_certs",
-                detail: format!("native_tls certificate failed to encode as DER: {e}"),
-            })?;
-            let reqwest_cert =
-                reqwest::Certificate::from_der(&der).map_err(|e| Error::InvalidRequest {
-                    field: "root_certs",
-                    detail: format!("reqwest rejected DER certificate: {e}"),
-                })?;
-            builder = builder.add_root_certificate(reqwest_cert);
-        }
-
-        let client = builder.build().map_err(|e| Error::InvalidRequest {
-            field: "client_config",
-            detail: format!("reqwest client build failed: {e}"),
-        })?;
-
+        let proxy = Arc::new(crate::proxy::Routing::new(config.proxy.as_ref())?);
+        let clients = crate::wire::Clients::new(&config, tls.clone())?;
         Ok(Self {
             inner: Arc::new(NetInner {
                 config,
-                client,
+                tls,
+                clients,
                 proxy,
                 dispatch,
                 governor: RateLimitGovernor::new(),
@@ -257,7 +243,7 @@ impl Net {
 
     /// Shared transport that accepts invalid TLS certificates.
     ///
-    /// TLS trust is a property of the reqwest client, so it cannot be
+    /// TLS trust is a property of the HTTP client, so it cannot be
     /// per-account on a shared client. Rather than silently discarding
     /// a caller's explicit request to accept invalid certificates -
     /// which would leave a self-signed deployment failing on every
@@ -450,14 +436,6 @@ impl Net {
         &self.inner.config
     }
 
-    /// Crate-internal accessor for the underlying reqwest client.
-    /// Used by `RequestBuilder::send` to dispatch the actual HTTP
-    /// request; intentionally not exposed publicly so callers cannot
-    /// bypass retry, rate-limit, and metering.
-    pub(crate) fn client(&self) -> &reqwest::Client {
-        &self.inner.client
-    }
-
     pub(crate) fn dispatch(&self) -> &Arc<dyn Dispatch> {
         &self.inner.dispatch
     }
@@ -527,7 +505,7 @@ enum AccountBinding {
 
 /// Release the registration when the last clone of the handle goes.
 ///
-/// Google and Graph call `detach()` explicitly; the JMAP reqwest
+/// Google and Graph call `detach()` explicitly; the JMAP HTTP
 /// transport attaches and never does, so `NetInner::account_hosts` and
 /// the meter map grew by one entry per JMAP account open for the
 /// process lifetime. Making the release automatic closes the leak for
@@ -592,7 +570,7 @@ impl SessionRequestBuilder {
     }
 
     /// Let the provider interpret selected statuses with their full bodies.
-    pub fn statuses_as_data(self, statuses: impl IntoIterator<Item = reqwest::StatusCode>) -> Self {
+    pub fn statuses_as_data(self, statuses: impl IntoIterator<Item = http::StatusCode>) -> Self {
         Self(self.0.statuses_as_data(statuses))
     }
 
@@ -687,13 +665,13 @@ impl AccountNet {
     /// `RequestBuilder::send`.
     #[must_use]
     pub fn get(&self, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), reqwest::Method::GET, url)
+        RequestBuilder::new(self.clone(), http::Method::GET, url)
     }
 
     /// Start a request with any standard or extension HTTP method.
-    /// Accept either URL text or an already parsed URL, parsed once at entry.
+    /// Accept either URL text or an already parsed URL, canonicalized at entry.
     #[must_use]
-    pub fn request(&self, method: http::Method, url: impl reqwest::IntoUrl) -> RequestBuilder {
+    pub fn request(&self, method: http::Method, url: impl AsRef<str>) -> RequestBuilder {
         RequestBuilder::new(self.clone(), method, url)
     }
 
@@ -729,25 +707,25 @@ impl AccountNet {
     /// Start a `POST` request.
     #[must_use]
     pub fn post(&self, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), reqwest::Method::POST, url)
+        RequestBuilder::new(self.clone(), http::Method::POST, url)
     }
 
     /// Start a `PUT` request.
     #[must_use]
     pub fn put(&self, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), reqwest::Method::PUT, url)
+        RequestBuilder::new(self.clone(), http::Method::PUT, url)
     }
 
     /// Start a `PATCH` request.
     #[must_use]
     pub fn patch(&self, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), reqwest::Method::PATCH, url)
+        RequestBuilder::new(self.clone(), http::Method::PATCH, url)
     }
 
     /// Start a `DELETE` request.
     #[must_use]
     pub fn delete(&self, url: &str) -> RequestBuilder {
-        RequestBuilder::new(self.clone(), reqwest::Method::DELETE, url)
+        RequestBuilder::new(self.clone(), http::Method::DELETE, url)
     }
 
     /// Stream a download. Issues a GET with optional `Range` header,
@@ -850,7 +828,7 @@ impl AccountNet {
         // them into the caller's blob would corrupt it silently.
         let validated = (|| {
             if let (Some(want), Some(requested)) = (want_range.as_deref(), range) {
-                if status != reqwest::StatusCode::PARTIAL_CONTENT {
+                if status != http::StatusCode::PARTIAL_CONTENT {
                     return Err(Error::RangeNotHonored {
                         kind: RangeFailureKind::ResponseNotPartial,
                         message: format!(
@@ -858,7 +836,7 @@ impl AccountNet {
                         ),
                     });
                 }
-                let Some(got_hv) = headers.get(reqwest::header::CONTENT_RANGE) else {
+                let Some(got_hv) = headers.get(http::header::CONTENT_RANGE) else {
                     return Err(Error::RangeNotHonored {
                         kind: RangeFailureKind::MissingContentRange,
                         message: format!(
@@ -886,7 +864,7 @@ impl AccountNet {
         // short-circuit has no HTTP body: neither is a streamed body.
         Ok(crate::telemetry::observe_streamed_body(
             &span,
-            &reqwest::Method::GET,
+            &http::Method::GET,
             trace_id.as_deref(),
             crate::request::hold_permit(evidence.wrap_stream(metered), permit),
         ))
@@ -1037,9 +1015,9 @@ impl AccountNet {
     #[must_use]
     pub fn begin_trace(
         &self,
-        url: &reqwest::Url,
-        method: &reqwest::Method,
-        headers: &mut reqwest::header::HeaderMap,
+        url: &url::Url,
+        method: &http::Method,
+        headers: &mut http::header::HeaderMap,
     ) -> crate::trace::TraceExchange {
         crate::trace::TraceExchange::begin(
             url,
@@ -1050,7 +1028,7 @@ impl AccountNet {
     }
 
     /// Underlying shared `Net` handle. Crate-internal: used by the
-    /// request pipeline to reach the governor and the reqwest client.
+    /// request pipeline to reach the governor and the HTTP client.
     pub(crate) fn net(&self) -> &Net {
         &self.inner.net
     }
@@ -1414,7 +1392,7 @@ pub(crate) fn wrap_metered(
 }
 
 /// Diagnostic drains limit delivery before admission. Bytes buffered in the
-/// current hyper chunk but abandoned after the limit remain unpaid.
+/// current driver chunk but abandoned after the limit remain unpaid.
 pub(crate) fn wrap_delivery(
     body: ByteStream,
     account: AccountNet,
@@ -1479,28 +1457,14 @@ pub(crate) fn wrap_delivery(
     Box::pin(stream)
 }
 
-/// Public re-export helper so `request.rs` can build a response body
-/// adapter without pulling the `Net` types in.
+/// Time only the wait for the next chunk. Local bandwidth waits happen outside.
 pub(crate) fn into_byte_stream(
-    response: reqwest::Response,
+    response: crate::wire::Response,
     read_timeout: Option<Duration>,
 ) -> ByteStream {
-    use futures::TryStreamExt;
-    let stream = response.bytes_stream().map_err(|e| {
-        if e.is_timeout() {
-            Error::Timeout {
-                transmission_state: TransmissionState::Acknowledged,
-            }
-        } else {
-            Error::Network {
-                message: format!("response body chunk error: {e}"),
-                transmission_state: TransmissionState::Acknowledged,
-                source: Some(Box::new(e)),
-            }
-        }
-    });
+    let stream = response.into_body();
     let Some(read_timeout) = read_timeout else {
-        return Box::pin(stream);
+        return stream;
     };
     use futures::StreamExt;
     let timed = futures::stream::unfold((stream, false), move |(mut stream, done)| async move {
@@ -1588,7 +1552,7 @@ mod tests {
         };
         assert_eq!(
             policy.max_hops, 10,
-            "ten hops is the cap reqwest classically used, and callers \
+            "ten hops is the transport default, and callers \
              rely on the default rather than setting it"
         );
         assert!(
@@ -1902,7 +1866,7 @@ mod tests {
             .and_then(|registrations| registrations.values().next().cloned())
     }
 
-    /// The leak: the JMAP reqwest transport attaches and never calls
+    /// The leak: the JMAP HTTP transport attaches and never calls
     /// `detach()`, so `account_hosts` and the meter map grew by one
     /// entry per account open for the process lifetime. Release is now
     /// automatic on the last clone.

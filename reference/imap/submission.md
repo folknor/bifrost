@@ -17,22 +17,22 @@ and `draft_send` together with the implementations; without it both are
 `bifrost-smtp` (feature `tokio`), and SMTP has no path back, so this is
 acyclic.
 
-Composition delegates TLS modes, credentials, envelope conversion, HOLD and
-recipient receipt projection to `bifrost_smtp::submission`; the IMAP wrapper
-keeps its configuration fields, credential inheritance, account budget and
-meter, default From and save-to-Sent policy.
+`bifrost_smtp::submission` handles default TLS modes, credentials, envelope
+conversion, HOLD and recipient receipt projection. The IMAP wrapper keeps
+its configuration fields, credential inheritance, account budget and meter,
+default From and save-to-Sent policy.
 
 - **`SmtpSubmissionConfig`**: host, `SubmissionTls` (Implicit 465, StartTls
   587, None 587, the RFC 6409 submission defaults from
   `default_submission_port` rather than relay port 25), optional port,
   timeout and pool, default From, `save_to_sent_default`, optional
-  `SubmissionCredentials`, and an optional `native_tls::TlsConnector`
+  `SubmissionCredentials`, and an optional `tls::TlsConnector`
   (`with_tls_connector`, mirroring `ImapConfig`). A custom connector replaces
-  the default TLS parameters but keeps the mode: Implicit stays a TLS wrapper
-  and StartTls stays required, with the configured host still naming the peer,
-  so a consumer can trust an extra root without weakening verification or
-  falling back to plaintext; with `None` it is unused. `Clone`, not `Eq` or
-  serde. `TlsMode`,
+  the default TLS parameters without loading platform roots again. Implicit
+  wraps the connection and StartTls requires the upgrade. Both verify the
+  configured host under the connector's policy. Plaintext ignores the
+  connector. The config implements `Clone` and omits `Eq` and serde.
+  `TlsMode`,
   `ManageSieveTlsMode`, `SubmissionTls` and SMTP `PortTls` name one net type,
   whose `TlsService` port table keeps 993 and 143 for IMAP, 4190 for
   ManageSieve and 465 and 587 for submission.

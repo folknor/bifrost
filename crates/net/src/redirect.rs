@@ -1,18 +1,8 @@
 //! Method-aware HTTP redirect policy.
 //!
-//! RFC 7231 §6.4 says 301 / 302 / 303 SHOULD rewrite POST -> GET and
+//! RFC 7231 section 6.4 says 301 / 302 / 303 SHOULD rewrite POST -> GET and
 //! drop the request body; 307 / 308 MUST preserve method and body.
-//! Reqwest's default `redirect::Policy::limited(10)` follows redirects
-//! but does the rewrite blindly (the implementation is conservative
-//! about preserving method/body), and it cannot enforce a trusted-
-//! host allowlist. The HTTP protocol crates that need both (JMAP for
-//! its bearer-stripping; Gmail / Graph for cross-host attachment
-//! flows) carried their own redirect loops.
-//!
-//! This module owns the redirect loop so the protocol crates do not.
-//! `bifrost-net`'s request pipeline installs `redirect::Policy::none()`
-//! whenever a structured policy is configured and walks 3xx responses
-//! itself, applying:
+//! This crate follows redirects manually, applying:
 //!
 //! - RFC 7231 method rewriting on 301/302/303.
 //! - Method/body preservation on 307/308.
@@ -21,12 +11,11 @@
 //! - `Authorization` stripping on every cross-host hop, regardless
 //!   of allowlist membership, so a bearer token never leaks to a
 //!   host the original request did not target.
-//! - Maximum hop count (default `10`, matching reqwest's classic
-//!   limit) to prevent loop traps.
+//! - Maximum hop count (default `10`) to prevent loop traps.
 
 use std::collections::HashSet;
 
-use reqwest::{
+use http::{
     Method, StatusCode,
     header::{HeaderMap, HeaderValue, LOCATION},
 };
@@ -40,7 +29,7 @@ pub enum FollowRedirects {
     /// Do not chase 3xx responses; the caller sees them as a
     /// terminal status the same way they see a 304 Not Modified.
     /// The HTTP client's underlying redirect policy is set to
-    /// `redirect::Policy::none()`.
+    /// `Redirect::Manual`.
     Disabled,
     /// Walk redirects per RFC 7231, honoring the supplied trust
     /// settings and hop count.
@@ -155,7 +144,7 @@ impl RedirectPolicy {
     /// cross-origin hops only. `prior` is `None` when the departing URL
     /// is unknown, which is treated conservatively as cross-origin.
     #[must_use]
-    pub fn admits_hop(&self, prior: Option<&reqwest::Url>, next: &reqwest::Url) -> bool {
+    pub fn admits_hop(&self, prior: Option<&url::Url>, next: &url::Url) -> bool {
         if prior.is_some_and(|prior| same_origin(prior, next)) {
             return true;
         }
@@ -206,17 +195,13 @@ pub trait HopPolicy: Send + Sync {
     /// Every error a policy returns, from any hook, leaves through the
     /// request's single completion boundary, so earlier answered hops stay in
     /// the `AttemptHistory` commit evidence.
-    fn admit(
-        &self,
-        prior: Option<&reqwest::Url>,
-        next: &reqwest::Url,
-    ) -> Result<HopCredential, Error>;
+    fn admit(&self, prior: Option<&url::Url>, next: &url::Url) -> Result<HopCredential, Error>;
 
     /// Rewrite protocol headers after relocation, before target validation.
     fn rewrite_headers(
         &self,
-        _prior: &reqwest::Url,
-        _next: &reqwest::Url,
+        _prior: &url::Url,
+        _next: &url::Url,
         _headers: &mut HeaderMap,
     ) -> Result<(), Error> {
         Ok(())
@@ -226,7 +211,7 @@ pub trait HopPolicy: Send + Sync {
     fn check_target(
         &self,
         _method: &Method,
-        _url: &reqwest::Url,
+        _url: &url::Url,
         _headers: &HeaderMap,
     ) -> Result<(), Error> {
         Ok(())
@@ -251,10 +236,10 @@ pub enum RedirectAction {
 #[non_exhaustive]
 pub struct RedirectStep {
     /// Method for the next request. May differ from the prior method
-    /// if RFC 7231 §6.4 rewriting applied.
+    /// if RFC 7231 section 6.4 rewriting applied.
     pub next_method: Method,
     /// Resolved absolute URL of the next hop.
-    pub next_url: reqwest::Url,
+    pub next_url: url::Url,
     /// Whether the body should be preserved on the next hop.
     /// `false` means the body is dropped; the HTTP method change to
     /// GET on 301/302/303 forces this.
@@ -287,7 +272,7 @@ pub struct RedirectStep {
 pub(crate) fn classify_redirect(
     policy: &RedirectPolicy,
     prior_method: &Method,
-    prior_url: &reqwest::Url,
+    prior_url: &url::Url,
     status: StatusCode,
     headers: &HeaderMap,
 ) -> Result<RedirectAction, Error> {
@@ -305,7 +290,7 @@ pub(crate) fn classify_redirect(
 pub(crate) fn classify_redirect_with_mode(
     policy: &RedirectPolicy,
     prior_method: &Method,
-    prior_url: &reqwest::Url,
+    prior_url: &url::Url,
     status: StatusCode,
     headers: &HeaderMap,
     mode: MethodRewrite,
@@ -342,7 +327,7 @@ pub(crate) fn classify_redirect_with_mode(
     let next_url = resolve_location(prior_url, &location_str)?;
     let cross_host = !same_origin(prior_url, &next_url);
 
-    // RFC 7231 §6.4: 301 / 302 / 303 rewrite to GET when the prior
+    // RFC 7231 section 6.4: 301 / 302 / 303 rewrite to GET when the prior
     // method is non-safe. 307 / 308 preserve method+body. The rewrite
     // also drops the request body because the next method (GET) is
     // semantically distinct from the prior POST.
@@ -393,7 +378,7 @@ fn location_to_str(value: &HeaderValue) -> Result<String, Error> {
 /// Canonical scheme/host/effective-port identity for credential admission.
 /// Paths, userinfo and fragments confer no authority.
 #[must_use]
-pub fn origin_key(url: &reqwest::Url) -> Option<crate::Origin> {
+pub fn origin_key(url: &url::Url) -> Option<crate::Origin> {
     crate::Origin::from_url(url)
 }
 
@@ -420,16 +405,16 @@ pub fn origin_key(url: &reqwest::Url) -> Option<crate::Origin> {
 /// in cleartext. A credential-stripping decision must not rest on a
 /// port coincidence.
 #[must_use]
-pub fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+pub fn same_origin(a: &url::Url, b: &url::Url) -> bool {
     // Compare canonical credential origins, including the effective port.
     // Unnameable origins cannot authorize credential retention.
     origin_key(a).is_some_and(|origin| Some(origin) == origin_key(b))
 }
 
 /// Resolve `location` against `base`. Handles absolute URLs and
-/// relative paths the same way `reqwest::redirect` does internally.
+/// relative paths against the previous URL.
 #[allow(clippy::result_large_err)]
-fn resolve_location(base: &reqwest::Url, location: &str) -> Result<reqwest::Url, Error> {
+fn resolve_location(base: &url::Url, location: &str) -> Result<url::Url, Error> {
     base.join(location).map_err(|e| Error::MalformedRedirect {
         kind: MalformedRedirectKind::UnresolvableLocation,
         // Location can contain userinfo or provider tokens, even when malformed.
@@ -443,7 +428,7 @@ mod tests {
 
     #[test]
     fn malformed_location_diagnostics_omit_raw_credentials() {
-        let base = reqwest::Url::parse("https://dav.example.test/").unwrap();
+        let base = url::Url::parse("https://dav.example.test/").unwrap();
         let error = resolve_location(
             &base,
             "https://private-user:private-password@[invalid/?private-token",
@@ -453,11 +438,11 @@ mod tests {
         assert!(!format!("{error:?}").contains("private-"));
     }
 
-    fn url(s: &str) -> reqwest::Url {
+    fn url(s: &str) -> url::Url {
         s.parse().expect("test URL parses")
     }
 
-    fn header(name: reqwest::header::HeaderName, value: &str) -> HeaderMap {
+    fn header(name: http::header::HeaderName, value: &str) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(name, HeaderValue::from_str(value).expect("valid header"));
         h

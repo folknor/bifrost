@@ -55,8 +55,8 @@ mod envelope {
     fn stub_server(replies: impl IntoIterator<Item = String>) -> Arc<ScriptedDispatch> {
         let replies = Mutex::new(replies.into_iter().collect::<VecDeque<_>>());
         crate::test_wire::server(move |request| match request.method {
-            reqwest::Method::GET => crate::test_wire::ok("blob"),
-            reqwest::Method::POST if request.url.path() == "/jmap/api" => {
+            http::Method::GET => crate::test_wire::ok("blob"),
+            http::Method::POST if request.url.path() == "/jmap/api" => {
                 match replies.lock().expect("stub reply lock").pop_front() {
                     Some(reply) => crate::test_wire::ok(reply),
                     None => crate::test_wire::refused("stub server has no queued reply"),
@@ -81,7 +81,7 @@ mod envelope {
         /// a download as its URL.
         fn request(&self, n: usize) -> Value {
             let request = &self.script.requests()[n];
-            if request.method == reqwest::Method::GET {
+            if request.method == http::Method::GET {
                 json!({"downloadUrl": request.url.as_str()})
             } else {
                 crate::test_wire::body_json(request)
@@ -250,7 +250,7 @@ mod envelope {
         policy.initial_backoff = std::time::Duration::ZERO;
         policy.max_backoff = std::time::Duration::ZERO;
         let client = Client::with_transport(
-            crate::transport_reqwest::ReqwestTransport::scripted_with_retry(&script, policy),
+            crate::http_transport::HttpTransport::scripted_with_retry(&script, policy),
             session(mail_primary()),
             crate::test_wire::SESSION_URL,
         )
@@ -311,7 +311,7 @@ mod envelope {
             .with_content_type("text/plain");
             stub.client.download(&blob).await.unwrap();
             let request = stub.request(stub.request_count() - 1);
-            let parsed = reqwest::Url::parse(request["downloadUrl"].as_str().unwrap()).unwrap();
+            let parsed = url::Url::parse(request["downloadUrl"].as_str().unwrap()).unwrap();
             assert_eq!(
                 parsed.path(),
                 format!("/download/A1/B1/{encoded}/text%2Fplain")

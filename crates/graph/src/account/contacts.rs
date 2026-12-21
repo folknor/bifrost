@@ -239,7 +239,7 @@ async fn read_photo(
         .await
     {
         Ok(answer) => answer,
-        Err(error) if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+        Err(error) if error.response_status() == Some(http::StatusCode::NOT_FOUND) => {
             return Ok(None);
         }
         Err(error) => {
@@ -260,7 +260,7 @@ async fn read_photo(
             detail,
         )
     };
-    if status != reqwest::StatusCode::OK {
+    if status != http::StatusCode::OK {
         return Err(unreadable(format!(
             "Graph contact photo answered {status} to a whole-image read"
         )));
@@ -1397,7 +1397,7 @@ fn advanced_query_rejected(error: &crate::error::GraphError) -> bool {
         _ => None,
     };
     evidence.is_some_and(|(status, body)| {
-        status == reqwest::StatusCode::BAD_REQUEST
+        status == http::StatusCode::BAD_REQUEST
             && serde_json::from_slice::<Value>(&body)
                 .ok()
                 .and_then(|value| value.get("error")?.get("code")?.as_str().map(str::to_owned))
@@ -2598,7 +2598,7 @@ mod tests {
             );
             account.capabilities.mutation.concurrency = concurrency;
             client.script_rest([crate::client::ScriptedRestResponse::empty(
-                reqwest::StatusCode::NO_CONTENT,
+                http::StatusCode::NO_CONTENT,
             )]);
             let error = update(
                 account,
@@ -2633,7 +2633,7 @@ mod tests {
                 bifrost_types::VersionedDoors::NONE,
             );
         client.script_rest([crate::client::ScriptedRestResponse::empty(
-            reqwest::StatusCode::NO_CONTENT,
+            http::StatusCode::NO_CONTENT,
         )]);
         let error = delete_if_version(
             account,
@@ -2666,14 +2666,14 @@ mod tests {
             if expected.is_none() {
                 client.script_rest([
                     crate::client::ScriptedRestResponse::json(
-                        reqwest::StatusCode::OK,
+                        http::StatusCode::OK,
                         serde_json::json!({"id": "one", "@odata.etag": "W/\"fresh\"", "changeKey": "fresh"}),
                     ),
-                    crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+                    crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
                 ]);
             } else {
                 client.script_rest([crate::client::ScriptedRestResponse::empty(
-                    reqwest::StatusCode::PRECONDITION_FAILED,
+                    http::StatusCode::PRECONDITION_FAILED,
                 )]);
             }
             let result = account
@@ -2721,8 +2721,8 @@ mod tests {
         });
         let client = crate::client::GraphClient::new("token");
         client.script_rest([
-            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, page.clone()),
-            crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, page),
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, page.clone()),
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, page),
         ]);
         let account =
             GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
@@ -2775,14 +2775,14 @@ mod tests {
         for expected in [Some("W/\"stale\""), None] {
             let (client, account) = test_account();
             let status = if expected.is_some() {
-                reqwest::StatusCode::PRECONDITION_FAILED
+                http::StatusCode::PRECONDITION_FAILED
             } else {
-                reqwest::StatusCode::NO_CONTENT
+                http::StatusCode::NO_CONTENT
             };
             if expected.is_none() {
                 client.script_rest([
                     crate::client::ScriptedRestResponse::json(
-                        reqwest::StatusCode::OK,
+                        http::StatusCode::OK,
                         serde_json::json!({"id": "contact-1", "@odata.etag": "W/\"fresh\""}),
                     ),
                     crate::client::ScriptedRestResponse::empty(status),
@@ -2824,14 +2824,14 @@ mod tests {
 
     fn source_read(parent: &str) -> crate::client::ScriptedRestResponse {
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"id": "contact-1", "@odata.etag": "W/\"read\"", "parentFolderId": parent}),
         )
     }
 
     fn move_answer(parent: &str) -> crate::client::ScriptedRestResponse {
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"id": "contact-2", "@odata.etag": "W/\"moved\"", "parentFolderId": parent}),
         )
     }
@@ -3195,7 +3195,7 @@ mod tests {
     async fn photo_only_patch_is_one_jpeg_put() {
         let (client, account) = test_account();
         client.script_rest([crate::client::ScriptedRestResponse::empty(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
         )]);
 
         let _ = update(account, ContactId("contact-1".into()), jpeg_patch())
@@ -3209,7 +3209,7 @@ mod tests {
 
     fn contact_answer() -> crate::client::ScriptedRestResponse {
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             serde_json::json!({"id": "contact-1", "@odata.etag": "W/\"v\""}),
         )
     }
@@ -3221,7 +3221,7 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([
             contact_answer(),
-            crate::client::ScriptedRestResponse::bytes(reqwest::StatusCode::OK, JPEG)
+            crate::client::ScriptedRestResponse::bytes(http::StatusCode::OK, JPEG)
                 .with_header("content-type", "image/jpeg"),
         ]);
 
@@ -3255,7 +3255,7 @@ mod tests {
         client.script_rest([
             contact_answer(),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::NOT_FOUND,
+                http::StatusCode::NOT_FOUND,
                 serde_json::json!({"error": {"code": "ErrorItemNotFound"}}),
             ),
         ]);
@@ -3281,7 +3281,7 @@ mod tests {
     async fn contact_delete_of_a_gone_contact_is_scoped_not_found_at_either_leg() {
         let gone = || {
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::NOT_FOUND,
+                http::StatusCode::NOT_FOUND,
                 serde_json::json!({"error": {"code": "ErrorItemNotFound"}}),
             )
         };
@@ -3318,13 +3318,13 @@ mod tests {
     fn unreadable_photo_answers() -> Vec<crate::client::ScriptedRestResponse> {
         vec![
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::FORBIDDEN,
+                http::StatusCode::FORBIDDEN,
                 serde_json::json!({"error": {"code": "Forbidden"}}),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::OK),
-            crate::client::ScriptedRestResponse::bytes(reqwest::StatusCode::PARTIAL_CONTENT, JPEG),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::OK),
+            crate::client::ScriptedRestResponse::bytes(http::StatusCode::PARTIAL_CONTENT, JPEG),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({"not": "a photo"}),
             )
             .with_header("content-type", "application/json"),
@@ -3460,11 +3460,11 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "contact-1", "@odata.etag": "W/\"fresh\""}),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
         ]);
         let patch = ContactPatch {
             display_name: Some(Some("Ada".into())),
@@ -3499,8 +3499,8 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             move_answer("folder-2"),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::FORBIDDEN),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::FORBIDDEN),
         ]);
         let patch = ContactPatch {
             photo: jpeg_patch().photo,
@@ -3541,10 +3541,10 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "contact-2", "parentFolderId": "folder-2"}),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::OK),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::OK),
         ]);
         let patch = ContactPatch {
             photo: jpeg_patch().photo,
@@ -3595,7 +3595,7 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             move_answer("folder-2"),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ]);
         let patch = ContactPatch {
             expected_version: Some(bifrost_types::ServerVersion::etag(
@@ -3629,7 +3629,7 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "contact-1", "@odata.etag": "W/\"same\"", "parentFolderId": "folder-1"}),
             ),
         ]);
@@ -3692,7 +3692,7 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest_with_retries([
             source_read("folder-1"),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::SERVICE_UNAVAILABLE),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::SERVICE_UNAVAILABLE),
             move_answer("folder-2"),
         ]);
 
@@ -3713,7 +3713,7 @@ mod tests {
                 source_read("folder-2"),
                 if conflict {
                     crate::client::ScriptedRestResponse::empty(
-                        reqwest::StatusCode::PRECONDITION_FAILED,
+                        http::StatusCode::PRECONDITION_FAILED,
                     )
                 } else {
                     move_answer("folder-2")
@@ -3752,7 +3752,7 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": 7, "@odata.etag": "W/\"moved\"", "parentFolderId": "folder-2"}),
             ),
         ]);
@@ -3782,7 +3782,7 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": 7, "@odata.etag": "W/\"moved\"", "parentFolderId": "folder-2"}),
             ),
         ]);
@@ -3810,7 +3810,7 @@ mod tests {
         client.script_rest([
             source_read("folder-2"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"@odata.etag": "W/\"same\"", "parentFolderId": "folder-2"}),
             ),
         ]);
@@ -3838,7 +3838,7 @@ mod tests {
         client.script_rest([
             source_read("folder-1"),
             move_answer("folder-2"),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::PRECONDITION_FAILED),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::PRECONDITION_FAILED),
         ]);
 
         let error = update(
@@ -3868,7 +3868,7 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([
             source_read("folder-2"),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ]);
 
         let updated = update(
@@ -3902,7 +3902,7 @@ mod tests {
         client.script_rest([
             source_read("folder-2"),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"value": [{"parentFolderId": "default-real"}]}),
             ),
             move_answer("default-real"),
@@ -3934,14 +3934,8 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([
             source_read("folder-2"),
-            crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
-                json!({"value": []}),
-            ),
-            crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
-                json!({"value": []}),
-            ),
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({"value": []})),
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({"value": []})),
         ]);
 
         let error = update(
@@ -3973,21 +3967,21 @@ mod tests {
         let client = crate::client::GraphClient::new("token");
         client.script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "id": "contact-1",
                     "@odata.etag": "W/\"update-version\""
                 }),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "id": "contact-1",
                     "@odata.etag": "W/\"delete-version\""
                 }),
             ),
-            crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ]);
         let account =
             GraphAccount::new_for_tests(client.clone(), super::super::PushMode::GraphSubscriptions);
@@ -4032,8 +4026,8 @@ mod tests {
         ] {
             let (client, account) = test_account();
             client.script_rest([
-                crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, read),
-                crate::client::ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+                crate::client::ScriptedRestResponse::json(http::StatusCode::OK, read),
+                crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
             ]);
             delete(account, ContactId("contact-1".into()))
                 .await
@@ -4046,7 +4040,7 @@ mod tests {
         for tag in ["W/\"a\"b\"", "W/\"ck 1\"", "plain"] {
             let (client, account) = test_account();
             client.script_rest([crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 json!({"id": "contact-1", "@odata.etag": tag}),
             )]);
             let error = delete(account, ContactId("contact-1".into()))
@@ -4071,7 +4065,7 @@ mod tests {
     async fn contact_list_cursor_cannot_resume_directory_search() {
         let (client, account) = test_account();
         client.script_rest([crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             json!({"value": [], "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/contacts?$skiptoken=next"}),
         )]);
         let cursor = list(account.clone(), None, None)
@@ -4238,14 +4232,14 @@ mod tests {
         let (client, account) = test_account();
         client.script_rest([
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "value": [{ "id": "c1", "displayName": "Ada" }],
                     "@odata.nextLink": "https://elsewhere.example/v1.0/me/contacts?$skiptoken=x"
                 }),
             ),
             crate::client::ScriptedRestResponse::json(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 serde_json::json!({
                     "value": [],
                     "@odata.nextLink": "https://graph.microsoft.com@elsewhere.example/v1.0/x"
@@ -4550,12 +4544,12 @@ mod tests {
         if next {
             page["@odata.nextLink"] = json!("https://graph.microsoft.com/v1.0/opaque-next");
         }
-        crate::client::ScriptedRestResponse::json(reqwest::StatusCode::OK, page)
+        crate::client::ScriptedRestResponse::json(http::StatusCode::OK, page)
     }
 
     fn directory_rejection(code: &str) -> crate::client::ScriptedRestResponse {
         crate::client::ScriptedRestResponse::json(
-            reqwest::StatusCode::BAD_REQUEST,
+            http::StatusCode::BAD_REQUEST,
             json!({"error":{"code":code,"message":"scripted rejection"}}),
         )
     }

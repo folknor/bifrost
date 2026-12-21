@@ -219,7 +219,7 @@ fn framing_addressable_literal_size_is_merely_incomplete() {
 fn memory_reader() -> (WireReader, tokio::io::DuplexStream) {
     let (client, server) = tokio::io::duplex(1 << 16);
     (
-        WireReader::new(ImapStream::Memory(super::super::stream::Tracked::new(
+        WireReader::new(ImapStream::Plain(super::super::stream::Tracked::memory(
             client,
         ))),
         server,
@@ -568,7 +568,7 @@ fn bandwidth_reader(
     let (client, peer) = tokio::io::duplex(64);
     (
         WireReader::new_metered(
-            ImapStream::Memory(super::super::stream::Tracked::new(client)),
+            ImapStream::Plain(super::super::stream::Tracked::memory(client)),
             None,
             Some(budget),
         ),
@@ -639,7 +639,7 @@ async fn setup_peer_budget_keeps_elapsed_wait_when_the_reader_is_rebuilt() {
     let timeout = Duration::from_millis(100);
     let budget = PeerBudget::new(timeout);
     let (client, _peer) = tokio::io::duplex(64);
-    let mut first = WireReader::new(ImapStream::Memory(super::super::stream::Tracked::new(
+    let mut first = WireReader::new(ImapStream::Plain(super::super::stream::Tracked::memory(
         client,
     )));
     first.set_peer_budget(Some(budget.clone()));
@@ -661,7 +661,7 @@ async fn setup_peer_budget_keeps_elapsed_wait_when_the_reader_is_rebuilt() {
     let metering = first.metering();
     let (client, _peer) = tokio::io::duplex(64);
     let mut next = WireReader::with_metering(
-        ImapStream::Memory(super::super::stream::Tracked::new(client)),
+        ImapStream::Plain(super::super::stream::Tracked::memory(client)),
         metering,
     );
     next.set_peer_budget(Some(budget));
@@ -697,7 +697,7 @@ async fn bandwidth_short_writes_refund_only_the_tail() {
         let (mut client, mut peer) = tokio::io::duplex(1);
         client.write_all(b"x").await.unwrap();
         let mut reader = WireReader::new_metered(
-            ImapStream::Memory(super::super::stream::Tracked::new(client)),
+            ImapStream::Plain(super::super::stream::Tracked::memory(client)),
             None,
             Some(budget.clone()),
         );
@@ -752,15 +752,15 @@ async fn bandwidth_compress_preserves_the_budget_and_bounds_inflation() {
     reader.take_buffer();
     let metering = reader.metering();
     let old = reader.into_stream();
-    let ImapStream::Memory(client) = old else {
+    let ImapStream::Plain(client) = old else {
         panic!("memory stream")
     };
     let mut reader = WireReader::with_metering(
-        ImapStream::Compressed(CompressedStream::new(InnerStream::Memory(client))),
+        ImapStream::Compressed(CompressedStream::new(InnerStream::Plain(client))),
         metering,
     );
-    let mut peer = ImapStream::Compressed(CompressedStream::new(InnerStream::Memory(
-        Tracked::new(peer),
+    let mut peer = ImapStream::Compressed(CompressedStream::new(InnerStream::Plain(
+        Tracked::memory(peer),
     )));
     peer.write_all(b"abcdefgh").await.unwrap();
     let start = Instant::now();

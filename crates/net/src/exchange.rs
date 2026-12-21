@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use crate::{AccountNet, Error, TransmissionState};
-use reqwest::header::HeaderMap;
+use http::header::HeaderMap;
 
 /// One absolute deadline for admission, dispatch, retries and response bodies.
 #[derive(Clone, Copy, Debug)]
@@ -204,15 +204,15 @@ fn far_future() -> tokio::time::Instant {
 /// Mutable state for one hop. The public exchange door is RequestBuilder plus
 /// HopPolicy; consumers never need to synchronize a second set of these fields.
 pub(crate) struct Hop {
-    pub method: reqwest::Method,
-    pub url: reqwest::Url,
+    pub method: http::Method,
+    pub url: url::Url,
     pub body: Option<bytes::Bytes>,
-    pub headers: reqwest::header::HeaderMap,
+    pub headers: http::header::HeaderMap,
     pub replay: Option<crate::ReplayPolicy>,
     pub auth_for_next_hop: bool,
     pub carrying_auth: bool,
     pub auth_self_stripped: bool,
-    pub prior_url: Option<reqwest::Url>,
+    pub prior_url: Option<url::Url>,
     pub host: Option<String>,
     pub cost: Option<u32>,
     pub quota_scope_override: Option<crate::QuotaScope>,
@@ -222,7 +222,7 @@ pub(crate) struct Hop {
 
 impl Hop {
     pub fn resolve_rate_key(&mut self, account: &crate::AccountNet) {
-        self.host = host_from_url(self.url.clone());
+        self.host = host_from_url(&self.url);
         self.quota_scope = resolve_quota_scope(
             account,
             self.host.as_deref(),
@@ -244,7 +244,7 @@ impl Hop {
             return Ok(None);
         };
         // Admission precedes token lookup, on retries as well as relocations.
-        self.headers.remove(reqwest::header::AUTHORIZATION);
+        self.headers.remove(http::header::AUTHORIZATION);
         policy.admit(self.prior_url.as_ref(), &self.url).map(Some)
     }
 
@@ -273,13 +273,13 @@ impl Hop {
         }
         self.auth_for_next_hop &= step.keep_auth;
         if !step.keep_auth {
-            self.headers.remove(reqwest::header::AUTHORIZATION);
+            self.headers.remove(http::header::AUTHORIZATION);
             strip_origin_bound_credentials(&mut self.headers);
             // A later unauthenticated 401 cannot prove credential loss.
             self.auth_self_stripped |= self.carrying_auth;
             self.carrying_auth = false;
         }
-        let next_host = host_from_url(self.url.clone());
+        let next_host = host_from_url(&self.url);
         // Quota units belong to the original host. A foreign bucket uses its
         // own default instead of charging units the caller never declared.
         self.cost = cost_override_for_hop(self.host.as_deref(), next_host.as_deref(), self.cost);
@@ -288,12 +288,8 @@ impl Hop {
     }
 }
 
-/// Extract host string from a URL. Returns `None` if the URL is not
-/// parseable; the rate-limit governor then no-ops for this request.
-fn host_from_url(url: impl reqwest::IntoUrl) -> Option<String> {
-    url.into_url()
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
+fn host_from_url(url: &url::Url) -> Option<String> {
+    url.host_str().map(str::to_owned)
 }
 
 /// Decide which quota scope a wire attempt debits.
@@ -381,9 +377,9 @@ fn recompute_cost_units(
 /// the next hop carries `Content-Type` / `Content-Length` /
 /// `Content-Encoding` for a body that no longer exists.
 fn strip_body_headers(headers: &mut HeaderMap) {
-    headers.remove(reqwest::header::CONTENT_TYPE);
-    headers.remove(reqwest::header::CONTENT_LENGTH);
-    headers.remove(reqwest::header::CONTENT_ENCODING);
+    headers.remove(http::header::CONTENT_TYPE);
+    headers.remove(http::header::CONTENT_LENGTH);
+    headers.remove(http::header::CONTENT_ENCODING);
 }
 
 /// Remove caller-supplied credential headers the redirect walk does not
@@ -391,15 +387,15 @@ fn strip_body_headers(headers: &mut HeaderMap) {
 /// a credential is bound to the origin it was set for, so a cookie jar value
 /// or proxy credential never follows a redirect to another origin.
 fn strip_origin_bound_credentials(headers: &mut HeaderMap) {
-    headers.remove(reqwest::header::COOKIE);
-    headers.remove(reqwest::header::PROXY_AUTHORIZATION);
+    headers.remove(http::header::COOKIE);
+    headers.remove(http::header::PROXY_AUTHORIZATION);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{RateLimit, RateLimitGovernor};
-    use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue};
+    use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 
     // ---- cost resolution ---------------------------------------------
 
@@ -455,20 +451,21 @@ mod tests {
 
     #[test]
     fn host_extraction_handles_ports_userinfo_and_junk() {
+        let host = |text| url::Url::parse(text).ok().as_ref().and_then(host_from_url);
         assert_eq!(
-            host_from_url("https://a.example/path?q=1"),
+            host("https://a.example/path?q=1"),
             Some("a.example".to_owned())
         );
         assert_eq!(
-            host_from_url("https://user:pw@b.example:8443/p"),
+            host("https://user:pw@b.example:8443/p"),
             Some("b.example".to_owned()),
             "the bucket key is the host alone, without userinfo or port"
         );
-        assert_eq!(host_from_url("not a url"), None);
+        assert_eq!(host("not a url"), None);
         assert_eq!(
-            host_from_url("https://A.EXAMPLE/"),
+            host("https://A.EXAMPLE/"),
             Some("a.example".to_owned()),
-            "reqwest lowercases the host, so bucket keys are case-normalised"
+            "URL parsing lowercases the host, so bucket keys are case-normalised"
         );
     }
 
@@ -476,15 +473,12 @@ mod tests {
     fn body_headers_are_stripped_but_others_survive() {
         let mut headers = HeaderMap::new();
         headers.insert(
-            reqwest::header::CONTENT_TYPE,
+            http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("42"));
         headers.insert(
-            reqwest::header::CONTENT_LENGTH,
-            HeaderValue::from_static("42"),
-        );
-        headers.insert(
-            reqwest::header::CONTENT_ENCODING,
+            http::header::CONTENT_ENCODING,
             HeaderValue::from_static("gzip"),
         );
         headers.insert(
@@ -495,9 +489,9 @@ mod tests {
 
         strip_body_headers(&mut headers);
 
-        assert!(!headers.contains_key(reqwest::header::CONTENT_TYPE));
-        assert!(!headers.contains_key(reqwest::header::CONTENT_LENGTH));
-        assert!(!headers.contains_key(reqwest::header::CONTENT_ENCODING));
+        assert!(!headers.contains_key(http::header::CONTENT_TYPE));
+        assert!(!headers.contains_key(http::header::CONTENT_LENGTH));
+        assert!(!headers.contains_key(http::header::CONTENT_ENCODING));
         assert!(
             headers.contains_key(HeaderName::from_static("x-keep")),
             "only body-describing headers are dropped on a method rewrite"

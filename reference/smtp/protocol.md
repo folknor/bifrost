@@ -155,8 +155,7 @@ the batch driver keeps the per-recipient outcomes it has, since the surplus
 changes only the stream's reusability.
 
 Surplus bytes still in the socket or a TLS record cannot be seen without a
-read that would block against a well-behaved peer, and native-tls exposes no
-nonblocking peek. Cleanliness is therefore never established: every LMTP
+read that would block against a well-behaved peer. Every LMTP
 final-status drain sets `should_retire()`, and the pool discards those
 connections at recycle. That costs one reconnect per LMTP transaction, which
 for local delivery is cheaper than recycling a possibly desynchronized

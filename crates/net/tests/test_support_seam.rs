@@ -20,8 +20,8 @@ use bifrost_net::test_support::{Canned, ScriptedDispatch, canned, canned_with_he
 use bifrost_net::{
     AccountId, AccountSpec, Error, Method, NetConfig, RetryPolicy, StaticTokenSource,
 };
-use reqwest::StatusCode;
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use http::StatusCode;
+use http::header::{HeaderMap, HeaderValue, RETRY_AFTER};
 
 fn account(script: &Arc<ScriptedDispatch>, retry: RetryPolicy) -> bifrost_net::AccountNet {
     bifrost_net::test_support::scripted_account(
@@ -55,12 +55,7 @@ async fn extension_method_and_no_bearer_account_use_the_shared_pipeline() {
 
     let sent = script.requests();
     assert_eq!(sent[0].method, method);
-    assert!(
-        sent[0]
-            .headers
-            .get(reqwest::header::AUTHORIZATION)
-            .is_none()
-    );
+    assert!(sent[0].headers.get(http::header::AUTHORIZATION).is_none());
 }
 
 /// The token source is optional, so bearer auth left enabled on an
@@ -382,7 +377,7 @@ async fn the_transport_injects_authorization_below_the_consumer() {
     let sent = script.requests();
     let auth = sent[0]
         .headers
-        .get(reqwest::header::AUTHORIZATION)
+        .get(http::header::AUTHORIZATION)
         .expect("the transport injected the bearer token");
     assert_eq!(auth, "Bearer token");
 }

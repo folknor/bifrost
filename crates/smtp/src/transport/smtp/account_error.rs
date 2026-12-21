@@ -179,30 +179,23 @@ pub(crate) fn into_account_error(error: SmtpError, ctx: SmtpErrorContext) -> Acc
             diagnostic.as_deref(),
             None,
         ),
-        ErrorKind::Connection | ErrorKind::Network => build_transport(
-            &ctx,
-            TransportErrorKind::Network,
-            attempt_state,
-            diagnostic.as_deref(),
-        ),
+        ErrorKind::Connection | ErrorKind::Network | ErrorKind::TransportShutdown => {
+            build_transport(
+                &ctx,
+                TransportErrorKind::Network,
+                &error,
+                diagnostic.as_deref(),
+            )
+        }
         ErrorKind::Timeout => build_transport(
             &ctx,
             TransportErrorKind::Timeout,
-            attempt_state,
+            &error,
             diagnostic.as_deref(),
         ),
-        ErrorKind::Tls => build_transport(
-            &ctx,
-            TransportErrorKind::Tls,
-            attempt_state,
-            diagnostic.as_deref(),
-        ),
-        ErrorKind::TransportShutdown => build_transport(
-            &ctx,
-            TransportErrorKind::Network,
-            attempt_state,
-            diagnostic.as_deref(),
-        ),
+        ErrorKind::Tls => {
+            build_transport(&ctx, TransportErrorKind::Tls, &error, diagnostic.as_deref())
+        }
         ErrorKind::Transient(response) | ErrorKind::Permanent(response) => {
             response_to_account_error(response, &ctx, phase, attempt_state)
         }
@@ -283,13 +276,15 @@ fn build_basic(
 fn build_transport(
     ctx: &SmtpErrorContext,
     kind: TransportErrorKind,
-    attempt: Option<SmtpTransmissionState>,
+    error: &SmtpError,
     diagnostic: Option<&str>,
 ) -> AccountError {
     // Transport errors cannot have Acknowledged transmission state: if a
     // terminal response arrived, the kind would be Server/Auth/etc., not
     // Transport. Drop the attempt cause defensively rather than panicking.
-    let attempt = attempt.filter(|s| *s != SmtpTransmissionState::Acknowledged);
+    let attempt = error
+        .attempt()
+        .filter(|s| *s != SmtpTransmissionState::Acknowledged);
     let mut builder = AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause::new(
         kind,
         diagnostic.map(|t| DiagnosticText::support_only(t.to_owned())),
@@ -301,6 +296,14 @@ fn build_transport(
     }
     if let Some(text) = diagnostic {
         builder = builder.text(DiagnosticText::support_only(text.to_owned()));
+    }
+    // Let the client explain an outdated relay without changing TLS recovery.
+    if kind == TransportErrorKind::Tls
+        && error
+            .tls_error()
+            .is_some_and(bifrost_net_core::tls::TlsError::is_extended_master_secret_required)
+    {
+        builder = builder.native_code("TLS_EXTENDED_MASTER_SECRET_REQUIRED");
     }
     finish(builder)
 }
@@ -859,6 +862,7 @@ mod tests {
     fn transport_tls_maps_to_tls() {
         let err = smtp_error::tls("handshake failed").with_attempt(SmtpTransmissionState::Unsent);
         let account = into_account_error(err, ctx_smtp_send());
+        assert_eq!(account.telemetry_fields().native_code, None);
         assert!(matches!(
             account.kind(),
             AccountErrorKind::Transport(TransportErrorKind::Tls)

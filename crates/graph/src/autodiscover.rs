@@ -166,7 +166,7 @@ fn is_redirect(code: &str) -> bool {
 /// Whether a redirect target is written as an http or https URL, judged by
 /// the URL parser (so the scheme's case does not matter).
 fn is_http_url(target: &str) -> bool {
-    reqwest::Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    url::Url::parse(target).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 /// An Autodiscover HTTP 200 whose body the provider got wrong: the
@@ -545,7 +545,7 @@ impl GraphClient {
         }
         let resp = self
             .execute_aux(
-                reqwest::Method::POST,
+                http::Method::POST,
                 AuxTarget::Bearer(url),
                 &headers,
                 bytes::Bytes::from(body),
@@ -1075,7 +1075,7 @@ mod tests {
 
     async fn content_mailbox_error(answer: String) -> (bifrost_types::AccountError, usize) {
         let client = exchange_client();
-        client.script_aux([ScriptedRestResponse::text(reqwest::StatusCode::OK, &answer)]);
+        client.script_aux([ScriptedRestResponse::text(http::StatusCode::OK, &answer)]);
         let account = test_account(client.clone());
         let error = account
             .discover_content_mailbox("replica@contoso.com")
@@ -1094,7 +1094,7 @@ mod tests {
     async fn delegate_discovery_posts_autodiscover_xml_and_parses_the_mailboxes() {
         let client = exchange_client();
         client.script_aux([ScriptedRestResponse::text(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             r#"<?xml version="1.0" encoding="utf-8"?>
 <Autodiscover>
   <Response>
@@ -1150,7 +1150,7 @@ mod tests {
     #[tokio::test]
     async fn a_passed_through_redirect_classifies_with_the_response_headers() {
         let client = exchange_client();
-        client.script_aux([ScriptedRestResponse::text(reqwest::StatusCode::FOUND, "")
+        client.script_aux([ScriptedRestResponse::text(http::StatusCode::FOUND, "")
             .with_header("Retry-After", "30")
             .with_header("request-id", "req-77")
             .with_header("client-request-id", "crid-77")]);
@@ -1178,18 +1178,18 @@ mod tests {
         let client = exchange_client();
         client.script_aux([
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &redirect_xml("RedirectAddress", "replica@contoso.mail.onmicrosoft.com"),
             ),
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &redirect_xml(
                     "RedirectUrl",
                     "HTTPS://outlook.office365.com/autodiscover/tenant/autodiscover.svc",
                 ),
             ),
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &user_settings_xml("AutoDiscoverSMTPAddress", "content@contoso.com"),
             ),
         ]);
@@ -1256,7 +1256,7 @@ mod tests {
     async fn an_in_body_error_code_fails_the_lookup() {
         let client = exchange_client();
         client.script_aux([ScriptedRestResponse::text(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             r#"<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
             xmlns:a="http://schemas.microsoft.com/exchange/2010/Autodiscover">
@@ -1371,7 +1371,7 @@ mod tests {
   </a:Response></a:GetUserSettingsResponseMessage></s:Body>
 </s:Envelope>"#;
         let client = exchange_client();
-        client.script_aux([ScriptedRestResponse::text(reqwest::StatusCode::OK, refused)]);
+        client.script_aux([ScriptedRestResponse::text(http::StatusCode::OK, refused)]);
         let error = test_account(client)
             .discover_public_folder_routing("user@contoso.com")
             .await
@@ -1396,11 +1396,11 @@ mod tests {
         let client = exchange_client();
         client.script_aux([
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &redirect_xml("RedirectAddress", "other@contoso.com"),
             ),
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &redirect_xml("RedirectAddress", "replica@contoso.com"),
             ),
         ]);
@@ -1424,7 +1424,7 @@ mod tests {
         let client = exchange_client();
         client.script_aux((0..=MAX_REDIRECTS).map(|hop| {
             ScriptedRestResponse::text(
-                reqwest::StatusCode::OK,
+                http::StatusCode::OK,
                 &redirect_xml("RedirectAddress", &format!("hop{hop}@contoso.com")),
             )
         }));
@@ -1633,7 +1633,7 @@ mod tests {
 
         let client = exchange_client();
         client.script_aux([ScriptedRestResponse::text(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             &cut_before(
                 &user_settings_xml("PublicFolderInformation", "pf@contoso.com"),
                 "</a:UserSetting>",
@@ -1655,7 +1655,7 @@ mod tests {
     async fn a_malformed_delegate_answer_fails_discovery_instead_of_finding_none() {
         let client = exchange_client();
         client.script_aux([ScriptedRestResponse::text(
-            reqwest::StatusCode::OK,
+            http::StatusCode::OK,
             "<Autodiscover><Response><Account><AlternativeMailbox>",
         )]);
         let error = test_account(client)
@@ -1689,7 +1689,7 @@ mod tests {
     }
 
     fn ok(body: &str) -> ScriptedRestResponse {
-        ScriptedRestResponse::text(reqwest::StatusCode::OK, body)
+        ScriptedRestResponse::text(http::StatusCode::OK, body)
     }
 
     /// Run delegate discovery over `answers`; the error plus how many POSTs

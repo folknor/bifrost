@@ -71,7 +71,7 @@ pub(super) async fn run_starttls_upgrade(
     state: &mut super::super::state::ProtocolState,
     tag_gen: &mut super::super::tag::TagGenerator,
     event_sink: &mut event_sink::DriverEventSink,
-    tls_connector: native_tls::TlsConnector,
+    tls_connector: crate::tls::TlsConnector,
     server_name: String,
     tls_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     gate: &super::super::reply::CommitGate,
@@ -135,10 +135,9 @@ pub(super) async fn run_starttls_upgrade(
     // Step 4: TLS handshake (may suspend). If the handshake fails
     // or the future is cancelled, wire_reader stays wrapping Poisoned
     // forever and the connection is dead (I9).
-    let connector = tokio_native_tls::TlsConnector::from(tls_connector);
     let peer_budget = wire_reader.peer_budget();
     let handshake = super::super::wire::peer_io(peer_budget, async {
-        connector
+        tls_connector
             .connect(&server_name, tcp)
             .await
             .map_err(std::io::Error::other)
@@ -309,8 +308,6 @@ async fn run_compress_upgrade(
                 bifrost_types::TransmissionState::Acknowledged,
             ));
         }
-        #[cfg(test)]
-        ImapStream::Memory(memory) => InnerStream::Memory(memory),
     };
 
     // Step 5: Build the CompressedStream and install.
@@ -436,7 +433,7 @@ mod capability_refresh_tests {
         );
         let (client, mut peer) = tokio::io::duplex(4096);
         let mut reader = WireReader::new_metered(
-            ImapStream::Memory(Tracked::new(client)),
+            ImapStream::Plain(Tracked::memory(client)),
             Some(sink),
             Some(budget.clone()),
         );

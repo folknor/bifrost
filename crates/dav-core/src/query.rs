@@ -376,7 +376,7 @@ mod tests {
             crate::status_error(
                 hint,
                 AccountOperation::EventSearch,
-                reqwest::StatusCode::from_u16(code).expect("valid status"),
+                http::StatusCode::from_u16(code).expect("valid status"),
                 String::new(),
                 DavProtocol::CalDav,
             )

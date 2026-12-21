@@ -19,23 +19,23 @@ fn problem_details_from_every_body_bearing_transport_error() {
     );
     let final_response = |status| bifrost_net::FinalResponse {
         status,
-        headers: reqwest::header::HeaderMap::new(),
+        headers: http::header::HeaderMap::new(),
         body: problem.clone(),
         retry_after: None,
     };
 
     let shapes = [
         bifrost_net::Error::Status {
-            code: reqwest::StatusCode::BAD_REQUEST,
+            code: http::StatusCode::BAD_REQUEST,
             body: problem.clone(),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         },
         bifrost_net::Error::RateLimited {
-            final_response: final_response(reqwest::StatusCode::TOO_MANY_REQUESTS),
+            final_response: final_response(http::StatusCode::TOO_MANY_REQUESTS),
         },
         bifrost_net::Error::RetryBudgetExhausted {
-            final_response: Some(final_response(reqwest::StatusCode::SERVICE_UNAVAILABLE)),
+            final_response: Some(final_response(http::StatusCode::SERVICE_UNAVAILABLE)),
             retry_after_history: Vec::new(),
             stop_reason: bifrost_net::error::RetryStopReason::AttemptBudget,
         },
@@ -70,8 +70,8 @@ fn auth_lost_stays_a_transport_error() {
     let error: Error = TransportError::from_net(bifrost_net::Error::AuthLost {
         transmission_state: Some(bifrost_net::TransmissionState::Acknowledged),
         final_response: Some(bifrost_net::FinalResponse {
-            status: reqwest::StatusCode::UNAUTHORIZED,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::UNAUTHORIZED,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:limit"}"#),
             retry_after: None,
         }),

@@ -22,7 +22,7 @@ workspace = true
 default = ["dav"]
 # Composed CardDAV and CalDAV sub-accounts (`ImapAccountConfig::with_carddav`,
 # `with_caldav`, `ImapAccountFactory::with_net`). They speak HTTP, so this
-# feature is what brings bifrost-net, reqwest, hyper and h2 into the graph;
+# feature is what brings bifrost-net and straumr-http into the graph;
 # a mail-only consumer turns default features off and compiles none of them.
 dav = ["dep:bifrost-net", "dep:bifrost-caldav", "dep:bifrost-carddav"]
 
@@ -41,17 +41,16 @@ bytes = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
-native-tls = { workspace = true }
 nom = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "net", "time", "sync", "macros"] }
-tokio-native-tls = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+straumr-tls = { workspace = true, features = ["tokio"] }
 flate2 = "1"
 bifrost-smtp = { path = "../smtp", features = ["test-support"] }
 bifrost-net = { path = "../net", features = ["test-support"] }

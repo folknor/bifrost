@@ -1410,7 +1410,7 @@ END:VCALENDAR</C:calendar-data></D:prop>
         assert_eq!(
             report.classify(),
             MultigetOutcome::CompleteFailure {
-                status: reqwest::StatusCode::UNAUTHORIZED
+                status: http::StatusCode::UNAUTHORIZED
             }
         );
     }

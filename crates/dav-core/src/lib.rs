@@ -106,10 +106,9 @@ impl Depth {
     }
 }
 
-pub static PROPFIND: std::sync::LazyLock<reqwest::Method> = std::sync::LazyLock::new(|| {
-    reqwest::Method::from_bytes(b"PROPFIND").expect("valid DAV method")
-});
-pub static REPORT: std::sync::LazyLock<reqwest::Method> =
-    std::sync::LazyLock::new(|| reqwest::Method::from_bytes(b"REPORT").expect("valid DAV method"));
-pub static MOVE: std::sync::LazyLock<reqwest::Method> =
-    std::sync::LazyLock::new(|| reqwest::Method::from_bytes(b"MOVE").expect("valid DAV method"));
+pub static PROPFIND: std::sync::LazyLock<http::Method> =
+    std::sync::LazyLock::new(|| http::Method::from_bytes(b"PROPFIND").expect("valid DAV method"));
+pub static REPORT: std::sync::LazyLock<http::Method> =
+    std::sync::LazyLock::new(|| http::Method::from_bytes(b"REPORT").expect("valid DAV method"));
+pub static MOVE: std::sync::LazyLock<http::Method> =
+    std::sync::LazyLock::new(|| http::Method::from_bytes(b"MOVE").expect("valid DAV method"));

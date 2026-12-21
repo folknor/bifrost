@@ -1178,10 +1178,10 @@ mod tests {
 
     impl ScriptedReply {
         fn ok(body: impl Into<Bytes>) -> Self {
-            Self::status(reqwest::StatusCode::OK, body)
+            Self::status(http::StatusCode::OK, body)
         }
 
-        fn status(status: reqwest::StatusCode, body: impl Into<Bytes>) -> Self {
+        fn status(status: http::StatusCode, body: impl Into<Bytes>) -> Self {
             Self {
                 canned: bifrost_net::test_support::canned_owned(status, body),
                 expect_account: None,
@@ -1200,7 +1200,7 @@ mod tests {
             if let bifrost_net::test_support::Canned::Response { headers, .. } = &mut self.canned {
                 headers.insert(
                     name,
-                    reqwest::header::HeaderValue::from_str(value).expect("test header value"),
+                    http::header::HeaderValue::from_str(value).expect("test header value"),
                 );
             }
             self
@@ -1263,7 +1263,7 @@ mod tests {
         let mut session_doc = serde_json::to_value(session()).expect("session serializes");
         session_doc["apiUrl"] = json!("https://jmap.test/jmap/api");
         let script = crate::test_wire::server(move |request| {
-            if request.method == reqwest::Method::GET && request.url.path() == "/.well-known/jmap" {
+            if request.method == http::Method::GET && request.url.path() == "/.well-known/jmap" {
                 return crate::test_wire::ok_json(&session_doc);
             }
             if !crate::test_wire::is_api(request) {
@@ -3552,7 +3552,7 @@ mod tests {
     #[tokio::test]
     async fn a_429_arrives_as_rate_limited_with_its_problem_document() {
         let client = scripted_client([ScriptedReply::status(
-            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            http::StatusCode::TOO_MANY_REQUESTS,
             Bytes::from_static(
                 br#"{"type":"urn:ietf:params:jmap:error:limit","limit":"concurrentRequests"}"#,
             ),
@@ -3587,7 +3587,7 @@ mod tests {
     #[tokio::test]
     async fn a_5xx_arrives_as_retry_budget_exhausted() {
         let client = scripted_client([ScriptedReply::status(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::SERVICE_UNAVAILABLE,
             Bytes::from_static(br#"{"type":"about:blank","status":503}"#),
         )]);
         let primary = client
@@ -3619,7 +3619,7 @@ mod tests {
     #[tokio::test]
     async fn a_non_retryable_4xx_arrives_as_a_status_error() {
         let client = scripted_client([ScriptedReply::status(
-            reqwest::StatusCode::BAD_REQUEST,
+            http::StatusCode::BAD_REQUEST,
             Bytes::from_static(br#"{"type":"urn:ietf:params:jmap:error:notRequest"}"#),
         )]);
         let primary = client
@@ -3640,7 +3640,7 @@ mod tests {
         assert!(matches!(
             transport.net(),
             Some(bifrost_net::Error::Status {
-                code: reqwest::StatusCode::BAD_REQUEST,
+                code: http::StatusCode::BAD_REQUEST,
                 ..
             })
         ));
@@ -3690,7 +3690,7 @@ mod tests {
     #[tokio::test]
     async fn a_retry_exhausted_foreign_probe_becomes_a_retryable_skip() {
         let client = scripted_client([ScriptedReply::status(
-            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            http::StatusCode::SERVICE_UNAVAILABLE,
             Bytes::from_static(br#"{"type":"about:blank","status":503}"#),
         )]);
         let shared = JmapMailAccount::new(client, JmapAccountId::new("shared"));

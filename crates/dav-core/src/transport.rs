@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use bifrost_types::{AccountError, AccountOperation};
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Method, StatusCode, Url};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
+use http::{Method, StatusCode};
+use url::Url;
 
 use crate::error::DavProtocol;
 
@@ -370,7 +371,7 @@ mod tests {
     fn an_invalid_header_value_is_recorded_rather_than_dropped() {
         let request = DavRequest::new(Method::PUT, "https://dav.example.test/one.vcf")
             .header("If-Match", "\"etag\u{7f}\"")
-            .header(reqwest::header::CONTENT_TYPE, "text/vcard");
+            .header(http::header::CONTENT_TYPE, "text/vcard");
         assert_eq!(request.invalid_header(), Some("if-match"));
         assert!(
             !request.headers.contains_key("if-match"),
@@ -378,17 +379,15 @@ mod tests {
         );
         // The first rejection is the one kept, and a later good header still
         // lands.
-        assert!(request.headers.contains_key(reqwest::header::CONTENT_TYPE));
+        assert!(request.headers.contains_key(http::header::CONTENT_TYPE));
     }
 
-    /// A body no longer makes a request unreplayable. The previous walk held a
-    /// `reqwest::RequestBuilder` and called `try_clone`, which returns `None`
-    /// for a streaming body, so a redirected PUT failed locally with
-    /// "redirected DAV request cannot be replayed" rather than following.
+    /// Redirected PUTs must retain the body and headers when DAV rebuilds
+    /// the request for the admitted target.
     #[test]
     fn a_request_carrying_a_body_survives_being_rebuilt() {
         let request = DavRequest::new(Method::PUT, "https://dav.example.test/one.ics")
-            .header(reqwest::header::CONTENT_TYPE, "text/calendar")
+            .header(http::header::CONTENT_TYPE, "text/calendar")
             .body("BEGIN:VCALENDAR");
         let replayed = request.clone();
         assert_eq!(replayed.body, request.body);

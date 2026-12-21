@@ -166,11 +166,34 @@ Unix sockets refuse STARTTLS explicitly.
 
 ## TLS backend
 
-The crate uses native-tls unconditionally; there is no rustls or boring-tls
-backend. `CertificateStore::Default` means the native-tls platform verifier.
-`TlsParameters` has the connector and SNI hostname. Its builder exposes
-`dangerous_*` options for accepting invalid certificates or hostnames; these
-are public configuration options, not test-only APIs.
+Both drivers use `bifrost_net_core::tls::TlsConnector` over TCP.
+`TlsParameters::from_inner(domain, connector)` shares an account's
+connector with submission. The domain is the verification name. Use an IP
+literal without brackets for an IP certificate. The SMTP URL parser
+removes IPv6 brackets before dialing and verification. Only DNS names
+produce Server Name Indication (SNI).
+
+`TlsParameters::builder` configures the same connector for implicit TLS
+and STARTTLS. The minimum is TLS 1.2 by default. Use
+`set_min_tls_version(TlsVersion::Tlsv13)` to require TLS 1.3.
+TLS 1.2 requires Extended Master Secret (RFC 7627). Set
+`require_extended_master_secret(false)` only for a legacy relay. The
+client never retries a refused handshake with weaker settings.
+
+`CertificateStore::Default` uses system trust. Linux reads installed
+roots. If no bundle is installed, a caller-supplied root suffices.
+An unreadable `SSL_CERT_FILE` or `SSL_CERT_DIR` still fails configuration.
+Windows and macOS delegate validation to the operating system.
+`CertificateStore::None` starts with an empty store. Add private trust
+anchors with `add_root_certificate` in either mode. Platform verifiers
+require self-issued extra roots. For mutual TLS, pass `identify_with` an
+`Identity::from_pem` with a leaf-first chain and matching PKCS#8 key.
+
+`dangerous_accept_invalid_certs(true)` disables server authentication.
+`dangerous_accept_invalid_hostnames(true)` alone verifies the server
+chain and validity dates but allows any name. This exemption requires
+file-based or explicit roots. With Windows or macOS system trust the
+builder rejects it because the platform verifier requires a matching name.
 
 ## Credentials and TLS mode
 

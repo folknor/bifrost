@@ -188,7 +188,7 @@ mod tests {
         if let Some(link) = next {
             body["@odata.nextLink"] = json!(link);
         }
-        ScriptedRestResponse::json(reqwest::StatusCode::OK, body)
+        ScriptedRestResponse::json(http::StatusCode::OK, body)
     }
 
     /// A server that keeps handing back the SAME `nextLink` is refused rather

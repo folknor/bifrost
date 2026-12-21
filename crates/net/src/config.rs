@@ -8,19 +8,18 @@ use std::time::Duration;
 /// and far below a size that threatens the process.
 pub const DEFAULT_MAX_BUFFERED_RESPONSE: usize = 64 * 1024 * 1024;
 
-/// Tunable parameters for the underlying reqwest client. Hidden behind
-/// an explicit config struct so future migrations off reqwest can
-/// remap fields without breaking the public surface.
+/// Process-wide pool, routing and trust settings.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct NetConfig {
     /// Optional recorder shared by exchanges on the Net built from this config.
     pub trace_recorder: Option<std::sync::Arc<dyn crate::trace::TraceRecorder>>,
-    /// Proxy overrides. None snapshots system/environment routing at construction.
+    /// Proxy overrides. None reads the environment at construction
+    /// and caches system settings on first use.
     /// Some with empty fields disables proxies.
     pub proxy: Option<crate::proxy::ProxyConfig>,
     /// Deadline for DNS resolution and establishing the TCP/TLS
-    /// connection. Reqwest can therefore report expiry before any
+    /// connection. The driver reports expiry before any
     /// target-request bytes were transmitted.
     pub connect_timeout: Option<Duration>,
     /// Idle eviction timeout for pooled connections.
@@ -34,13 +33,15 @@ pub struct NetConfig {
     pub http2_keep_alive_timeout: Duration,
     /// TCP-level keepalive probe interval.
     pub tcp_keepalive: Duration,
-    /// Extra trusted root certificates injected into the native-tls
+    /// Extra trusted root certificates added to the platform
     /// trust store. Empty in the default; populated by callers that
     /// pin a private CA.
-    pub root_certs: Vec<native_tls::Certificate>,
+    pub root_certs: Vec<crate::tls::RootCertificate>,
     /// Test-fixture escape hatch. Production callers must never set
     /// this true.
     pub dangerous_accept_invalid_certs: bool,
+    /// Require RFC 7627 for TLS 1.2. Disable only for legacy deployments.
+    pub require_extended_master_secret: bool,
 }
 
 impl Default for NetConfig {
@@ -56,6 +57,7 @@ impl Default for NetConfig {
             tcp_keepalive: Duration::from_secs(60),
             root_certs: Vec::new(),
             dangerous_accept_invalid_certs: false,
+            require_extended_master_secret: true,
         }
     }
 }
@@ -67,10 +69,10 @@ impl NetConfig {
         Self::default()
     }
 
-    /// Add a native-tls root certificate to the trust store. Returns
+    /// Add a root certificate to the trust store. Returns
     /// `self` for chaining.
     #[must_use]
-    pub fn with_root_cert(mut self, cert: native_tls::Certificate) -> Self {
+    pub fn with_root_cert(mut self, cert: crate::tls::RootCertificate) -> Self {
         self.root_certs.push(cert);
         self
     }
@@ -88,6 +90,7 @@ mod tests {
             "the invalid-cert escape hatch must never default on"
         );
         assert!(config.root_certs.is_empty());
+        assert!(config.require_extended_master_secret);
         assert!(
             config.http2_keep_alive_timeout < config.http2_keep_alive_interval,
             "the PING ack deadline must be shorter than the PING interval"

@@ -19,26 +19,12 @@
 //!
 //! SMTP and LMTP transports use connection pooling by default.
 //!
-//! #### SMTP over TLS via the native-tls crate
+//! #### SMTP over TLS
 //!
-//! _Secure SMTP connections using TLS from the `native-tls` crate_
-//!
-//! Uses schannel on Windows, Security-Framework on macOS, and OpenSSL
-//! on all other platforms.
-//!
-//! TLS support is always available for the synchronous API.
-//! Enable **tokio** for TLS support in the async API.
-//!
-//! ##### Building Bifrost SMTP with OpenSSL
-//!
-//! When building Bifrost SMTP with native-tls on a system that makes
-//! use of OpenSSL, the following packages will need to be installed
-//! in order for the build and the compiled program to run properly.
-//!
-//! | Distro       | Build-time packages        | Runtime packages             |
-//! | ------------ | -------------------------- | ---------------------------- |
-//! | Debian       | `pkg-config`, `libssl-dev` | `libssl3`, `ca-certificates` |
-//! | Alpine Linux | `pkgconf`, `openssl-dev`   | `libssl3`, `ca-certificates` |
+//! The shared bifrost connector uses straumr-tls and operating system
+//! trust. Install the system CA bundle on Linux. Configure custom roots,
+//! client certificates and the minimum TLS version with
+//! [`transport::smtp::TlsParameters`]. Enable **tokio** for async SMTP.
 //!
 //! ### Async execution runtime
 //!

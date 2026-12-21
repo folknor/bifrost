@@ -1066,9 +1066,9 @@ async fn http_answers_to_the_write_legs_follow_the_wire_evidence() {
 fn write_leg_classifier_reads_the_wire_answer() {
     fn answered(code: u16, body: &'static str) -> crate::Error {
         crate::core::transport::TransportError::from_net(bifrost_net::Error::Status {
-            code: reqwest::StatusCode::from_u16(code).unwrap(),
+            code: http::StatusCode::from_u16(code).unwrap(),
             body: bytes::Bytes::from_static(body.as_bytes()),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: http::header::HeaderMap::new(),
             retry_after: None,
         })
         .into()

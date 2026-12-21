@@ -36,7 +36,7 @@ use bifrost_types::{
     ServerFilterPatch, ShareScope, SyncEvent, ThreadId, VacationConfig,
 };
 use futures::StreamExt as _;
-use reqwest::StatusCode;
+use http::StatusCode;
 
 use super::GoogleAccount;
 use crate::client::GmailClient;
@@ -46,7 +46,7 @@ use crate::client::GmailClient;
 async fn account() -> Arc<GoogleAccount> {
     let script = ScriptedDispatch::new([Canned::Response {
         status: StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        headers: http::header::HeaderMap::new(),
         body: bytes::Bytes::from_static(
             br#"{"emailAddress":"user@example.test","historyId":"42"}"#,
         ),

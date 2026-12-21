@@ -24,7 +24,7 @@ use super::fixtures::{
 
 fn server_error() -> ScriptedRestResponse {
     ScriptedRestResponse::json(
-        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        http::StatusCode::INTERNAL_SERVER_ERROR,
         serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
     )
 }
@@ -194,7 +194,7 @@ fn graph_subscription_resource_routes_foreign_scope_to_owner() {
 async fn a_permission_refused_create_fails_its_lane_and_keeps_the_rest() {
     let denied = || {
         ScriptedRestResponse::json(
-            reqwest::StatusCode::FORBIDDEN,
+            http::StatusCode::FORBIDDEN,
             serde_json::json!({"error":{"code":"ExtensionError","message":"refused"}}),
         )
     };
@@ -255,14 +255,14 @@ async fn webhook_creation_rolls_back_each_already_created_subscription() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::CREATED,
+            http::StatusCode::CREATED,
             serde_json::json!({"id":"first","expirationDateTime":"2099-01-01T00:00:00Z"}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"ErrorInternalServerError","message":"no"}}),
         ),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
     ]);
     let mut account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     account.push_config = crate::account::PushConfig::Webhook(PushEndpoint {
@@ -296,8 +296,8 @@ async fn webhook_creation_rolls_back_each_already_created_subscription() {
 async fn unsubscribe_graph_deletes_every_server_row() {
     let client = GraphClient::new("token");
     client.script_rest([
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let handle = SubscriptionHandle("h".to_string());
@@ -545,10 +545,10 @@ async fn close_continues_after_one_subscription_delete_fails() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"InternalServerError","message":"failed"}}),
         ),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     lease(&account, "h", "/me/events", "fails");
@@ -571,10 +571,10 @@ async fn unsubscribe_tolerates_a_subscription_the_server_already_dropped() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({"error":{"code":"ResourceNotFound","message":"gone"}}),
         ),
-        ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT),
+        ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let handle = SubscriptionHandle("h".to_string());
@@ -754,7 +754,7 @@ async fn dropping_subscribe_mid_create_loop_rolls_back_the_earlier_creates() {
     client.script_rest([
         created("first"),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"ErrorInternalServerError","message":"no"}}),
         ),
         deleted(),
@@ -1350,11 +1350,11 @@ async fn an_orphan_teardown_treats_404_and_410_as_done() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::NOT_FOUND,
+            http::StatusCode::NOT_FOUND,
             serde_json::json!({"error":{"code":"ResourceNotFound","message":"gone"}}),
         ),
         ScriptedRestResponse::json(
-            reqwest::StatusCode::GONE,
+            http::StatusCode::GONE,
             serde_json::json!({"error":{"code":"Gone","message":"gone"}}),
         ),
         deleted(),
@@ -1373,7 +1373,7 @@ async fn an_orphan_teardown_attempts_every_id_and_reports_a_failure() {
     let client = GraphClient::new("token");
     client.script_rest([
         ScriptedRestResponse::json(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            http::StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error":{"code":"InternalServerError","message":"no"}}),
         ),
         deleted(),
@@ -1604,7 +1604,7 @@ async fn a_subscribe_over_a_condemned_row_finishes_its_delete_first() {
 async fn a_subscribe_over_a_terminated_row_recovers_it() {
     let client = GraphClient::new("token");
     client.script_rest([ScriptedRestResponse::json(
-        reqwest::StatusCode::OK,
+        http::StatusCode::OK,
         serde_json::json!({"id":"dead","expirationDateTime":"2099-01-01T00:00:00Z"}),
     )]);
     let account = webhook_account(&client);

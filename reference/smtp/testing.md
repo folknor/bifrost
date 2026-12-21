@@ -126,6 +126,12 @@ the kernel's socket is not provable in-process. The pre-AUTH refusal ladder
 runs against a transcript that scripts no AUTH step, where an AUTH command
 reaching the wire fails the write instead of producing the policy error.
 
-A real TLS handshake is out of scope: the STARTTLS transcripts follow the
-upgrade to the handshake boundary (command written, positive reply read)
-and stop there.
+The STARTTLS transcripts check the plaintext boundary on both drivers.
+For implicit TLS and STARTTLS a scripted TLS 1.2 ServerHello without
+Extended Master Secret checks that the refusal reaches the submission
+error with its [native code](errors.md).
+`client/async_connection/tls_tests.rs` runs a straumr server over a Tokio
+duplex. It checks implicit TLS and STARTTLS for both dialects, the new
+capabilities after upgrade, the leaf DER, plaintext metering and clean
+shutdown. The shared connector tests in `bifrost-net-core` also exercise
+blocking TLS over a duplex.

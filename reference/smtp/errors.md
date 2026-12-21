@@ -39,6 +39,17 @@ or `Permanent(Response)`, so callers can read the full server reply through
 - **`LocalRuntime`**: local facility failures such as SCRAM nonce entropy
 - **`Internal`**: broken local invariants, returned rather than panicked
 
+`Error::tls_error()` returns the typed connector cause, including on a
+cloned wire error. `TlsErrorKind::ExtendedMasterSecretRequired`
+identifies a TLS 1.2 relay that declined RFC 7627. For implicit TLS and
+STARTTLS, blocking and Tokio submission expose that refusal as the
+`AccountError` native code `TLS_EXTENDED_MASTER_SECRET_REQUIRED`. Clients
+can explain that the relay lacks Extended Master Secret support. The
+refusal keeps the same `TransportErrorKind::Tls` and recovery class as
+other certificate and handshake failures. Local configuration
+errors map to `InvalidInput`. [Timeouts](timeouts.md#tls-handshakes-are-always-bounded)
+retain their own recovery classification.
+
 The message builder has its own `error::Error`, locally aliased
 `MessageError`, also `#[non_exhaustive]`. `TooManyFrom` is still produced
 for multiple authors without Sender; multiple authors with one Sender are

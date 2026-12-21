@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use reqwest::{Method, StatusCode};
+use http::{Method, StatusCode};
 
 use crate::Error;
 

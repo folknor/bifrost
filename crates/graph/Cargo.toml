@@ -29,13 +29,14 @@ email_address = { version = "0.3.0", default-features = false }
 flate2 = "1.1.11"
 futures = { workspace = true }
 getrandom = { workspace = true }
+http = { workspace = true }
 quick-xml = "0.42.0"
-reqwest = { workspace = true, features = ["json", "native-tls", "stream"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 # The scripted wire dispatch the REST and aux seams answer from, so a

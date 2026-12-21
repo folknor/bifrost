@@ -157,7 +157,7 @@ pub enum MultiStatusOutcome {
     /// reason that is not "this resource is missing". Reporting this as an empty
     /// success lets a consumer record the collection as fully walked and drop
     /// the resources permanently.
-    CompleteFailure { status: reqwest::StatusCode },
+    CompleteFailure { status: http::StatusCode },
 }
 
 /// The one RFC 4918 s13 status ladder, applied to any 207 that has a usable
@@ -186,7 +186,7 @@ pub fn classify_207(any_usable: bool, failed: &[FailedResource]) -> MultiStatusO
         }
         failure
             .status
-            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+            .and_then(|code| http::StatusCode::from_u16(code).ok())
     }) {
         Some(status) => MultiStatusOutcome::CompleteFailure { status },
         None => MultiStatusOutcome::Usable,
@@ -205,7 +205,7 @@ pub fn commit_if_present<T>(committed: &mut Option<T>, staged: Option<T>) {
 /// Absence remains `None`: deployed servers omit propstat status on success.
 #[derive(Debug, Clone, Copy)]
 enum MemberStatus {
-    Http(reqwest::StatusCode),
+    Http(http::StatusCode),
     Unreadable,
 }
 
@@ -217,7 +217,7 @@ impl MemberStatus {
             return Self::Unreadable;
         }
         status_line_code(text)
-            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+            .and_then(|code| http::StatusCode::from_u16(code).ok())
             .map_or(Self::Unreadable, Self::Http)
     }
 
@@ -1559,7 +1559,7 @@ mod tests {
         assert_eq!(
             classify_207(false, std::slice::from_ref(&refused)),
             MultiStatusOutcome::CompleteFailure {
-                status: reqwest::StatusCode::FORBIDDEN
+                status: http::StatusCode::FORBIDDEN
             }
         );
         // A resource deleted between the listing and the fetch is the benign
@@ -1608,7 +1608,7 @@ mod tests {
         assert_eq!(
             classify_207(false, &sink.failed_members),
             MultiStatusOutcome::CompleteFailure {
-                status: reqwest::StatusCode::FORBIDDEN
+                status: http::StatusCode::FORBIDDEN
             }
         );
         // The multiget lane reads the same ladder from the same codes.

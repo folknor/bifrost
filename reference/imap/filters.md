@@ -23,6 +23,13 @@ without exactly one string is a parse error), and success requires shared
 verification either way. Binding resolution keeps a present but unusable
 certificate as a hard error.
 
+`ManageSieveConfig::with_tls_connector` sets the
+[shared TLS policy](connection.md#configuration-and-connect) for this
+endpoint. The connect timeout bounds each handshake. After STARTTLS the
+client replaces the plaintext capabilities with the greeting the server
+sends over TLS (RFC 5804 section 2.2). Issuing CAPABILITY here would leave an
+extra reply that could mask an authentication refusal.
+
 Each operation's I/O goes through `MeteredStream` against the account
 bandwidth budget ([account.md](account.md#bandwidth)), with a cumulative
 peer-read allowance covering one line or literal; explicit command deadlines

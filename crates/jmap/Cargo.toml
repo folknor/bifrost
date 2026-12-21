@@ -27,27 +27,23 @@ bytes = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true, optional = true }
-http = { workspace = true, optional = true }
-native-tls = { workspace = true, optional = true }
+http = { workspace = true }
 percent-encoding = { workspace = true }
-reqwest = { workspace = true, features = ["stream", "native-tls"] }
+straumr-ws = { workspace = true, optional = true }
+url = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"], optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"], optional = true }
 tracing = { workspace = true, features = ["std"], optional = true }
-tokio-native-tls = { workspace = true, optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }
-tokio-websockets = { version = "0.13", default-features = false, features = ["client", "native-tls", "sha1_smol", "getrandom"], optional = true }
 
 [features]
 default = ["websockets", "mail", "calendars", "contacts", "blob", "quota"]
 websockets = [
     "tokio",
-    "dep:tokio-websockets",
-    "dep:tokio-native-tls",
-    "dep:native-tls",
-    "dep:http",
+    "dep:straumr-ws",
+    "dep:tokio-util",
 ]
 mail = []
 calendars = []
@@ -59,7 +55,6 @@ sync = [
     "dep:bifrost-types",
     "dep:getrandom",
     "dep:sha2",
-    "dep:tokio-util",
     "dep:tracing",
     "tokio",
     "websockets",

@@ -1079,8 +1079,8 @@ mod tests {
             answers
                 .into_iter()
                 .map(|body| Canned::Response {
-                    status: reqwest::StatusCode::OK,
-                    headers: reqwest::header::HeaderMap::new(),
+                    status: http::StatusCode::OK,
+                    headers: http::header::HeaderMap::new(),
                     body: bytes::Bytes::from(body),
                 })
                 .collect(),
@@ -1861,15 +1861,15 @@ mod tests {
     #[tokio::test]
     async fn nc2c_review_request_failures_leave_saved_cursor_replayable() {
         let canned = |xml| Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from(xml),
         };
         let cases = vec![
             (canned(get_soap(&item("b","Single"))), AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::ParseFailed)),
             (canned("<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><faultcode>s:Server</faultcode><faultstring>unavailable</faultstring></s:Fault></s:Body></s:Envelope>".to_string()), AccountErrorKind::Server(bifrost_types::ServerErrorKind::Unavailable)),
             (canned(item_error("ErrorServerBusy")), AccountErrorKind::Server(bifrost_types::ServerErrorKind::RateLimited)),
-            (Canned::Response {status: reqwest::StatusCode::SERVICE_UNAVAILABLE, headers: reqwest::header::HeaderMap::new(),body: bytes::Bytes::new()}, AccountErrorKind::Server(bifrost_types::ServerErrorKind::Unavailable)),
+            (Canned::Response {status: http::StatusCode::SERVICE_UNAVAILABLE, headers: http::header::HeaderMap::new(),body: bytes::Bytes::new()}, AccountErrorKind::Server(bifrost_types::ServerErrorKind::Unavailable)),
             (Canned::Error(bifrost_net::Error::Timeout {transmission_state: bifrost_types::TransmissionState::Unsent}), AccountErrorKind::Transport(bifrost_types::TransportErrorKind::Timeout)),
         ];
         for (failure, expected) in cases {
@@ -1969,8 +1969,8 @@ mod tests {
             .map(|n| item(&format!("event-{n}"), "Single"))
             .collect::<String>();
         let mut responses = vec![Canned::Response {
-            status: reqwest::StatusCode::OK,
-            headers: reqwest::header::HeaderMap::new(),
+            status: http::StatusCode::OK,
+            headers: http::header::HeaderMap::new(),
             body: bytes::Bytes::from(soap(&rows, true)),
         }];
         responses.extend((0..6).map(|_| Canned::Pending));

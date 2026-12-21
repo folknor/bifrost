@@ -8,7 +8,7 @@ use bifrost_types::{
     AccountError, AccountOperation, ErrorScope, ObjectType, ProtocolKind, StepTargets,
 };
 use futures::{StreamExt, stream};
-use reqwest::{Method, StatusCode, header::CONTENT_TYPE};
+use http::{Method, StatusCode, header::CONTENT_TYPE};
 
 use crate::{
     DavDispatch, DavProtocol, Depth, FailedResource, FilteredHrefs, HrefQuery, MultiStatusOutcome,

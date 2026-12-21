@@ -1696,8 +1696,8 @@ mod tests {
         AccountErrorKind, EngineDirective, ObjectChange, ObjectChangeKind, RecoveryClass,
         SyncStateErrorKind,
     };
-    use reqwest::StatusCode;
-    use reqwest::header::HeaderMap;
+    use http::StatusCode;
+    use http::header::HeaderMap;
 
     #[tokio::test]
     async fn lifecycle_subscriptions_wait_until_close_and_wake_together() {
@@ -1997,11 +1997,11 @@ mod tests {
             </D:multistatus>"#
                 .to_string(),
         );
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::LOCATION, "/books/".parse().unwrap());
+        let mut headers = http::header::HeaderMap::new();
+        headers.insert(http::header::LOCATION, "/books/".parse().unwrap());
         let redirect = bifrost_dav_core::DavResponse {
             retry_after: None,
-            status: reqwest::StatusCode::TEMPORARY_REDIRECT,
+            status: http::StatusCode::TEMPORARY_REDIRECT,
             headers,
             body: "redirect body".to_string(),
             url: bifrost_dav_core::DavHref::parse("https://dav.example.test/")
@@ -2824,12 +2824,8 @@ mod tests {
         assert_eq!(transcripts(&script).len(), 1, "no multiget is spent");
     }
 
-    /// `set_priority` and `set_bandwidth_cap` reach the account's transport.
-    ///
-    /// Twin of bifrost-caldav's; keep them in step. Both were silent no-ops for
-    /// as long as this crate ran its own reqwest client, so an IMAP-shaped
-    /// account composed `with_carddav` and given a bandwidth cap did not cap its
-    /// DAV legs. This is the door dav-B9 exists to open.
+    /// An IMAP account delegates priority and bandwidth changes to its DAV
+    /// legs. Each leg must apply both controls to its own transport.
     #[tokio::test]
     async fn the_priority_and_bandwidth_doors_reach_the_transport() {
         let net = scripted_dav_net(&dav_script_empty());
@@ -3210,7 +3206,7 @@ mod tests {
         let error = crate::client::status_error(
             None,
             AccountOperation::ContactSearch,
-            reqwest::StatusCode::UNAUTHORIZED,
+            http::StatusCode::UNAUTHORIZED,
             "refused".to_string(),
         );
         let recovery = error.recovery().clone();

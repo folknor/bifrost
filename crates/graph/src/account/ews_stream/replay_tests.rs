@@ -7,7 +7,7 @@ fn fixture() -> (EwsClient, std::sync::Arc<ScriptedDispatch>) {
             transmission_state: bifrost_types::TransmissionState::InFlight,
             source: None,
         }),
-        canned(reqwest::StatusCode::OK, b"<root/>"),
+        canned(http::StatusCode::OK, b"<root/>"),
     ]);
     let mut policy = bifrost_net::RetryPolicy::default();
     policy.max_attempts = 2;
@@ -36,7 +36,7 @@ async fn ews_subscribe_is_not_replayed_and_reads_are() {
     assert_eq!(
         script.requests()[0]
             .headers
-            .get(reqwest::header::AUTHORIZATION)
+            .get(http::header::AUTHORIZATION)
             .expect("Exchange bearer"),
         "Bearer token",
     );
@@ -48,8 +48,8 @@ async fn ews_subscribe_is_not_replayed_and_reads_are() {
 }
 fn answering(bodies: Vec<Vec<u8>>) -> (EwsClient, std::sync::Arc<ScriptedDispatch>) {
     let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
-        status: reqwest::StatusCode::OK,
-        headers: reqwest::header::HeaderMap::new(),
+        status: http::StatusCode::OK,
+        headers: http::header::HeaderMap::new(),
         body: bytes::Bytes::from(body),
     }));
     let net = bifrost_net::test_support::scripted_account(
@@ -101,7 +101,7 @@ async fn ews_streaming_request_is_not_replayed_by_net() {
     assert_eq!(
         script.requests()[0]
             .headers
-            .get(reqwest::header::AUTHORIZATION)
+            .get(http::header::AUTHORIZATION)
             .expect("Exchange bearer"),
         "Bearer token",
     );

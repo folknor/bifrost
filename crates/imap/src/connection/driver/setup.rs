@@ -14,7 +14,7 @@ use super::{ConnectionStateSnapshot, DriverCommand, event_sink::DriverEventSink}
 pub(in crate::connection) struct Setup {
     pub(in crate::connection) host: String,
     pub(in crate::connection) tls_mode: TlsMode,
-    pub(in crate::connection) tls_connector: native_tls::TlsConnector,
+    pub(in crate::connection) tls_connector: Option<crate::tls::TlsConnector>,
     pub(in crate::connection) timeout: Duration,
     pub(in crate::connection) tls_active: Arc<AtomicBool>,
 }
@@ -105,7 +105,7 @@ async fn initialize(
                 state,
                 tags,
                 events,
-                setup.tls_connector,
+                lifecycle::tls_connector(setup.tls_connector)?,
                 setup.host,
                 setup.tls_active,
                 &CommitGate::committed(),

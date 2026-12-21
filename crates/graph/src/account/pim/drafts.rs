@@ -76,7 +76,7 @@ pub(crate) async fn draft_update(
             // A 404 is either a property never set (already clear) or a
             // draft that vanished since the PATCH; only a draft still there
             // makes it the former, so a gone draft is never a saved clear.
-            Err(error) if error.response_status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+            Err(error) if error.response_status() == Some(http::StatusCode::NOT_FOUND) => {
                 let probe = format!("{path}?$select=id");
                 match client.get_json::<Value>(Resource::Outlook, &probe).await {
                     Ok(_) => None,

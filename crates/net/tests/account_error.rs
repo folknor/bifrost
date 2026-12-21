@@ -11,7 +11,7 @@ use bifrost_types::{
     RetryDisposition, ServerErrorKind, ThrottleScope, TransmissionState, TransportErrorKind,
 };
 use bytes::Bytes;
-use reqwest::{
+use http::{
     StatusCode,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
@@ -902,8 +902,8 @@ fn echoed_credentials_never_enter_debug_or_diagnostic_exports() {
         "x-ms-ags-diagnostic",
     ] {
         headers.insert(
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            reqwest::header::HeaderValue::from_static("Bearer secret-password-cookie"),
+            http::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            http::header::HeaderValue::from_static("Bearer secret-password-cookie"),
         );
     }
     let response = FinalResponse {

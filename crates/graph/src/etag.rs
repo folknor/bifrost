@@ -58,7 +58,7 @@ mod wire_tests {
     #[tokio::test]
     async fn conditional_patch_serializes_a_typed_change_key_as_an_entity_tag() {
         let client = GraphClient::new("token");
-        client.script_rest([ScriptedRestResponse::empty(reqwest::StatusCode::NO_CONTENT)]);
+        client.script_rest([ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT)]);
         let validator = GraphETag::from_change_key("CK1");
         client
             .patch_if_match(

@@ -877,7 +877,7 @@ async fn notify_overflow_cancels_pending_registration_on_both_send_branches() {
             }
             server.write_all(transcript.as_bytes()).await.unwrap();
             let mut reader = WireReader::new_metered(
-                ImapStream::Memory(stream::Tracked::new(client)),
+                ImapStream::Plain(stream::Tracked::memory(client)),
                 None,
                 None,
             );

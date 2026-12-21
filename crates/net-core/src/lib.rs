@@ -9,8 +9,8 @@
 //! stack.
 //!
 //! `bifrost-net-core` owns what the socket protocols (SMTP, LMTP, IMAP,
-//! ManageSieve) share with the HTTP ones: credentials and the TLS mode
-//! vocabulary, OAuth token sources with their single-flight refresher, the
+//! ManageSieve) share with the HTTP ones: credentials, TLS connectors and
+//! streams, OAuth token sources with their single-flight refresher, the
 //! per-account bandwidth budget, registry and meter, the metered stream
 //! wrapper, and the transport `Error` with its projection onto
 //! `bifrost_types::AccountError`. The HTTP transport itself (`Net`,
@@ -18,7 +18,7 @@
 //! `bifrost-net`, which depends on this crate and re-exports all of it.
 //!
 //! The split exists so a consumer of `bifrost-smtp`, or of `bifrost-imap`
-//! without its `dav` feature, does not compile reqwest, hyper or h2.
+//! without its `dav` feature, can use TLS without compiling an HTTP client.
 
 pub mod account_error;
 pub mod attempt;
@@ -33,6 +33,7 @@ pub mod http_status;
 mod metered_stream;
 pub mod precedence;
 pub mod retry_after;
+pub mod tls;
 
 pub use account_error::{
     NetErrorContext, into_account_error_with_throttle_scope, token_source_account_error,
