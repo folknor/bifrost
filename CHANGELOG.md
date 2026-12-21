@@ -9,6 +9,11 @@ needed. The format otherwise follows
 
 ### bifrost-types
 
+#### Added
+
+- `Container::selectable` and `with_selectable` expose whether a container can
+  be opened for reading. The constructor defaults to selectable.
+
 #### Changed
 
 - Defines the shared `References` header contract every account crate now
@@ -92,6 +97,9 @@ needed. The format otherwise follows
 
 - Required Gmail labels are sent through `labelIds`.
 - Gmail system labels are searched with Gmail's native query operators.
+- Gmail search and saved rules resolve user label ids to display names in
+  query text and refuse ambiguous matches. Listed rules recognize both
+  legacy label ids and names.
 
 ### bifrost-graph
 
@@ -104,6 +112,10 @@ needed. The format otherwise follows
 - Both EWS move endpoints are invalidated together.
 
 ### bifrost-imap
+
+#### Added
+
+- Folder listings expose selectability from the live registry.
 
 #### Changed
 
@@ -121,6 +133,10 @@ needed. The format otherwise follows
 - An ESEARCH answer that may omit matches on the search page says so.
 
 ### bifrost-jmap
+
+#### Added
+
+- A mailbox whose rights deny reading is listed as not selectable.
 
 #### Changed
 

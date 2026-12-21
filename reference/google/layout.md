@@ -47,8 +47,8 @@ the `Account` trait:
 | `mutation.rs` | `bulk_set_flags`, `bulk_move`, `bulk_move_from`, `bulk_destroy` |
 | `flags.rs` | Label-to-flag canonicalization, reverse `LabelPatch` translation, the relocation rule, the flag judge |
 | `pim.rs` and `pim/` | Mail primitive dispatch; `labels_single.rs`, `compose.rs`, `hydrate.rs`, `search.rs`, `settings.rs` and shared fixtures in `test_support.rs` |
-| `query.rs` | The Gmail query encoder shared by search and stored filters |
-| `filters.rs` | Gmail filter list, create and delete, and typed-rule mapping |
+| `query.rs`, `query_labels.rs` | The Gmail query encoder shared by search and stored filters |
+| `filters.rs`, `filters/read.rs` | Gmail filter list, create and delete, and typed-rule mapping |
 | `blobs.rs` | `open_blob`, `open_blob_range`, `open_raw_rfc822`, attachment discovery |
 | `contacts.rs` | People contacts, groups, other contacts, directory search |
 | `calendar.rs`, `calendar/recurrence.rs` | Google Calendar reads, writes and the `recurrence[]` reader |

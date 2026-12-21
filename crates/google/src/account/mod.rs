@@ -12,12 +12,15 @@ pub(crate) mod error;
 mod filters;
 mod flags;
 mod inventory;
+#[cfg(test)]
+mod label_query_tests;
 mod mailbox;
 mod mutation;
 pub(crate) mod page_cursor;
 mod pim;
 mod push;
 mod query;
+mod query_labels;
 mod scopes;
 
 use std::sync::Arc;
@@ -233,6 +236,7 @@ struct GoogleAccount {
     seed_state: OpaqueChangeState,
     pubsub: Arc<PubSubControl>,
     scope_cache: ScopeCache,
+    filter_bindings: filters::Bindings,
     lifecycle_baseline: scopes::LifecycleBaseline,
     shutdown: CancellationToken,
     bulk_gate: Arc<bifrost_types::BulkAdmissionGate>,
@@ -285,6 +289,7 @@ impl GoogleAccount {
             seed_state,
             pubsub,
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
+            filter_bindings: Default::default(),
             lifecycle_baseline: Default::default(),
             shutdown,
             bulk_gate: Arc::default(),
@@ -1021,7 +1026,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<bifrost_types::ThreadSearchPage, AccountError>> {
         // Gmail searches threads directly (`threads.list`), so every hit
         // arrives with its thread id and none is unplaced.
-        let page = pim::search(Arc::clone(&self.client), self.page_owner.clone(), request);
+        let page = pim::search(
+            Arc::clone(&self.client),
+            Arc::clone(&self.scope_cache),
+            self.page_owner.clone(),
+            request,
+        );
         self.shutdown_future(
             AccountOperation::Search,
             Box::pin(async move { page.await.map(bifrost_types::ThreadSearchPage::placed) }),
@@ -1034,7 +1044,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::SearchMessages,
-            pim::search_messages(Arc::clone(&self.client), self.page_owner.clone(), request),
+            pim::search_messages(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                self.page_owner.clone(),
+                request,
+            ),
         )
     }
 
@@ -1144,7 +1159,11 @@ impl Account for GoogleAccount {
     fn filters_list(&self) -> AccountFuture<Result<Vec<ServerFilter>, AccountError>> {
         self.shutdown_future(
             AccountOperation::FiltersList,
-            filters::list(Arc::clone(&self.client)),
+            filters::list(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                Arc::clone(&self.filter_bindings),
+            ),
         )
     }
 
@@ -1154,7 +1173,12 @@ impl Account for GoogleAccount {
     ) -> AccountFuture<Result<bifrost_types::Created<ServerFilterId>, AccountError>> {
         self.shutdown_future(
             AccountOperation::FilterCreate,
-            filters::create(Arc::clone(&self.client), filter),
+            filters::create(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                Arc::clone(&self.filter_bindings),
+                filter,
+            ),
         )
     }
 
@@ -1177,7 +1201,11 @@ impl Account for GoogleAccount {
     fn filter_delete(&self, filter: ServerFilterId) -> AccountFuture<Result<(), AccountError>> {
         self.shutdown_future(
             AccountOperation::FilterDelete,
-            filters::delete(Arc::clone(&self.client), filter),
+            filters::delete(
+                Arc::clone(&self.client),
+                Arc::clone(&self.filter_bindings),
+                filter,
+            ),
         )
     }
 
@@ -1185,7 +1213,14 @@ impl Account for GoogleAccount {
         &self,
         filter: ServerFilterCreate,
     ) -> AccountFuture<Result<FilterValidation, AccountError>> {
-        self.shutdown_future(AccountOperation::FilterValidate, filters::validate(filter))
+        self.shutdown_future(
+            AccountOperation::FilterValidate,
+            filters::validate(
+                Arc::clone(&self.client),
+                Arc::clone(&self.scope_cache),
+                filter,
+            ),
+        )
     }
 
     fn address_books_list(&self) -> AccountFuture<Result<Vec<AddressBook>, AccountError>> {
@@ -1741,7 +1776,9 @@ mod tests {
 
     /// An account wired to a scripted transport, with one live watch
     /// handle so `close()` actually issues `users.stop`.
-    fn scripted_account(script: &Arc<ScriptedDispatch>) -> (Arc<GoogleAccount>, bifrost_net::Net) {
+    pub(super) fn scripted_account(
+        script: &Arc<ScriptedDispatch>,
+    ) -> (Arc<GoogleAccount>, bifrost_net::Net) {
         let net = scripted_net(script, NetConfig::default());
         let mut spec = AccountSpec::new(Some(Arc::new(StaticTokenSource::new("token", None))));
         spec.hosts = vec![RateLimit::new(TEST_HOST, 100.0, 1, 100)];
@@ -1773,6 +1810,7 @@ mod tests {
                 ),
             )),
             scope_cache: Arc::new(ScopeCacheState::new(ScopeSnapshot::empty())),
+            filter_bindings: Default::default(),
             lifecycle_baseline: Default::default(),
             shutdown,
             bulk_gate: Arc::default(),

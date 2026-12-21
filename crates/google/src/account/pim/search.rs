@@ -2,7 +2,8 @@
 
 use super::super::error;
 use super::super::page_cursor::{self, PageOwner};
-use super::super::query::{PlanShape, SearchPlan, search_plan};
+use super::super::query::{PendingSearch, PlanShape, SearchPlan, search_plan};
+use super::super::{query_labels, scopes::ScopeCache};
 use super::{account_error_for, non_negative_i64};
 use crate::client::GmailClient;
 use bifrost_types::{
@@ -14,15 +15,19 @@ const MAX_GMAIL_PAGE_SIZE: u32 = 500;
 
 pub(crate) fn search(
     client: Arc<GmailClient>,
+    cache: ScopeCache,
     owner: PageOwner,
     request: SearchRequest,
 ) -> AccountFuture<Result<Page<ThreadId>, AccountError>> {
     Box::pin(async move {
-        let plan = gmail_query(
+        let plan = resolved_query(
+            &client,
+            &cache,
             &request,
             bifrost_types::AccountOperation::Search,
             PlanShape::Threads,
-        )?;
+        )
+        .await?;
         let binding = &plan.binding();
         let page_token = page_token(
             &request,
@@ -71,15 +76,19 @@ pub(crate) fn search(
 
 pub(crate) fn search_messages(
     client: Arc<GmailClient>,
+    cache: ScopeCache,
     owner: PageOwner,
     request: SearchRequest,
 ) -> AccountFuture<Result<Page<ObjectId>, AccountError>> {
     Box::pin(async move {
-        let plan = gmail_query(
+        let plan = resolved_query(
+            &client,
+            &cache,
             &request,
             bifrost_types::AccountOperation::SearchMessages,
             PlanShape::Messages,
-        )?;
+        )
+        .await?;
         let binding = &plan.binding();
         let page_token = page_token(
             &request,
@@ -127,11 +136,23 @@ pub(crate) fn search_messages(
     })
 }
 
+async fn resolved_query(
+    client: &GmailClient,
+    cache: &ScopeCache,
+    request: &SearchRequest,
+    op: bifrost_types::AccountOperation,
+    shape: PlanShape,
+) -> Result<SearchPlan, AccountError> {
+    let pending = gmail_query(request, op, shape)?;
+    let labels = query_labels::fetch(client, cache, op, pending.needs_labels()).await?;
+    pending.finish(op, &labels)
+}
+
 fn gmail_query(
     request: &SearchRequest,
     operation: bifrost_types::AccountOperation,
     shape: PlanShape,
-) -> Result<SearchPlan, AccountError> {
+) -> Result<PendingSearch, AccountError> {
     let provider = request
         .provider_query
         .as_deref()
@@ -152,8 +173,8 @@ fn gmail_query(
         (Some(filter), None) => search_plan(filter, operation, shape),
         // Alone it is the whole query and goes to Gmail as typed: refusing a
         // stray quote in a user's own search would be hostile.
-        (None, Some(raw)) => Ok(SearchPlan::raw(Some(raw.to_string()))),
-        (None, None) => Ok(SearchPlan::raw(None)),
+        (None, Some(raw)) => Ok(PendingSearch::ready(SearchPlan::raw(Some(raw.to_string())))),
+        (None, None) => Ok(PendingSearch::ready(SearchPlan::raw(None))),
     }
 }
 
@@ -180,7 +201,9 @@ mod tests {
         request.filter = Some(SearchFilter::From("ada@example.com".to_string()));
         request.provider_query = Some("larger:5M".to_string());
         let op = bifrost_types::AccountOperation::Search;
-        let q = |request: &SearchRequest| gmail_query(request, op, PlanShape::Threads);
+        let q = |request: &SearchRequest| {
+            gmail_query(request, op, PlanShape::Threads).and_then(|pending| pending.finish(op, &[]))
+        };
         let query = q(&request).expect("query").q.expect("some query");
         assert_eq!(query, "from:ada@example.com (larger:5M)");
 
@@ -205,6 +228,8 @@ mod tests {
             bifrost_types::AccountOperation::SearchMessages,
             PlanShape::Messages,
         )
+        .unwrap()
+        .finish(bifrost_types::AccountOperation::SearchMessages, &[])
         .unwrap();
         assert_eq!(plan.q.as_deref(), Some("(from:a OR from:b)"));
         assert_eq!(plan.label_ids, vec!["Label_1".to_string()]);
