@@ -84,17 +84,6 @@ here, and the reader would have to project the same property for a round
 trip. If they hold, the refusal could become a write. Needs a live probe
 before build.
 
-## BUG-1160 - An acknowledged unnamed JMAP replacement lacks keyword lookup evidence
-
-When the server acknowledges a draft replacement without a usable Email id,
-`draft_update` returns an unidentified `DraftUpdated` and retains the
-original. If the server also repaired the Message-ID, searching for
-`written_message_id` can miss the replacement. Both JMAP replacement
-writers already attach a recovery keyword, but only uncertain create errors
-expose it. Expose the keyword on the acknowledged unnamed outcome so the
-consumer can look up the saved copy without replaying the edit or treating
-a match as authority to delete the original.
-
 ## BUG-405 - Graph REST ErrorItemNotFound on a shared mailbox may mask denial
 
 **Reported by:** the EWS masked-absence fix (lateral, codex spar). Blocked on
@@ -280,19 +269,6 @@ Exchange start-month phase model does not. A live write of such a series, read
 back with its occurrences, decides which phase Graph counts from, and then
 whether a phase-aware walk can refuse these too.
 
-## BUG-763 - A Graph all-day write with both bounds is not checked for one zone
-
-**Reported by:** T-gbound spar (codex), lateral. Read from source, not run.
-
-Graph wants an all-day event's start and end at midnight in the same zone.
-`graph_time` (`crates/graph/src/account/calendar.rs`) writes each all-day
-bound in its own zone (an unzoned one as UTC), and neither create nor a
-two-bound patch compares the two emitted zones: `validate_end` on two dates
-checks only their order. A start in `Europe/Oslo` with an unzoned end goes out
-as two different zones. Whether Graph refuses it or shifts a bound is
-unverified; the client could refuse it before I/O, or write the date pair in
-one zone.
-
 ## BUG-760 - The Graph REST read takes a stored all-day bound's date from its UTC projection
 
 **Reported by:** T-gallday spar (codex), lateral. Unverified against a live
@@ -371,34 +347,6 @@ row-preserving reset does (`carry_backfill_loss`), or have permit issue refuse
 on any standing request and let the gate service delete stale ones under the
 current fence.
 
-## BUG-657 - JMAP cannot change the attendee list of a single edited occurrence
-
-**Reported by:** T-joverride (bz bifrost#18), residue of the landed occurrence writes.
-
-Update, delete and RSVP of a JMAP occurrence id `{native}#{key}` now write its
-`recurrenceOverrides` entry (`update_occurrence` and siblings in
-`crates/jmap/src/sync/calendar_ops.rs`). A changed attendee list on one
-occurrence is still refused `Unsupported`: the attendee encoder
-(`reconcile_participants`) replaces the whole participant map, and stored on
-one occurrence that map would stop every later series RSVP from reaching it. Writing per-participant pointers
-against the effective map, keeping participant ids, would lift the refusal.
-Also: the `ScriptedQueryTransport` double acknowledges `/set` only for id
-`one`, so the occurrence write tests inspect the request and discard the
-result; they cannot catch a write that is encoded right but always reports
-failure.
-
-## BUG-869 - Deleting a JMAP event or occurrence sends no scheduling message
-
-**Reported by:** codex spar of BUG-657, product gap.
-
-`delete_if_version` destroys a series and `delete_occurrence` excludes one
-occurrence, both without `sendSchedulingMessages`. An organizer deleting a
-meeting in Outlook expects attendees to get a cancellation, and an attendee
-deleting one expects the organizer to be told they will not attend (or
-nothing, by choice). Draft-26 s5.9.2 describes the organizer CANCEL for both
-an excluded rule-generated slot and a removed added slot. Needs a decision on
-which side sends what, applied to both delete paths.
-
 ## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
 
 **Reported by:** codex spar of T-calzone, proposal (not a defect in the change).
@@ -431,33 +379,6 @@ post.
 [FindItem operation](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
 
 
-## BUG-815 - SMTP wire preflight does not verify each entity's transfer encoding
-
-The raw SMTP preflight checks transport framing and exposed headers, but
-the BODY parameter applies to the transaction as a whole. For example,
-`Content-Transfer-Encoding: 7bit\r\n\r\ncaf\xe9` is eligible for
-BODY=8BITMIME even though the MIME entity explicitly promises ASCII. A
-binary sibling also allows the transaction to carry NUL in a part
-explicitly declared 7bit. Per-entity encoding validation needs to account
-for a multipart container's declared encoding and its children's
-encodings. Source-traced while adding SMTP wire preflight.
-
-## BUG-825 - A claims challenge on an anonymous Graph request is offered as the account's sign-in
-
-**Reported by:** the claims-challenge delivery fix (spar review, lateral).
-
-`execute_aux` in `crates/graph/src/client.rs` sends `AuxTarget::Anonymous`
-requests (pre-authenticated upload-session URLs) with no account bearer, but
-their failures enter the same Graph error funnel. A 401, or a 403 carrying a
-Bearer `insufficient_claims` challenge, from such an endpoint therefore
-classifies as the account's `ReauthorizationRequired` and its claims ride
-`RemediationAction::Reauthorize`, although the endpoint never saw the token a
-sign-in would replace. The 401-as-reauthorization half predates the claims
-payload. A fix needs credential provenance on the error context (did this
-request carry the account's token?) so only an authenticated request's
-challenge drives account recovery; what an unauthenticated upload's refusal
-should be instead (likely a restart of the upload session) is part of it.
-
 ## BUG-826 - No in-request claims-aware token refresh
 
 **Reported by:** the claims-challenge delivery fix (spar, lateral; a proposal,
@@ -483,39 +404,6 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1135 - CalDAV RSVP can submit twice on an auto-scheduling server
-
-**Reported by:** CalDAV RSVP outbox audit (lateral, source-traced).
-
-`event_rsvp` explicitly submits an iTIP REPLY, then issues a PUT changing
-the attendee's PARTSTAT. On an RFC 6638 auto-scheduling server, that PUT can
-itself send a REPLY when the organizer's SCHEDULE-AGENT defaults to SERVER
-(section 3.2.2.3). The organizer can receive two answers to one action.
-Choose the submission path using the server scheduling mode and the
-event's scheduling agent.
-
-## BUG-1136 - CalDAV RSVP compares alternate principal URI spellings literally
-
-**Reported by:** CalDAV RSVP identity audit (lateral, source-traced).
-
-`same_cal_address` folds the scheme but compares the rest of a non-mailto
-URI literally. A discovered `https://DAV.example.test/principals/ada`
-does not match an invitation for `https://dav.example.test/principals/ada`.
-The same mismatch can make an organizer's successful outbox result
-inconclusive. Compare URI spellings under RFC 3986 section 6.2.2 while
-keeping the event's original address for routing.
-
-## BUG-1145 - A JMAP participant with no participationStatus cannot be copied
-
-**Reported by:** informational attendee role work (lateral, source-traced).
-
-`rsvp_status` projects an absent JMAP `participationStatus` as
-`RsvpStatus::Unknown`, and `validate_shared_attendees` refuses Unknown on
-create. JSCalendar defaults the property to `needs-action`, so copying a
-read event whose participant omits it (common for information-only
-recipients) fails. Decide whether the read should apply the spec default or
-whether a copy should reset every response to unanswered.
-
 ## BUG-1146 - JMAP reads and writes resource as a role, not a participant kind
 
 **Reported by:** informational attendee role work (spar finding).
@@ -526,15 +414,6 @@ role, which JSCalendar does not define; rooms and equipment are
 standard resource participant from another client therefore projects by
 its roles only. The shared model also folds kind and role into one
 `AttendeeRole`, so an optional room cannot be expressed on any provider.
-
-## BUG-1147 - A JMAP owner row that is also informational projects as Chair
-
-**Reported by:** informational attendee role work (spar finding).
-
-`attendee_role` checks `owner` before `informational`, and
-`reconcile_participants` skips role writes for owner rows, so an owner who
-is also an information-only recipient reads as Chair and a role edit on that
-row is silently not written.
 
 ## BUG-1148 - Exchange import may read an information-only CalDAV line as a resource
 

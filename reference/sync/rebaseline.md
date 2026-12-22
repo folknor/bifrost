@@ -3,6 +3,25 @@
 Consumer rebaseline demands, topology markers, rebaseline sweeps, and live
 delivery gaps.
 
+## Checking a change stream consumer
+
+`bifrost_sync::stream_conformance` checks your numbered receiver's handler
+against scripted `MultiplexerEvent` values. Implement `StreamHarness` on a
+disposable store. Seed the supplied account and folder edges in `start`.
+In `apply`, process each event, attempted edge write or stream close. Record
+acknowledgements at a test sink and inspect committed state at the first
+call, before answering it. For a step without a call, inspect state after
+the handler returns. Use the suite's `identity_generation` for its fixture
+ids (see "Identity generations" in [stream.md](stream.md)).
+
+`run` reports the first failing step per script. `run_check` selects one id
+from `CHECKS`. The scripts check staged additions and removals, complete
+and empty sweeps, abandonment, topology verdicts and membership generations.
+They compare the saved receipt and checkpoint with the End publication.
+They exercise one receiver in order and can't prove crash atomicity.
+`crates/sync/tests/stream_conformance.rs` shows the adapter and exercises
+each script against consumers with deliberate defects.
+
 ## Consumer rebaseline demands
 
 `SyncEngine::rebaseline_demands` reads the obligations for an attached or

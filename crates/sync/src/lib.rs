@@ -39,6 +39,7 @@ mod recovery;
 pub mod repair;
 pub mod scheduler;
 pub mod store_conformance;
+pub mod stream_conformance;
 mod telemetry;
 pub mod throttle;
 pub mod types;
