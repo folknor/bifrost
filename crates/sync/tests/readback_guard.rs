@@ -23,10 +23,10 @@ use bifrost_types::{
     HostedAttachment, HydratedObject, HydratedObjectKind, HydrationProjection, Identity,
     IdentityId, IdentityPatch, Importance, InventoryEvent, ItemOutcome, MembershipScope, Message,
     MutationSuccess, MutationTarget, ObjectId, OpenedAccount, Page, PageBoundary,
-    PartialCommitBuilder, PrimaryCause, PrimaryLeg, Priority, Projection, ProtocolKind, QuotaInfo,
-    RequestCause, RetryHint, RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt,
-    SendRequest, ServerCause, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch,
-    StepEffect, StepReplay, StepTargets, SubscriptionHandle, SyncEvent, ThreadHydration, ThreadId,
+    PartialCommitBuilder, PrimaryCause, PrimaryLeg, Priority, Projection, QuotaInfo, RequestCause,
+    RetryHint, RsvpStatus, ScopeLifecycleEvent, SearchRequest, SendReceipt, SendRequest,
+    ServerCause, ServerFilter, ServerFilterCreate, ServerFilterId, ServerFilterPatch, StepEffect,
+    StepReplay, StepTargets, SubscriptionHandle, SyncEvent, ThreadHydration, ThreadId,
     ThrottleBudget, ThrottleKey, VacationConfig,
 };
 use bifrost_types::{AddressBook, AddressBookId};
@@ -1253,6 +1253,7 @@ fn campaign_account(state: Arc<CampaignState>) -> Arc<FlagsAccount> {
 fn vendor() -> IdempotencyVendor {
     IdempotencyVendor::with_run_id(
         bifrost_types::RunId("boundary-test".into()),
+        bifrost_types::ProtocolKind::Imap,
         Box::new(|_| String::new()),
     )
 }
@@ -1282,7 +1283,6 @@ async fn paused_campaign_resumes_once_without_losing_retry_accounting() {
                 vec![ObjectId("one".into())],
                 FlagOp::Add(set(&["\\Seen"])),
                 &vendor(),
-                ProtocolKind::Imap,
             )
             .await
     });
@@ -1341,7 +1341,6 @@ async fn retry_queue_cap_bounds_a_resubmission_without_losing_the_excess() {
                 .collect::<Vec<_>>(),
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .expect("campaign");
@@ -1400,7 +1399,6 @@ async fn per_item_engine_block_accounts_for_unseen_campaign_ids() {
             ],
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .expect("campaign");
@@ -1473,7 +1471,6 @@ async fn a_pause_completes_while_campaign_directives_back_up_the_reopen_channel(
                     .collect::<Vec<_>>(),
                 FlagOp::Add(set(&["\\Seen"])),
                 &vendor(),
-                ProtocolKind::Imap,
             )
             .await
     });
@@ -1558,7 +1555,6 @@ async fn a_campaigns_scope_directives_are_declined_after_its_account_restart() {
                 .collect::<Vec<_>>(),
             FlagOp::Add(set(&["\\Seen"])),
             &vendor,
-            ProtocolKind::Imap,
         )
     };
     let wait_for_opens = |count: usize| {
@@ -1632,7 +1628,6 @@ async fn an_engine_directive_leaves_a_sibling_read_back_alone() {
             vec![ObjectId("one".into()), ObjectId("two".into())],
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .expect("campaign");
@@ -1682,7 +1677,6 @@ async fn a_per_item_retry_delays_the_resubmission() {
             vec![ObjectId("one".into())],
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .expect("campaign");
@@ -1754,7 +1748,6 @@ async fn a_campaign_waits_for_a_budget_its_targets_declare() {
                     vec![ObjectId("one".into())],
                     FlagOp::Add(set(&["\\Seen"])),
                     &vendor(),
-                    ProtocolKind::Imap,
                 )
                 .await
         })
@@ -1772,7 +1765,6 @@ async fn a_campaign_waits_for_a_budget_its_targets_declare() {
             vec![ObjectId("two".into())],
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .expect("quiet campaign");
@@ -1826,7 +1818,6 @@ async fn mutation_campaigns_use_engine_admission_on_the_real_path() {
                     vec![ObjectId(id.into())],
                     FlagOp::Add(set(&["\\Seen"])),
                     &vendor(),
-                    ProtocolKind::Imap,
                 )
                 .await
         })
@@ -1896,7 +1887,6 @@ async fn a_read_back_holds_admission_against_a_second_campaign() {
                     vec![ObjectId(id.into())],
                     FlagOp::Add(set(&["\\Seen"])),
                     &vendor(),
-                    ProtocolKind::Imap,
                 )
                 .await
         })
@@ -1953,7 +1943,6 @@ async fn detach_abandons_a_parked_campaign() {
                 vec![ObjectId("one".into())],
                 FlagOp::Add(set(&["\\Seen"])),
                 &vendor(),
-                ProtocolKind::Imap,
             )
             .await
     });
@@ -2015,7 +2004,6 @@ async fn cohort_run(
             ids.iter().map(|id| ObjectId((*id).into())).collect(),
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
 }
@@ -3208,7 +3196,6 @@ async fn guarded_run(engine: &SyncEngine, id: &AccountId) -> bifrost_sync::Mutat
             guarded_targets(),
             FlagOp::Add(set(&["\\Seen"])),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .unwrap()
@@ -3417,7 +3404,6 @@ async fn moves_never_reassert() {
             vec![ObjectId("a".into())],
             MembershipScope::Folder(bifrost_types::FolderId("new".into())),
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .unwrap();
@@ -3630,7 +3616,6 @@ async fn destroy_reasserts_only_a_present_object() {
             &id,
             vec![ObjectId("a".into()), ObjectId("b".into())],
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .unwrap();
@@ -3665,7 +3650,6 @@ async fn an_unanswered_destroy_is_reasserted() {
             &id,
             vec![ObjectId("a".into()), ObjectId("b".into())],
             &vendor(),
-            ProtocolKind::Imap,
         )
         .await
         .unwrap();

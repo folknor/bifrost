@@ -60,7 +60,7 @@ async fn guard_outcome(
     ids: Vec<ObjectId>,
     target: ReadbackTarget<'_>,
 ) -> Result<ReadbackOutcome, Error> {
-    let mut report = run_object_readback(account, ids.clone(), target, None).await;
+    let mut report = run_object_readback(account, ids.clone(), target, None, &|_| {}).await;
     if let Some(error) = report.termination {
         return Err(error);
     }
@@ -183,6 +183,7 @@ pub(crate) async fn run_object_readback(
     ids: Vec<ObjectId>,
     target: ReadbackTarget<'_>,
     sink: ReadbackErrorSink<'_>,
+    progress: &(dyn Fn(bifrost_types::Progress) + Sync),
 ) -> ReadbackReport {
     let mut report = ReadbackReport {
         objects: ids
@@ -276,6 +277,7 @@ pub(crate) async fn run_object_readback(
                     }
                 }
             }
+            SyncEvent::Progress(update) => progress(update),
             SyncEvent::Done(_) => break,
             SyncEvent::Terminated(error) => {
                 // A failed read can reveal the same stale folder or connection

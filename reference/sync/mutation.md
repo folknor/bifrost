@@ -19,7 +19,40 @@ streams, readiness waits, DriveStart admission, activity lifetimes and directive
 delivery after those resources are released. The existing `CohortPhase` enum
 and shared admission primitive remain in use.
 
-Every bulk entry point returns `MutationReport`. Its `targets` field holds one
+Every bulk entry point returns a `mutation::MutationCampaign` future. Await
+it directly for a `MutationReport`, or call `with_progress()` before polling
+to split off a stream of `mutation::MutationProgress` events. Poll both
+halves concurrently. The report future drives the work and dropping it
+cancels the campaign. The stream ends once the driver exits and you drain
+the remaining events. Dropping the stream leaves the campaign running.
+
+```rust
+let campaign = engine.bulk_set_flags(&account_id, targets, op, &vendor);
+let (report, mut updates) = campaign.with_progress();
+let (result, ()) = tokio::join!(report, async {
+    while let Some(event) = updates.next().await {
+        display_progress(event);
+    }
+});
+let report = result?;
+```
+
+Use `Batch.settled` and `Batch.total` to show how many distinct targets
+have a settled answer. A user marking a large folder read expects retries
+to count each message once. Replace earlier rows by id. A
+`MutationUpdate` with `provisional` set can still change after retry,
+read-back or cleanup. A retry or pending observation shows as
+`Unconfirmed`. A scheduled reassertion shows as `ObservedUnsatisfied`.
+Use the final report for every target, including ones without an update.
+
+`Provider` forwards the provider's own counters. Each submission and
+read-back has its own `action` number because retries can restart those
+counters. The engine retains 32 events with up to 256 rows per batch.
+A slow observer receives `Lagged` with the number of missed events.
+The next batch gives absolute counts. The engine never waits for the
+observer while holding admission or draining a stopped submission.
+
+The report's `targets` field holds one
 `MutationTargetReport` row per distinct selected target in first-occurrence
 selection order. Each row carries its id, outcome, and the classified
 `AccountError` for a terminal failure or engine block. Targets stopped before
@@ -29,8 +62,8 @@ counts (`applied()`, `downgraded()`, `skipped()`, `failed_terminal()`,
 told which three, and a client offering "retry the failed ones" needs their
 ids; that settled the per-target shape.
 
-`TargetOutcome` reports evidence, not scheduling state. The internal
-`MutationBucket` map is converted once in `Campaign::finalize`:
+`Campaign::report_row` projects the evidence for progress and final
+accounting. `Campaign::finalize` resolves outstanding work before projection:
 
 - `Applied`, `Skipped` and `FailedTerminal` map directly; `Downgraded`
   carries the provider-reported `MutationEffect` (`effects()` iterates them).
@@ -282,8 +315,10 @@ is consumer-minted and consumer-persisted across process restarts
 so retries from a previous process correlate. `IdempotencyVendor` does not
 persist it; the consumer supplies the durable value.
 
-The campaign's explicit `ProtocolKind` selects the consumer's salt namespace;
-it does not override error identity or cursor provenance. `Account::protocol()`
+Select the salt namespace with `ProtocolKind` when constructing the vendor
+through `fresh` or `with_run_id`. Use `for_protocol` to share the run,
+sequence and payload factory across namespaces. This choice leaves error
+identity and cursor provenance unchanged. `Account::protocol()`
 names the primary account protocol and is not a replacement for that policy on
 a composed account. `ProtocolSalt` is that `ProtocolKind`, stamped by
 `IdempotencyVendor`, plus a payload from the consumer's `SaltPayloadFactory`;
@@ -414,8 +449,8 @@ Bulk mail mutations carry caller versions only through the campaigns below.
 
 `bulk_set_flags_if_version`, `bulk_move_if_version`,
 `bulk_move_from_if_version` and `bulk_destroy_if_version` accept
-`Vec<MailMutationTarget>` with the same operation arguments, vendor and
-protocol as the ordinary campaigns. Caller versions stay frozen across
+`Vec<MailMutationTarget>` with the same operation arguments and vendor
+as the ordinary campaigns. Caller versions stay frozen across
 cohorts, reopen/routing changes and retries. Conflicting versions for duplicate
 target IDs are refused before submission. A cohort without any versions uses
 the existing bulk path; a guarded cohort forwards each target's version to the

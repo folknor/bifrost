@@ -22,7 +22,9 @@
 
 pub(crate) mod campaign;
 pub mod idempotency;
+pub(crate) mod progress;
 pub mod readback;
+pub use progress::{MutationCampaign, MutationProgress, MutationUpdate};
 
 pub use idempotency::{
     IdempotencyKey, IdempotencyVendor, MutationCampaignId, ProtocolSalt, SaltPayloadFactory,

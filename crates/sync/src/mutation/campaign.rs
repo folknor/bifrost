@@ -155,7 +155,6 @@ impl Campaign {
         account: &dyn Account,
         account_id: &AccountId,
         vendor: &super::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
         config: &crate::types::EngineConfig,
     ) -> Self {
         let BulkTargets {
@@ -182,7 +181,6 @@ impl Campaign {
                 id,
                 &op,
                 vendor,
-                protocol,
             );
         }
         Self {
@@ -364,7 +362,6 @@ impl Campaign {
         account: &dyn Account,
         account_id: &AccountId,
         vendor: &super::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
     ) {
         let mut reroute = Vec::new();
         for cohort in &mut self.cohorts {
@@ -396,7 +393,6 @@ impl Campaign {
                 id,
                 &self.op,
                 vendor,
-                protocol,
             );
         }
     }
@@ -575,13 +571,13 @@ impl Campaign {
         &mut self,
         id: bifrost_types::ObjectId,
         submission: &mut Submission,
-    ) -> bool {
+    ) -> Option<bifrost_types::ObjectId> {
         if !self.accept_answer(&id, submission) {
-            return false;
+            return None;
         }
         self.record_no_dispatch(&id);
-        submission.stopped.insert(id);
-        true
+        submission.stopped.insert(id.clone());
+        Some(id)
     }
 
     fn record_no_dispatch(&mut self, id: &bifrost_types::ObjectId) {
@@ -625,14 +621,14 @@ impl Campaign {
         submission: &mut Submission,
         throttles: &crate::throttle::ThrottleBucket,
         account_id: &AccountId,
-    ) -> bool {
+    ) -> Option<bifrost_types::ObjectId> {
         let id = match &item {
             ItemOutcome::Succeeded(value) => &value.item,
             ItemOutcome::Failed(value) => &value.item,
             ItemOutcome::Uncertain(value) => &value.item,
         };
         if !self.accept_answer(id, submission) {
-            return false;
+            return None;
         }
         // The provider contract makes `Failed` an explicit refusal of the
         // requested change; only the latest answer counts.
@@ -666,10 +662,11 @@ impl Campaign {
                 // A read-back can observe the requested state without proving
                 // that this caller's precondition ever held. Keep the refusal.
                 self.target_errors.insert(id.clone(), failure.error.clone());
-                self.outcomes.insert(id, MutationBucket::FailedTerminal);
+                self.outcomes
+                    .insert(id.clone(), MutationBucket::FailedTerminal);
                 self.caller_conflict
                     .get_or_insert(Error::Account(failure.error.clone()));
-                return true;
+                return Some(id);
             }
         }
 
@@ -751,7 +748,7 @@ impl Campaign {
                     .max(tokio::time::Instant::now() + delay);
             }
         }
-        true
+        Some(item_id)
     }
 
     pub(crate) fn terminate(
@@ -1025,6 +1022,63 @@ impl Campaign {
         }
     }
 
+    pub(crate) fn publish_rows(
+        &self,
+        progress: &mut super::progress::ProgressSink,
+        ids: Vec<bifrost_types::ObjectId>,
+    ) {
+        progress.rows(
+            self.order.len(),
+            ids.into_iter().map(|id| {
+                let bucket = self.outcomes[&id];
+                // An answer can precede retry or read-back. Never turn pending
+                // work into a visible terminal failure. A reassertion keeps the
+                // observed mismatch visible until the next answer.
+                let (evidence, provisional) = match bucket {
+                    MutationBucket::PendingRetry
+                    | MutationBucket::PendingReadback(_)
+                    | MutationBucket::InFlight => (MutationBucket::Unresolved, true),
+                    MutationBucket::ReadyReassert => (bucket, true),
+                    _ => (bucket, false),
+                };
+                super::MutationUpdate {
+                    row: self.report_row(id, Some(evidence), false),
+                    provisional,
+                }
+            }),
+        );
+    }
+
+    fn report_row(
+        &self,
+        id: bifrost_types::ObjectId,
+        bucket: Option<MutationBucket>,
+        never_submitted: bool,
+    ) -> super::MutationTargetReport {
+        let handoff = if never_submitted {
+            Handoff::Never
+        } else if self.refused.contains(&id) && !self.ever_unanswered.contains(&id) {
+            Handoff::Refused
+        } else {
+            Handoff::Submitted
+        };
+        let outcome = if let Some(replacement) = self.acknowledged_moves.get(&id).cloned() {
+            super::TargetOutcome::Moved { replacement }
+        } else {
+            target_outcome(bucket, handoff, self.effects.get(&id).cloned())
+        };
+        let error = match outcome {
+            super::TargetOutcome::FailedTerminal => self.target_errors.get(&id).cloned(),
+            super::TargetOutcome::BlockedByEngine => self
+                .target_errors
+                .get(&id)
+                .cloned()
+                .or_else(|| self.engine_block.clone()),
+            _ => None,
+        };
+        super::MutationTargetReport { id, outcome, error }
+    }
+
     pub(crate) fn finalize(mut self) -> super::MutationReport {
         // Never-submitted targets are known unsent and never observed. A
         // cancelled, paused, detached or failed observation leaves submitted
@@ -1055,35 +1109,13 @@ impl Campaign {
                 }
             }
         }
-        let targets = self
-            .order
+        let targets = std::mem::take(&mut self.order)
             .into_iter()
             .map(|id| {
-                let handoff = if never_submitted.contains(&id) {
-                    Handoff::Never
-                } else if self.refused.contains(&id) && !self.ever_unanswered.contains(&id) {
-                    Handoff::Refused
-                } else {
-                    Handoff::Submitted
-                };
-                let outcome = if let Some(replacement) = self.acknowledged_moves.remove(&id) {
-                    super::TargetOutcome::Moved { replacement }
-                } else {
-                    target_outcome(
-                        self.outcomes.get(&id).copied(),
-                        handoff,
-                        self.effects.remove(&id),
-                    )
-                };
-                let error = match outcome {
-                    super::TargetOutcome::FailedTerminal => self.target_errors.remove(&id),
-                    super::TargetOutcome::BlockedByEngine => self
-                        .target_errors
-                        .remove(&id)
-                        .or_else(|| self.engine_block.clone()),
-                    _ => None,
-                };
-                crate::telemetry::mutation_outcome(match &outcome {
+                let never = never_submitted.contains(&id);
+                let bucket = self.outcomes.get(&id).copied();
+                let row = self.report_row(id, bucket, never);
+                crate::telemetry::mutation_outcome(match &row.outcome {
                     super::TargetOutcome::Applied => "applied",
                     super::TargetOutcome::Moved { .. } => "moved",
                     super::TargetOutcome::Downgraded(_) => "downgraded",
@@ -1094,7 +1126,7 @@ impl Campaign {
                     super::TargetOutcome::ObservedUnsatisfied => "observed_unsatisfied",
                     super::TargetOutcome::Unconfirmed => "unconfirmed",
                 });
-                super::MutationTargetReport { id, outcome, error }
+                row
             })
             .collect();
         super::MutationReport {
@@ -1207,7 +1239,6 @@ struct MutationCohort {
     reconcile_at: tokio::time::Instant,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn route_target(
     cohorts: &mut Vec<MutationCohort>,
     registry: &mut HashMap<bifrost_types::ThrottleKey, usize>,
@@ -1216,7 +1247,6 @@ fn route_target(
     id: bifrost_types::ObjectId,
     op: &BulkPipelineOp,
     vendor: &crate::mutation::IdempotencyVendor,
-    protocol: bifrost_types::ProtocolKind,
 ) {
     let identity = cohort_identity(
         registry,
@@ -1231,7 +1261,7 @@ fn route_target(
     } else {
         cohorts.push(MutationCohort {
             identity,
-            key: vendor.next(protocol),
+            key: vendor.next(),
             targets: vec![id.clone()],
             remaining: vec![id],
             phase: CohortPhase::Unsubmitted,
@@ -1762,7 +1792,7 @@ mod campaign_tests {
 
     #[test]
     fn declaration_matches_requires_every_unsent_target_on_the_replacement() {
-        use bifrost_types::{ProtocolKind, RunId, ThrottleBudget, ThrottleKey};
+        use bifrost_types::{RunId, ThrottleBudget, ThrottleKey};
 
         fn identity(key: &IdempotencyKey) -> (&RunId, u64, &ProtocolSalt) {
             (&key.run_id, key.sequence, &key.protocol_salt)
@@ -1789,6 +1819,7 @@ mod campaign_tests {
         }));
         let vendor = super::super::IdempotencyVendor::with_run_id(
             RunId("declaration".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let mut campaign = Campaign::new(
@@ -1797,7 +1828,6 @@ mod campaign_tests {
             &original,
             &account_id,
             &vendor,
-            ProtocolKind::Imap,
             &crate::types::EngineConfig::default(),
         );
         assert_eq!(campaign.cohorts.len(), 1, "both targets start together");
@@ -1806,7 +1836,7 @@ mod campaign_tests {
         // The provider snapshot loaded AFTER admission now disagrees on only
         // the second target. `any` would send it under its sibling's identity.
         assert!(!campaign.declaration_matches(0, &targets, &replacement, &account_id));
-        campaign.reroute_unsent(&replacement, &account_id, &vendor, ProtocolKind::Imap);
+        campaign.reroute_unsent(&replacement, &account_id, &vendor);
         assert_eq!(campaign.cohorts.len(), 2);
         for (index, target) in targets.iter().enumerate() {
             assert_eq!(campaign.cohorts[index].remaining, vec![target.clone()]);
@@ -1842,9 +1872,7 @@ mod campaign_tests {
     #[tokio::test]
     async fn cohort_keys_stay_local_and_frozen_through_retry_and_reassertion() {
         use crate::mutation::readback::ObjectReadback;
-        use bifrost_types::{
-            MutationReassertion, ProtocolKind, RunId, ThrottleBudget, ThrottleKey,
-        };
+        use bifrost_types::{MutationReassertion, RunId, ThrottleBudget, ThrottleKey};
 
         let mut account = crate::test_common::StubAccount::new(Vec::new());
         account.object_keys = Some(Arc::new(|ids| {
@@ -1854,6 +1882,7 @@ mod campaign_tests {
         }));
         let vendor = super::super::IdempotencyVendor::with_run_id(
             RunId("frozen-cohorts".into()),
+            bifrost_types::ProtocolKind::Graph,
             Box::new(|_| "custom-payload".into()),
         );
         let targets = vec![ObjectId("a".into()), ObjectId("b".into())];
@@ -1863,7 +1892,6 @@ mod campaign_tests {
             &account,
             &AccountId("frozen-cohorts".into()),
             &vendor,
-            ProtocolKind::Graph,
             &crate::types::EngineConfig::default(),
         );
         assert_eq!(campaign.cohorts.len(), 2);
@@ -1940,13 +1968,13 @@ mod campaign_tests {
     fn ews_move_report_retains_acknowledgements_and_omits_source_readback() {
         use bifrost_types::{
             AccountErrorBuilder, AccountOperation, AttemptCause, BatchUncertain, Cause, FolderId,
-            PrimaryCause, Protocol, ProtocolKind, TransmissionState, TransportCause,
-            TransportErrorKind,
+            PrimaryCause, Protocol, TransmissionState, TransportCause, TransportErrorKind,
         };
 
         let account_id = AccountId("public-move".into());
         let vendor = super::super::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("public-move".into()),
+            bifrost_types::ProtocolKind::Graph,
             Box::new(|_| String::new()),
         );
         let mut targets = vec![
@@ -1963,7 +1991,6 @@ mod campaign_tests {
             &crate::test_common::StubAccount::new(Vec::new()),
             &account_id,
             &vendor,
-            ProtocolKind::Graph,
             &crate::types::EngineConfig::default(),
         );
         let mut submission = campaign
@@ -1995,7 +2022,11 @@ mod campaign_tests {
             )),
             ItemOutcome::Uncertain(BatchUncertain::new(targets[2].clone(), lost)),
         ] {
-            assert!(campaign.record_item(item, &mut submission, &throttles, &account_id));
+            assert!(
+                campaign
+                    .record_item(item, &mut submission, &throttles, &account_id)
+                    .is_some()
+            );
         }
         assert!(submission.retry_ids.is_empty());
         assert!(unresolved_readback_ids(&campaign.outcomes).is_empty());
@@ -2021,12 +2052,13 @@ mod campaign_tests {
 
     #[test]
     fn campaign_rejects_unsubmitted_object_in_every_outcome_lane() {
-        use bifrost_types::{BatchFailure, BatchUncertain, ProtocolKind};
+        use bifrost_types::{BatchFailure, BatchUncertain};
 
         let account_id = AccountId("unsubmitted-outcomes".into());
         let account = crate::test_common::StubAccount::new(Vec::new());
         let vendor = super::super::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("unsubmitted".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let requested = ObjectId("requested".into());
@@ -2050,7 +2082,6 @@ mod campaign_tests {
                 &account,
                 &account_id,
                 &vendor,
-                ProtocolKind::Imap,
                 &crate::types::EngineConfig::default(),
             );
             campaign
@@ -2058,12 +2089,16 @@ mod campaign_tests {
                 .insert(requested.clone(), MutationBucket::InFlight);
             let mut submission =
                 Submission::new(vec![requested.clone()], tokio::time::Instant::now());
-            assert!(!campaign.record_item(
-                item,
-                &mut submission,
-                &crate::throttle::ThrottleBucket::new(),
-                &account_id,
-            ));
+            assert!(
+                campaign
+                    .record_item(
+                        item,
+                        &mut submission,
+                        &crate::throttle::ThrottleBucket::new(),
+                        &account_id,
+                    )
+                    .is_none()
+            );
             assert!(
                 matches!(campaign.first_error, Some(Error::Account(ref error))
                 if matches!(error.kind(), bifrost_types::AccountErrorKind::Internal(
@@ -2120,6 +2155,7 @@ mod campaign_tests {
                 .expect("attach");
             let vendor = crate::mutation::IdempotencyVendor::with_run_id(
                 bifrost_types::RunId("contract".into()),
+                bifrost_types::ProtocolKind::Imap,
                 Box::new(|_| String::new()),
             );
             let counters = engine
@@ -2128,7 +2164,6 @@ mod campaign_tests {
                     vec![ObjectId("requested".into())],
                     bifrost_types::FlagOp::Add(bifrost_types::FlagSet::from(["$seen".into()])),
                     &vendor,
-                    bifrost_types::ProtocolKind::Imap,
                 )
                 .await
                 .expect("partial campaign accounting");
@@ -2175,6 +2210,7 @@ mod campaign_tests {
             .expect("attach");
         let vendor = crate::mutation::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("duplicate".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let counters = engine
@@ -2183,7 +2219,6 @@ mod campaign_tests {
                 vec![ObjectId("twice".into()), ObjectId("twice".into())],
                 bifrost_types::FlagOp::Add(bifrost_types::FlagSet::from(["$seen".into()])),
                 &vendor,
-                bifrost_types::ProtocolKind::Imap,
             )
             .await
             .expect("campaign");
@@ -2289,10 +2324,11 @@ mod campaign_tests {
     }
     #[test]
     fn restored_scope_campaign_classifies_each_refusal_against_the_cursor_seen_then() {
-        use bifrost_types::{BatchFailure, FolderId, PrimaryCause, ProtocolKind, StateCause};
+        use bifrost_types::{BatchFailure, FolderId, PrimaryCause, StateCause};
         let account_id = AccountId("verdicts".into());
         let vendor = super::super::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("verdicts".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let mut targets = ["first", "second", "duplicate"]
@@ -2304,7 +2340,6 @@ mod campaign_tests {
             &crate::test_common::StubAccount::new(Vec::new()),
             &account_id,
             &vendor,
-            ProtocolKind::Imap,
             &crate::types::EngineConfig::default(),
         );
         let mut submission = campaign
@@ -2334,12 +2369,16 @@ mod campaign_tests {
                     &error,
                 ));
             }
-            assert!(campaign.record_item(
-                ItemOutcome::Failed(BatchFailure::new(id, error.clone())),
-                &mut submission,
-                &throttles,
-                &account_id,
-            ));
+            assert!(
+                campaign
+                    .record_item(
+                        ItemOutcome::Failed(BatchFailure::new(id, error.clone())),
+                        &mut submission,
+                        &throttles,
+                        &account_id,
+                    )
+                    .is_some()
+            );
         }
         let stamps: Vec<_> = campaign
             .finish_submission(0, submission, false)
@@ -2355,11 +2394,12 @@ mod campaign_tests {
     #[test]
     fn campaign_report_preserves_distinct_terminal_and_engine_errors() {
         use crate::mutation::TargetOutcome;
-        use bifrost_types::{AccountOperation, BatchFailure, PrimaryCause, Protocol, ProtocolKind};
+        use bifrost_types::{AccountOperation, BatchFailure, PrimaryCause, Protocol};
 
         let account_id = AccountId("row-errors".into());
         let vendor = super::super::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("row-errors".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let mut targets = vec![ObjectId("terminal".into()), ObjectId("blocked".into())];
@@ -2369,7 +2409,6 @@ mod campaign_tests {
             &crate::test_common::StubAccount::new(Vec::new()),
             &account_id,
             &vendor,
-            ProtocolKind::Imap,
             &crate::types::EngineConfig::default(),
         );
         let mut submission = campaign
@@ -2383,12 +2422,16 @@ mod campaign_tests {
             },
         ));
         for (id, error) in targets.into_iter().zip([terminal.clone(), blocked.clone()]) {
-            assert!(campaign.record_item(
-                ItemOutcome::Failed(BatchFailure::new(id, error)),
-                &mut submission,
-                &throttles,
-                &account_id,
-            ));
+            assert!(
+                campaign
+                    .record_item(
+                        ItemOutcome::Failed(BatchFailure::new(id, error)),
+                        &mut submission,
+                        &throttles,
+                        &account_id,
+                    )
+                    .is_some()
+            );
         }
         campaign.finish_submission(0, submission, false);
         let report = campaign.finalize();
@@ -2569,6 +2612,7 @@ mod campaign_tests {
             .expect("attach");
         let vendor = crate::mutation::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("caller-version".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let counters = engine
@@ -2580,7 +2624,6 @@ mod campaign_tests {
                 }],
                 bifrost_types::FlagOp::Add(bifrost_types::FlagSet::from(["$seen".into()])),
                 &vendor,
-                bifrost_types::ProtocolKind::Imap,
             )
             .await
             .expect("campaign accounting");
@@ -2722,6 +2765,7 @@ mod partial_commit_throttle_tests {
         let account = crate::test_common::StubAccount::new(Vec::new());
         let vendor = super::super::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("paced".into()),
+            bifrost_types::ProtocolKind::Graph,
             Box::new(|_| String::new()),
         );
         let targets = vec![ObjectId("a".into())];
@@ -2731,7 +2775,6 @@ mod partial_commit_throttle_tests {
             &account,
             &AccountId("paced".into()),
             &vendor,
-            bifrost_types::ProtocolKind::Graph,
             &crate::types::EngineConfig::default(),
         );
         (campaign, targets)

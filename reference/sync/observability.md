@@ -45,8 +45,13 @@ operation, including a deferred factory forget on removal, keep that context.
 An unadopted late answer carries the ask's saved context into its compensating
 delete, whichever side relinquishes the answer. Worker joins do not transfer
 context into the workers. Coalesced push reconciliation stays under the
-attachment without consumer header propagation. Bulk campaign provider work
-is polled inline at the engine boundary.
+attachment without consumer header propagation.
+
+Each bulk campaign runs inline under a `bifrost.sync.campaign` info span
+with `account_id`, `attachment` and `operation` (`set_flags`, `move` or
+`destroy`). Its parent is the consumer's current span. A `follows_from`
+link points to the serving attachment. The same span covers admission,
+submissions, read-back, retries and final accounting.
 
 Public Scheduler `WorkItem` submit and pull carry no ambient trace context.
 The consumer owns the thunk and decides how to scope any future it starts.
@@ -177,7 +182,7 @@ crates/sync/src/
       guard.rs            // ReattachGuard, ReattachAttempt, provisional rows
                           // and cancellation cleanup obligations
     establish.rs          // common stored/fresh cursor decision and run_establish
-    bulk.rs               // bulk entry points + async run_bulk_pipeline driver;
+    bulk.rs               // bulk entry points, run_bulk_pipeline and drive_bulk;
                           // provider streams, admission, cancellation and
                           // directive delivery after resources are released
     passthrough.rs        // live_account + the read-only hydration and
@@ -243,6 +248,7 @@ crates/sync/src/
     mod.rs                // MutationReport,
                           // fanout::partition_by_account
     campaign.rs           // Campaign state and synchronous transitions; round accounting
+    progress.rs           // MutationCampaign future and bounded progress stream
     idempotency.rs        // IdempotencyKey vending
     readback.rs           // per-object read-back report, flags judged
                           // through Account::flag_target

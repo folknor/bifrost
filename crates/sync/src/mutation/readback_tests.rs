@@ -503,6 +503,7 @@ async fn observe_items(items: Vec<ItemOutcome<HydratedObject>>, ids: &[&str]) ->
         ids.iter().map(|id| ObjectId((*id).into())).collect(),
         ReadbackTarget::Flags(&op),
         None,
+        &|_| {},
     )
     .await
 }
@@ -515,6 +516,7 @@ async fn wrong_projection_is_unresolved_for_flags_and_move() {
         vec![ObjectId("a".into())],
         ReadbackTarget::Move(&destination),
         None,
+        &|_| {},
     )
     .await;
     assert_eq!(
@@ -644,6 +646,7 @@ async fn restored_scope_readback_keeps_the_stamp_from_each_provider_verdict() {
         vec![ObjectId("first".into()), ObjectId("second".into())],
         ReadbackTarget::Destroy,
         Some(&stamp),
+        &|_| {},
     )
     .await;
     let current = stamp(&error);

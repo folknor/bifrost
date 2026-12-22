@@ -2,21 +2,21 @@
 
 use super::*;
 use crate::mutation::campaign::*;
+use crate::mutation::{MutationCampaign, progress::ProgressSink};
 
 impl SyncEngine {
     /// Drive a single-account bulk-flag campaign against an attached
     /// account, observing uncertain writes and reasserting eligible unsatisfied
     /// targets within the shared retry budget.
     ///
-    /// Returns a `MutationReport`: one final outcome per distinct target, in
+    /// Await the campaign for a `MutationReport` with one outcome per target in
     /// selection order. Once a campaign starts, failures are retained in
     /// `MutationReport::error` alongside the per-target outcomes. Preflight
     /// failures return `Err`.
     ///
-    /// `protocol` selects the consumer's idempotency salt namespace. It is
-    /// explicit because custom salt factories are consumer policy and a
-    /// composed account's primary protocol need not identify the selected leg.
-    /// It does not override provider error identity or cursor provenance.
+    /// To display progress, split the campaign with
+    /// [MutationCampaign::with_progress] and poll both halves concurrently.
+    /// The vendor selects the bookkeeping salt namespace.
     ///
     /// Mutation accounting consumes `BulkMutationOutcome` and
     /// classifies per-item failures via [`crate::recovery::plan_recovery`] after
@@ -44,22 +44,19 @@ impl SyncEngine {
     /// A stream termination with protecting reconcile guidance turns that
     /// round's per-item retry candidates into read-back instead of
     /// resubmitting them.
-    pub async fn bulk_set_flags(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_set_flags<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::ObjectId>,
         op: bifrost_types::FlagOp,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            targets,
+            move || Ok(targets.into()),
             BulkPipelineOp::SetFlags(op),
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Drive a single-account bulk-move campaign against an attached
@@ -72,16 +69,14 @@ impl SyncEngine {
     /// rather than a flag set. Like `bulk_set_flags`, this is the
     /// volume path where the read-back guard and idempotency key matter,
     /// so it is NOT a one-shot direct call.
-    pub async fn bulk_move(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_move<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::ObjectId>,
         destination: MembershipScope,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
-        self.bulk_move_from(account_id, targets, destination, None, vendor, protocol)
-            .await
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
+        self.bulk_move_from(account_id, targets, destination, None, vendor)
     }
 
     /// [`Self::bulk_move`] with the source container the targets are
@@ -96,26 +91,23 @@ impl SyncEngine {
     /// The read-back guard is unchanged: it reconciles membership of
     /// `destination`, which is the property that says the move landed.
     /// It does not separately re-verify absence from `source`.
-    pub async fn bulk_move_from(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_move_from<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::ObjectId>,
         destination: MembershipScope,
         source: Option<MembershipScope>,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            targets,
+            move || Ok(targets.into()),
             BulkPipelineOp::Move {
                 destination,
                 source,
             },
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Drive a single-account bulk-destroy campaign against an attached
@@ -127,107 +119,84 @@ impl SyncEngine {
     /// reconciles against object *absence* (a destroyed id no longer
     /// hydrates). NOT a one-shot direct call, for the same reason as
     /// `bulk_set_flags`.
-    pub async fn bulk_destroy(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_destroy<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::ObjectId>,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            targets,
+            move || Ok(targets.into()),
             BulkPipelineOp::Destroy,
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Caller-version campaign. Preconditions remain frozen across retries.
     /// A rejected caller precondition is reported without read-back or replay.
-    pub async fn bulk_set_flags_if_version(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_set_flags_if_version<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::MailMutationTarget>,
         op: bifrost_types::FlagOp,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            BulkTargets::versioned(targets)?,
+            move || BulkTargets::versioned(targets),
             BulkPipelineOp::SetFlags(op),
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Caller-version campaign. Preconditions remain frozen across retries.
     /// A rejected caller precondition is reported without read-back or replay.
-    pub async fn bulk_move_if_version(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_move_if_version<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::MailMutationTarget>,
         destination: MembershipScope,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
-        self.run_bulk_pipeline(
-            account_id,
-            BulkTargets::versioned(targets)?,
-            BulkPipelineOp::Move {
-                destination,
-                source: None,
-            },
-            vendor,
-            protocol,
-        )
-        .await
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
+        self.bulk_move_from_if_version(account_id, targets, destination, None, vendor)
     }
 
     /// Caller-version campaign. Preconditions remain frozen across retries.
     /// A rejected caller precondition is reported without read-back or replay.
-    pub async fn bulk_move_from_if_version(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_move_from_if_version<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::MailMutationTarget>,
         destination: MembershipScope,
         source: Option<MembershipScope>,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            BulkTargets::versioned(targets)?,
+            move || BulkTargets::versioned(targets),
             BulkPipelineOp::Move {
                 destination,
                 source,
             },
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Caller-version campaign. Preconditions remain frozen across retries.
     /// A rejected caller precondition is reported without read-back or replay.
-    pub async fn bulk_destroy_if_version(
-        &self,
-        account_id: &AccountId,
+    pub fn bulk_destroy_if_version<'a>(
+        &'a self,
+        account_id: &'a AccountId,
         targets: Vec<bifrost_types::MailMutationTarget>,
-        vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
-    ) -> Result<crate::mutation::MutationReport, Error> {
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
         self.run_bulk_pipeline(
             account_id,
-            BulkTargets::versioned(targets)?,
+            move || BulkTargets::versioned(targets),
             BulkPipelineOp::Destroy,
             vendor,
-            protocol,
         )
-        .await
     }
 
     /// Schedule bulk mutations as independently ready throttle cohorts.
@@ -236,29 +205,59 @@ impl SyncEngine {
     /// The per-object outcome map and retry allowance belong to the campaign.
     /// Retries and desired-state reassertions share the same attempt budget,
     /// frozen cohort key and distinct-target slots. Moves never reassert.
-    async fn run_bulk_pipeline(
+    fn run_bulk_pipeline<'a>(
+        &'a self,
+        account_id: &'a AccountId,
+        prepare: impl FnOnce() -> Result<BulkTargets, Error> + Send + 'a,
+        op: BulkPipelineOp,
+        vendor: &'a crate::mutation::IdempotencyVendor,
+    ) -> MutationCampaign<'a> {
+        MutationCampaign::new(move |progress| async move {
+            use tracing::Instrument as _;
+            let targets = prepare()?;
+            let slot = self
+                .accounts
+                .get(account_id)
+                .map(|r| Arc::clone(r.value()))
+                .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
+            let operation = match &op {
+                BulkPipelineOp::SetFlags(_) => "set_flags",
+                BulkPipelineOp::Move { .. } => "move",
+                BulkPipelineOp::Destroy => "destroy",
+            };
+            let span = tracing::info_span!(
+                target: "bifrost.sync.campaign",
+                "bifrost.sync.campaign",
+                account_id = %account_id.0,
+                attachment = slot.attachment,
+                operation,
+            );
+            span.follows_from(&slot.span);
+            self.drive_bulk(&slot, targets, op, vendor, progress)
+                .instrument(span)
+                .await
+        })
+    }
+
+    async fn drive_bulk(
         &self,
-        account_id: &AccountId,
-        targets: impl Into<BulkTargets>,
+        slot: &AccountSlot,
+        targets: BulkTargets,
         op: BulkPipelineOp,
         vendor: &crate::mutation::IdempotencyVendor,
-        protocol: bifrost_types::ProtocolKind,
+        mut progress: ProgressSink,
     ) -> Result<crate::mutation::MutationReport, Error> {
-        let slot = self
-            .accounts
-            .get(account_id)
-            .map(|r| Arc::clone(r.value()))
-            .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
+        let account_id = &slot.account_id;
         let account = slot.current.load_full();
         let mut campaign = Campaign::new(
-            targets.into(),
+            targets,
             op,
             account.as_ref().as_ref(),
             account_id,
             vendor,
-            protocol,
             &self.config,
         );
+        let mut action = 0u64;
         let mut forwarder = DirectiveForwarder::default();
 
         loop {
@@ -302,7 +301,7 @@ impl SyncEngine {
             // imposing Ord on the published ThrottleKey type.
             let account = slot.current.load_full();
             if !cleanup {
-                campaign.reroute_unsent(account.as_ref().as_ref(), account_id, vendor, protocol);
+                campaign.reroute_unsent(account.as_ref().as_ref(), account_id, vendor);
             }
 
             // A campaign schedules ONE ready action at a time. A held cohort
@@ -371,6 +370,7 @@ impl SyncEngine {
                 drop(admission);
                 continue;
             }
+            action = action.saturating_add(1);
             if campaign.is_readback(index) {
                 let remaining = campaign.readback_targets(index, remaining);
                 if remaining.is_empty() {
@@ -390,14 +390,16 @@ impl SyncEngine {
                     crate::recovery::observe_failure_throttles(&slot.throttles, account_id, error);
                     stamp
                 };
+                let on_progress = |update| progress.provider(action, true, update);
                 let (result, shutting_down) = tokio::select! {
                     () = slot.shutdown.cancelled() => (None, true),
                     _ = boundary.changed(), if aborting => (None, false),
-                    result = run_object_readback(account.as_ref().as_ref(), remaining.clone(), target, Some(&record)) => (Some(result), false),
+                    result = run_object_readback(account.as_ref().as_ref(), remaining.clone(), target, Some(&record), &on_progress) => (Some(result), false),
                 };
                 if shutting_down {
                     campaign.fail(Error::ShuttingDown);
                 }
+                let observed = progress.observed().then(|| remaining.clone());
                 let directives = campaign.observe_readback(
                     index,
                     remaining,
@@ -406,7 +408,10 @@ impl SyncEngine {
                 );
                 drop(activity);
                 drop(admission);
-                if !forwarder.forward(&slot, directives) {
+                if let Some(observed) = observed {
+                    campaign.publish_rows(&mut progress, observed);
+                }
+                if !forwarder.forward(slot, directives) {
                     campaign.fail(Error::ShuttingDown);
                     break;
                 }
@@ -515,6 +520,8 @@ impl SyncEngine {
                 };
                 match event {
                     bifrost_types::SyncEvent::Batch(batch) => {
+                        let mut answers = Vec::new();
+                        let observed = progress.observed();
                         for item in batch.items {
                             let accepted = match item {
                                 bifrost_types::BulkMutationOutcome::Outcome(item) => campaign
@@ -529,10 +536,15 @@ impl SyncEngine {
                                 }
                                 _ => continue,
                             };
-                            if !accepted {
+                            let Some(id) = accepted else {
+                                campaign.publish_rows(&mut progress, answers);
                                 break 'submission;
+                            };
+                            if observed {
+                                answers.push(id);
                             }
                         }
+                        campaign.publish_rows(&mut progress, answers);
                     }
                     bifrost_types::SyncEvent::Terminated(err) => {
                         stop.stop();
@@ -557,7 +569,9 @@ impl SyncEngine {
                     bifrost_types::SyncEvent::Warning(warning) => {
                         slot.delivery.publish_warning(EventScope::Account, warning);
                     }
-                    bifrost_types::SyncEvent::Progress(_) => {}
+                    bifrost_types::SyncEvent::Progress(update) => {
+                        progress.provider(action, false, update);
+                    }
                     _ => {}
                 }
             }
@@ -570,7 +584,7 @@ impl SyncEngine {
                 campaign.fail(Error::ShuttingDown);
             }
             let directives = campaign.finish_submission(index, submission, shutting_down);
-            if !forwarder.forward(&slot, directives) {
+            if !forwarder.forward(slot, directives) {
                 campaign.fail(Error::ShuttingDown);
                 break;
             }
@@ -665,6 +679,166 @@ impl DirectiveForwarder {
 mod tests {
     use super::*;
     use bifrost_types::ObjectId;
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_progress_precedes_completion_and_tracks_readback() {
+        use crate::mutation::{IdempotencyVendor, MutationProgress, TargetOutcome};
+        use crate::test_common::{StubAccount, StubFactory};
+        use bifrost_types::{
+            AccountErrorBuilder, AccountOperation, AttemptCause, Batch, BatchSuccess,
+            BatchUncertain, BulkMutationOutcome, Cause, ItemOutcome, MutationSuccess, PrimaryCause,
+            Progress, ProtocolKind, SyncEvent, TransmissionState, TransportCause,
+            TransportErrorKind,
+        };
+
+        let _other_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .unwrap();
+        let id = AccountId("progress".into());
+        let mut account = StubAccount::new(vec![]);
+        account.lanes.mutation.bulk_move = Some(Arc::new(|mut targets, _| {
+            let span = tracing::Span::current();
+            assert_eq!(span.metadata().unwrap().name(), "bifrost.sync.campaign");
+            Box::pin(async_stream::stream! {
+                assert_eq!(tracing::Span::current().id(), span.id());
+                let first = targets.next().await.unwrap();
+                let second = targets.next().await.unwrap();
+                assert!(targets.next().await.is_none());
+                let lost = AccountErrorBuilder::new(PrimaryCause::Transport(TransportCause::new(
+                    TransportErrorKind::Network, None,
+                )))
+                .operation(AccountOperation::BulkMove)
+                .push_cause(Cause::Attempt(AttemptCause::new(TransmissionState::InFlight)))
+                .try_build().unwrap();
+                yield SyncEvent::Progress(Progress { items_done: 2, ..Default::default() });
+                yield SyncEvent::Batch(Batch {
+                    items: vec![
+                        BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(BatchSuccess::new(
+                            first, MutationSuccess::Moved { replacement: Some(ObjectId("new".into())) }
+                        ))),
+                        BulkMutationOutcome::Outcome(ItemOutcome::Uncertain(BatchUncertain::new(second, lost))),
+                    ],
+                    page_boundary: bifrost_types::PageBoundary::Final,
+                    server_latency: Duration::ZERO,
+                    bytes_in: 0,
+                    checkpoint: None,
+                });
+                yield SyncEvent::Done(None);
+            })
+        }));
+        let release = Arc::new(tokio::sync::Notify::new());
+        account.lanes.mutation.get_stream = Some(Arc::new({
+            let release = Arc::clone(&release);
+            move |_, _| {
+                let release = Arc::clone(&release);
+                Box::pin(async_stream::stream! {
+                    yield SyncEvent::Progress(Progress { items_done: 1, ..Default::default() });
+                    release.notified().await;
+                    yield SyncEvent::Done(None);
+                })
+            }
+        }));
+        engine
+            .attach(
+                id.clone(),
+                Arc::new(StubFactory::queue(vec![Arc::new(account)])),
+            )
+            .await
+            .unwrap();
+        let vendor = IdempotencyVendor::fresh(ProtocolKind::Graph, Box::new(|_| "tag".into()));
+        let (mut report, mut events) = engine
+            .bulk_move(
+                &id,
+                ["a", "b", "a"].map(|s| ObjectId(s.into())).to_vec(),
+                MembershipScope::Mailbox(bifrost_types::MailboxId("destination".into())),
+                &vendor,
+            )
+            .with_progress();
+        let observe = async {
+            assert!(matches!(
+                events.next().await,
+                Some(MutationProgress::Provider {
+                    action: 1,
+                    readback: false,
+                    progress: Progress { items_done: 2, .. }
+                })
+            ));
+            let Some(MutationProgress::Batch {
+                settled: 1,
+                total: 2,
+                rows,
+            }) = events.next().await
+            else {
+                panic!("only one settled");
+            };
+            assert!(!rows[0].provisional);
+            assert_eq!(
+                rows[0].row.outcome,
+                TargetOutcome::Moved {
+                    replacement: Some(ObjectId("new".into()))
+                }
+            );
+            assert!(rows[1].provisional);
+            assert_eq!(rows[1].row.outcome, TargetOutcome::Unconfirmed);
+            assert!(matches!(
+                events.next().await,
+                Some(MutationProgress::Provider {
+                    action: 2,
+                    readback: true,
+                    progress: Progress { items_done: 1, .. }
+                })
+            ));
+        };
+        tokio::select! {
+            _ = &mut report => panic!("read-back still waiting"),
+            result = tokio::time::timeout(Duration::from_secs(30), observe) => result.expect("live progress"),
+        }
+        release.notify_one();
+        let report = report.await.unwrap();
+        assert_eq!(
+            report.cohort_keys[0].protocol_salt.protocol(),
+            ProtocolKind::Graph
+        );
+        assert_eq!(report.cohort_keys[0].protocol_salt.payload(), "tag");
+        let Some(MutationProgress::Batch {
+            settled: 2,
+            total: 2,
+            rows,
+        }) = events.next().await
+        else {
+            panic!("read-back settled the second target");
+        };
+        assert!(!rows[0].provisional);
+        assert_eq!(rows[0].row.id, ObjectId("b".into()));
+        assert_eq!(rows[0].row.outcome, report.targets[1].outcome);
+        assert!(events.next().await.is_none());
+        engine.detach(&id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bulk_progress_lag_never_blocks_the_report() {
+        use crate::mutation::MutationProgress;
+        let (report, mut events) = MutationCampaign::new(|sink| async move {
+            for action in 1..=50 {
+                sink.provider(action, false, Default::default());
+            }
+            Ok(Default::default())
+        })
+        .with_progress();
+        report.await.unwrap();
+        assert!(matches!(
+            events.next().await,
+            Some(MutationProgress::Lagged(18))
+        ));
+        assert!(matches!(
+            events.next().await,
+            Some(MutationProgress::Provider { action: 19, .. })
+        ));
+        assert_eq!(events.count().await, 31);
+    }
+
     #[tokio::test]
     async fn cancelled_campaign_retains_every_unsent_target() {
         let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
@@ -682,6 +856,7 @@ mod tests {
         engine.accounts.get(&id).expect("slot").shutdown.cancel();
         let vendor = crate::mutation::IdempotencyVendor::with_run_id(
             bifrost_types::RunId("campaign-test".into()),
+            bifrost_types::ProtocolKind::Imap,
             Box::new(|_| String::new()),
         );
         let outcome = engine
@@ -689,7 +864,6 @@ mod tests {
                 &id,
                 vec![ObjectId("one".into()), ObjectId("two".into())],
                 &vendor,
-                bifrost_types::ProtocolKind::Imap,
             )
             .await
             .expect("campaign accounting");
@@ -812,6 +986,7 @@ mod tests {
             async move {
                 let vendor = crate::mutation::IdempotencyVendor::with_run_id(
                     bifrost_types::RunId("bulk-drain".into()),
+                    bifrost_types::ProtocolKind::Imap,
                     Box::new(|_| String::new()),
                 );
                 engine
@@ -824,7 +999,6 @@ mod tests {
                             "destination".into(),
                         )),
                         &vendor,
-                        bifrost_types::ProtocolKind::Imap,
                     )
                     .await
             }
@@ -909,6 +1083,7 @@ mod tests {
             async move {
                 let vendor = crate::mutation::IdempotencyVendor::with_run_id(
                     bifrost_types::RunId("busy-drain".into()),
+                    bifrost_types::ProtocolKind::Imap,
                     Box::new(|_| String::new()),
                 );
                 engine
@@ -919,7 +1094,6 @@ mod tests {
                             "destination".into(),
                         )),
                         &vendor,
-                        bifrost_types::ProtocolKind::Imap,
                     )
                     .await
             }

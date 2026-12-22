@@ -10,6 +10,7 @@
 //! factories may attach bookkeeping payloads; the engine preserves the salt
 //! across retries without interpreting it.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bifrost_types::{ProtocolKind, RunId};
@@ -88,9 +89,10 @@ impl MutationCampaignId {
 /// keeps the supplied identity in memory; it does not persist campaign state.
 pub struct IdempotencyVendor {
     run_id: RunId,
-    sequence: AtomicU64,
+    sequence: Arc<AtomicU64>,
+    protocol: ProtocolKind,
     // A consumer payload hook, not a second protocol registry.
-    salt_for: SaltPayloadFactory,
+    salt_for: Arc<dyn Fn(ProtocolKind) -> String + Send + Sync>,
 }
 
 impl IdempotencyVendor {
@@ -98,16 +100,21 @@ impl IdempotencyVendor {
     /// resume a campaign across process restarts must instead use
     /// `with_run_id`.
     #[must_use]
-    pub fn fresh(salt_for: SaltPayloadFactory) -> Self {
-        Self::with_run_id(RunId(Uuid::new_v4().to_string()), salt_for)
+    pub fn fresh(protocol: ProtocolKind, salt_for: SaltPayloadFactory) -> Self {
+        Self::with_run_id(RunId(Uuid::new_v4().to_string()), protocol, salt_for)
     }
 
     #[must_use]
-    pub fn with_run_id(run_id: RunId, salt_for: SaltPayloadFactory) -> Self {
+    pub fn with_run_id(
+        run_id: RunId,
+        protocol: ProtocolKind,
+        salt_for: SaltPayloadFactory,
+    ) -> Self {
         Self {
             run_id,
-            sequence: AtomicU64::new(0),
-            salt_for,
+            sequence: Arc::default(),
+            protocol,
+            salt_for: salt_for.into(),
         }
     }
 
@@ -116,14 +123,27 @@ impl IdempotencyVendor {
         &self.run_id
     }
 
-    /// Mint the next key for `protocol`. Atomic + monotonic.
-    pub fn next(&self, protocol: ProtocolKind) -> IdempotencyKey {
+    /// Select a different bookkeeping namespace while sharing the run,
+    /// sequence and payload factory. A composed account's primary wire
+    /// protocol need not identify the leg the consumer wants to track.
+    #[must_use]
+    pub fn for_protocol(&self, protocol: ProtocolKind) -> Self {
+        Self {
+            protocol,
+            run_id: self.run_id.clone(),
+            sequence: Arc::clone(&self.sequence),
+            salt_for: Arc::clone(&self.salt_for),
+        }
+    }
+
+    /// Mint the next key in this run's shared sequence.
+    pub fn next(&self) -> IdempotencyKey {
         IdempotencyKey {
             run_id: self.run_id.clone(),
             sequence: self.sequence.fetch_add(1, Ordering::AcqRel),
             protocol_salt: ProtocolSalt {
-                protocol,
-                payload: (self.salt_for)(protocol),
+                protocol: self.protocol,
+                payload: (self.salt_for)(self.protocol),
             },
         }
     }
@@ -140,18 +160,22 @@ mod tests {
 
     #[test]
     fn sequence_is_monotonic() {
-        let v = IdempotencyVendor::fresh(default_salt_factory());
-        let a = v.next(ProtocolKind::Jmap);
-        let b = v.next(ProtocolKind::Jmap);
+        let v = IdempotencyVendor::fresh(ProtocolKind::Jmap, default_salt_factory());
+        let a = v.next();
+        let b = v.next();
         assert_eq!(a.run_id, b.run_id);
         assert!(b.sequence > a.sequence);
     }
 
     #[test]
     fn run_id_persists_across_mints() {
-        let v = IdempotencyVendor::with_run_id(RunId("fixed".into()), default_salt_factory());
-        let a = v.next(ProtocolKind::Imap);
-        let b = v.next(ProtocolKind::Imap);
+        let v = IdempotencyVendor::with_run_id(
+            RunId("fixed".into()),
+            ProtocolKind::Imap,
+            default_salt_factory(),
+        );
+        let a = v.next();
+        let b = v.next();
         assert_eq!(a.run_id, RunId("fixed".into()));
         assert_eq!(b.run_id, RunId("fixed".into()));
     }
@@ -160,9 +184,10 @@ mod tests {
     fn custom_payload_is_preserved_for_consumer_bookkeeping() {
         let vendor = IdempotencyVendor::with_run_id(
             RunId("custom-run".into()),
+            ProtocolKind::Jmap,
             Box::new(|_| "consumer-correlation".into()),
         );
-        let key = vendor.next(ProtocolKind::Jmap);
+        let key = vendor.next();
         assert_eq!(key.run_id, RunId("custom-run".into()));
         assert_eq!(key.protocol_salt.protocol(), ProtocolKind::Jmap);
         assert_eq!(key.protocol_salt.payload(), "consumer-correlation");
@@ -172,7 +197,8 @@ mod tests {
     /// substitute another, and no protocol falls through to a shared salt.
     #[test]
     fn every_protocol_salt_carries_the_campaign_protocol() {
-        let vendor = IdempotencyVendor::fresh(Box::new(|kind| format!("{kind:?}")));
+        let vendor =
+            IdempotencyVendor::fresh(ProtocolKind::Jmap, Box::new(|kind| format!("{kind:?}")));
         for kind in [
             ProtocolKind::Jmap,
             ProtocolKind::Gmail,
@@ -181,7 +207,9 @@ mod tests {
             ProtocolKind::CardDav,
             ProtocolKind::CalDav,
         ] {
-            let salt = vendor.next(kind).protocol_salt;
+            let key = vendor.for_protocol(kind).next();
+            assert!(vendor.next().sequence > key.sequence);
+            let salt = key.protocol_salt;
             assert_eq!(salt.protocol(), kind);
             assert_eq!(salt.payload(), format!("{kind:?}"));
         }
