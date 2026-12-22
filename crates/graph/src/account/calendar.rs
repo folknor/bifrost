@@ -1829,6 +1829,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
 fn graph_event_from_create(event: &EventCreate) -> Result<GraphEventPatch, AccountError> {
     let recurrence = create_recurrence(event)
         .map_err(|refusal| refusal.into_account_error(AccountOperation::EventCreate))?;
+    let (start, end) = graph_bounds(Some(&event.start), Some(&event.end), event.is_all_day());
     Ok(GraphEventPatch {
         subject: event.title.clone().map(Value::String),
         body: event.description.as_ref().map(|description| {
@@ -1842,8 +1843,8 @@ fn graph_event_from_create(event: &EventCreate) -> Result<GraphEventPatch, Accou
                 display_name: Some(name.clone()),
             })
         }),
-        start: Some(graph_time(&event.start, event.is_all_day())),
-        end: Some(graph_time(&event.end, event.is_all_day())),
+        start,
+        end,
         is_all_day: Some(event.is_all_day()),
         show_as: Some(show_as(event.availability).to_string()),
         sensitivity: Some(sensitivity(event.visibility).to_string()),
@@ -2620,7 +2621,7 @@ fn plan_event_patch(
     // Effective all-day flag for the time emission. With no explicit
     // `is_all_day`, a date-only start/end value infers all-day. The same
     // value must then drive both the `start`/`end` dateTime shape AND the
-    // top-level `isAllDay` field: if `graph_time` writes a midnight
+    // top-level `isAllDay` field: if `graph_bounds` writes a midnight
     // `dateTime` (the all-day shape) while `isAllDay` stays unset, Graph
     // keeps a previously-timed event timed at midnight instead of
     // converting it to all-day.
@@ -2702,11 +2703,7 @@ fn plan_event_patch(
     // conversion made between the fetch and this write be undone by a flag
     // alone; a metadata-only patch never flips the mode as a side effect.
     let is_all_day_out = both_bounds.then_some(effective_all_day);
-    let start_out = patch
-        .start
-        .as_ref()
-        .map(|time| graph_time(time, effective_all_day));
-    let end_out = end.map(|time| graph_time(time, effective_all_day));
+    let (start_out, end_out) = graph_bounds(patch.start.as_ref(), end, effective_all_day);
     if let Some(stored) = series.stored_bounds {
         reject_inverted_one_bound(start_out.as_ref(), end_out.as_ref(), stored)?;
     }
@@ -2962,16 +2959,30 @@ fn occurrence_key(
     key
 }
 
-fn graph_time(time: &EventTime, is_all_day: bool) -> GraphDateTime {
-    let converted = time.converted(is_all_day);
-    GraphDateTime {
-        date_time: Some(if is_all_day {
-            format!("{}T00:00:00.0000000", converted.value())
+/// Graph requires both all-day midnights in one zone. Use the start's
+/// clock (UTC when absent), which also anchors a new series. Outlook users
+/// expect the selected dates to survive, so never shift the end by offset.
+fn graph_bounds(
+    start: Option<&EventTime>,
+    end: Option<&EventTime>,
+    is_all_day: bool,
+) -> (Option<GraphDateTime>, Option<GraphDateTime>) {
+    let bound = |time: &EventTime| {
+        let converted = time.converted(is_all_day);
+        let (date_time, zone) = if is_all_day {
+            (
+                format!("{}T00:00:00.0000000", converted.value()),
+                start.and_then(EventTime::timezone),
+            )
         } else {
-            converted.value().to_owned()
-        }),
-        time_zone: Some(graph_time_zone(time.timezone())),
-    }
+            (converted.value().to_owned(), time.timezone())
+        };
+        GraphDateTime {
+            date_time: Some(date_time),
+            time_zone: Some(graph_time_zone(zone)),
+        }
+    };
+    (start.map(bound), end.map(bound))
 }
 
 fn graph_time_zone(timezone: Option<&str>) -> String {
@@ -4162,6 +4173,51 @@ mod tests {
                 .and_then(Value::as_str),
             Some("2026-06-02T00:00:00.0000000")
         );
+    }
+
+    #[test]
+    fn all_day_create_uses_the_start_zone_even_with_one_unzoned_date() {
+        for (start, end, zone) in [
+            (Some("Europe/Oslo"), None, "W. Europe Standard Time"),
+            (None, Some("Europe/Oslo"), "UTC"),
+        ] {
+            let mut event = create_with_times("2026-06-02", "2026-06-03");
+            event.start = event.start.with_timezone(start.map(str::to_owned));
+            event.end = event.end.with_timezone(end.map(str::to_owned));
+            let body = graph_event_from_create(&event).expect("create payload");
+            let value = serde_json::to_value(body).expect("create json");
+            assert_eq!(value["start"]["timeZone"], zone);
+            assert_eq!(value["end"]["timeZone"], zone);
+            assert_eq!(value["end"]["dateTime"], "2026-06-03T00:00:00.0000000");
+        }
+    }
+
+    #[test]
+    fn all_day_conversion_keeps_both_dates_in_the_start_zone() {
+        let mut edit = EventPatch {
+            start: Some(EventTime::from_observed(
+                "2026-06-02T09:00:00",
+                Some("Europe/Oslo".into()),
+            )),
+            end: Some(EventTime::from_observed(
+                "2026-06-03T21:00:00",
+                Some("America/New_York".into()),
+            )),
+            ..EventPatch::default()
+        };
+        let timed = graph_event_from_patch(&edit, CurrentSeries::default()).expect("timed");
+        assert_eq!(
+            timed.end.expect("end").time_zone.as_deref(),
+            Some("Eastern Standard Time")
+        );
+
+        edit.is_all_day = Some(true);
+        let patch = graph_event_from_patch(&edit, CurrentSeries::default()).expect("all-day");
+        let value = serde_json::to_value(patch).expect("patch json");
+        assert_eq!(value["isAllDay"], true);
+        assert_eq!(value["start"]["timeZone"], "W. Europe Standard Time");
+        assert_eq!(value["end"]["timeZone"], "W. Europe Standard Time");
+        assert_eq!(value["end"]["dateTime"], "2026-06-03T00:00:00.0000000");
     }
 
     #[test]

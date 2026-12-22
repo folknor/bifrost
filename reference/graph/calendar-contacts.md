@@ -342,6 +342,12 @@ fetch, a body left empty sends no PATCH.
 
 ### All-day mode
 
+For an all-day create or update, `graph_bounds` writes both dates at midnight
+in the start's zone (UTC if absent). Graph requires one zone, and the start
+also anchors a new series. An Outlook user expects the selected dates to
+stay put, so the writer keeps the end's civil date even when its zone
+differs. Timed writes keep each bound's own zone.
+
 A patch's requested mode is its explicit `is_all_day`, else the kind of its
 supplied start, else of its non-empty end. A patch with both bounds sends the
 mode as `isAllDay`. A patch with fewer is `Unsupported` when its mode differs
