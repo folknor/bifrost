@@ -223,6 +223,7 @@ impl LifecycleWorker {
             }
             let delay = failure_delay
                 .unwrap_or_else(|| backoff.record_failure(crate::backoff::jitter_seed()));
+            crate::telemetry::retry("lifecycle");
             tokio::select! {
                 () = shutdown.cancelled() => return,
                 changed = generation.changed() => {

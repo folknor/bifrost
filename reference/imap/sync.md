@@ -299,7 +299,17 @@ membership, then checkpoints in the Basic shape, which keeps the flag refresh
 owed across a restart without MODSEQ. A message seen only by repair and then
 expunged disappears on the next live continuation. Repair stages its cursor
 for the engine splice and leaves partition-planning baseline to the live
-continuation.
+continuation. Changes passes of the folder run beside the repair walk and can
+spend its pending flag checks; the MODSEQ replay, the Basic invalidation, or
+the refresh on a downgrade reports those changes again from the repaired
+cursor.
+
+A QRESYNC, CONDSTORE or Basic pass publishes nothing until its last command is
+done and its session is back in the pool. It keeps UIDs until then and builds
+each page when the stream has room (`publish_deltas`, `flush_released`). A
+consumer that hydrates the first page may need that session, and so may a
+repair walk of the folder that runs beside the pass. Held passes still publish
+with their selection leased.
 
 ## Inventory partition planning and redemption
 
@@ -387,8 +397,9 @@ update (`record_fetch_change`, `fetch_change_seen`).
 
 ### CONDSTORE
 
-`Condstore { uidvalidity, modseq, known_uids }`: a bounded streaming flag diff
-via `CHANGEDSINCE`, and expunge detection by UID-list diff. `CHANGEDSINCE`
+`Condstore { uidvalidity, modseq, known_uids }`: a flag diff via
+`CHANGEDSINCE`, read as a bounded stream of which only the UIDs are kept, and
+expunge detection by UID-list diff. `CHANGEDSINCE`
 returns arrivals too, so a UID absent from `known_uids` is not `Updated`; the
 baseline diff reports it `Added`, once. A UID is announced `Updated` once per
 pass across flushed pages, though every row still records its MODSEQ. The
@@ -523,7 +534,11 @@ profile stands (normally non-QRESYNC);
   `SessionDowngraded`.
 - A mailbox answering a QRESYNC or CONDSTORE SELECT with `[NOMODSEQ]` finishes
   as Basic on the same connection, consuming that SELECT's changed-message
-  FETCH data rather than discarding it.
+  FETCH data rather than discarding it. The pass also reports every surviving
+  message as `Updated`, once: the flag changes after the cursor's MODSEQ can
+  no longer be asked for, and the Basic cursor it leaves can't ask either. An
+  enterprise user expects mail read on their phone to show as read after the
+  server drops mod-sequences.
 
 `WarningKind::StrategyDowngraded(StrategyDowngrade)` identifies the fallback
 (`QResyncToCondstore`, `QResyncToBasic`, `CondstoreToBasic`). UID-count

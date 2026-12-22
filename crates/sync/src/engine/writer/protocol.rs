@@ -2,27 +2,15 @@
 
 use super::*;
 
-/// What a backfill discard turn that ran did. Both carry the backfill floor
-/// sampled at the end of the turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiscardReply {
-    /// The request was current: the rows are gone and the request settled.
-    Deleted(crate::cursor::ScopeFence),
-    /// This copy lost its authority before its turn: the scope fence it
-    /// carries has moved, or the entry it is bound to was settled, taken or
-    /// replaced. Nothing was deleted and nothing settled; the
-    /// replacement's progress and any loss it recorded stand. A later discard
-    /// under the same reset fence does not make a request stale.
-    Stale(crate::cursor::ScopeFence),
-}
-
-impl DiscardReply {
-    #[cfg(test)]
-    pub(crate) fn floor(self) -> crate::cursor::ScopeFence {
-        match self {
-            Self::Deleted(floor) | Self::Stale(floor) => floor,
-        }
-    }
+/// What a read of the backfill lane hands the attempt it starts.
+#[derive(Debug)]
+pub(crate) struct BackfillLaneRead {
+    /// The stored position and generation. No position when the stored rows
+    /// are condemned and the store refused to delete them: the attempt starts
+    /// over under the current generation.
+    pub lane: crate::LaneRead<BackfillCheckpoint>,
+    /// What the attempt may publish under.
+    pub authority: crate::cursor::coverage::BackfillAuthority,
 }
 
 /// Ack request: scope + checkpoint the engine should durably persist.
@@ -404,10 +392,11 @@ pub(crate) enum WriterRequest {
     GetLedger {
         done: oneshot::Sender<Result<crate::cursor::DebtLedger, Error>>,
     },
-    /// Read resume progress in order with resets and discards.
+    /// Read resume progress for a backfill walk about to start, in order with
+    /// resets, settling the scope's standing loss first.
     GetBackfill {
         scope: CursorScope,
-        done: oneshot::Sender<Result<crate::LaneRead<bifrost_types::BackfillCheckpoint>, Error>>,
+        done: oneshot::Sender<Result<BackfillLaneRead, Error>>,
     },
     /// Make durable the deepest of a consumer's saved change receipts for
     /// `scope` whose position descends from the stored row (`cursor::chain`),
@@ -428,7 +417,7 @@ pub(crate) enum WriterRequest {
         done: oneshot::Sender<Result<super::adopt::SavedClassification, Error>>,
     },
     /// Read every listed scope's stored change row for its schema verdict
-    /// only, answering whether any is unreadable: no lane admission, no purge
+    /// only, answering whether any requires an account reset. No lane admission, no purge
     /// settled, no ledger loaded, and nothing read is ever a position, lineage
     /// input or receipt ancestor (a provisional row included: its birth mark
     /// still decides whether it is resumed). Dispatched ahead of the ledger
@@ -438,6 +427,7 @@ pub(crate) enum WriterRequest {
     /// before anything can delete it. Attach preflight's first step; see
     /// `Writer::inspect_change_rows`.
     InspectChangeRows {
+        account: Arc<dyn Account>,
         scopes: Vec<CursorScope>,
         done: oneshot::Sender<Result<bool, Error>>,
     },
@@ -472,36 +462,24 @@ pub(crate) enum WriterRequest {
         checkpoint: bifrost_types::BackfillCheckpoint,
         done: oneshot::Sender<Result<crate::AckOutcome, Error>>,
     },
-    /// Drop a scope's durable BACKFILL progress, leaving its change cursor and
-    /// the debt ledger untouched.
+    /// Settle `scope`'s standing backfill loss, if one stands, leaving its
+    /// change cursor untouched (`Writer::settle_backfill_loss`).
     ///
-    /// Sent when a walk published pages that reached nobody. The rows that
-    /// survive such a walk are the windows a REPLACEMENT consumer received and
-    /// acknowledged, and those sit past the hole - so a positional resume
-    /// (`BackfillPlan::OpenPages`) would start the retry beyond the pages that
-    /// were lost, take its empty end probe, and settle the scope having never
-    /// re-offered them. The in-memory "restart this incarnation from scratch"
-    /// note cannot answer that on its own: it dies with the attachment, and a
-    /// detach before the retry leaves the misleading rows behind.
+    /// Sent when a walk published pages that reached nobody, and at detach.
+    /// Rows a REPLACEMENT consumer acknowledged can sit past the hole, so the
+    /// next walk would resume beyond the lost pages and settle the scope having
+    /// never offered them again. Every lane read settles the loss itself;
+    /// this makes the answer durable before one comes, since a detach first
+    /// would leave the misleading rows behind.
     ///
-    /// Deleting them is safe in the direction that matters. A backfill row is a
-    /// resume HINT, never the objects themselves; losing one costs a re-walk,
-    /// and re-emitting acknowledged pages is idempotent. There is no completion
-    /// marker to lose here either: it was withheld by the same condition that
-    /// sends this.
-    /// The stamped request is the only carrier of the scope, so the scope and
-    /// the stamp checked against it can never disagree.
-    ///
-    /// A turn that ran answers `Ok` with the backfill floor sampled at its end
-    /// (`PendingCoverage::backfill_floor`), so the retry that follows its own
-    /// discard is not fenced by it while any later discard still fences that
-    /// retry, and says whether it deleted ([`DiscardReply`]): a stale request
-    /// deletes nothing and settles nothing. `Err` covers both a turn that never
-    /// ran its delete and a delete the store refused; a caller then samples
-    /// the floor itself.
-    DiscardBackfillProgress {
-        request: crate::cursor::coverage::BackfillDiscard,
-        done: oneshot::Sender<Result<DiscardReply, Error>>,
+    /// Names only the scope. It settles whatever stands when its turn comes,
+    /// so one that arrives after a reset or a lane read took the loss does
+    /// nothing. `Err` is a store that refused the delete (or a ledger that
+    /// cannot load): the condemned rows stay under their purge mark, which no
+    /// lane read hands out.
+    SettleBackfillLoss {
+        scope: CursorScope,
+        done: oneshot::Sender<Result<(), Error>>,
     },
     /// Clear every durable row of the account, completion markers included,
     /// retiring and fencing every scoped publication around the clear. The
@@ -780,9 +758,9 @@ impl std::fmt::Debug for WriterRequest {
                 .debug_struct("PersistBackfill")
                 .field("scope", &checkpoint.scope)
                 .finish(),
-            Self::DiscardBackfillProgress { request, .. } => f
-                .debug_struct("DiscardBackfillProgress")
-                .field("scope", &request.scope)
+            Self::SettleBackfillLoss { scope, .. } => f
+                .debug_struct("SettleBackfillLoss")
+                .field("scope", scope)
                 .finish(),
             Self::ResetAccountForSchemaRecovery { .. } => {
                 f.write_str("ResetAccountForSchemaRecovery")
@@ -892,7 +870,7 @@ impl WriterRequest {
             WriterRequest::PrepareTopology { done, .. } => {
                 let _ = done.send(Err(error));
             }
-            WriterRequest::DiscardBackfillProgress { done, .. } => {
+            WriterRequest::SettleBackfillLoss { done, .. } => {
                 let _ = done.send(Err(error));
             }
             // A repair acknowledgement retires nothing here, unlike a

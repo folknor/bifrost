@@ -87,6 +87,49 @@ async fn acknowledging_a_superseded_page_settles_exactly_that_page() {
     );
 }
 
+/// An acknowledgement certifies the prefix through its page, so a consumer that
+/// acknowledges every few pages while the producer runs ahead leaves nothing
+/// of that prefix to be counted lost when it departs: the row it earned stops
+/// before the first page that is. A page sent before another receiver joined
+/// is not settled that way, since the acknowledger may be the newcomer.
+///
+/// Ablation: settling only the named page leaves the first two registered, and
+/// the departure condemns the acknowledged row.
+#[tokio::test]
+async fn acknowledging_a_superseded_page_settles_the_prefix_its_reader_held() {
+    let h = harness();
+    let reader = crate::delivery::ReceiverSequence::for_test(0);
+    h.coverage.receiver_joined(reader);
+    let ids: Vec<_> = (1..=5)
+        .map(|n| h.publish(&page(&scope_a(), "page:0:30", n), 1))
+        .collect();
+    let Checkpoint::Backfill(row) = page(&scope_a(), "page:0:30", 3) else {
+        unreachable!("backfill fixture");
+    };
+    h.coverage
+        .note_backfill_write(&row, h.coverage.backfill_write_of(&ids[2]));
+    h.coverage.acknowledge_publication(ids[2].clone());
+    assert_eq!(h.coverage.retained_history(), 1);
+    assert_eq!(h.coverage.receiver_departed(reader), 2);
+    let taken = h.coverage.take_backfill_loss(&scope_a()).expect("two lost");
+    assert!(taken.sound, "both lost pages follow the acknowledged one");
+
+    // The second page goes out after another receiver joined.
+    let h = harness();
+    let first = h.publish(&page(&scope_a(), "page:0:30", 1), 1);
+    let second = h.publish(&page(&scope_a(), "page:0:30", 2), 2);
+    h.publish(&page(&scope_a(), "page:0:30", 3), 2);
+    h.coverage.acknowledge_publication(second.clone());
+    assert_eq!(h.coverage.retained_history(), 1, "the older page stays");
+    // Retiring certifies nothing, so it takes only the page it names.
+    let third = h.publish(&page(&scope_a(), "page:0:30", 4), 2);
+    h.publish(&page(&scope_a(), "page:0:30", 5), 2);
+    assert_eq!(h.coverage.retained_history(), 3);
+    h.coverage.retire_publication(third);
+    assert_eq!(h.coverage.retained_history(), 2);
+    drop(first);
+}
+
 /// A repeated acknowledgement of an OLD publication must not
 /// release a later walk's capacity. There is no scope-wide release to abuse:
 /// settlement is by publication identity, so an id the ledger no longer
@@ -226,19 +269,10 @@ async fn a_departure_records_only_the_pages_it_had_sent() {
     );
 }
 
-/// A discard request belongs to ONE scope, and only that scope's walk may
-/// take it.
-///
-/// The walk-end drain used to take every outstanding request. A loss recorded
-/// against scope A after A's own walk ended is already repaired - the
-/// ack-time refusal withholds A's marker and the pre-retry discard drops its
-/// rows - but nothing cleared the request, so the next lossy walk of ANY
-/// scope carried it off and acted on it arbitrarily later, deleting a
-/// completion A had since re-earned and refusing the consumer's
-/// acknowledgement of it. Every producer of a request has a scope; so does
-/// every consumer of one.
+/// A standing loss belongs to ONE scope, and settling one scope's leaves the
+/// others for their own next lane read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_walks_drain_takes_only_its_own_scopes_discard_request() {
+async fn taking_one_scopes_loss_leaves_the_others_standing() {
     let h = harness();
     h.coverage.note_undelivered(&scope_a(), 1);
     h.coverage.note_undelivered(&scope_b(), 1);
@@ -549,14 +583,14 @@ fn delayed_publication_loss_cannot_cross_a_reset_or_discard_fence() {
                 h.coverage.invalidate_scope(&scope);
             }
             _ => {
-                h.coverage.invalidate_scope_backfill(&scope, None);
+                h.coverage.invalidate_scope_backfill(&scope);
             }
         }
         let current = h.publish(&page(&scope, "new", 2), 1);
         let before = h.coverage.undelivered_watermark(&scope);
         h.coverage.note_undelivered_publication(&old);
         assert_eq!(h.coverage.undelivered_watermark(&scope), before);
-        assert!(h.coverage.take_backfill_discards().is_empty());
+        assert!(h.coverage.take_backfill_losses().is_empty());
         assert_eq!(h.coverage.backfill_in_flight(), 1);
 
         // A current loss must still request replay, even after its registration
@@ -567,14 +601,7 @@ fn delayed_publication_loss_cannot_cross_a_reset_or_discard_fence() {
             h.coverage.undelivered_watermark(&scope),
             before.after_loss(1)
         );
-        assert_eq!(
-            h.coverage
-                .take_backfill_discards()
-                .into_iter()
-                .map(|request| request.scope)
-                .collect::<Vec<_>>(),
-            vec![scope]
-        );
+        assert_eq!(h.coverage.take_backfill_losses(), vec![scope]);
     }
 }
 

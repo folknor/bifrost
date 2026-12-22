@@ -101,14 +101,12 @@ pub(crate) enum ScopeResume {
 /// Log wording for a walk, so collapsing the two plan arms into one loop
 /// does not collapse their operator-facing messages into one another.
 pub(crate) struct WalkLabels {
-    pub(crate) resume_read_failed: &'static str,
     pub(crate) unresolved_coverage: &'static str,
     pub(crate) barrier_stop: &'static str,
     pub(crate) partition_failed: &'static str,
 }
 
 const FIXED_LABELS: WalkLabels = WalkLabels {
-    resume_read_failed: "backfill resume read failed; re-walking all partitions",
     unresolved_coverage: "backfill partition completed with unresolved coverage; withholding the \
                           completion marker",
     barrier_stop: "backfill stopped at a barrier; refusing to walk any further partition of this \
@@ -117,7 +115,6 @@ const FIXED_LABELS: WalkLabels = WalkLabels {
 };
 
 const OPEN_PAGES_LABELS: WalkLabels = WalkLabels {
-    resume_read_failed: "backfill resume read failed; re-walking from page 0",
     unresolved_coverage: "backfill page completed with unresolved coverage; withholding the \
                           completion marker",
     barrier_stop: "backfill stopped at a barrier; refusing to walk any further page window of \
@@ -206,11 +203,8 @@ impl BackfillPlan {
         }
     }
 
-    /// The resume decision to use when the checkpoint READ failed, as
-    /// opposed to came back empty. Deliberately the same answer as an
-    /// absent checkpoint: a store error proves nothing about coverage, and
-    /// skipping on it would silently drop everything a prior run had not
-    /// finished.
+    /// The resume decision for a walk that must cover the whole scope whatever
+    /// is stored. Deliberately the same answer as an absent checkpoint.
     pub(crate) fn walk_from_scratch(self) -> ScopeResume {
         self.resume(None)
     }

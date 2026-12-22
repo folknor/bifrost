@@ -52,12 +52,16 @@ impl BackfillCheckpointWriter {
 
     /// The backfill lane generation this helper's resume position was read
     /// under, captured in the same writer turn. A caller that publishes its
-    /// pages itself stamps this onto its publisher
-    /// (`PagePublisher::with_lane_generation`); a position acknowledged with
+    /// pages itself hands the whole helper to its publisher
+    /// (`PagePublisher::with_backfill_attempt`); a position acknowledged with
     /// no lane generation is never written.
     #[must_use]
     pub fn lane_generation(&self) -> crate::LaneGeneration {
         self.store.permit.generation()
+    }
+
+    pub(crate) fn authority(&self) -> crate::cursor::coverage::BackfillAuthority {
+        self.store.permit.authority()
     }
 
     /// The scope's undelivered-page watermark the resume position was
@@ -67,7 +71,7 @@ impl BackfillCheckpointWriter {
     /// the walk resumes from.
     #[must_use]
     pub fn loss_baseline(&self) -> crate::cursor::UndeliveredMark {
-        self.store.permit.loss_baseline()
+        self.authority().baseline
     }
 
     /// Persist `checkpoint`, PRESERVING the account's debt ledger.

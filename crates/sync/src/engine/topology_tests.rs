@@ -180,6 +180,67 @@ async fn a_destructive_marker_resolves_only_authoritative_absence() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// A verdict that proves a folder gone condemns whatever a consumer's own
+/// backfill of it was doing. Over a store that refuses deletes that backfill is
+/// a replay, whose completion would release the purge the verdict owes, and a
+/// folder recreated under the same id would then skip its cold start.
+///
+/// Ablation: dropping the permit revocation from `ack_topology` makes the
+/// completion durable and releases the mark.
+#[tokio::test(start_paused = true)]
+async fn a_verdict_revokes_the_backfill_permit_of_a_folder_it_proves_gone() {
+    let id = AccountId("topology-permit".into());
+    let store = seeded(&id).await;
+    let fence = store.claim_attachment(&id).await.expect("claim");
+    let mut ledger = store.get_ledger(&id).await.expect("ledger");
+    ledger.owe_purge(&folder("x"), PurgeLane::Backfill);
+    store.put_ledger(&id, fence, ledger).await.expect("seed");
+    let engine = SyncEngine::builder(Arc::new(super::tests::FailingDeleteStore {
+        inner: Arc::clone(&store),
+    }) as Arc<crate::DynCheckpointStore>)
+    .build()
+    .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(account())])),
+        )
+        .await
+        .expect("attach");
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let token = first(&mut receiver)
+        .topology_token()
+        .expect("destructive token");
+    let (helper, resume) = engine
+        .backfill_checkpoint_writer(&id, folder("x"))
+        .await
+        .expect("the refused delete starts a replay");
+    assert_eq!(resume, None);
+
+    let _ = engine
+        .ack_topology(&id, token, TopologyVerdict::Reconciled)
+        .await
+        .expect("ack");
+    let completion = bifrost_types::BackfillCheckpoint {
+        scope: folder("x"),
+        partition: crate::backfill::partitioner::completion_partition(),
+        progress_marker: None,
+        progress: bifrost_types::BackfillProgress {
+            items_done: 9,
+            items_estimated: None,
+        },
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    };
+    assert!(matches!(
+        helper.persist(completion).await,
+        Err(crate::Error::Superseded)
+    ));
+    let ledger = store.get_ledger(&id).await.expect("ledger");
+    assert!(ledger.purge_owed(&folder("x"), PurgeLane::Backfill));
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// Once the only receiver holding the destructive marker departs, the
 /// receiver still live gets it again under a fresh issuance id but the same
 /// discovery id (a stage it opened stays valid), and the departed receiver's

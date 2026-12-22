@@ -306,16 +306,14 @@ fn rate_limit_host_tracks_the_api_base_host() {
     assert_eq!(host("not a url"), GRAPH_HOST);
 }
 
-/// nc-9's shape: `with_account_net` was the one constructor that
-/// hardcoded `rate_limit_host` to the production Graph host, so an
-/// injected net against a redirected base metered under the wrong
-/// bucket. It must derive from the supplied base like the others.
 #[test]
-fn with_account_net_derives_the_rate_limit_host_from_its_base() {
+fn attached_transport_derives_the_rate_limit_host_from_its_base() {
     let donor = GraphClient::new("token");
-    donor.attach_account(AccountId("with-account-net-host-probe".to_string()));
+    let donor = donor
+        .open_transport(AccountId("with-account-net-host-probe".to_string()))
+        .unwrap();
     let net = donor.account_net().expect("account net attached");
-    let client = GraphClient::with_account_net(
+    let client = GraphClient::with_net(
         net,
         "http://127.0.0.1:8181/v1.0",
         Arc::new(StaticTokenSource::new("token", None)),
@@ -1015,7 +1013,9 @@ async fn continuation_spelling_keeps_the_walk_mailbox_on_a_throttle() {
 #[test]
 fn attach_account_uses_engine_account_id() {
     let client = GraphClient::new("token");
-    client.attach_account(AccountId("engine-account".to_string()));
+    let client = client
+        .open_transport(AccountId("engine-account".to_string()))
+        .unwrap();
     let account_net = client.account_net().expect("account net attached");
     assert_eq!(
         account_net.account(),
@@ -1080,7 +1080,9 @@ fn opened_account_forwards_bandwidth_cap() {
     use bifrost_types::Account;
 
     let client = GraphClient::new("token");
-    client.attach_account(AccountId("graph-cap-forward".to_string()));
+    let client = client
+        .open_transport(AccountId("graph-cap-forward".to_string()))
+        .unwrap();
     let account = opened_shape_account(&client);
     account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(1234));
     assert_eq!(client.account_net().unwrap().bandwidth_cap(), Some(1234));
@@ -1094,20 +1096,83 @@ fn same_id_reattach_preserves_forwarded_bandwidth_cap() {
 
     let client = GraphClient::new("token");
     let id = AccountId("graph-cap-reattach".to_string());
-    client.attach_account(id.clone());
-    let account = opened_shape_account(&client);
+    let running = client.open_transport(id.clone()).unwrap();
+    let account = opened_shape_account(&running);
     account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(2345));
+    assert_eq!(running.account_net().unwrap().bandwidth_cap(), Some(2345));
+    drop(account);
+    let client = client.open_transport(id).unwrap();
+    drop(running);
     assert_eq!(client.account_net().unwrap().bandwidth_cap(), Some(2345));
-    // Keep no AccountNet clone alive across replacement: only the slot
-    // may hold the registry's weakly retained budget alive.
-    client.attach_account(id);
-    assert_eq!(client.account_net().unwrap().bandwidth_cap(), Some(2345));
-    account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(3456));
+    opened_shape_account(&client).set_bandwidth_cap(bifrost_types::BandwidthCap::new(3456));
     assert_eq!(client.account_net().unwrap().bandwidth_cap(), Some(3456));
 }
 
+#[tokio::test]
+async fn attached_transport_keeps_caller_policy_and_explicit_cloud() {
+    use bifrost_net::test_support::{ScriptedDispatch, canned, scripted_net};
+
+    let wire = ScriptedDispatch::new([canned(http::StatusCode::OK, b"{}")]);
+    let net = scripted_net(&wire, bifrost_net::NetConfig::default());
+    let mut spec = AccountSpec::new(Some(Arc::new(StaticTokenSource::new("rest", None))));
+    spec.user_agent = "caller-agent".into();
+    let mut origins = bifrost_net::TrustedOrigins::default();
+    origins.trust("https://allowed.test").unwrap();
+    spec.trusted_origins = Some(origins);
+    let seed = net.attach_account(AccountId("caller".into()), spec);
+    seed.set_priority(bifrost_types::Priority::Background);
+    let cloud = MicrosoftCloud::custom("https://graph.test/v1.0", "https://exchange.test");
+    let template = GraphClient::with_cloud_net(
+        seed.clone(),
+        cloud,
+        Arc::new(StaticTokenSource::new("other", None)),
+    );
+    assert!(template.account_net().is_none());
+    let opened = template.open_transport(AccountId("engine".into())).unwrap();
+    assert_eq!(opened.outlook_base(), "https://exchange.test");
+    let account = opened.account_net().unwrap();
+    assert_eq!(account.priority(), bifrost_types::Priority::Background);
+    assert!(Arc::ptr_eq(
+        account.token_source().unwrap(),
+        seed.token_source().unwrap()
+    ));
+    assert!(matches!(
+        account.get("https://graph.test/v1.0/me").send().await,
+        Err(bifrost_net::Error::InvalidRequest { field: "url", .. })
+    ));
+    account.get("https://allowed.test").send().await.unwrap();
+    let requests = wire.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers[http::header::USER_AGENT],
+        "caller-agent"
+    );
+    assert_eq!(
+        requests[0].headers[http::header::AUTHORIZATION],
+        "Bearer rest"
+    );
+}
+
 #[test]
-fn injected_client_retag_uses_destination_bandwidth_budget() {
+fn attached_transport_same_id_shares_live_priority_with_the_caller() {
+    let id = AccountId("original".into());
+    let seed = Net::shared_default().attach_account(id.clone(), AccountSpec::new(None));
+    let template = GraphClient::with_net(
+        seed.clone(),
+        GRAPH_API_BASE,
+        Arc::new(StaticTokenSource::new("token", None)),
+    );
+    let opened = template.open_transport(id).unwrap();
+    seed.set_priority(bifrost_types::Priority::Background);
+    assert_eq!(
+        opened.account_net().unwrap().priority(),
+        bifrost_types::Priority::Background
+    );
+    assert!(template.open_transport(AccountId("other".into())).is_err());
+}
+
+#[test]
+fn attached_transport_transfer_uses_destination_bandwidth_budget() {
     use bifrost_types::Account;
 
     let wire = bifrost_net::test_support::ScriptedDispatch::new([]);
@@ -1120,7 +1185,7 @@ fn injected_client_retag_uses_destination_bandwidth_budget() {
     let destination_id = AccountId("graph-cap-destination".to_string());
     let destination = net.attach_account(destination_id.clone(), AccountSpec::new(None));
     destination.set_bandwidth_cap(bifrost_types::BandwidthCap::new(2222));
-    let client = GraphClient::with_account_net(
+    let client = GraphClient::with_net(
         source.clone(),
         "https://graph.microsoft.com/v1.0",
         Arc::new(StaticTokenSource::new("token", None)),
@@ -1128,7 +1193,7 @@ fn injected_client_retag_uses_destination_bandwidth_budget() {
     let budget = client.mailbox_budget();
     let key = client.concurrency_key(&source);
     let client = client.open_transport(destination_id.clone()).unwrap();
-    // Retagging changes accounting, not which mailbox this client names.
+    // The original mailbox still owns its budget and concurrency key.
     assert_eq!(client.mailbox_budget(), budget);
     assert_eq!(client.concurrency_key(&source), key);
     let attached = client.account_net().unwrap();
@@ -1154,12 +1219,12 @@ async fn injected_graph_transport_refuses_a_second_engine_id() {
     let net = bifrost_net::test_support::scripted_net(&wire, bifrost_net::NetConfig::default());
     let token: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
     let seed = net.attach_account(seed_id, AccountSpec::new(Some(Arc::clone(&token))));
-    let template = GraphClient::with_account_net(
+    let template = GraphClient::with_net(
         seed.clone(),
         "https://graph.microsoft.com/v1.0",
         Arc::clone(&token),
     );
-    let sibling = GraphClient::with_account_net(seed, "https://graph.microsoft.com/v1.0", token);
+    let sibling = GraphClient::with_net(seed, "https://graph.microsoft.com/v1.0", token);
     let derived = template.for_shared_mailbox("shared");
     let first = AccountId("first".into());
     let second = AccountId("second".into());
@@ -1185,22 +1250,14 @@ async fn injected_graph_transport_refuses_a_second_engine_id() {
     assert_eq!(inherited.priority(), bifrost_types::Priority::Background);
 }
 
-/// Every reopen calls `attach_account` again with the same engine
-/// id. `Net` mints a fresh registration token per attach and no
-/// longer unregisters a previous one, so the displaced handle has
-/// to be detached explicitly or the host bucket leaks an attach
-/// count per cycle and is never reclaimed.
-/// `GraphClient::new` rides the process-wide `Net`, so this keys
-/// on a meter entry for an id no other test touches rather than on
-/// the shared `GRAPH_HOST` bucket.
 #[test]
 fn reattaching_the_same_engine_id_does_not_leak_registrations() {
-    let client = GraphClient::new("token");
+    let template = GraphClient::new("token");
     let id = AccountId("graph-reattach-leak-probe".to_string());
-    let net = client.inner.net.clone().expect("default client owns a Net");
-
-    for _ in 0..3 {
-        client.attach_account(id.clone());
+    let net = Net::shared_default();
+    let mut client = template.open_transport(id.clone()).unwrap();
+    for _ in 0..2 {
+        client = template.open_transport(id.clone()).unwrap();
     }
     bifrost_net::MeterSink::record_bytes_in(net.meter().as_ref(), &id, 5);
     assert_eq!(net.meter().account(id.clone()).bytes_in(), 5);
@@ -1216,16 +1273,12 @@ fn reattaching_the_same_engine_id_does_not_leak_registrations() {
 
 /// A reopen's transport is its own: building, failing and dropping the
 /// replacement leaves the running account's handle, priority and
-/// registration exactly as they were, and the template slot unwritten.
+/// registration exactly as they were, and the template unable to send.
 #[test]
 fn a_discarded_reopen_leaves_the_running_transport_untouched() {
     let template = GraphClient::new("token");
     let id = AccountId("graph-discarded-reopen-probe".to_string());
-    let net = template
-        .inner
-        .net
-        .clone()
-        .expect("default client owns a Net");
+    let net = Net::shared_default();
 
     let running = template.open_transport(id.clone()).unwrap();
     let running_net = running.account_net().expect("running account attached");
@@ -1237,10 +1290,7 @@ fn a_discarded_reopen_leaves_the_running_transport_untouched() {
     drop(replacement_net);
     drop(replacement);
 
-    assert!(
-        template.account_net().is_none(),
-        "the template slot is unwritten"
-    );
+    assert!(template.account_net().is_none(), "the template cannot send");
     let still = running.account_net().expect("running account attached");
     assert_eq!(still.priority(), bifrost_types::Priority::Background);
     bifrost_net::MeterSink::record_bytes_in(net.meter().as_ref(), &id, 5);

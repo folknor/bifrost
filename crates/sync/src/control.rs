@@ -501,8 +501,8 @@ impl SyncControl {
     /// store answers that generation AND exactly this checkpoint as the lane's
     /// row: for a backfill lane the row the store selects, so a surviving
     /// sibling partition the store does not select is refused, an
-    /// under-report. A backfill row is refused, too, while any discard request
-    /// for its scope stands. A change row is refused while
+    /// under-report. A backfill row is refused, too, while a page loss of its
+    /// scope is unsettled or its rows owe a purge. A change row is refused while
     /// its scope is out of service (`Self::condemn_change_exposure`), until an
     /// establishment installs it again. A retired lane, one being
     /// retired, a store that cannot answer, a writer that cannot load its
@@ -601,11 +601,11 @@ impl SyncControl {
     /// Only the checkpoints field is written, so this never races a
     /// quiescence publication into an older generation or flag.
     ///
-    /// A backfill row is refused while any discard request condemns its
-    /// scope's rows (`PendingCoverage::admit_backfill_announce`): the
-    /// engine has already decided to delete them, and `pause` withholds a row
-    /// condemned to a later delete as it withholds one already gone. Answers
-    /// whether the row was announced.
+    /// A backfill row is refused while a page loss of its scope stands
+    /// (`PendingCoverage::admit_backfill_announce`): settling it may delete
+    /// the row, and `pause` withholds a row that may be condemned to a later
+    /// delete as it withholds one already gone. Answers whether the row was
+    /// announced.
     pub(crate) fn announce_durable(&self, checkpoint: Checkpoint) -> bool {
         if let Checkpoint::Backfill(row) = &checkpoint {
             let scope = row.scope.clone();
@@ -776,7 +776,7 @@ impl SyncControl {
         claim: crate::cursor::CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
         lineage: &crate::cursor::coverage::LineageClaim,
-        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        walk: Option<crate::cursor::coverage::BackfillAuthority>,
         terminal: bool,
         chain: Option<crate::cursor::ChainPosition>,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
@@ -784,7 +784,7 @@ impl SyncControl {
             checkpoint,
             claim,
             expected_fence,
-            walk_watermark,
+            walk,
             lineage,
             terminal,
             chain,
@@ -808,7 +808,10 @@ impl SyncControl {
             claim,
             expected_fence,
             lineage,
-            walk_watermark,
+            walk_watermark.map(|baseline| crate::cursor::coverage::BackfillAuthority {
+                baseline,
+                floor: self.inner.publications.backfill_floor(),
+            }),
             terminal,
             None,
         )
@@ -822,7 +825,7 @@ impl SyncControl {
     pub(crate) fn publish_walk_marker_if_fence(
         &self,
         checkpoint: Checkpoint,
-        walk_watermark: crate::cursor::UndeliveredMark,
+        walk: crate::cursor::coverage::BackfillAuthority,
         expected_fence: crate::cursor::ScopeFence,
         lane_generation: Option<crate::LaneGeneration>,
     ) -> Result<crate::cursor::AckToken, crate::cursor::CoverageClaim> {
@@ -834,7 +837,7 @@ impl SyncControl {
                 generation: crate::cursor::PendingCoverage::initial_generation(),
             },
             expected_fence,
-            Some(walk_watermark),
+            Some(walk),
             &crate::cursor::coverage::LineageClaim::Current,
             false,
         )
@@ -1614,9 +1617,9 @@ mod tests {
         })
     }
 
-    /// A recorded loss condemns its scope's backfill rows to a later discard:
-    /// they leave the pause snapshot when it is recorded, and no backfill row
-    /// of the scope announces while the request is current. Another scope and
+    /// A recorded loss puts its scope's backfill rows in doubt: they leave the
+    /// pause snapshot when it is recorded, and no backfill row of the scope
+    /// announces while it stands. Another scope and
     /// the change lane are untouched. Bites: without the hook the condemned
     /// row stays, and without the announce check it comes back.
     #[test]
@@ -1861,7 +1864,7 @@ mod tests {
 
         let coverage = control.publication_ledger();
         assert!(coverage.delivery_gap(&CursorScope::Account).is_some());
-        assert!(coverage.outstanding_backfill_discards().is_empty());
+        assert!(coverage.standing_backfill_losses().is_empty());
         let mut pause = control.pause();
         let std::task::Poll::Ready(result) = futures::poll!(&mut pause) else {
             panic!("no receiver can obtain the unread live token");

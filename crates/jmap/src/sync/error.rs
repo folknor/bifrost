@@ -1845,6 +1845,13 @@ fn convert_problem(
         TransmissionState::Acknowledged,
     )))
     .push_cause(Cause::Wire(wire_for_problem(details.error())));
+    if let Some(stop) = transport
+        .as_ref()
+        .and_then(crate::core::transport::TransportError::net)
+        .and_then(bifrost_net::account_error::retry_stop_text)
+    {
+        builder = builder.text(stop);
+    }
     if let Some(status) = status_u16 {
         builder = builder.status(Some(status));
     }
@@ -3248,6 +3255,11 @@ mod tests {
             Some(bifrost_types::RetryHint::Until(
                 received + Duration::from_secs(45)
             ))
+        );
+        assert!(
+            err.support_consented()
+                .support_text
+                .contains(&"attempts=1 stop_reason=AttemptBudget")
         );
         // The generic net mapping reaches the same kind and hint, so pin
         // the one thing only the problem-details path can produce: the

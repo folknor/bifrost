@@ -208,6 +208,7 @@ impl DavDispatch {
         let mut trusted_origins = bifrost_net::TrustedOrigins::default();
         // An invalid base leaves an empty, fail-closed credential policy.
         let _ = trusted_origins.trust(&base_url);
+        let net = net.with_server_url_for_tracing(&base_url);
         let base_url = crate::DavHref::parse(&base_url).map_err(|_| base_url);
         Self {
             net,

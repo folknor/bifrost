@@ -674,8 +674,8 @@ loss noted, which with the sweep already inert is the same forfeiture as a
 receiver dropped at detach. This includes a page racing delivery close before
 control stop: closing delivery does not fence acknowledgements of already
 sent pages or prove retained resume rows stop before that unsent page.
-Retiring only its receipt cannot establish that proof. The discard deliberately favors
-replaying the scope over silently missing messages. A retired page may have
+Retiring only its receipt cannot establish that proof. Recording the loss
+deliberately favors replaying pages over silently missing messages. A retired page may have
 folded an older page the consumer already holds; that older page's
 acknowledgement still persists its checkpoint together with its own prefix's
 debt (see "Supersession FOLDS" in [coverage.md](coverage.md)), so the retirement loses only proof, which costs
@@ -689,8 +689,8 @@ to end, not to keep receiving events from a mailbox they removed.
 Checkpoint-bearing inventory pages and completion markers recheck ownership
 through the same `PendingCoverage::with_scope_fence` send operation as
 checkpoint-free inventory. For backfill pages and markers the guard also verifies
-that the publication remains registered and is not excluded by a backfill
-discard fence. This matters because a bounded discard leaves the producer's
+that the publication remains registered and is not excluded by the backfill
+lane's fence. This matters because settling a lost page leaves the producer's
 scope fence unchanged. Change-lane pages are not rechecked for registration: a
 concurrent live publication on the same stream may supersede the entry between
 registration and send, folding its claim into the survivor, and suppressing the
@@ -904,13 +904,13 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   lane's rows first settles any legacy bare purge mark on that lane. The
   backfill lane: `get_backfill`, permit issue, consumer `persist`, and a
   backfill acknowledgement. The change lane: the change-cursor read,
-  `PersistEstablished`, `ReattachInsert`, and a change acknowledgement. A
-  lost-page discard does not settle: it writes no row, and a settle failure
-  ahead of it would skip the fence it raises. Settling persists the mark,
+  `PersistEstablished`, `ReattachInsert`, and a change acknowledgement.
+  Settling persists the mark,
   deletes the lane's rows, and only then writes a ledger without that lane's
-  mark. Until it succeeds, the request fails with the store error. The
-  orchestrator walks or establishes from scratch on a resume-read error, and
-  an acknowledgement fails as a store failure. The marks are durable, so a
+  mark. Until it succeeds, a change-lane request fails with the store error.
+  A backfill lane read that meets a refused delete starts a replay instead,
+  whose rows are written under the mark (see "A lost page and the stored
+  position" in [backfill.md](backfill.md)). The marks are durable, so a
   later attachment is bound by them too. The lanes are owed apart because the
   change read gates attach: a folder whose backfill rows the store keeps
   refusing to delete must not keep the account from attaching. A refused

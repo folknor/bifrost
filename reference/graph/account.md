@@ -19,20 +19,18 @@ The client speaks `v1.0` only.
 
 ## Per-open transport
 
-Pass your [`Net`](../net.md#two-tier-handle) to
-`GraphClient::with_net(net, api_base, source)` or
-`GraphClient::with_cloud_net(net, cloud, source)` to choose proxy routing,
-TLS trust and the bandwidth registry. Both use the same attachment policy as
-`with_source` and `with_cloud` on `Net::shared_default()`. Graph sets the
-account's rate bucket, trusted Graph origin and execution budget on each open.
+Both `GraphClient::with_net(net, api_base, source)` and
+`GraphClient::with_cloud_net(net, cloud, source)` accept a parent
+[`Net` or an attached `AccountNet`](../net.md#two-tier-handle). The factory
+keeps a template. Each `open` calls `open_transport` to create a client
+with the template's mailbox route, identity, sources and cloud. Only that
+client can send. The last handle releases the registration. Admitted work
+and push cleanup may still use it after `close`.
 
-The factory's client is a template that no opened account sends on. Every
-`open` first calls `open_transport`, which forks the template into a client
-of its own (same mailbox route, identity, sources and cloud, its own
-transport slot) and attaches only the fork. With a parent `Net`, the fork
-gets a fresh `AccountNet` registration and the template slot is never
-written. The last clone of that handle releases its registration; `close`
-does not detach it, since admitted work and push cleanup may still use it.
+Pass a `Net` to choose proxy routing, TLS trust and the bandwidth registry.
+Graph creates a fresh registration on each open with the same policy as
+`with_source` and `with_cloud` on `Net::shared_default()`. Graph sets the
+account's rate bucket, trusted Graph origin and execution budget.
 
 A reopen that fails after attach (a profile 500, a `page_owner` read, the
 owner-mismatch refusal, folder discovery), is dropped mid-open, or is
@@ -44,20 +42,16 @@ keyed by account id. The template's token source is coordinated once at
 construction, so overlapping registrations share one token cache and one
 refresh flight.
 
-`attach_account` on a client that already holds a handle installs the
-replacement and then `detach()`es the displaced one: `Net::attach_account`
-issues a distinct token per call and never unregisters an earlier one, and
-detaching after the install keeps shared counts from reaching zero.
+Pass an `AccountNet` to keep your own registration and policy. The handle
+supplies the REST token source. The constructor's `source` still supplies
+the fallback for Outlook on the same origin. The original account id stays
+the fallback mailbox key even when the engine assigns another id.
 
-A client built with `with_account_net` or `with_cloud_account_net` keeps
-the supplied handle's policy and has no parent `Net` to attach to.
-Every client built from clones of the same seed binds to the first engine
-account id presented to `open`; the first open retags the transport if
-necessary, and later opens under that id share it. The binding survives a
-failed open so the original account can retry on the same registration. A
-different id gets a configuration error before any provider request, so
-opening a second account leaves the first one's registration and meters
-intact.
+Net [shares the first open](../net/account.md#registration-and-release)
+across all clients you build from clones of that handle. A failed discovery
+still reserves that id for retry. A different id gets a configuration error
+before any provider request, so opening a second account leaves the first
+account's registration and meters intact.
 
 ## Factory configuration
 
@@ -100,7 +94,7 @@ shared mailboxes and an optional `PublicFolderScope`:
 `account::MicrosoftCloud` owns the validated Graph REST base and the Outlook
 Autodiscover and EWS base together. Constructors are `global()`, `us_gov()`
 (GCC High, L4), `us_gov_dod()` (L5), `china()` and `custom(graph, outlook)`.
-`GraphClient::with_cloud`, `with_cloud_net` and `with_cloud_account_net`
+`GraphClient::with_cloud` and `with_cloud_net`
 configure both endpoints. GCC uses the global cloud:
 
 | Cloud | Graph REST | Outlook |
@@ -142,8 +136,7 @@ mints the `AdmittedUrl` proof wrapped by `origin.rs`. The account also sets
 `AccountNet::admitted_request`, so the transport refuses the bearer anywhere
 else (see [net/routing.md "Credential destination admission"](../net/routing.md#credential-destination-admission)).
 That does not replace the per-target gate: Outlook credentials are selected
-by a `HopPolicy`, and a handle injected through `with_account_net` keeps the
-restriction its owner gave it.
+by a `HopPolicy`, and a supplied `AccountNet` keeps its own restriction.
 
 Each configured base is parsed into a `Base` at construction (http or https,
 a host, no userinfo) or stored as unusable, and every request on that surface
@@ -156,9 +149,8 @@ origin equality with the base and no userinfo, parsed or as written. The
 `AdmittedUrl` is sent as its own serialization.
 
 Every send path takes its transport from `attached_net`, and an EWS lane
-from `public_folder::ews_client`. A client without an attached `AccountNet`
-cannot occur, so an empty or poisoned slot is `Internal(InvariantViolated)`,
-never `Network(Unsent)`, which the engine would retry forever. The EWS
+from `public_folder::ews_client`. Sending on a template fails with
+`Internal(InvariantViolated)` because retrying cannot attach it. The EWS
 session reports it as `PushSessionEvent::Failed`; best-effort public-folder
 discovery reports it as an operator warning.
 
@@ -283,8 +275,8 @@ so those transitions live on the registry holding the relevant lock.
 - **`PublicFolders`**: policy, routing and metadata snapshot, discovery
   completeness and the bounded item-class cache.
 - **Priority and bandwidth**: `set_priority` and `set_bandwidth_cap` delegate
-  to the account's own `AccountNet` fork. Same-id reattachment keeps the
-  bandwidth budget; cross-id retagging selects the destination budget.
+  to the opened client's `AccountNet`. The engine id selects the
+  bandwidth budget.
 
 Reopen is engine-delegated. A replacement has fresh caches, lane lease, EWS
 ledger, pending gaps and shutdown token; the engine drains the retiring

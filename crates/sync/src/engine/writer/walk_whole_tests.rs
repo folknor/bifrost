@@ -418,7 +418,10 @@ async fn ckpt_l2b_stale_walk_not_whole_keeps_replacement_authority() {
     let permit = permits.issue(
         account.clone(),
         scope(),
-        coverage.undelivered_watermark(&scope()),
+        crate::cursor::coverage::BackfillAuthority {
+            baseline: coverage.undelivered_watermark(&scope()),
+            floor: coverage.backfill_floor(),
+        },
         fresh.generation,
     );
 

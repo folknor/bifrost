@@ -396,6 +396,10 @@ async fn poll_cadence_failure_breaks_a_quiet_run_and_honours_the_server_wait() {
     use bifrost_types::{RetryHint, ServerCause};
     use tokio::time::Instant;
 
+    #[cfg(feature = "metrics")]
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    #[cfg(feature = "metrics")]
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let scope = CursorScope::Folder(bifrost_types::FolderId("archive".into()));
     let mut stub = StubAccount::new(vec![scope.clone()]);
     let (tx, mut polls) = mpsc::unbounded_channel();
@@ -431,6 +435,20 @@ async fn poll_cadence_failure_breaks_a_quiet_run_and_honours_the_server_wait() {
     }
     shutdown.cancel();
     poll.await.unwrap();
+    #[cfg(feature = "metrics")]
+    {
+        let expected =
+            metrics::Key::from_parts("bifrost_sync_retries_total", &[("source", "poll")]);
+        assert!(
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .iter()
+                .any(|(key, _, _, value)| key.key() == &expected
+                    && *value == metrics_util::debugging::DebugValue::Counter(1))
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

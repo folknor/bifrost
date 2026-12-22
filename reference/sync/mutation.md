@@ -305,8 +305,9 @@ part of the move itself, so the trait's default impl forwards to
 workaround. The read-back guard is unchanged either way - it
 reconciles membership of `destination`, the property that says the
 move landed, and does not separately re-verify absence from `source`.
-Uncertain EWS bulk moves remain `Unconfirmed` without source-id read-back.
-The original EWS id cannot correlate the resulting destination item. Moves
+For an uncertain move the campaign asks the submitting account's
+[`can_read_back_move`](../types/account.md#mutation-reassertion) about the
+item. A refusal leaves it `Unconfirmed` without source-id read-back. Moves
 never reassert: source membership cannot authorize another COPY after partial
 completion.
 

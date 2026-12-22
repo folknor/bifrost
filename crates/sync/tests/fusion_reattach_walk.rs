@@ -156,6 +156,67 @@ async fn a_fused_scope_not_proved_exhausted_is_still_walked_on_the_next_attach()
     assert_eq!(announced, 1);
 }
 
+/// Neither scope supports a rebaseline sweep. Only the position whose
+/// continuation covers the prefix can earn completion. The protocol tags
+/// deliberately suggest the opposite answer in both cases.
+#[tokio::test(start_paused = true)]
+async fn resume_prefix_proof_controls_both_demand_and_completion() {
+    let covered = CursorScope::Folder(bifrost_types::FolderId("covered".into()));
+    let exposed = CursorScope::Folder(bifrost_types::FolderId("exposed".into()));
+    let id = AccountId("prefix".into());
+    let store = Arc::new(InMemoryCheckpointStore::default());
+    let fence = store.claim_attachment(&id).await.expect("seed");
+    let mut position = cursor_for(&exposed, b"page");
+    position.server_state.protocol = bifrost_types::ProtocolKind::Imap;
+    for cursor in [cursor_for(&covered, b"page"), position] {
+        store
+            .put_change_cursor(&id, fence, cursor)
+            .await
+            .expect("seed");
+    }
+    let mut account = fused_account(&covered, PartitionEnd::Exhausted);
+    account.scopes.push(exposed.clone());
+    account.resume_inventory = true;
+    account.resume_inventory_state = Some(b"page");
+    account.inventory_resume_covers_prefix = |cursor| {
+        cursor.server_state.bytes == b"page"
+            && matches!(&cursor.scope, CursorScope::Folder(folder) if folder.0 == "covered")
+    };
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("engine");
+    let factory = Arc::new(common::StubFactory::queue(vec![Arc::new(account)]));
+    engine.attach(id.clone(), factory).await.expect("attach");
+    let demands = engine.rebaseline_demands(&id).await.expect("demands");
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    drain_and_ack(&engine, &id, &mut receiver).await;
+    engine.detach(&id).await.expect("detach");
+    for scope in [&covered, &exposed] {
+        assert_eq!(
+            store.get_change_cursor(&id, scope).await.expect("cursor"),
+            Some(cursor_for(scope, b"fused"))
+        );
+        assert_eq!(
+            store
+                .get_backfill(&id, scope)
+                .await
+                .expect("completion")
+                .is_some(),
+            scope == &covered,
+            "{scope:?}"
+        );
+    }
+    assert_eq!(demands.len(), 1);
+    assert_eq!(
+        demands[0].target,
+        bifrost_sync::RebaselineTarget::Scope(exposed)
+    );
+    assert_eq!(
+        demands[0].reason,
+        bifrost_sync::RebaselineReason::UntrustedInventoryResume
+    );
+}
+
 /// A fusion walk interrupted after an acknowledged page position continues from
 /// it at the next attach, and once the continued walk's end is acknowledged the
 /// scope is complete: the attach after that lists nothing.

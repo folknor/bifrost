@@ -123,51 +123,39 @@ selects credentials after origin admission ([routing.md](routing.md#hop-policy))
 
 ## Registration and release
 
-Every `attach_account` mints a monotone registration token held by its
-`AccountNet`. `AccountNet::detach()` removes that exact registration,
-decrements the meter's per-id attach count, and decrements the governor for
-only the hosts that attachment registered. `AccountNetInner` runs the same
-teardown on `Drop` when the last clone goes. Google and Graph call
-`detach()`; JMAP relies on `Drop` when its client and transport are dropped.
+Each `Net::attach_account` assigns a monotone token to one registration.
+`AccountNet::detach()` releases that token, one meter attachment and only
+the host references that registration owns. The last clone does the same
+on drop. Releasing an absent token does nothing, so an old handle cannot
+detach a replacement under the same id. Without a handle,
+`Net::detach_account(id)` releases the oldest registration for that id.
 
-Keying on the token is what makes two live handles under one `AccountId`
-safe: a stale `Drop` cannot detach the replacement. `detach_registration`
-returns before touching meter or governor once its token is absent, so a
-`Drop` after `detach()` or after a cross-id `retag` is a no-op.
-`Net::detach_account(id)` is the id-only entry point and removes one
-registration. Host buckets and meter counters are reclaimed after their
-final matching detach.
+`AccountTransport::open(id, defaults)` lets a protocol factory accept
+either kind of transport. A parent `Net` calls `defaults(&id)` for a fresh
+`AccountSpec` on each open. An existing `AccountNet` skips the defaults and
+shares one registration for the first engine id across all clones. Opening
+another id returns `None`, even through the opened handle itself.
+Each clone keeps its own tracing host.
 
-`AccountNet::bind_account(id)` binds an injected seed once across its clones:
-it returns the bound handle for the first engine id and `None` for a
-different one. The bound handle keeps the binding if passed on as a seed.
+When the first open supplies a different id, net transfers the registration.
+For a direct handoff outside a factory, call
+`account.transfer_registration(new_id)`. This consumes the handle.
+The same id keeps the original owner. A different id has these effects:
 
-`AccountNet::retag(new_id)` re-mints a handle under an engine-minted id, for
-factories whose consumer built the `AccountNet` ahead of time through
-`*Client::with_account_net`. Its rules:
+- Net retires the source token and registers the same hosts under a fresh
+  token. Even a transfer back to the original id leaves old clones unable
+  to detach the current owner. The governor keeps its reference counts.
+- The meter transfers one attachment count. The new handle shares the
+  complete request policy and starts at the source's current priority.
+- New admissions use the destination bandwidth budget. Outstanding grants
+  stay with the source budget after its handle drops.
+- A stale source gives the destination an inert meter and no token. It
+  cannot acquire another registration's counters or release its hosts.
 
-- The source token is retired; the host entry moves under `new_id` with a
-  fresh token, so an A-to-B-to-A cycle cannot restore a stale A handle's
-  teardown authority.
-- The meter moves one attach count from the old id to the new one, so a
-  retag never inflates the total.
-- Token source, retry policy and priority are inherited. Governor refcounts
-  are per host and untouched.
-- Future admissions use the destination id's bandwidth budget; outstanding
-  source grants stay with the source budget, even after the old handle
-  drops.
-- A same-id retag returns the receiver itself. Two `AccountNetInner` owners
-  of one token would let whichever dropped first release what the other
-  depends on.
-- A cross-id retag whose source token is gone returns an inert handle with
-  no registration, so repeating a retag on a stale source cannot hand out
-  the live destination token. Its detach and `Drop` do nothing.
-
-Token removal or movement and meter-count changes serialize under the
-registration lock, always taken before the meter lock, so a concurrent
-detach cannot miss a retagged meter attachment. `AccountNet` caches its
-`AccountMeter` at attach or retag; after the final detach a cached handle
-keeps a frozen counter snapshot while new lookups return zero.
+Net takes the registration lock before the meter lock for changes to
+tokens and meter counts. It caches the `AccountMeter` before publishing a
+registration. After the final detach, the cached handle keeps a counter
+snapshot while new lookups return zero.
 
 ## Dispatch seam and test support
 

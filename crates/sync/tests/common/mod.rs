@@ -493,9 +493,11 @@ pub struct StubAccount {
     /// How `establish_initial_cursor` answers. Default: `Ready` with a fresh
     /// envelope-valid cursor.
     pub establishment: fn(&CursorScope) -> CursorEstablishment,
+    pub payload_schema: Option<bifrost_types::cursor::PayloadSchema>,
     pub cursor_selection_changed: fn(&ChangeCursor) -> bool,
     /// Answer for `cursor_continuity_lost`. Default: no cursor lost it.
     pub cursor_continuity_lost: fn(&ChangeCursor) -> bool,
+    pub can_read_back_move: fn(&ObjectId, &AccountError) -> bool,
     /// Answer for `inventory_partitioning(scope)`.
     pub partitioning: InventoryPartitioning,
     /// Hook for `inventory_partition_stream`. Default: empty stream.
@@ -514,6 +516,7 @@ pub struct StubAccount {
     /// Optional classifier override for testing disagreement with the resume
     /// stream hook. `None` keeps both answers aligned through `resume_inventory`.
     pub resume_inventory_classifier: Option<bool>,
+    pub inventory_resume_covers_prefix: fn(&ChangeCursor) -> bool,
     /// Hook for `changes_stream`. Default: empty stream.
     pub changes_hook: Option<ChangesHook>,
     /// Local capacity check before a registered changes drive.
@@ -674,6 +677,9 @@ pub struct StubAccount {
     /// it releases its items once the value turns true. Level-triggered, so a
     /// stream opened after the release does not park. Default `None`.
     pub rebaseline_hold: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How long the n-th rebaseline enumeration (from zero) works before it
+    /// yields. Default `None`.
+    pub rebaseline_delay: Option<fn(usize) -> std::time::Duration>,
     /// The same hold in front of `inventory_partition_stream`, so a backfill
     /// page can be made to arrive after a point the test chooses.
     pub partition_hold: Option<tokio::sync::watch::Receiver<bool>>,
@@ -832,7 +838,9 @@ impl StubAccount {
             scopes,
             establishment: |scope| CursorEstablishment::Ready(cursor_for(scope, b"stub-ready")),
             cursor_selection_changed: |_| false,
+            payload_schema: None,
             cursor_continuity_lost: |_| false,
+            can_read_back_move: |_, _| true,
             partitioning: InventoryPartitioning::Full,
             versioned_flags_error: None,
             bulk_flags_script: Mutex::new(None),
@@ -846,6 +854,7 @@ impl StubAccount {
             resume_inventory: false,
             resume_inventory_state: None,
             resume_inventory_classifier: None,
+            inventory_resume_covers_prefix: |_| false,
             changes_hook: None,
             defer_establishment_hook: None,
             establishment_concurrency: None,
@@ -893,6 +902,7 @@ impl StubAccount {
             cursor_identity: None,
             rebaseline_hook: None,
             rebaseline_hold: None,
+            rebaseline_delay: None,
             partition_hold: None,
             rebaseline_tail_hold: None,
             rebaseline_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -952,6 +962,10 @@ impl AccountFactory for StubFactory {
 }
 
 impl Account for StubAccount {
+    fn can_read_back_move(&self, target: &ObjectId, error: &AccountError) -> bool {
+        (self.can_read_back_move)(target, error)
+    }
+
     fn flag_target(
         &self,
         target: &ObjectId,
@@ -962,6 +976,14 @@ impl Account for StubAccount {
             return hook(target, observed, op);
         }
         bifrost_types::flag_target_state(observed, op)
+    }
+
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        self.payload_schema
+            .map_or(Ok(()), |schema| schema.open(cursor).map(drop))
     }
 
     fn cursor_selection_changed(&self, cursor: &ChangeCursor) -> bool {
@@ -1158,6 +1180,10 @@ impl Account for StubAccount {
             .unwrap_or_else(|| self.resumes_inventory(cursor))
     }
 
+    fn inventory_resume_covers_prefix(&self, cursor: &ChangeCursor) -> bool {
+        (self.inventory_resume_covers_prefix)(cursor)
+    }
+
     fn cursor_identity(&self, cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
         self.cursor_identity.and_then(|classify| classify(cursor))
     }
@@ -1338,14 +1364,20 @@ impl Account for StubAccount {
     }
 
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
-        self.rebaseline_calls
+        let call = self
+            .rebaseline_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let items = self
             .rebaseline_hook
             .as_ref()
             .map(|hook| hook(cursor))
             .unwrap_or_default();
-        let stream = held(self.rebaseline_hold.clone(), items);
+        let mut stream = held(self.rebaseline_hold.clone(), items);
+        if let Some(delay) = self.rebaseline_delay {
+            let work = stream::once(tokio::time::sleep(delay(call)))
+                .filter_map(|()| async move { None::<InventoryEvent> });
+            stream = Box::pin(work.chain(stream));
+        }
         let Some(mut tail) = self.rebaseline_tail_hold.clone() else {
             return stream;
         };

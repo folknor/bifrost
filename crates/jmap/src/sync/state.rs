@@ -41,7 +41,7 @@ pub(crate) const PAYLOAD_ENVELOPE_VERSION: u32 = 3;
 /// Both bumps so far changed ids, so the default history (every retired
 /// version resets the account) is their declaration. A bump that keeps ids
 /// valid declares what it needs through `PayloadSchema::with_history`.
-const PAYLOAD: PayloadSchema = PayloadSchema::new(
+pub(super) const PAYLOAD: PayloadSchema = PayloadSchema::new(
     ProtocolKind::Jmap,
     bifrost_types::PayloadVersion::new(PAYLOAD_ENVELOPE_VERSION),
 );

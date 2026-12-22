@@ -3,13 +3,21 @@
 //!
 //! One worker per attachment. For each outstanding scope demand whose scope
 //! has an installed continuation it runs attempts (ruling 13 of the design):
-//! holding the scope's establishment owner and drive lease, Begin to every
-//! live numbered receiver (the attempt's cohort) in the cut that closes the
-//! scope's observation gate, the provider's authoritative enumeration of the
-//! installed cursor's domain on tagged pages to the cohort only, then the
-//! writer's splice: a complete End carrying the provider's rebased cursor R,
-//! installed at the next chain position. Anything less ends the attempt with
-//! a tokenless incomplete End and a backoff; the demand stays.
+//! holding the scope's establishment owner, Begin to every live numbered
+//! receiver (the attempt's cohort) in the cut that closes the scope's
+//! observation gate, the provider's authoritative enumeration of the
+//! installed cursor's domain on tagged pages to the cohort only, then, under
+//! the scope's drive lease, the writer's splice: a complete End carrying the
+//! provider's rebased cursor R, installed at the next chain position.
+//! Anything less ends the attempt with a tokenless incomplete End and a
+//! backoff; the demand stays.
+//!
+//! The lease is taken for the splice only. An Outlook user expects new mail to
+//! arrive while the mailbox is verified, so polls and pushes keep publishing
+//! during the walk. That needs no comparison of R with the live position: R
+//! closes over the walk's own entries (`Account::rebaseline_stream`), the End
+//! replaces the domain with exactly those, and the drives after it report
+//! everything since R again, whatever was published in between.
 //!
 //! Every publication of an attempt is made in the registry cut that rechecks
 //! the continuation key the attempt sampled (registry generation, scope
@@ -41,6 +49,21 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A provider that cannot classify the installed cursor will not learn to
 /// before a replacement; retry rarely.
 const UNSUPPORTED_BACKOFF: Duration = Duration::from_secs(1800);
+/// The longest wait a costly failed walk earns (`Attempt::Incomplete`).
+const MAX_COST_BACKOFF: Duration = Duration::from_secs(3600);
+/// Attempts walking at once. Each holds a sync permit for its whole walk, so
+/// an account with many folders to verify must not spend them all: the polls
+/// that bring new mail need the rest.
+const MAX_ATTEMPTS: usize = 2;
+
+/// [`MAX_ATTEMPTS`], or fewer where the provider can walk fewer scopes at once
+/// and still poll. An IMAP walk keeps a session for its length, and at the
+/// default pool size a second one would leave no session for new mail.
+fn walk_ceiling(account: &dyn Account) -> usize {
+    account
+        .establishment_concurrency()
+        .map_or(MAX_ATTEMPTS, |walks| walks.get().min(MAX_ATTEMPTS))
+}
 /// The worker's level-triggered tick while any demand is outstanding.
 const TICK: Duration = Duration::from_secs(30);
 
@@ -49,8 +72,11 @@ enum Attempt {
     /// A complete End reached these cohort members; the demand settles when
     /// one acknowledges it.
     Delivered(Held),
-    /// The attempt ended without a complete End.
-    Incomplete,
+    /// The attempt ended without a complete End. When the provider's walk is
+    /// what failed, how long it ran: the next one waits at least as long, so
+    /// a mailbox that can never be verified does not spend all its quota on
+    /// trying. Zero for an interruption from this side.
+    Incomplete(Duration),
     /// The provider cannot rebaseline this cursor.
     Unsupported,
     /// No installed continuation, or the view moved while planning.
@@ -81,7 +107,15 @@ struct ReadinessRetry {
 struct ScopeState {
     not_before: Option<tokio::time::Instant>,
     backoff: Option<Duration>,
+    /// The continuation the last attempt ran on. Its backoff says nothing
+    /// about another one: a folder whose selection was replaced is repaired
+    /// without waiting out what the old one cost.
+    failed_on: Option<ContinuationKey>,
     readiness: Option<ReadinessRetry>,
+    /// When this scope last took an attempt slot. The slots are few, so the
+    /// scope that waited longest goes first; otherwise a few folders that keep
+    /// failing would hold a healthy one off for good.
+    attempted: Option<tokio::time::Instant>,
     /// The cohort of a delivered complete End for `demand`. While one of them
     /// is live, that End can still be acknowledged: no new attempt.
     held: Option<Held>,
@@ -124,6 +158,7 @@ impl ScopeState {
     }
 
     fn fail(&mut self, floor: Duration) {
+        crate::telemetry::retry("rebaseline");
         let next = self
             .backoff
             .map_or(FIRST_BACKOFF, |delay| (delay * 2).min(MAX_BACKOFF))
@@ -158,12 +193,54 @@ async fn drain_attempts<T: Send + 'static>(drive: impl AsyncFnOnce(&mut tokio::t
     }
 }
 
+/// The walks running now. An attempt gives its slot back when its walk ends:
+/// it may then wait for a live drive to finish, however long that takes, and
+/// other folders must not wait with it.
+#[derive(Default)]
+struct Walks {
+    running: std::sync::atomic::AtomicUsize,
+    ended: tokio::sync::Notify,
+}
+
+impl Walks {
+    fn count(&self) -> usize {
+        self.running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn start(self: &Arc<Self>) -> WalkSlot {
+        self.running
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        WalkSlot(Arc::clone(self))
+    }
+}
+
+struct WalkSlot(Arc<Walks>);
+
+impl Drop for WalkSlot {
+    fn drop(&mut self) {
+        self.0
+            .running
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.ended.notify_one();
+    }
+}
+
+/// Order scopes by their last attempt, the ones never attempted first.
+fn longest_wait_first<D>(
+    demands: &mut [(&CursorScope, D)],
+    scopes: &HashMap<CursorScope, ScopeState>,
+) {
+    demands.sort_by_key(|(scope, _)| scopes.get(*scope).and_then(|state| state.attempted));
+}
+
+/// The scope, the demand, the continuation the attempt ran on, how it ended.
 type AttemptResult = (CursorScope, uuid::Uuid, Option<ContinuationKey>, Attempt);
 
 async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<AttemptResult>) {
     let writer = slot.writer();
     let mut scopes: HashMap<CursorScope, ScopeState> = HashMap::new();
     let mut in_flight: HashMap<tokio::task::Id, CursorScope> = HashMap::new();
+    let walks = Arc::new(Walks::default());
     loop {
         let certified = slot.cursors.continuation_notified();
         let subscribed = slot.subscriber_notify.notified();
@@ -195,13 +272,19 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                 continue;
             }
         };
-        let demands: Vec<_> = ledger
+        let owed: Vec<_> = ledger
             .rebaseline_demands()
             .iter()
             .filter_map(|demand| match &demand.target {
                 crate::RebaselineTarget::Scope(scope) => Some((scope, demand)),
                 _ => None,
             })
+            .collect();
+        // Kept for a staged demand too: if its reattach aborts, the demand it
+        // replaced comes back, with an End that may still be acknowledged.
+        scopes.retain(|scope, _| owed.iter().any(|(owed, _)| *owed == scope));
+        let mut demands: Vec<_> = owed
+            .into_iter()
             // A reattach's staged demand waits for its cutover: the writer
             // refuses its End before it, so do not spend an enumeration.
             .filter(|(_, demand)| slot.coverage.staged_demand_sweepable(&ledger, demand.id))
@@ -220,12 +303,16 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
         {
             return;
         }
-        scopes.retain(|scope, _| demands.iter().any(|(owed, _)| *owed == scope));
+        longest_wait_first(&mut demands, &scopes);
         let now = tokio::time::Instant::now();
         let receivers = slot.delivery.has_numbered_subscriber();
+        let ceiling = walk_ceiling(slot.current.load_full().as_ref().as_ref());
         for (scope, owed) in demands {
             let demand = owed.id;
-            if in_flight.values().any(|running| running == scope) || !receivers {
+            if walks.count() >= ceiling || !receivers {
+                break;
+            }
+            if in_flight.values().any(|running| running == scope) {
                 continue;
             }
             // A sweep refuses the backfill's pages for as long as it runs, so
@@ -243,6 +330,13 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
             // A missing or moving view should cost progressively less work.
             // An Outlook user expects a restored folder to catch up as soon
             // as the engine sees its new cursor or a new repair demand.
+            if continuation.is_some()
+                && state.failed_on.is_some_and(|key| Some(key) != continuation)
+            {
+                state.failed_on = None;
+                state.not_before = None;
+                state.backoff = None;
+            }
             if state.waiting_for_readiness(demand, continuation, now)
                 || state.not_before.is_some_and(|at| at > now)
             {
@@ -266,12 +360,18 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                 }
                 state.held = None;
             }
+            state.attempted = Some(now);
             let warn = state.warned != Some(demand);
             let attempt_slot = Arc::clone(slot);
             let task_scope = scope.clone();
+            let walk = walks.start();
             let handle = running.spawn(async move {
-                let outcome = attempt(&attempt_slot, &task_scope, demand, warn).await;
-                (task_scope, demand, continuation, outcome)
+                // A reattach may land before the attempt starts. What it then
+                // costs is the continuation's it ran on.
+                let mut ran_on = continuation;
+                let outcome =
+                    attempt(&attempt_slot, &task_scope, demand, warn, walk, &mut ran_on).await;
+                (task_scope, demand, ran_on, outcome)
             });
             in_flight.insert(handle.id(), scope.clone());
         }
@@ -291,6 +391,7 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
         tokio::select! {
             () = &mut certified => {}
             () = &mut gapped => {}
+            () = walks.ended.notified() => {}
             () = &mut subscribed, if !receivers => {}
             () = tokio::time::sleep_until(wake) => {}
             Some(joined) = running.join_next_with_id(), if !running.is_empty() => {
@@ -320,14 +421,16 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                         held.demand = demand;
                         state.held = Some(held);
                     }
-                    Attempt::Incomplete => {
-                        state.fail(Duration::ZERO);
+                    Attempt::Incomplete(cost) => {
+                        state.failed_on = continuation;
+                        state.fail(cost.min(MAX_COST_BACKOFF));
                         slot.coverage.yield_to_backfill(&scope);
                     }
                     Attempt::Unsupported => {
                         // The notice went out with this refusal (or an
                         // earlier one for the same demand).
                         state.warned = Some(demand);
+                        state.failed_on = continuation;
                         state.fail(UNSUPPORTED_BACKOFF);
                     }
                     Attempt::NotReady => state.defer_readiness(
@@ -435,7 +538,7 @@ impl Drop for AttemptGuard {
 
 /// Answers once the drive boundary asks for anything but `Run`: a pause, a
 /// stop or a `checkpoint_now` must never wait out an attempt that holds the
-/// scope's drive lease and activity.
+/// account's activity.
 async fn boundary_requested(boundary: &mut crate::cancel::BoundaryView) {
     loop {
         if boundary.peek() != crate::cancel::BoundaryRequest::Run {
@@ -465,9 +568,15 @@ async fn attempt(
     scope: &CursorScope,
     demand: uuid::Uuid,
     warn: bool,
+    walk_slot: WalkSlot,
+    ran_on: &mut Option<ContinuationKey>,
 ) -> Attempt {
     let coverage = &slot.coverage;
     let cursors = &slot.cursors;
+    // Polling gave this scope up; a walk could not be spliced at its end.
+    if cursors.scope_is_parked(scope) {
+        return Attempt::NotReady;
+    }
     // Key (and with it the fence) first, handle second, key again.
     let Some((key, entry)) = cursors.continuation_key(scope, coverage) else {
         return Attempt::NotReady;
@@ -480,7 +589,12 @@ async fn attempt(
     {
         return Attempt::NotReady;
     }
+    *ran_on = Some(key);
     let account: &dyn Account = incarnation.as_ref().as_ref();
+    // The slot was granted by the ceiling of the account installed then.
+    if walk_slot.0.count() > walk_ceiling(account) {
+        return Attempt::NotReady;
+    }
     let domain = match account.rebaseline_domain(&entry.cursor) {
         Ok(domain) => domain,
         Err(error) if !warn => {
@@ -514,77 +628,13 @@ async fn attempt(
     let expected_identity = account.cursor_identity(&entry.cursor);
     // Exclusion (ruling 13), in the order every holder takes them: the
     // establishment owner (no fusion or establishment walk of the scope runs
-    // during the attempt; a preempting reset cancels it), then the drive lease
-    // (no poll or push publishes in the scope), then scheduler admission.
+    // during the attempt; a preempting reset cancels it), then scheduler
+    // admission for the walk. The drive lease waits for the splice.
     let owner = coverage.establishment_owner(scope);
     let (_owned, preempted) = tokio::select! {
         () = slot.shutdown.cancelled() => return Attempt::Stopped,
         owned = owner.acquire_preemptible(&slot.shutdown) => owned,
     };
-    let leased = cursors
-        .with_drive_entry(scope, |leased, _generation| {
-            leased_attempt(
-                slot,
-                scope,
-                demand,
-                LeasedAttempt {
-                    incarnation: &incarnation,
-                    account,
-                    key,
-                    domain,
-                    domain_of,
-                    identity: expected_identity,
-                    leased,
-                    preempted,
-                },
-            )
-        })
-        .await;
-    match leased {
-        crate::cursor::DriveOutcome::Completed(attempt) => attempt,
-        crate::cursor::DriveOutcome::Retired | crate::cursor::DriveOutcome::Superseded => {
-            Attempt::NotReady
-        }
-    }
-}
-
-struct LeasedAttempt<'a> {
-    incarnation: &'a Arc<crate::types::Incarnation>,
-    account: &'a dyn Account,
-    key: ContinuationKey,
-    domain: RebaselineDomain,
-    domain_of: DomainProbe,
-    identity: Option<bifrost_types::IdentityGeneration>,
-    leased: crate::cursor::RegisteredCursor,
-    preempted: tokio_util::sync::CancellationToken,
-}
-
-async fn leased_attempt(
-    slot: &AccountSlot,
-    scope: &CursorScope,
-    demand: uuid::Uuid,
-    held: LeasedAttempt<'_>,
-) -> Attempt {
-    let LeasedAttempt {
-        incarnation,
-        account,
-        key,
-        domain,
-        domain_of,
-        identity: expected_identity,
-        leased,
-        preempted,
-    } = held;
-    let coverage = &slot.coverage;
-    let cursors = &slot.cursors;
-    // The lease captured the entry the splice must still find: a live drive
-    // that ran between sampling and leasing moved it.
-    if !cursors
-        .continuation_key(scope, coverage)
-        .is_some_and(|(current, entry)| current == key && entry == leased)
-    {
-        return Attempt::NotReady;
-    }
     let account_id = slot.account_id.clone();
     let drive_start = slot.drive_start(&account_id);
     let admission = drive_start.admit_drive(
@@ -592,7 +642,7 @@ async fn leased_attempt(
         crate::scheduler::WorkKind::Backfill,
     );
     // A reset preempting the establishment owner must not wait out a
-    // throttled admission while this attempt holds the lease.
+    // throttled admission.
     let admitted = match tokio::select! {
         () = preempted.cancelled() => return Attempt::NotReady,
         admitted = admission => admitted,
@@ -601,7 +651,7 @@ async fn leased_attempt(
         Err(crate::engine::drive_start::StartRefused::ShuttingDown) => return Attempt::Stopped,
         Err(_) => return Attempt::NotReady,
     };
-    if !Arc::ptr_eq(&admitted.incarnation, incarnation) {
+    if !Arc::ptr_eq(&admitted.incarnation, &incarnation) || cursors.scope_is_parked(scope) {
         return Attempt::NotReady;
     }
     let attempt = uuid::Uuid::new_v4();
@@ -622,20 +672,24 @@ async fn leased_attempt(
     };
     // Begin closes the scope's observation gate in its own cut: from here no
     // backfill page or repair hint observed before the splice is applied.
-    let Some((_, cohort)) = cursors.with_continuation(scope, coverage, |keyed| {
-        (view_is(keyed, key, &domain, &domain_of)
-            && coverage.close_observation_in_turn(scope, *attempt.as_bytes()))
-        .then(|| {
-            slot.delivery.send_rebaseline_unit(
-                || Some(begin_event(scope, demand, attempt, domain.clone())),
-                None,
-                true,
-                coverage,
-                scope,
-                Some(key.fence),
-                crate::cursor::coverage::RebaselineUnit::Begin(*attempt.as_bytes()),
-            )
-        })?
+    // The cursor walked is the one installed at this cut.
+    let Some((cohort, installed)) = cursors.with_continuation(scope, coverage, |keyed| {
+        let installed = keyed.map(|(_, entry)| entry.cursor.clone())?;
+        if !view_is(keyed, key, &domain, &domain_of)
+            || !coverage.close_observation_in_turn(scope, *attempt.as_bytes())
+        {
+            return None;
+        }
+        let (_, cohort) = slot.delivery.send_rebaseline_unit(
+            || Some(begin_event(scope, demand, attempt, domain.clone())),
+            None,
+            true,
+            coverage,
+            scope,
+            Some(key.fence),
+            crate::cursor::coverage::RebaselineUnit::Begin(*attempt.as_bytes()),
+        )?;
+        Some((cohort, installed))
     }) else {
         return Attempt::NotReady;
     };
@@ -650,11 +704,20 @@ async fn leased_attempt(
         permit: Some(permit),
         kind: crate::scheduler::WorkKind::Backfill,
     };
+    // No End of this attempt can go out once nobody is left who took the
+    // Begin, or a topology cut had its stage discarded.
+    let took_begin = cohort.clone();
+    let over = || {
+        !slot.delivery.any_live(&took_begin)
+            || !coverage.rebaseline_attempt_open(scope, *attempt.as_bytes())
+    };
     let mut boundary = slot.control.drive_boundary();
-    let rebased = tokio::select! {
-        () = preempted.cancelled() => None,
-        () = boundary_requested(&mut boundary) => None,
-        rebased = enumerate(
+    let started = tokio::time::Instant::now();
+    // The provider calls run in the backfill class, behind anything a user
+    // opens meanwhile.
+    let walk = crate::scheduler::WorkKind::Backfill
+        .class()
+        .scope(enumerate(
             slot,
             &mut admission,
             account,
@@ -664,57 +727,119 @@ async fn leased_attempt(
             key,
             &domain,
             &domain_of,
-            &leased.cursor,
+            &installed,
             expected_identity.as_ref(),
             &cohort,
-        ) => rebased,
+        ));
+    let walked = tokio::select! {
+        () = preempted.cancelled() => Err(WalkEnd::Interrupted),
+        () = boundary_requested(&mut boundary) => Err(WalkEnd::Interrupted),
+        () = coverage.once_over(over) => Err(WalkEnd::Interrupted),
+        walked = walk => walked,
     };
-    // The scheduler permit goes before the splice; the activity guard and
-    // the lease stay held through the writer's decision, so a pause or a
-    // `checkpoint_now` never reports quiescence with a splice still queued.
+    // The permit goes before the lease wait: a poll holding the lease may be
+    // queued for one. The activity guard stays held through the writer's
+    // decision, so a pause or a `checkpoint_now` never reports quiescence
+    // with a splice still queued.
     drop(admission);
+    drop(walk_slot);
     // Each incomplete exit below ends the attempt through `ending`.
-    let Some(rebased) = rebased else {
-        return Attempt::Incomplete;
+    let rebased = match walked {
+        Ok(rebased) => rebased,
+        Err(WalkEnd::Interrupted) => return Attempt::Incomplete(Duration::ZERO),
+        Err(WalkEnd::Unproven) => return Attempt::Incomplete(started.elapsed()),
     };
-    if boundary.peek() != crate::cancel::BoundaryRequest::Run || preempted.is_cancelled() {
-        return Attempt::Incomplete;
+    // Only the WAIT for the lease gives way to a reset, a pause or a detach.
+    // Once it is held the writer's answer is awaited, or a delivered End
+    // would be forgotten and the scope swept again.
+    let held = tokio_util::sync::CancellationToken::new();
+    let interrupted = async {
+        tokio::select! {
+            biased;
+            () = held.cancelled() => std::future::pending().await,
+            () = preempted.cancelled() => {}
+            () = slot.shutdown.cancelled() => {}
+            () = coverage.fence_moved(scope, key.fence) => {}
+            () = boundary_requested(&mut boundary) => {}
+            () = coverage.once_over(over) => {}
+        }
+    };
+    let leased = cursors.with_drive_entry(scope, |leased, _generation| {
+        held.cancel();
+        let stop = preempted.is_cancelled()
+            || slot.control.drive_boundary().peek() != crate::cancel::BoundaryRequest::Run;
+        let (domain, domain_of) = (domain.clone(), Arc::clone(&domain_of));
+        async move {
+            // Dropped before the lease goes, however this ends: a drive that
+            // starts from the old entry next must not be overtaken by a
+            // splice still queued at the writer. `ending`'s incomplete End is
+            // refused once the complete End reached a receiver (the writer
+            // reopened the gate when it installed R), and sent otherwise - a
+            // stale splice, a writer error, or a writer that stood down
+            // before serving the request.
+            let _ending = ending;
+            if stop {
+                return Attempt::Incomplete(Duration::ZERO);
+            }
+            let delivered = slot
+                .writer()
+                .deliver_rebaseline_end(EndRequest {
+                    scope: scope.clone(),
+                    demand,
+                    attempt,
+                    key,
+                    domain: domain.clone(),
+                    domain_of: Arc::clone(&domain_of),
+                    leased,
+                    rebased,
+                    cohort,
+                })
+                .await;
+            match delivered {
+                Ok(EndDelivery::Delivered(reached)) => Attempt::Delivered(Held {
+                    demand,
+                    key,
+                    domain,
+                    domain_of,
+                    cohort: reached,
+                }),
+                Err(Error::ShuttingDown) => Attempt::Stopped,
+                Ok(EndDelivery::Stale) | Err(_) => Attempt::Incomplete(Duration::ZERO),
+            }
+        }
+    });
+    let outcome = tokio::select! {
+        biased;
+        () = interrupted => return Attempt::Incomplete(Duration::ZERO),
+        leased = leased => match leased {
+            crate::cursor::DriveOutcome::Completed(outcome) => outcome,
+            crate::cursor::DriveOutcome::Retired | crate::cursor::DriveOutcome::Superseded => {
+                return Attempt::Incomplete(Duration::ZERO);
+            }
+        },
+    };
+    if matches!(outcome, Attempt::Delivered(_)) {
+        // The End took back mail that arrived since R, and the next drive
+        // brings it again. Ask for that drive now. Only a hint: the cadence
+        // gets there without it.
+        crate::multiplexer::ScopeWake::capture(cursors, scope, incarnation.generation())
+            .enqueue(&slot.scope_tokens, scope);
     }
-    let delivered = slot
-        .writer()
-        .deliver_rebaseline_end(EndRequest {
-            scope: scope.clone(),
-            demand,
-            attempt,
-            key,
-            domain: domain.clone(),
-            domain_of: Arc::clone(&domain_of),
-            leased: leased.clone(),
-            rebased,
-            cohort: cohort.clone(),
-        })
-        .await;
-    // `ending` drops on return, after the writer's answer: its incomplete
-    // End is refused once the complete End reached a receiver (the writer
-    // reopened the gate when it installed R), and sent otherwise - a stale
-    // splice, a writer error, or a writer that stood down before serving the
-    // request.
-    match delivered {
-        Ok(EndDelivery::Delivered(reached)) => Attempt::Delivered(Held {
-            demand,
-            key,
-            domain,
-            domain_of,
-            cohort: reached,
-        }),
-        Err(Error::ShuttingDown) => Attempt::Stopped,
-        Ok(EndDelivery::Stale) | Err(_) => Attempt::Incomplete,
-    }
+    outcome
+}
+
+/// Why a walk gave no rebased cursor.
+enum WalkEnd {
+    /// This side stopped it: a pause, a reset, a cutover, no reader left.
+    Interrupted,
+    /// The provider's walk failed or proved too little.
+    Unproven,
 }
 
 /// Publish the provider's enumeration on tagged pages, to the cohort. Answers
 /// the provider's rebased cursor when every page and the completion were
-/// complete over the installed selection, else `None`.
+/// complete over the installed selection. The first page that is not ends the
+/// walk: nothing after it could make the sweep whole.
 #[allow(clippy::too_many_arguments)]
 async fn enumerate(
     slot: &AccountSlot,
@@ -729,87 +854,55 @@ async fn enumerate(
     cursor: &bifrost_types::ChangeCursor,
     identity: Option<&bifrost_types::IdentityGeneration>,
     cohort: &[ReceiverSequence],
-) -> Option<bifrost_types::ChangeCursor> {
+) -> Result<bifrost_types::ChangeCursor, WalkEnd> {
     let coverage = &slot.coverage;
     let mut boundary = slot.control.drive_boundary();
     let mut stream = account.rebaseline_stream(cursor);
-    let mut complete = true;
     let mut generation = slot.account_generation_tx.subscribe();
     loop {
         // A page reservation may have released the permit; take it again
         // before asking the provider for more.
         if admission.resume().await.is_err() {
-            return None;
+            return Err(WalkEnd::Interrupted);
         }
         // A pending provider poll must not outlive a pause, a reset of the
         // scope or a cutover: each ends the attempt.
         let event = tokio::select! {
-            () = slot.shutdown.cancelled() => return None,
-            _ = boundary.publication_interrupted() => return None,
-            () = coverage.fence_moved(scope, key.fence) => return None,
-            _ = generation.changed() => return None,
-            event = stream.next() => event?,
+            () = slot.shutdown.cancelled() => return Err(WalkEnd::Interrupted),
+            _ = boundary.publication_interrupted() => return Err(WalkEnd::Interrupted),
+            () = coverage.fence_moved(scope, key.fence) => return Err(WalkEnd::Interrupted),
+            _ = generation.changed() => return Err(WalkEnd::Interrupted),
+            event = stream.next() => event.ok_or(WalkEnd::Unproven)?,
         };
-        match event {
+        let (listed, server_latency, bytes_in) = match event {
             bifrost_types::InventoryEvent::Batch(page) => {
-                complete &= page.coverage.is_complete() && page.identity.as_ref() == identity;
-                if !slot.delivery.any_live(cohort) {
-                    return None;
+                if !page.coverage.is_complete() || page.identity.as_ref() != identity {
+                    return Err(WalkEnd::Unproven);
                 }
-                let removals = crate::inventory_walk::removals(scope, &page.removed).ok()?;
-                let items = std::iter::once(Change::Rebaseline(Rebaseline::Entries {
-                    demand: *demand.as_bytes(),
-                    attempt: *attempt.as_bytes(),
-                }))
-                .chain(crate::inventory_walk::listed(&page.items))
-                .chain(removals)
-                .collect();
-                let event = MultiplexerEvent::unacked(
-                    EventScope::Cursor(scope.clone()),
-                    Arc::new(SyncEvent::Batch(bifrost_types::Batch {
-                        items,
-                        page_boundary: bifrost_types::PageBoundary::Page,
-                        server_latency: page.server_latency,
-                        bytes_in: page.bytes_in,
-                        checkpoint: None,
-                    })),
-                );
-                let reservation = slot
-                    .delivery
-                    .reserve_until(
-                        &mut boundary,
-                        Some((coverage.as_ref(), scope, key.fence)),
-                        Some(&slot.shutdown),
-                        || drop(admission.permit.take()),
-                    )
-                    .await
-                    .ok()?;
-                let sent = slot.cursors.with_continuation(scope, coverage, |keyed| {
-                    view_is(keyed, key, domain, domain_of).then(|| {
-                        slot.delivery.admit_rebaseline_page(
-                            reservation,
-                            event,
-                            coverage,
-                            scope,
-                            key.fence,
-                            *attempt.as_bytes(),
-                            cohort,
-                        )
-                    })
-                });
-                if !matches!(sent, Some(crate::delivery::FencedSend::Sent(_))) {
-                    return None;
-                }
+                let removals = crate::inventory_walk::removals(scope, &page.removed)
+                    .map_err(|_| WalkEnd::Unproven)?;
+                let items: Vec<Change> = crate::inventory_walk::listed(&page.items)
+                    .chain(removals)
+                    .collect();
+                (items, page.server_latency, page.bytes_in)
+            }
+            bifrost_types::InventoryEvent::Listed(page) => {
+                let items = page
+                    .items
+                    .into_iter()
+                    .map(|object| Change::Rebaseline(Rebaseline::Listed(object)))
+                    .collect();
+                (items, page.server_latency, page.bytes_in)
             }
             // A sweep is one piece: a position in it is of no use.
             bifrost_types::InventoryEvent::Progress(_)
-            | bifrost_types::InventoryEvent::Position(_) => {}
+            | bifrost_types::InventoryEvent::Position(_) => continue,
             bifrost_types::InventoryEvent::Warning(warning) => {
                 // An item the walk could not represent: the enumeration is
                 // not authoritative for it.
-                complete = false;
                 slot.delivery
                     .publish_warning(EventScope::Cursor(scope.clone()), warning);
+                return Err(WalkEnd::Unproven);
             }
             bifrost_types::InventoryEvent::Terminated(error) => {
                 // Keep the classified cause visible; the demand stays owed
@@ -821,10 +914,10 @@ async fn enumerate(
                         error,
                     ),
                 );
-                return None;
+                return Err(WalkEnd::Unproven);
             }
             bifrost_types::InventoryEvent::Done(done) => {
-                complete &= done.coverage.is_complete()
+                let complete = done.coverage.is_complete()
                     && done.coverage.domain == bifrost_types::CoverageDomain::full(scope.clone())
                     && done.end == bifrost_types::PartitionEnd::Exhausted
                     && done.identity.as_ref() == identity;
@@ -833,15 +926,67 @@ async fn enumerate(
                 // Never across a barrier, waived or not (ruling 6).
                 let rebased = match done.checkpoint.accepted(false) {
                     Some(bifrost_types::Checkpoint::Change(rebased)) => rebased.clone(),
-                    _ => return None,
+                    _ => return Err(WalkEnd::Unproven),
                 };
                 // A rebased cursor that already cannot carry a continuation
                 // proof would install a repaired child no certificate can
                 // ever validate: the sweep is not a repair, and its stage
                 // must be discarded rather than applied.
-                return (complete && !account.cursor_continuity_lost(&rebased)).then_some(rebased);
+                return (complete && !account.cursor_continuity_lost(&rebased))
+                    .then_some(rebased)
+                    .ok_or(WalkEnd::Unproven);
             }
-            _ => return None,
+            _ => return Err(WalkEnd::Unproven),
+        };
+        #[cfg(feature = "metrics")]
+        let count = listed.len();
+        let items = std::iter::once(Change::Rebaseline(Rebaseline::Entries {
+            demand: *demand.as_bytes(),
+            attempt: *attempt.as_bytes(),
+        }))
+        .chain(listed)
+        .collect();
+        let event = MultiplexerEvent::unacked(
+            EventScope::Cursor(scope.clone()),
+            Arc::new(SyncEvent::Batch(bifrost_types::Batch {
+                items,
+                page_boundary: bifrost_types::PageBoundary::Page,
+                server_latency,
+                bytes_in,
+                checkpoint: None,
+            })),
+        );
+        let reservation = slot
+            .delivery
+            .reserve_until(
+                &mut boundary,
+                Some((coverage.as_ref(), scope, key.fence)),
+                Some(&slot.shutdown),
+                || drop(admission.permit.take()),
+            )
+            .await
+            .map_err(|_| WalkEnd::Interrupted)?;
+        let sent = slot.cursors.with_continuation(scope, coverage, |keyed| {
+            view_is(keyed, key, domain, domain_of).then(|| {
+                slot.delivery.admit_rebaseline_page(
+                    reservation,
+                    event,
+                    coverage,
+                    scope,
+                    key.fence,
+                    *attempt.as_bytes(),
+                    cohort,
+                )
+            })
+        });
+        if !matches!(sent, Some(crate::delivery::FencedSend::Sent(_))) {
+            return Err(WalkEnd::Interrupted);
+        }
+        // Cohort pages bypass ordinary fan-out. Exclude the
+        // synthetic Entries tag from the delivered item count.
+        #[cfg(feature = "metrics")]
+        if matches!(sent, Some(crate::delivery::FencedSend::Sent(true))) {
+            crate::telemetry::data_page(count, bytes_in, server_latency);
         }
     }
 }

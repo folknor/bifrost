@@ -248,6 +248,7 @@ pub(crate) struct ListMessagesResponse {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GmailMessageStub {
     pub(crate) id: String,
+    pub(crate) thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -154,6 +154,7 @@ impl PushSupervisor {
         error: &Option<AccountError>,
         announce_disconnect: bool,
     ) -> Duration {
+        crate::telemetry::retry("push");
         let delay = backoff.record_failure(jitter_seed());
         let mut edge = false;
         self.health.send_modify(|h| {

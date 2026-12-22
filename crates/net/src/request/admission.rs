@@ -163,7 +163,7 @@ impl<'a> Exchange<'a> {
             .token_source()
             .filter(|_| hop.auth_for_next_hop);
         if (hop.headers.contains_key(AUTHORIZATION) || source.is_some())
-            && let Some(origins) = &self.account.inner.trusted_origins
+            && let Some(origins) = self.account.trusted_origins()
         {
             if let Some(error) = self.credential_origin_error.take() {
                 return Err(error);

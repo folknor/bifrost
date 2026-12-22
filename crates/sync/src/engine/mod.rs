@@ -452,7 +452,7 @@ impl DetachingAccount {
         // anywhere in the teardown window behaves as one dropped after `detach`
         // returns. See `PendingCoverage::release_undelivered` for the ruling.
         // Through the delivery gate, so a sweep already running finishes -
-        // discard request included - before the flag is observed.
+        // its recorded loss included - before the flag is observed.
         slot.delivery.begin_teardown(&slot.coverage);
         // Close consumer delivery independently of retained slot ownership.
         slot.delivery.close();
@@ -523,15 +523,13 @@ impl DetachingAccount {
         for worker in drained {
             await_worker_until(deadline, worker, account_id).await;
         }
-        // Every loss recorded during this attachment asked for that scope's
-        // backfill rows to be dropped, and the walk drains those requests at its
-        // own end - but the orchestrator returns on shutdown from INSIDE its
-        // partition loop, so a detach between a loss and the end of the walk
-        // never reaches that drain. The rows left behind point past the hole and
-        // carry no marker above them: harmless for a `Fixed` plan, which re-walks
-        // everything, and a permanent hole for `OpenPages`, which resumes from
-        // them. This is the last moment the writer is still alive, so it is where
-        // the outstanding requests are settled.
+        // A lost backfill page stands until the writer settles it, which the
+        // walk asks for at its own end - but the orchestrator returns on
+        // shutdown from INSIDE its partition loop, so a detach between a loss
+        // and the end of the walk never gets there. The rows left behind can
+        // point past the hole, and the next attachment would resume from them.
+        // This is the last moment the writer is still alive, so whatever still
+        // stands is settled here.
         //
         // What this drain settles is every loss recorded BEFORE teardown began.
         // A consumer receiver dropped after this point - during the drain, after
@@ -566,36 +564,37 @@ impl DetachingAccount {
         // have left.
         let writer_deadline = tokio::time::Instant::now() + timeout;
         if let Some(writer) = teardown_writer {
-            // Copies, not a drain: the map keeps each request until the writer
-            // settles it, so a reset queued ahead of a copy still carries the
-            // loss, and the copy then arrives refused. A user whose folder
-            // restarted after a page was lost expects the missing mail
-            // replayed, whichever reached the writer first. A loss recorded
-            // after this copy (an aborted worker mid-send, a queued writer
-            // turn importing debt) is the writer's own last look to act on,
-            // once its channel closes (`Writer::settle_final_discards`); these
-            // copies remain the fallback when a consumer call holds that
-            // channel open until the writer is aborted.
-            for request in slot.coverage.outstanding_backfill_discards() {
-                let scope = request.scope.clone();
-                let recv =
-                    match tokio::time::timeout_at(writer_deadline, writer.enqueue_discard(request))
-                        .await
-                    {
-                        Ok(Ok(recv)) => recv,
-                        // The writer is already gone: nothing left to settle to.
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            tracing::warn!(
-                                target: "bifrost.sync.backfill",
-                                account = ?account_id,
-                                scope = ?scope,
-                                "detach timeout reached before the writer accepted the discard \
-                                 of a walk that lost pages; a later attach may resume past them"
-                            );
-                            break;
-                        }
-                    };
+            // Requests, not a drain: a loss stands until the writer takes it,
+            // so a reset queued ahead of one still carries it, and the request
+            // then finds nothing. A user whose folder restarted after a page
+            // was lost expects the missing mail replayed, whichever reached
+            // the writer first. A loss recorded after this (an aborted worker
+            // mid-send, a queued writer turn importing debt) is the writer's
+            // own last look to act on, once its channel closes
+            // (`Writer::settle_final_losses`); these requests remain the
+            // fallback when a consumer call holds that channel open until the
+            // writer is aborted.
+            for scope in slot.coverage.standing_backfill_losses() {
+                let recv = match tokio::time::timeout_at(
+                    writer_deadline,
+                    writer.enqueue_loss_settlement(scope.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(recv)) => recv,
+                    // The writer is already gone: nothing left to settle to.
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.backfill",
+                            account = ?account_id,
+                            scope = ?scope,
+                            "detach timeout reached before the writer accepted the settlement \
+                             of a walk that lost pages; a later attach may resume past them"
+                        );
+                        break;
+                    }
+                };
                 match tokio::time::timeout_at(writer_deadline, recv).await {
                     Ok(Ok(Err(error))) => {
                         tracing::warn!(
@@ -604,7 +603,8 @@ impl DetachingAccount {
                             scope = ?scope,
                             error = %error,
                             "could not drop the backfill rows of a walk that lost pages before \
-                             detaching; a later attach may resume past them"
+                             detaching; the next attach replays the scope if its purge mark is \
+                             durable"
                         );
                     }
                     Ok(_) => {}
@@ -614,7 +614,8 @@ impl DetachingAccount {
                             account = ?account_id,
                             scope = ?scope,
                             "detach timeout reached while the store dropped the backfill rows \
-                             of a walk that lost pages; a later attach may resume past them"
+                             of a walk that lost pages; the next attach replays the scope if \
+                             its purge mark is durable"
                         );
                         break;
                     }
@@ -718,7 +719,7 @@ impl DetachingAccount {
         // one call a consumer has for getting rid of an account.
         //
         // The budget is a FRESH `detach_timeout` rather than the `deadline` the
-        // worker awaits and the discard drain share, and that is deliberate.
+        // worker awaits use, and that is deliberate.
         // Detach has always been "up to `detach_timeout` of worker awaits PLUS
         // `close()`", so sharing the deadline would silently take the close
         // budget away whenever a straggler worker had already spent it: a

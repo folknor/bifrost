@@ -61,10 +61,11 @@ The fields are local diagnostics. Span ancestry carries `account_id` and
 honour the diagnostics consent tiers (`reference/error-model.md`) redacts them
 at its export boundary.
 
-The optional `metrics` feature enables engine counters and
+The optional `metrics` feature enables engine counters and histograms and
 `bifrost-net-core/metrics` for token-refresh counters. Enable
-`bifrost-net/metrics` separately for HTTP request metrics. Engine counters
-use the `metrics` facade with bounded labels that carry no account IDs:
+`bifrost-net/metrics` separately for HTTP request metrics. All engine metrics
+use bounded labels without account IDs. The counters measure the following
+events.
 
 | Name | Labels | Counted |
 |---|---|---|
@@ -74,8 +75,24 @@ use the `metrics` facade with bounded labels that carry no account IDs:
 | `bifrost_sync_reopens_total` | outcome (installed, not_installed) | per account restart request run |
 | `bifrost_sync_mutation_outcomes_total` | outcome (one per `TargetOutcome`) | per target, when a campaign finalizes |
 | `bifrost_sync_publications_total` | kind, token (present, absent) | once per logical send reaching at least one numbered receiver |
+| `bifrost_sync_items_total` | - | change items on delivered data pages |
+| `bifrost_sync_bytes_in_total` | - | sum of `bytes_in` on those pages |
+| `bifrost_sync_warnings_total` | - | warning publications reaching numbered receivers |
+| `bifrost_sync_retries_total` | source (poll, lifecycle, push, rebaseline) | failed polls scheduled again, lifecycle reconnects, push lane failures entering backoff and failed rebaseline attempts entering backoff |
 | `bifrost_sync_checkpoint_decisions_total` | outcome | once per checkpoint acknowledgement decided by the writer |
 | `bifrost_sync_backfill_pages_acknowledged_total` | - | backfill data pages newly vouched for by a fresh backfill commit |
+
+Two histograms sample each delivered data page once, regardless of receiver
+count. `bifrost_sync_batch_items` records the item count and
+`bifrost_sync_server_latency_seconds` records the batch's `server_latency`.
+Both histograms and the item and byte counters include ordinary batches and
+rebaseline pages. They exclude synthetic leads, the rebaseline entries tag
+and the backfill completion marker. The byte counter depends on what the
+provider reports for the page. Use the bandwidth meter for transport totals.
+
+Retry counts measure worker decisions, even if shutdown interrupts the
+wait. They exclude ordinary polls, admission holds, mutation campaigns and
+HTTP attempts.
 
 Publication kinds are `batch`, `progress`, `warning`, `terminated`, `done`,
 `caught_up`, `backfill_complete`, `rebaseline_begin`, `rebaseline_end`,
@@ -163,7 +180,7 @@ crates/sync/src/
       provisional.rs      // ProvisionalRows: reattach attempt ownership and live reads
       repair.rs           // RepairPairing: recovered proofs paired with consumer acks
       ledger_ops.rs       // debt, barriers, operator policy and ledger-only writes
-      reset.rs            // scope/account reset and backfill progress discard
+      reset.rs            // scope/account reset, lane reads and backfill loss settlement
       tests.rs            // existing writer contract tests
     teardown.rs           // take_ack_writer / await_worker_until / await_ack_writer_until
                           // (detach's writer-last ordering)

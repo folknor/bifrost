@@ -743,6 +743,13 @@ impl Account for JmapAccount {
         )
     }
 
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        state::PAYLOAD.open(cursor).map(drop)
+    }
+
     fn establish_initial_cursor(
         &self,
         scope: CursorScope,

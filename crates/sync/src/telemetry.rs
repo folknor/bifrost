@@ -1,4 +1,4 @@
-//! Engine spans and (with the `metrics` feature) engine counters.
+//! Engine spans and (with the `metrics` feature) counters and histograms.
 //!
 //! Every attached account gets one root span, `bifrost.sync.account`, made
 //! at attach with no parent (never a child of the consumer's attach call: the
@@ -133,6 +133,39 @@ pub(crate) fn mutation_outcome(outcome: &'static str) {
     let _ = outcome;
 }
 
+/// Account once at numbered fan-out. Count the principal page, excluding
+/// synthetic leads and the empty backfill completion marker.
+#[cfg(feature = "metrics")]
+pub(crate) fn change_publication(kind: &'static str, event: &crate::delivery::MultiplexerEvent) {
+    use bifrost_types::SyncEvent;
+
+    publication(kind, event.ack_token().is_some());
+    match event.event.as_ref() {
+        SyncEvent::Batch(batch) if kind == "batch" => {
+            data_page(batch.items.len(), batch.bytes_in, batch.server_latency);
+        }
+        SyncEvent::Warning(_) => metrics::counter!("bifrost_sync_warnings_total").increment(1),
+        _ => {}
+    }
+}
+
+#[cfg(feature = "metrics")]
+pub(crate) fn data_page(items: usize, bytes_in: u64, latency: std::time::Duration) {
+    metrics::counter!("bifrost_sync_items_total").increment(items as u64);
+    metrics::counter!("bifrost_sync_bytes_in_total").increment(bytes_in);
+    metrics::histogram!("bifrost_sync_batch_items").record(items as f64);
+    metrics::histogram!("bifrost_sync_server_latency_seconds").record(latency.as_secs_f64());
+}
+
+/// A worker scheduled another drive after failure. Terminal failures and
+/// holds on a drive that has yet to start are not retries.
+pub(crate) fn retry(source: &'static str) {
+    #[cfg(feature = "metrics")]
+    metrics::counter!("bifrost_sync_retries_total", "source" => source).increment(1);
+    #[cfg(not(feature = "metrics"))]
+    let _ = source;
+}
+
 /// One logical publication reached at least one numbered receiver.
 pub(crate) fn publication(kind: &'static str, token: bool) {
     #[cfg(feature = "metrics")]
@@ -173,6 +206,65 @@ mod tests {
     use bifrost_types::{CursorScope, FolderId, HintPayload, MembershipScope};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use metrics_util::{CompositeKey, MetricKind};
+
+    #[test]
+    fn change_telemetry_counts_once_across_numbered_receivers() {
+        use crate::delivery::{
+            ChangeDelivery, EventScope, MultiplexerEvent, tests::lag_test_control,
+        };
+        use bifrost_types::{
+            Batch, Change, ObjectChange, ObjectChangeKind, ObjectId, PageBoundary, SyncEvent,
+            Warning, WarningKind,
+        };
+        use std::{sync::Arc, time::Duration};
+
+        let recorder = DebuggingRecorder::new();
+        let delivery = Arc::new(ChangeDelivery::with_ring_capacity(8));
+        let control = lag_test_control();
+        let _first = delivery.subscribe(control.clone());
+        let _second = delivery.subscribe(control);
+        metrics::with_local_recorder(&recorder, || {
+            let items = ["a", "b"].map(|id| {
+                Change::ObjectChange(ObjectChange {
+                    id: ObjectId(id.into()),
+                    kind: ObjectChangeKind::Destroyed,
+                })
+            });
+            assert!(delivery.publish_acknowledgeable(MultiplexerEvent::unacked(
+                EventScope::Cursor(CursorScope::Account),
+                Arc::new(SyncEvent::Batch(Batch {
+                    items: items.into(),
+                    page_boundary: PageBoundary::Page,
+                    server_latency: Duration::from_millis(250),
+                    bytes_in: 137,
+                    checkpoint: None,
+                })),
+            )));
+            delivery.publish_warning(
+                EventScope::Account,
+                Warning::user_safe(WarningKind::Other, "test"),
+            );
+        });
+        let snapshot = recorder.snapshotter().snapshot().into_vec();
+        for (name, value) in [
+            ("items_total", DebugValue::Counter(2)),
+            ("bytes_in_total", DebugValue::Counter(137)),
+            ("warnings_total", DebugValue::Counter(1)),
+            ("batch_items", DebugValue::Histogram(vec![2.0.into()])),
+            (
+                "server_latency_seconds",
+                DebugValue::Histogram(vec![0.25.into()]),
+            ),
+        ] {
+            let expected = metrics::Key::from_name(format!("bifrost_sync_{name}"));
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|(key, _, _, actual)| key.key() == &expected && *actual == value),
+                "missing {expected:?} in {snapshot:?}"
+            );
+        }
+    }
 
     #[test]
     #[expect(

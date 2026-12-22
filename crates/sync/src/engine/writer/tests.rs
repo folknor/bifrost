@@ -14,6 +14,8 @@ struct FlakyLedgerStore {
     lose_ledger_reply: std::sync::atomic::AtomicBool,
     wrong_backfill_selection: std::sync::atomic::AtomicBool,
     fail_backfill_deletes: std::sync::atomic::AtomicBool,
+    /// The stored backfill rows do not decode.
+    fail_backfill_reads: std::sync::atomic::AtomicBool,
     fail_clears: std::sync::atomic::AtomicBool,
     fail_invalidations: std::sync::atomic::AtomicBool,
     /// An invalidation never answers.
@@ -289,6 +291,12 @@ impl CheckpointStore for FlakyLedgerStore {
         >,
     > {
         Box::pin(async move {
+            if self
+                .fail_backfill_reads
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Error::CheckpointStore("unreadable backfill row".into()));
+            }
             let mut selected = self.inner.read_backfill_lane(account, scope).await?;
             if self
                 .wrong_backfill_selection
@@ -552,6 +560,7 @@ async fn seeded_store() -> Arc<FlakyLedgerStore> {
         lose_ledger_reply: std::sync::atomic::AtomicBool::new(false),
         wrong_backfill_selection: std::sync::atomic::AtomicBool::new(false),
         fail_backfill_deletes: std::sync::atomic::AtomicBool::new(false),
+        fail_backfill_reads: std::sync::atomic::AtomicBool::new(false),
         fail_clears: std::sync::atomic::AtomicBool::new(false),
         fail_invalidations: std::sync::atomic::AtomicBool::new(false),
         stall_invalidations: std::sync::atomic::AtomicBool::new(false),
@@ -669,7 +678,6 @@ async fn a_refused_barrier_write_leaves_no_incident_in_the_writer() {
         scope: scope.clone(),
         fence: coverage.scope_fence(&scope),
         backfill_floor: None,
-        lane_generation: None,
     };
     let (tx, task) = start_flaky_writer_on(Arc::clone(&store), coverage);
     let writer = WriterHandle::new(tx);
@@ -2973,6 +2981,138 @@ async fn seed_completion(store: &FlakyLedgerStore, row: BackfillCheckpoint) {
         .expect("seed completion");
 }
 
+/// A store that refuses the ledger but would delete is asked to delete. The
+/// purge mark is then only in the writer's memory, and if every later write is
+/// refused as well, the next attachment has nothing else to go by.
+///
+/// The settlement deletes at once. A reset that took the loss first leaves it
+/// to the writer's exit.
+///
+/// Ablation: returning on the refused ledger write leaves the settled marker
+/// for the exit, and dropping the exit's delete leaves the one a reset took
+/// past the lost page for the next attachment to skip on.
+#[tokio::test]
+async fn a_refused_ledger_write_does_not_stop_the_delete_of_condemned_rows() {
+    for reset_first in [false, true] {
+        let store = seeded_store().await;
+        let account = AccountId("acct".into());
+        let scope = email_scope();
+        seed_completion(&store, completion_row(&scope)).await;
+        let coverage = Arc::new(PendingCoverage::new());
+        let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+        let writer = WriterHandle::new(tx);
+        let _ = writer.get_ledger().await.expect("ledger loads");
+        coverage.note_undelivered(&scope, 1);
+        store
+            .fail_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stored = || async { store.inner.get_backfill(&account, &scope).await.unwrap() };
+        if reset_first {
+            assert!(writer.reset_scope_for_disable(scope.clone()).await.is_err());
+        } else {
+            assert!(writer.settle_backfill_loss(scope.clone()).await.is_err());
+            assert_eq!(stored().await, None);
+        }
+        drop(writer);
+        task.await.expect("writer drained");
+        assert_eq!(stored().await, None, "reset first {reset_first}");
+    }
+}
+
+/// A settlement the writer has to refuse, because its ledger cannot load,
+/// still takes the loss: at exit nobody asks again. Its mark is written with
+/// the first ledger write that works.
+///
+/// Ablation: refusing without taking the loss leaves the marker unmarked.
+#[tokio::test]
+async fn a_settlement_refused_without_a_ledger_still_owes_the_purge() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    coverage.note_undelivered(&scope, 1);
+    store.fail_reads.store(true, Ordering::SeqCst);
+    assert!(writer.settle_backfill_loss(scope.clone()).await.is_err());
+    assert!(!coverage.backfill_loss_outstanding(&scope));
+    store.fail_reads.store(false, Ordering::SeqCst);
+    drop(writer);
+    task.await.expect("writer drained");
+    assert!(
+        store
+            .inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .purge_owed(&scope, PurgeLane::Backfill)
+    );
+}
+
+/// Condemned rows are not a position, so they need not decode either: a store
+/// that can neither read nor delete them still answers the lane's generation,
+/// and the walk starts over under it.
+///
+/// Ablation: dropping the change-lane fallback fails the read, and with it
+/// every walk of the folder.
+#[tokio::test]
+async fn an_unreadable_condemned_row_does_not_hold_the_walk_back() {
+    use std::sync::atomic::Ordering;
+    let store = seeded_store().await;
+    let scope = email_scope();
+    seed_completion(&store, completion_row(&scope)).await;
+    store.fail_backfill_deletes.store(true, Ordering::SeqCst);
+    store.fail_backfill_reads.store(true, Ordering::SeqCst);
+    let coverage = Arc::new(PendingCoverage::new());
+    let (tx, task) = start_flaky_writer_on(Arc::clone(&store), Arc::clone(&coverage));
+    let writer = WriterHandle::new(tx);
+    assert!(
+        writer.begin_backfill_walk(scope.clone()).await.is_err(),
+        "an unreadable row nothing condemned is a failed read"
+    );
+    coverage.note_undelivered(&scope, 1);
+    let walk = writer
+        .begin_backfill_walk(scope.clone())
+        .await
+        .expect("the walk is not held");
+    assert_eq!(walk.lane.checkpoint, None);
+    assert_eq!(
+        walk.lane.generation,
+        store
+            .inner
+            .read_backfill_lane(&AccountId("acct".into()), &scope)
+            .await
+            .unwrap()
+            .generation
+    );
+    // A page of that walk is acknowledged, and acknowledged again by another
+    // receiver, while the unreadable row is still beside it.
+    let publication = coverage
+        .register_if_fence(
+            Checkpoint::Backfill(backfill_row(&scope, b"page:0:10", 10)),
+            crate::cursor::CoverageClaim {
+                lane_generation: Some(walk.lane.generation),
+                reports: Default::default(),
+                generation: crate::cursor::WalkGeneration::for_test(0),
+            },
+            coverage.scope_fence(&scope),
+            Some(walk.authority),
+            &crate::cursor::coverage::LineageClaim::Current,
+            false,
+        )
+        .expect("current");
+    for _ in 0..2 {
+        assert_eq!(
+            writer.ack(publication.clone()).await.expect("replay page"),
+            crate::AckOutcome::Durable
+        );
+    }
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
 /// A consumer backfill attempt must not write into the state a reset left.
 ///
 /// Each destructive operation is checked against a permit issued BEFORE it:
@@ -3028,13 +3168,11 @@ async fn a_backfill_permit_is_revoked_by_every_row_deletion_and_only_by_one() {
                 .await
                 .expect("deletion reset"),
             _ => {
-                let request =
-                    coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
+                coverage.note_undelivered(&scope, 1);
                 writer
-                    .discard_backfill_progress(request)
+                    .settle_backfill_loss(scope.clone())
                     .await
-                    .expect("writer alive")
-                    .expect("discard");
+                    .expect("settled");
             }
         }
         assert!(
@@ -3161,20 +3299,23 @@ async fn a_refused_deletion_purge_keeps_the_old_rows_unreadable_until_it_lands()
             .purge_owed(&scope, crate::cursor::PurgeLane::Change),
         "the change lane's delete landed, and its release is durable"
     );
-    assert!(matches!(
-        writer.get_backfill(scope.clone()).await,
-        Err(Error::CheckpointStore(_))
-    ));
+    // The walk is not held back for the refusal, and the marker is not a
+    // position.
+    assert_eq!(
+        writer.get_backfill(scope.clone()).await.expect("read"),
+        None
+    );
     drop(writer);
     task.await.expect("writer drained");
 
     // The next attachment inherits the debt of the purge, not its rows.
     let (tx, task) = start_flaky_writer(Arc::clone(&store));
     let writer = WriterHandle::new(tx);
-    assert!(matches!(
-        writer.issue_backfill_permit(scope.clone()).await,
-        Err(Error::CheckpointStore(_))
-    ));
+    let (_, resume) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("a permit over an unreadable lane");
+    assert_eq!(resume, None);
     // The refused backfill lane does not hold the change lane hostage: the
     // change read gates attach, and the recreated folder establishes.
     assert!(
@@ -5792,6 +5933,98 @@ async fn retirement_drain_serves_other_lanes_while_one_attempt_stalls() {
     ));
     drop(writer);
     task.await.unwrap();
+}
+
+/// A provider deletion whose retirement the store refused, and whose ledger
+/// mark it refuses to the end, is recorded nowhere but in the registry. The
+/// rows go at exit: a folder that comes back under the same id would otherwise
+/// find the deleted one's completion and skip its cold start.
+///
+/// Ablation: dropping the registered retirements from the exit's delete leaves
+/// the marker stored.
+#[tokio::test(start_paused = true)]
+async fn an_unrecorded_retirement_still_deletes_the_backfill_rows_at_exit() {
+    use std::sync::atomic::Ordering;
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    seed_completion(&store, completion_row(&scope)).await;
+    let (_, control, writer, task) = retirement_writer(&store, &account).await;
+    let _ = writer.get_ledger().await.expect("ledger loads");
+    store.fail_invalidations.store(true, Ordering::SeqCst);
+    store.fail_writes.store(true, Ordering::SeqCst);
+    control
+        .retire_at_ingress(
+            std::slice::from_ref(&scope),
+            &[PurgeLane::Change, PurgeLane::Backfill],
+        )
+        .await
+        .expect("registered");
+    drop(writer);
+    task.await.expect("writer drained");
+    assert_eq!(
+        store.inner.get_backfill(&account, &scope).await.unwrap(),
+        None
+    );
+}
+
+/// A provider deletion takes a consumer's own rows with the lane, so what they
+/// could not be ordered against no longer matters: the folder that replaces it
+/// keeps the progress it earns before its first lost page.
+///
+/// Ablation: dropping the `backfill_rows_gone` calls from the retirement drain
+/// starts the replacement's walk over.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_folders_unordered_row_does_not_condemn_its_replacements() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (_, control, writer, task) = retirement_writer(&store, &account).await;
+    let coverage = control.publication_ledger();
+    let (permit, _) = writer
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("permit");
+    let _ = writer
+        .persist_backfill(permit, backfill_row(&scope, b"own:0", 1))
+        .await
+        .expect("persist");
+    control
+        .retire_at_ingress(
+            std::slice::from_ref(&scope),
+            &[PurgeLane::Change, PurgeLane::Backfill],
+        )
+        .await
+        .expect("retired");
+    wait_for_retirement(&writer, &scope).await;
+
+    let generation = writer
+        .read_backfill_lane(scope.clone())
+        .await
+        .expect("read")
+        .generation;
+    let publish = |row: &BackfillCheckpoint| {
+        let id = control.publish_checkpoint_with_test_generation(
+            Checkpoint::Backfill(row.clone()),
+            Some(generation),
+        );
+        coverage.mark_delivered(&id, crate::delivery::ReceiverSequence::for_test(1));
+        id
+    };
+    let row = backfill_row(&scope, b"page:0:10", 10);
+    let earned = publish(&row);
+    let _lost = publish(&backfill_row(&scope, b"page:10:20", 10));
+    assert_eq!(
+        writer.ack(earned).await.expect("ack"),
+        crate::AckOutcome::Durable
+    );
+    assert_eq!(coverage.release_undelivered(None), 1);
+    assert_eq!(
+        writer.get_backfill(scope.clone()).await.expect("read"),
+        Some(row)
+    );
+    drop(writer);
+    task.await.expect("writer drained");
 }
 
 #[tokio::test(start_paused = true)]

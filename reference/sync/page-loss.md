@@ -826,8 +826,8 @@ having been created while detached.
 reattach's discovery without being proven absent (an `Unknown` omission); a
 scope the cutover proves absent has both lanes retired instead (see
 "Topology markers" ([rebaseline.md](rebaseline.md))). A surviving row is valid to resume, so disable owes no
-change-lane mark. Like restart, it carries a recorded backfill loss as a
-backfill purge mark when its scope fence makes the discard request stale.
+change-lane mark. Like restart, it takes a standing backfill loss and owes a
+backfill purge mark for the rows that loss condemned.
 
 A restart refused while the debt ledger is unavailable still fences the
 scope's publications before answering. A late acknowledgement from the
@@ -947,38 +947,32 @@ checkpoint beside its authoritative in-memory ledger, so the helper cannot
 perform a read-modify-write outside writer ordering.
 
 The permit is what a reset revokes. The writer records, when it ADMITS each
-operation that deletes a scope's backfill rows (`reset_scope_for_deletion`, a
-lost-page discard that actually deletes, the account clear), that permits
-issued before it are stale, whatever the store then answers; a later `persist`
-on such a permit answers `Error::Superseded` and writes nothing. The attachment fence protects ownership across attachments. Within an
-attachment, publication fences act as cutoffs. A bounded discard's two passes
-can leave the backfill publication fence where it was across a real delete. A
-change-cursor restart deletes no backfill rows and revokes nothing, unless it
-carries a recorded backfill loss into a purge mark.
+operation that condemns a scope's backfill rows, that permits issued before it
+are stale, whatever the store then answers. Those operations are:
 
-A lost page condemns the rows past it before anything has deleted them, so the
-permit is also bound to the scope's undelivered-page watermark, validated the
-way a walk validates its resume position. Issue samples the watermark first,
-and while the scope holds a discard request, whatever fence it was recorded
-under, it answers
-`Error::Superseded` (retry once the loss is settled) rather than a position
-past the lost page. The backfill orchestrator settles it while it waits for a
-stream subscriber (see "The subscriber gate services discards while it waits"
-in [backfill.md](backfill.md)), so a consumer driving only the helper is not
-refused for as long as no stream subscriber exists. The permit does not repair
-the loss itself: an engine walk
-publishes concurrently with the writer, and an unbounded discard run from the
-permit turn would retire a page registered before either of its fences without
-counting it lost, so a page a departing receiver never read would leave no
-trace and a walk settled on an unchanged watermark would never rerun. Otherwise
-it reads the position and durable lane generation together and issues a permit
-for that generation. A watermark that moved by the end of the read answers
-`Error::Superseded` instead of the position, and a `persist` under a permit
-whose watermark has since moved answers `Error::Superseded` and writes
-nothing: a user whose backfill lost a page expects it replayed, not resumed
-past. A request `detach` has already sent still refuses the permit: detach
-sends copies and the entry stands until the writer settles it. One window
-stays open: a loss recorded while a persist's store write is in flight. A
+- `reset_scope_for_deletion` and the account clear
+- the settlement of a lost page that a stored row may stand past
+- a topology verdict that proves the scope absent
+- a restart or disable that takes a standing loss
+- a lane read that starts a replay
+
+A later `persist` on such a permit answers `Error::Superseded` and writes
+nothing. The attachment fence protects ownership across attachments. Within an
+attachment, publication fences act as cutoffs, and a consumer's own persist
+has no publication to compare. A change-cursor restart with no loss to take
+deletes no backfill rows and revokes nothing.
+
+A lost page puts the rows past it in doubt before anything has settled it, so
+the permit is also bound to the scope's undelivered-page watermark, validated
+the way a walk validates its resume position. Issue samples the watermark,
+settles a standing loss, and then reads the position and lane generation
+together (see "A lost page and the stored position" in
+[backfill.md](backfill.md)). A watermark that moved by the end of the read
+answers `Error::Superseded` instead of the position. So does a `persist` under
+a permit whose watermark has since moved: a user whose backfill lost a page
+expects it replayed, not resumed past. A loss recorded while a persist's store
+write is in flight is not seen by that persist. The row counts as unordered, so
+settling the loss condemns it. A
 helper
 built after a reset for work begun before it is indistinguishable from fresh
 work; the method's doc makes that ordering the caller's. A completion partition
@@ -1021,41 +1015,14 @@ connection is being established; a pause that wins the race against the
 registration means nothing was opened at all, and the caller loops back
 to the boundary wait without spending a retry attempt.
 
-### Loss attribution and discard settlement
+### Loss attribution
 
 Backfill loss attribution shares the coverage lock with publication retirement
-and reset fences. A refused send records loss only if its publication was minted
-by this coverage owner and remains above the account, scope and backfill discard
-fences. Receiver retirement records loss before releasing that same lock.
-A delayed report from a pre-reset publication therefore cannot request deletion
-of the replacement walk's resume rows. A reset removes the scope's request in its
-own writer turn (see [backfill.md](backfill.md): a restart, disable or account
-clear takes it and owes a backfill purge mark, a scope deletion settles it), and
-the writer refuses any copy bound to it. A fence raise that is no reset leaves
-the request standing with its full force. Users
+and reset fences. A refused send records a loss only if this coverage owner
+minted its publication and the publication remains above the account, scope and
+backfill fences. Receiver retirement records its losses before releasing that
+same lock. A delayed report from a publication that a reset or a settlement
+already fenced therefore cannot condemn the replacement walk's rows. Users
 expect a refreshed folder's new progress to survive stale delivery
-notifications.
-
-A successful unbounded backfill discard settles its outstanding loss request
-after the second publication retirement pass, before awaiting the final debt
-write. A publication lost during that write retains a replay request: enterprise
-users expect every missing page to be replayed, including losses during cleanup.
-Failed deletes and ceilinged discards leave requests outstanding. A delete
-copied from a request carries the request's revision (the loss watermark it
-raised), so a copy of a request a newer loss under the same fence replaced is
-refused.
-
-A committed replay settles it too. When the writer freshly commits a proven
-completion marker whose receipt watermark still equals the scope's watermark,
-it takes the scope's request under the coverage lock, provided no fence raised
-since excludes the marker
-(`PendingCoverage::settle_backfill_discard_by_proof`). The equality means every
-loss behind the request is counted in the walk's baseline, so the request stood
-when the walk asked `backfill_loss_authority` (after `begin_walk` took that
-baseline) and the walk started from scratch; the completion
-compacts every row of the scope, the rows past the hole with them. This is what
-settles the request a failed pre-retry delete leaves behind, so the consumer's
-permits stop answering `Superseded` and detach does not delete the replay's
-completion. A loss recorded during the store write moves the watermark and
-keeps the request. An `AlreadyPersisted` answer, a consumer's own persist and a
-fusion completion prove nothing here.
+notifications. What a recorded loss does to the stored rows, and who settles
+it, is "A lost page and the stored position" in [backfill.md](backfill.md).

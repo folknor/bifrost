@@ -2,8 +2,8 @@
 //! and (with the `metrics` feature) the request counters and wait histograms.
 //!
 //! What is recorded is chosen so no credential or user datum leaves through
-//! it: the method, the host only when the account declared it in a
-//! `RateLimit` (a configured literal, never a host expanded from a provider
+//! it: the method, the host only when the account declared it through a
+//! rate limit or configured server URL (never a host expanded from a provider
 //! template), status codes, typed error kinds (`Error::kind_name`), attempt
 //! numbers, waits, the work class and the trace ids this exchange sent. Never
 //! a path, query, header value, body, `tracestate` or foreign error text.
@@ -68,6 +68,7 @@ pub(crate) fn exchange_span(method: &Method, class: bifrost_types::WorkClass) ->
         trace_mode = tracing::field::Empty,
         trace_id = tracing::field::Empty,
         attempts = tracing::field::Empty,
+        stop_reason = tracing::field::Empty,
         status = tracing::field::Empty,
         outcome = tracing::field::Empty,
     )
@@ -228,7 +229,12 @@ pub(crate) enum ExchangeEnd<'a> {
 pub(crate) fn exchange_ended(span: &tracing::Span, method: &Method, end: &ExchangeEnd<'_>) {
     let (outcome, status) = match end {
         ExchangeEnd::Response(status) => ("response", Some(*status)),
-        ExchangeEnd::Failed(error) => (error.kind_name(), final_status(error)),
+        ExchangeEnd::Failed(error) => {
+            if let Error::RetryBudgetExhausted { stop_reason, .. } = error.terminal() {
+                span.record("stop_reason", tracing::field::debug(stop_reason));
+            }
+            (error.kind_name(), final_status(error))
+        }
         ExchangeEnd::Cancelled => ("cancelled", None),
     };
     span.record("outcome", outcome);

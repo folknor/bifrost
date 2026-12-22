@@ -16,7 +16,7 @@ Each page covers one subsystem:
 
 - [net/account.md](net/account.md): module map, `NetConfig` versus
   `AccountSpec`, the shared clients and TLS trust classes, attach, detach,
-  bind and retag, the `Dispatch` test seam and `test-support`, physical
+  transfers, the `Dispatch` test seam and `test-support`, physical
   session admission across opens.
 - [net/request.md](net/request.md): the exchange, statuses as data,
   response observers, deadlines and body ceilings, the retry decision,
@@ -69,8 +69,8 @@ let account = net.attach_account(account_id, spec);  // per-account
   Graph accounts coordinate.
 - **`AccountNet`**: token source, timeouts, User-Agent, buffered-body
   ceiling, redirect policy, default `RetryPolicy`, priority and the
-  account's `BandwidthBudget`. Cloning it is one `Arc` bump; protocol crates
-  clone per spawned task.
+  account's `BandwidthBudget`. A clone shares the registration and any
+  [configured tracing host](net/observability.md#request-telemetry).
 
 Resources are shared by scope. A `Net::new` instance has its own governor,
 meter, holds and bandwidth registry. The two shared TLS variants
@@ -128,6 +128,5 @@ start from their constructors or defaults and assign supported fields.
 Transport knobs are not re-exposed upward. A per-deployment value belongs on
 the protocol crate's own config (JMAP's timeout, `accept_invalid_certs` and
 trusted hosts; the DAV clients' equivalents), not on a transport config
-handed to consumers. `GraphClient::with_account_net` takes an `AccountNet`
-directly, so its caller depends on this crate and the handle keeps whatever
-restrictions it was built with ([graph/account.md](graph/account.md)).
+handed to consumers. [Graph's transport constructors](graph/account.md#per-open-transport)
+accept either a `Net` or an `AccountNet` with its own policy.

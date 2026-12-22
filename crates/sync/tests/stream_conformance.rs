@@ -20,6 +20,7 @@ enum Defect {
     Eager,
     Merge,
     IgnoreRemoval,
+    StageLive,
     ForgetReceipt,
     DropOnReissue,
     KeepOnCutover,
@@ -82,6 +83,11 @@ impl Consumer {
         let SyncEvent::Batch(batch) = event.event.as_ref() else {
             panic!("expected batch")
         };
+        // Only a page that Entries leads belongs to the stage.
+        let tagged = batch
+            .items
+            .iter()
+            .any(|item| matches!(item, Change::Rebaseline(Rebaseline::Entries { .. })));
         assert_eq!(batch.checkpoint, event.checkpoint);
         for change in &batch.items {
             match change {
@@ -118,6 +124,22 @@ impl Consumer {
                     listed.insert(entry.id.clone());
                     if self.defect == Defect::Eager {
                         self.edges.insert((folder.clone(), entry.id.clone()));
+                    }
+                }
+                Change::Rebaseline(Rebaseline::Listed(object)) => {
+                    let (_, _, listed) = self.stage.as_mut().expect("open");
+                    listed.insert(object.id.clone());
+                }
+                Change::ScopeChange(change) if !tagged => {
+                    assert_eq!(change.kind, ScopeChangeKind::Added);
+                    let MembershipScope::Folder(folder) = &change.membership else {
+                        panic!("expected a folder edge")
+                    };
+                    self.edges.insert((folder.clone(), change.id.clone()));
+                    if self.defect == Defect::StageLive
+                        && let Some((_, _, listed)) = &mut self.stage
+                    {
+                        listed.insert(change.id.clone());
                     }
                 }
                 Change::ScopeChange(change) if change.kind == ScopeChangeKind::Removed => {
@@ -217,7 +239,7 @@ async fn stream_conformance_accepts_a_consumer_and_reports_each_script() {
     let mut consumer = Consumer::default();
     let report = stream_conformance::run(&mut consumer).await;
     report.assert_conforms();
-    assert_eq!(report.results.len(), 5);
+    assert_eq!(report.results.len(), 6);
     assert!(
         stream_conformance::run_check(&mut consumer, "missing")
             .await
@@ -231,6 +253,12 @@ async fn stream_conformance_rejects_each_defect_at_its_first_observable_step() {
         (Defect::Eager, "sweep", "stage additions and removals"),
         (Defect::Merge, "sweep", "complete End"),
         (Defect::Merge, "empty", "complete End"),
+        (
+            Defect::StageLive,
+            "interleaved",
+            "live data during the sweep",
+        ),
+        (Defect::Merge, "interleaved", "complete End"),
         (Defect::IgnoreRemoval, "sweep", "complete End"),
         (Defect::ForgetReceipt, "sweep", "complete End"),
         (Defect::DropOnReissue, "sweep", "same discovery"),

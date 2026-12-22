@@ -65,11 +65,9 @@ async fn establish_owed(
 /// (JMAP) the re-walk happens in this attachment: every live receiver gets a
 /// destructive topology marker, and the repair drive sweeps each discovered
 /// scope with the provider's complete enumeration under the current id
-/// encoding. That is why a payload-level refusal met at the changes door,
-/// after a `Ready` establishment, needs no provider preflight door at attach:
-/// meeting it at runtime costs one refused poll and loses no mail, because an
-/// enterprise user still sees every unchanged message re-keyed before the
-/// session ends. The clear is account-wide, not per
+/// encoding. Attach checks payload versions before installing any cursor.
+/// Returning scopes and faults found only by decoding still need this
+/// runtime clear. The clear is account-wide, not per
 /// registered scope, because the registry does not name every scope with rows
 /// (see `WriterHandle::reset_account_for_schema_recovery`).
 ///

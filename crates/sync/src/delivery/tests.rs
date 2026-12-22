@@ -948,7 +948,7 @@ fn publication_metrics_count_logical_units_that_reach_numbered_receivers() {
     });
 
     let snapshot = recorder.snapshotter().snapshot().into_vec();
-    assert_eq!(snapshot.len(), 3);
+    assert_eq!(snapshot.len(), 8);
     for (kind, token) in [
         ("batch", "present"),
         ("backfill_complete", "present"),
@@ -1304,7 +1304,7 @@ async fn a_departure_during_teardown_records_no_loss() {
         "pages in a consumer's hands at detach are the consumer's, not a loss"
     );
     assert!(
-        h.coverage.take_backfill_discards().is_empty(),
+        h.coverage.take_backfill_losses().is_empty(),
         "and nothing asks the departed writer to drop rows"
     );
     assert_eq!(
@@ -1540,7 +1540,10 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
                 h.control
                     .publish_walk_marker_if_fence(
                         checkpoint.clone(),
-                        h.coverage.undelivered_watermark(&scope),
+                        crate::cursor::coverage::BackfillAuthority {
+                            baseline: h.coverage.undelivered_watermark(&scope),
+                            floor: h.coverage.backfill_floor(),
+                        },
                         fence,
                         None,
                     )
@@ -1559,8 +1562,7 @@ fn registered_pages_and_markers_are_not_sent_after_invalidation() {
             };
             // Stage the exact gap between registration and the guarded send.
             if discard {
-                let ceiling = h.coverage.own_publication(&id).expect("minted here");
-                h.coverage.invalidate_scope_backfill(&scope, Some(ceiling));
+                h.coverage.invalidate_scope_backfill(&scope);
                 assert_eq!(h.coverage.scope_fence(&scope), fence);
             } else {
                 h.coverage.invalidate_scope(&scope);

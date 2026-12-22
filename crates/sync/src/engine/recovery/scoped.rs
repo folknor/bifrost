@@ -2,7 +2,9 @@
 
 use super::{pacing::*, *};
 use crate::engine::attach::link_discovered_memberships_at;
-use crate::engine::establish::{PurgeEvidence, finish_classified_restart, run_establish};
+use crate::engine::establish::{
+    PurgeEvidence, StoredCursor, finish_classified_restart, run_establish,
+};
 
 /// The `EstablishIfAbsent` arm, called under the reopen lock: establish
 /// `scope` unless it is registered or a provider deletion moved its lifecycle
@@ -86,16 +88,14 @@ pub(crate) async fn establish_if_absent(
         if ctx.cursors.lifecycle_epoch(&scope) != epoch {
             return RecoveryFollowUp::None;
         }
-        let incompatible = match stored {
+        let verdict = stored.and_then(|row| {
+            row.as_ref().map_or(Ok(StoredCursor::Resume), |cursor| {
+                StoredCursor::classify(ctx.current.load().as_ref().as_ref(), &scope, cursor)
+            })
+        });
+        let incompatible = match verdict {
             Err(Error::SchemaIncompatible) => true,
-            Ok(Some(cursor)) => crate::engine_errors::classify_envelope(
-                &cursor,
-                crate::engine_errors::CursorOrigin::Stored,
-                bifrost_types::AccountOperation::EstablishCursor,
-                &scope,
-            )
-            .is_err(),
-            Ok(None) => false,
+            Ok(verdict) => verdict == StoredCursor::ResetAccount,
             Err(error) => {
                 tracing::warn!(target: "bifrost.sync.changes", account = ?ctx.account_id,
                     scope = ?scope, error = %error, "cannot classify stored scope before restart");

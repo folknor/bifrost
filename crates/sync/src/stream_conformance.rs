@@ -98,7 +98,14 @@ pub trait StreamHarness {
 }
 
 /// Stable check ids in run order.
-pub const CHECKS: &[&str] = &["sweep", "empty", "abandonment", "topology", "generations"];
+pub const CHECKS: &[&str] = &[
+    "sweep",
+    "interleaved",
+    "empty",
+    "abandonment",
+    "topology",
+    "generations",
+];
 
 /// First failing step of each failed script. Every script runs even if a
 /// previous one failed.

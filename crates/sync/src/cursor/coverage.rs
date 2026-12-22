@@ -181,7 +181,7 @@ pub(crate) enum RebaselineRowEvidence<'a> {
 /// Exclusive publication bound, issued only under the coverage ledger lock.
 ///
 /// The second field is the scope's observation epoch at the moment the fence
-/// was READ (`PendingCoverage::scope_fence`, `backfill_walk_start`): the
+/// was READ (`PendingCoverage::scope_fence`): the
 /// stamp a non-live walk carries so its publication cut can tell whether a
 /// rebaseline splice landed since it observed (`ObservationGate`). It takes
 /// no part in equality, ordering or hashing: two reads of one bound are the
@@ -212,10 +212,6 @@ impl Ord for ScopeFence {
 impl ScopeFence {
     fn excludes(self, publication: &AckToken) -> bool {
         self.0 > publication.0.0
-    }
-
-    fn after_number(publication: PublicationNumber) -> Self {
-        Self(publication.0.saturating_add(1), 0)
     }
 
     fn is_raised(self) -> bool {
@@ -337,7 +333,7 @@ impl std::fmt::Display for PublicationNumber {
 /// position of the scope durable, and nothing orders the two. A change cursor
 /// written back over it rewinds the scope, and a snapshot-diff provider then
 /// never reports the deletion of an object the consumer committed in between;
-/// a backfill row is a resume POSITION, so re-persisting one a discard removed
+/// a backfill row is a resume POSITION, so re-persisting one a lost page condemned
 /// hands the next walk a place to start beyond a hole. The replay answers
 /// `Withheld(Unvouchable)`.
 #[derive(Debug, Clone)]
@@ -630,14 +626,17 @@ struct Publication {
 }
 
 /// One page an entry SUPERSEDED, with the three facts the stream needs about it:
-/// its identity, its own delivery stamp, and who has read it.
+/// its number, its own delivery stamp, and who has read it.
 ///
-/// A tuple carried the first two of these; the receipt bit made the positions
-/// stop being self-describing, and every site that folds, sweeps or retires a
-/// page has to be right about which of them it is reading.
+/// The number and not the token: the page's claim moved to the survivor when
+/// it was folded, and an acknowledgement of it answers from the token the
+/// consumer presents, so holding the receipt here only kept its evidence
+/// alive. A number means something only against this ledger's own ids, so
+/// every lookup by a caller's token checks `PendingCoverage::minted_here`
+/// first.
 #[derive(Debug, Clone)]
 struct SubsumedPage {
-    id: AckToken,
+    number: PublicationNumber,
     /// This page's OWN delivery stamp, never the survivor's. See
     /// [`BoundaryEntry::subsumed`].
     delivered_at: Option<crate::delivery::ReceiverSequence>,
@@ -706,36 +705,26 @@ struct BoundaryEntry {
     /// bound, so no partition could fold more than that many pages into one
     /// record. Under the receipt bound a page every eligible reader has READ
     /// carries no charge, so a consumer that reads without acknowledging lets one
-    /// partition's history grow with the partition - each retained id holding a
-    /// `PublicationReceipt`, and each still needed, because the departure sweep
-    /// judges the completion guarantee one page at a time and a read page whose
-    /// reader leaves is still a loss. That is the memory face of what the receipt
-    /// bound deliberately gives up: it bounds the ring, not the consumer's
-    /// unpersisted backlog. `PublicationStream::Change` still inherits nothing at all.
+    /// partition's history grow with the partition, and each record is still
+    /// needed, because the departure sweep judges the completion guarantee one
+    /// page at a time and a read page whose reader leaves is still a loss.
+    /// `PublicationStream::Change` still inherits nothing at all.
     ///
     /// Say the size plainly, because it is a memory bound a consumer controls:
     /// this list grows with the number of pages ONE PARTITION publishes while the
     /// consumer reads without acknowledging, and nothing caps it. For a `Fixed`
     /// or `OpenPages` plan the partition is a slice of the scope; for the `Full`
     /// plan - which is what JMAP Email uses - there is ONE partition per scope, so
-    /// the growth is over the whole scope's backfill. A consumer that never
-    /// acknowledges therefore retains one `AckToken`, and with it one
-    /// `PublicationReceipt` and its whole coverage claim, per page of the walk.
-    /// The cumulative claim is also intentional restart evidence: an application
-    /// can save any page token and retry its acknowledgement after a crash. A
-    /// number-only receipt would lose both that page's debt and its coverage
-    /// proof. In memory those claims share storage (`ReportList`): each
-    /// receipt's list extends the one it folded, so the retained evidence is
-    /// linear in the partition's pages, not quadratic. Each ENCODED token stays
-    /// standalone and cumulative. A hard bound was refused: a durable evidence
-    /// row would need a store write before every page is handed out, a
+    /// the growth is over the whole scope's backfill. Each record is a number, a
+    /// stamp and the readers. The pages' evidence lives in the survivor's claim,
+    /// which shares its storage with the claims it folded (`ReportList`), and in
+    /// the tokens the consumer holds. Those stay whole and cumulative on
+    /// purpose: an application can save any page token and retry its
+    /// acknowledgement after a crash. A hard bound was refused: a durable
+    /// evidence row would need a store write before every page is handed out, a
     /// lifetime for rows a consumer's saved tokens may name forever, and a
     /// missing-row outcome that cannot certify past unknown debt; encoding only
     /// a delta would end "acknowledge only the last page".
-    /// Filed rather than fixed: dropping a read subsumed page's receipt claim once
-    /// every eligible reader has read it would bound this, at the cost of the
-    /// departure sweep no longer being able to judge that page's completion
-    /// guarantee one page at a time.
     ///
     /// Each carries its OWN `delivered_at`, not the survivor's. A page and the
     /// page that superseded it can have entirely different readers - send P to A,
@@ -840,15 +829,6 @@ struct Ledger {
     ring: RingCharge,
     fences: Fences,
     mint: PublicationMint,
-    /// Highest backfill publication id minted per scope and lane generation.
-    ///
-    /// Survives the publication itself: the entry is removed on acknowledgement,
-    /// retirement or invalidation, so "is anything of a newer attempt still
-    /// outstanding" cannot be asked of `boundaries`. What a ceilinged discard
-    /// needs to know is whether a NEWER attempt exists at all - an attempt whose
-    /// rows a whole-scope `delete_backfill` would take with it - and that
-    /// question is about what was minted, not about what is still in flight.
-    last_backfill_mint: HashMap<(CursorScope, Option<crate::LaneGeneration>), PublicationNumber>,
     /// Rootless chain restarts a live drive made over its own chain, keyed by
     /// scope and successor chain id, naming the predecessor chain id and the
     /// change-lane generation both live in. See
@@ -875,7 +855,9 @@ struct Claims {
     /// sequential and supersession folds older claims into newer ones, so a
     /// persisted id at or above `id` means everything `id` proved is durable.
     /// Full lane retirements drop its watermarks together with its claims.
-    persisted: HashMap<(PublicationStream, Option<crate::LaneGeneration>), AckToken>,
+    /// Both watermarks hold numbers of this ledger only and are read only for
+    /// ids it minted.
+    persisted: HashMap<(PublicationStream, Option<crate::LaneGeneration>), PublicationNumber>,
     /// Highest publication per stream and lane generation folded into a successor.
     ///
     /// A superseded publication's claim moves to the survivor so coarse acking
@@ -884,7 +866,7 @@ struct Claims {
     /// producers routinely run ahead of consumers - and that acknowledgement
     /// must persist its checkpoint while ingesting nothing, because its
     /// coverage now rides the survivor.
-    folded: HashMap<(PublicationStream, Option<crate::LaneGeneration>), AckToken>,
+    folded: HashMap<(PublicationStream, Option<crate::LaneGeneration>), PublicationNumber>,
 }
 
 impl Claims {
@@ -898,16 +880,13 @@ impl Claims {
     /// Every caller (a disturbance of an establishment window, a departure's
     /// `release_undelivered`) retires an id the
     /// consumer may still acknowledge: `claim_locked` answers a retired id
-    /// from its receipt, so that acknowledgement can land and discharge the
-    /// entry while this carried copy is later ingested by a same-scope
-    /// publication or reset and reopens it (or refreshes its revision,
-    /// invalidating an in-flight repair result). Deliberately not undone
-    /// here: `carried` is one merged claim with no observation identity, so
-    /// subtracting one retired id's share would drop other observations' debt.
-    /// The cost is a redundant repair (or an entry held `OperatorBlocked`),
-    /// never invented proof, which is the trade every carry path makes; closing
-    /// it needs an observation identity carried through absorb, carry-forward
-    /// and the token codec.
+    /// from its receipt, so that acknowledgement can land while this carried
+    /// copy is later ingested by a same-scope publication or reset. Every
+    /// report keeps its origin, so the ledger recognises the copy of a
+    /// sighting that is still open, that a repair closed, or that the
+    /// receipt's own walk proof closed (`ledger::SightingId`). A copy of one
+    /// only a later walk closed reopens it: a redundant repair, or an entry
+    /// held `OperatorBlocked`, never invented proof.
     fn carry_and_forget(&mut self, ids: impl IntoIterator<Item = AckToken>) {
         for id in ids {
             if let Some(publication) = self.pending.remove(&id) {
@@ -943,21 +922,58 @@ impl RingCharge {
         }
     }
 
-    fn acknowledge(&mut self, id: &AckToken) {
+    /// Drop the record of one publication that will not be acknowledged (or
+    /// whose acknowledgement wrote nothing). `number` is `None` for an id this
+    /// ledger did not mint, which no subsumed page can be.
+    fn retire(&mut self, id: &AckToken, number: Option<PublicationNumber>) {
         if let Some(index) = self.boundaries.iter().position(|entry| entry.id == *id) {
             self.boundaries.remove(index);
-        } else if let Some(entry) = self
-            .boundaries
-            .iter_mut()
-            .find(|entry| entry.subsumed.iter().any(|page| page.id == *id))
+        } else if let Some(number) = number
+            && let Some(entry) = self
+                .boundaries
+                .iter_mut()
+                .find(|entry| entry.subsumed.iter().any(|page| page.number == number))
         {
-            // The consumer acknowledged a batch a later publication has
-            // since superseded. It really received that batch, so its
-            // capacity is settled even though its record moved to the
-            // survivor; the survivor's own boundary stays until it is
-            // acknowledged too.
-            entry.subsumed.retain(|page| page.id != *id);
+            entry.subsumed.retain(|page| page.number != number);
         }
+    }
+
+    /// Settle an acknowledged publication.
+    ///
+    /// One a later publication has superseded settles its own page and every
+    /// page before it that carries the same delivery stamp; the survivor's
+    /// boundary stays until it is acknowledged too. An acknowledgement
+    /// certifies the prefix through its page, and the equal stamp says no
+    /// receiver joined between the two sends, so whoever acknowledged was
+    /// itself handed the earlier page. Without that, a consumer acknowledging
+    /// every tenth page while the producer runs ahead would leave the other
+    /// nine registered, and its departure would count pages it had certified
+    /// as lost, before the very row it acknowledged. A page under an older
+    /// stamp stays: a receiver that joined behind it may be the one
+    /// acknowledging. (A survivor's acknowledgement still settles everything
+    /// folded into it. A token does not say who acknowledged, so holding the
+    /// older pages back would block a consumer that acknowledges only the
+    /// last page.)
+    ///
+    /// Never for a retirement, which certifies nothing: see [`Self::retire`].
+    fn acknowledge(&mut self, id: &AckToken, number: Option<PublicationNumber>) {
+        if let Some(number) = number
+            && let Some((entry, stamp)) = self.boundaries.iter_mut().find_map(|entry| {
+                let stamp = entry
+                    .subsumed
+                    .iter()
+                    .find(|page| page.number == number)?
+                    .delivered_at;
+                Some((entry, stamp))
+            })
+        {
+            entry.subsumed.retain(|page| {
+                page.number != number
+                    && (page.number > number || stamp.is_none() || page.delivered_at != stamp)
+            });
+            return;
+        }
+        self.retire(id, number);
     }
 }
 
@@ -986,11 +1002,12 @@ struct Fences {
     fenced_account: ScopeFence,
     /// The same fence, narrowed to the BACKFILL stream.
     ///
-    /// Raised by the discard that follows a walk which lost pages: that walk's
-    /// pages must stop being acknowledgeable, or a late one rebuilds the resume
-    /// position the discard removed - while the scope's LIVE publications are
-    /// untouched by any of it and stay acknowledgeable. One entry per scope, so
-    /// it stays bounded exactly as `fenced` does.
+    /// Raised when a page loss is settled, and when a lane read finds the rows
+    /// condemned and cannot delete them: what was published before is then no
+    /// part of the walk that follows, and must neither be acknowledged nor go
+    /// on being minted (`Self::supersedes_backfill`) - while the scope's LIVE
+    /// publications are untouched by any of it and stay acknowledgeable. One
+    /// entry per scope, so it stays bounded exactly as `fenced` does.
     fenced_backfill: HashMap<CursorScope, ScopeFence>,
     fenced_change: HashMap<CursorScope, ScopeFence>,
     /// Live proof for a durable undo record. A staging write registers the
@@ -1002,7 +1019,6 @@ struct Fences {
     /// as undo by a later attempt. A staged demand of an attempt not listed
     /// here is not swept at all (see `staged_demand_sweepable`).
     rebaseline_cut: HashSet<uuid::Uuid>,
-    fenced_backfill_generations: HashMap<(CursorScope, crate::LaneGeneration), ScopeFence>,
     /// Inventory-fusion establishment windows: which change publications a
     /// delivery disturbance has voided. See `cursor::establishment`. Kept with
     /// the fences because it is one: a reset or lineage begin that raises a
@@ -1084,12 +1100,11 @@ impl Fences {
         }
     }
 
-    fn excludes_backfill_generation(&self, scope: &CursorScope, id: &AckToken) -> bool {
-        id.1.claim.lane_generation.is_some_and(|generation| {
-            self.fenced_backfill_generations
-                .get(&(scope.clone(), generation))
-                .is_some_and(|fence| fence.excludes(id))
-        })
+    /// Whether the backfill lane was fenced after `floor` was read.
+    fn supersedes_backfill(&self, scope: &CursorScope, floor: ScopeFence) -> bool {
+        self.fenced_backfill
+            .get(scope)
+            .is_some_and(|fence| *fence > floor)
     }
 
     fn raise_backfill(&mut self, scope: &CursorScope, watermark: ScopeFence) {
@@ -1110,7 +1125,6 @@ impl Default for Fences {
             fenced_change: HashMap::new(),
             rebaseline_cutovers: HashMap::new(),
             rebaseline_cut: HashSet::new(),
-            fenced_backfill_generations: HashMap::new(),
             establishments: super::establishment::Establishments::default(),
             observations: HashMap::new(),
             terminals: HashMap::new(),
@@ -1128,7 +1142,6 @@ impl Ledger {
             mint: PublicationMint {
                 next: segment << PendingCoverage::SEGMENT_SHIFT,
             },
-            last_backfill_mint: HashMap::new(),
             chain_successors: HashMap::new(),
             lineages: HashMap::new(),
             delivery_gaps: super::delivery_gap::DeliveryGaps::default(),
@@ -1209,14 +1222,9 @@ pub struct PendingCoverage {
     pub(crate) account: Option<bifrost_types::AccountId>,
     ledger: Mutex<Ledger>,
     delivery_owner: Mutex<Option<std::sync::Weak<crate::delivery::ChangeDelivery>>>,
-    /// This instance's in-process identity, stamped into backfill discard
-    /// requests. It is the segment its first ids carry; a mint that exhausts
-    /// its counter moves on to a fresh segment, so ids are not compared
-    /// against it. Prior attachments are recognised by `issuer`.
-    segment: u64,
     /// This instance's random identity, stamped into every receipt it mints.
-    /// Unlike `segment` it does not restart with the process. See
-    /// [`PublicationReceipt::issuer`].
+    /// Unlike the segment its ids carry, it does not restart with the process.
+    /// See [`PublicationReceipt::issuer`].
     issuer: u128,
     next_generation: AtomicU64,
     /// How many backfill data pages of this ledger reached numbered fan-out,
@@ -1252,76 +1260,93 @@ pub struct PendingCoverage {
     backfill_turns: Mutex<HashMap<CursorScope, BackfillTurn>>,
 }
 
-/// A publication proven minted by one specific ledger
-/// ([`PendingCoverage::own_publication`]): the only thing a bounded backfill
-/// discard accepts as its ceiling.
+/// Which publications of a scope's backfill a standing loss covers.
+///
+/// Ordered so that `min` of two losses condemns at least what either did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LostFrom {
+    /// Nothing orders the loss against this ledger's publications (imported
+    /// debt): every stored row may stand past it, an earlier attachment's
+    /// included.
+    Everything,
+    /// The lowest publication known lost. Everything published before it was
+    /// answered for.
+    Publication(PublicationNumber),
+}
+
+/// A recorded backfill loss waiting for the writer to settle it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OwnPublication {
-    number: PublicationNumber,
-    issuer: u128,
-    generation: Option<crate::LaneGeneration>,
+struct StandingLoss {
+    from: LostFrom,
+    /// The scope fence the latest loss in it was recorded under. Read only by
+    /// [`PendingCoverage::settle_backfill_loss_by_lineage`].
+    fence: ScopeFence,
 }
 
-/// A recorded loss's standing request, as the request map holds it: the
-/// attachment segment and scope fence it was recorded under, and the scope's
-/// loss watermark it raised. The revision tells two losses under one fence
-/// apart, so a copy of the first is refused once a second replaced it, or once
-/// the first was settled and a later loss recorded an otherwise equal entry.
+/// Where one backfill row write stands among this attachment's publications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LossStamp {
-    segment: u64,
-    fence: ScopeFence,
-    revision: UndeliveredMark,
+pub(crate) enum BackfillWrite {
+    /// The write of the acknowledgement of this publication.
+    Through(PublicationNumber),
+    /// No publication orders it (a consumer's own `persist`).
+    Unordered,
 }
 
-/// A request to delete one scope's durable backfill rows, with the authority
-/// the writer checks before it deletes anything: this attachment's segment and
-/// the scope fence the decision was made under, which must still be current.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BackfillDiscard {
-    pub(crate) scope: CursorScope,
-    segment: u64,
-    fence: ScopeFence,
-    /// The request-map entry this delete answers for, if it answers for one.
-    /// Current only while the map still holds exactly that entry: once a
-    /// successful discard or a committed replay settled it, a reset took it,
-    /// or a newer loss replaced it, the decision behind this delete has
-    /// nothing left to answer for, and acting on it would delete progress made
-    /// since under the same scope fence. `None` is a walk's own unbound
-    /// decision, accepted on the fence alone (tests and helpers only; every
-    /// orchestrator delete is bound).
-    expects: Option<LossStamp>,
+/// The backfill rows this attachment may have stored for a scope. Empty means
+/// any row is one an earlier attachment left.
+///
+/// Each write is noted before its store await and never by a reply, so one
+/// whose reply was lost, or that answered after a later one, still counts.
+#[derive(Debug, Default)]
+struct WrittenRows {
+    /// No ordered row was acknowledged by a later publication than this one.
+    through: Option<PublicationNumber>,
+    /// Unordered rows that may still be stored, by partition key. One leaves
+    /// when the store confirms an ordered write that replaced or compacted it.
+    unordered: HashMap<bifrost_types::Partition, bifrost_types::BackfillCheckpoint>,
 }
 
-impl BackfillDiscard {
-    /// A taken request, on the authority it was recorded under.
-    fn copy_of(scope: &CursorScope, stamp: LossStamp) -> Self {
-        Self {
-            scope: scope.clone(),
-            segment: stamp.segment,
-            fence: stamp.fence,
-            expects: Some(stamp),
-        }
+impl WrittenRows {
+    fn precede(&self, lost: PublicationNumber) -> bool {
+        self.unordered.is_empty() && self.through.is_none_or(|through| through < lost)
     }
 }
 
-/// What a backfill walk may do about a scope's loss evidence, read by
-/// [`PendingCoverage::backfill_loss_authority`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LossAuthority {
-    /// No request stands for the scope at all. Every way one leaves the map
-    /// leaves the stored rows trustworthy: a successful unbounded delete
-    /// removed the rows past the hole, a committed replay compacted them, a
-    /// row-preserving reset that took it owes a purge every lane read settles
-    /// first, and the account clear takes it with its rows or owes the mark.
-    /// The walk resumes from the stored lane and deletes nothing.
-    Clear,
-    /// A request stands. Delete through this bound request and walk from
-    /// scratch.
-    Condemned(BackfillDiscard),
-    /// The walk's fence is no longer the scope's: a reset replaced the walk
-    /// the decision was for. Replan under the current fence.
-    Replaced,
+/// What taking a scope's standing loss answered.
+pub(crate) struct TakenLoss {
+    /// The debt of the backfill publications retired with it.
+    pub(crate) debt: CoverageClaim,
+    /// Every stored row stops before the first lost page, so the next walk may
+    /// continue from it. See [`PendingCoverage::take_backfill_loss`].
+    pub(crate) sound: bool,
+}
+
+/// The authority one backfill walk publishes under: what a read of the lane
+/// answered it.
+///
+/// `baseline` is the scope's loss watermark, sampled no later than the read
+/// took any standing loss: a page lost since condemns the position the walk
+/// resumed from. `floor` is the publication mint position after that read. A
+/// settlement, or a read that found the lane condemned, fences the backfill
+/// lane above every floor handed out before it, so a producer still holding
+/// the older authority is refused at registration, before its page can fold
+/// into (or lose a page of) the walk that replaced it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackfillAuthority {
+    pub(crate) baseline: UndeliveredMark,
+    pub(crate) floor: ScopeFence,
+}
+
+impl BackfillAuthority {
+    /// A producer that states none: judged as a walk that began with the
+    /// attachment, so its pages are withheld or refused once the scope has
+    /// lost any page.
+    pub(crate) const fn unstated() -> Self {
+        Self {
+            baseline: PendingCoverage::initial_undelivered_mark(),
+            floor: PendingCoverage::initial_fence(),
+        }
+    }
 }
 
 /// The incarnation an inventory walk started under: its scope and the scope
@@ -1336,32 +1361,33 @@ pub(crate) enum LossAuthority {
 /// the writer refuses such a request before it touches the ledger.
 ///
 /// A backfill walk also carries its `backfill_floor`: the publication mint
-/// position when its attempt began. A lost-page discard moves only the backfill
-/// receipt fence, never the scope fence, so the scope fence alone accepted a
-/// barrier from an attempt a discard had already replaced. That is reachable at
-/// detach, which aborts the backfill worker without joining it and then drains
-/// outstanding discards: a poll already past its last await can enqueue its
-/// `RecordBarrier` behind the drained discard. The floor is compared by order,
-/// not equality: an unbounded discard burns a fence above every id minted
-/// before it, so it excludes every attempt that began before it, while a
-/// ceilinged ack-path discard fences only one past an older walk's marker and
-/// leaves a later attempt current. Fusion carries no floor: it publishes
-/// nothing a backfill discard retires.
+/// position when its lane read finished. Settling a lost page moves only the
+/// backfill receipt fence, never the scope fence, so the scope fence alone would
+/// accept a barrier from an attempt the settlement replaced. That is reachable at
+/// detach, which aborts the backfill worker without joining it and then settles
+/// standing losses: a poll already past its last await can enqueue its
+/// `RecordBarrier` behind that settlement. The floor is compared by order, not
+/// equality: a settlement burns a fence above every id minted before it, so it
+/// excludes every attempt that began before it. Fusion carries no floor: it
+/// publishes nothing a backfill settlement retires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WalkStamp {
     pub(crate) scope: CursorScope,
     pub(crate) fence: ScopeFence,
     pub(crate) backfill_floor: Option<ScopeFence>,
-    pub(crate) lane_generation: Option<crate::LaneGeneration>,
 }
 
 /// Loss recording takes the primary ledger lock before these locks, so reset
 /// fences and loss attribution share one ordering. Delivery locks come first.
 #[derive(Debug, Default)]
 struct LossLedger {
-    /// Scopes whose durable backfill rows a recorded loss has asked to drop.
-    /// See [`PendingCoverage::note_undelivered_publication`].
-    discard_requests: Mutex<HashMap<CursorScope, LossStamp>>,
+    /// Recorded losses the writer has not settled yet, one per scope. See
+    /// [`PendingCoverage::note_undelivered_publication`].
+    standing: Mutex<HashMap<CursorScope, StandingLoss>>,
+    /// How far this attachment's backfill rows may reach, per scope. Here and
+    /// not in the writer: publication numbers mean something only to this
+    /// ledger, and a second writer can serve it.
+    written: Mutex<HashMap<CursorScope, WrittenRows>>,
     /// Published backfill pages that reached nobody who could acknowledge them,
     /// ever, PER SCOPE. See [`PendingCoverage::note_undelivered_publication`].
     ///
@@ -1398,54 +1424,74 @@ impl std::fmt::Debug for BackfillSnapshotHook {
 }
 
 impl LossLedger {
-    /// Whether a request stands for `scope`. Read under the primary ledger
-    /// guard the caller holds.
-    fn condemns(&self, scope: &CursorScope) -> bool {
-        self.discard_requests
+    fn standing(&self) -> std::sync::MutexGuard<'_, HashMap<CursorScope, StandingLoss>> {
+        self.standing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(scope)
     }
 
-    /// Record a loss and the discard request it makes, under the primary
-    /// ledger guard the caller holds.
+    fn written(&self) -> std::sync::MutexGuard<'_, HashMap<CursorScope, WrittenRows>> {
+        self.written
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a loss stands for `scope`. Read under the primary ledger
+    /// guard the caller holds.
+    fn condemns(&self, scope: &CursorScope) -> bool {
+        self.standing().contains_key(scope)
+    }
+
+    /// Remove `scope`'s standing loss, answering whether every stored row
+    /// stops before it. Under the primary ledger guard the caller holds.
     ///
-    /// The request condemns the scope's durable backfill rows to a later
-    /// delete, so they leave the pause snapshot first: `pause` promises a
-    /// subset of the rows the store still holds, and a row the engine has
-    /// already decided to delete is progress the consumer would be handed just
-    /// before it goes. Forgotten (and the forgotten set published) BEFORE the
-    /// request is inserted, and both under the guard, which every backfill
-    /// announcement also holds through its check of the request map
+    /// Publication numbers order the walk: whatever a row's position vouches
+    /// for was published before the acknowledgement that wrote it, so a row
+    /// written by a publication below the first lost one ends before the hole.
+    /// A row of an earlier attachment precedes every publication of this one.
+    /// Neither says anything about a loss nothing orders, nor about a row no
+    /// publication wrote. A purge mark already owed for the lane is not
+    /// answered here: a sound loss never pardons an older condemnation.
+    fn remove(&self, scope: &CursorScope) -> Option<bool> {
+        let loss = self.standing().remove(scope)?;
+        Some(match loss.from {
+            LostFrom::Everything => false,
+            LostFrom::Publication(lost) => self
+                .written()
+                .get(scope)
+                .is_none_or(|written| written.precede(lost)),
+        })
+    }
+
+    /// Record a loss, under the primary ledger guard the caller holds.
+    ///
+    /// Until the writer has settled it the scope's rows may stand past the
+    /// lost page, so they leave the pause snapshot first: `pause` promises a
+    /// subset of the rows the store still holds, and a row about to be deleted
+    /// is progress the consumer would be handed just before it goes. Forgotten
+    /// (and the forgotten set published) BEFORE the loss is inserted, and both
+    /// under the guard, which every backfill announcement also holds through
+    /// its check of the standing losses
     /// ([`PendingCoverage::admit_backfill_announce`]): any announcement either
-    /// lands before this and is forgotten here, or sees the request and is
+    /// lands before this and is forgotten here, or sees the loss and is
     /// refused.
-    fn record(&self, scope: &CursorScope, count: usize, segment: u64, fence: ScopeFence) {
+    fn record(&self, scope: &CursorScope, count: usize, from: LostFrom, fence: ScopeFence) {
         if let Some(forget) = self.snapshot.0.get() {
             forget(scope);
         }
-        let revision = {
-            let mut undelivered = self
-                .undelivered
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mark = undelivered
-                .entry(scope.clone())
-                .or_insert_with(PendingCoverage::initial_undelivered_mark);
-            mark.record_loss(count);
-            *mark
-        };
-        self.discard_requests
+        self.undelivered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                scope.clone(),
-                LossStamp {
-                    segment,
-                    fence,
-                    revision,
-                },
-            );
+            .entry(scope.clone())
+            .or_insert_with(PendingCoverage::initial_undelivered_mark)
+            .record_loss(count);
+        self.standing()
+            .entry(scope.clone())
+            .and_modify(|loss| {
+                loss.from = loss.from.min(from);
+                loss.fence = fence;
+            })
+            .or_insert(StandingLoss { from, fence });
     }
 }
 
@@ -1515,7 +1561,6 @@ impl Default for PendingCoverage {
             account: None,
             ledger: Mutex::new(Ledger::new(segment)),
             delivery_owner: Mutex::new(None),
-            segment,
             issuer: uuid::Uuid::new_v4().as_u128(),
             // Standalone registries start at zero. The account writer restores
             // durable proof order before installing any producers.
@@ -1615,7 +1660,7 @@ impl PendingCoverage {
         }
     }
 
-    /// The scope's rows were discarded: the next walk's ground is new again.
+    /// The next walk of the scope starts over, so its ground is new again.
     pub(crate) fn backfill_rewound(&self, scope: &CursorScope) {
         if let Some(turn) = self.backfill_turns().get_mut(scope) {
             turn.furthest = 0;
@@ -1645,10 +1690,6 @@ impl PendingCoverage {
         self.guard().fences.observation(scope).closed.is_some()
     }
 
-    // Membership numbers are local to one delivery gate. Keep its weak identity
-    // even after departure so a second gate cannot reuse numbers in this ledger.
-    // This lock never reaches back into delivery; lock order stays delivery first.
-    #[must_use]
     /// The delivery gate this ledger is bound to, while it is alive. The
     /// writer reaches the gate's topology issuance through it.
     pub(crate) fn bound_delivery(&self) -> Option<std::sync::Arc<crate::delivery::ChangeDelivery>> {
@@ -1659,6 +1700,10 @@ impl PendingCoverage {
             .and_then(std::sync::Weak::upgrade)
     }
 
+    // Membership numbers are local to one delivery gate. Keep its weak identity
+    // even after departure so a second gate cannot reuse numbers in this ledger.
+    // This lock never reaches back into delivery; lock order stays delivery first.
+    #[must_use]
     pub(crate) fn bind_delivery(
         &self,
         delivery: &std::sync::Arc<crate::delivery::ChangeDelivery>,
@@ -1859,7 +1904,10 @@ impl PendingCoverage {
         self.register_in(
             checkpoint,
             claim,
-            Some(walk_watermark),
+            Some(BackfillAuthority {
+                baseline: walk_watermark,
+                floor: self.backfill_floor(),
+            }),
             None,
             &LineageClaim::Unchecked,
             false,
@@ -1873,7 +1921,7 @@ impl PendingCoverage {
         &self,
         checkpoint: Checkpoint,
         claim: CoverageClaim,
-        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        walk: Option<BackfillAuthority>,
         expected_fence: Option<crate::cursor::ScopeFence>,
         lineage: &LineageClaim,
         terminal: bool,
@@ -1883,7 +1931,7 @@ impl PendingCoverage {
         self.register_stream_in(
             checkpoint,
             claim,
-            walk_watermark,
+            walk,
             expected_fence,
             stream,
             lineage,
@@ -1925,7 +1973,7 @@ impl PendingCoverage {
         &self,
         checkpoint: Checkpoint,
         claim: CoverageClaim,
-        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        walk: Option<BackfillAuthority>,
         expected_fence: Option<crate::cursor::ScopeFence>,
         stream: PublicationStream,
         lineage: &LineageClaim,
@@ -1933,6 +1981,7 @@ impl PendingCoverage {
         chain: Option<crate::cursor::ChainPosition>,
         settlement: Option<EndSettlement>,
     ) -> Result<AckToken, CoverageClaim> {
+        let walk_watermark = walk.map(|walk| walk.baseline);
         let mut ledger = self.guard();
         // The fence comparison is the first step under the SAME guard as the
         // mint and the registration, so no reset can close between a producer
@@ -1951,6 +2000,14 @@ impl PendingCoverage {
             // since the walk read its fence.
             if matches!(stream, PublicationStream::Backfill(..))
                 && !ledger.fences.admits_observation(scope, expected)
+            {
+                return Err(claim);
+            }
+            // Nor under an authority a settlement or a condemned read has
+            // replaced (see `BackfillAuthority`). Before the fold below, so an
+            // old walk's page can neither join nor displace the replacement's.
+            if matches!(stream, PublicationStream::Backfill(..))
+                && walk.is_some_and(|walk| ledger.fences.supersedes_backfill(scope, walk.floor))
             {
                 return Err(claim);
             }
@@ -1999,16 +2056,6 @@ impl PendingCoverage {
             }
             ledger.fences.establishments.registered(scope, id.0);
         }
-        if let PublicationStream::Backfill(scope, _) = &stream {
-            let mint = ledger
-                .last_backfill_mint
-                .entry((scope.clone(), claim.lane_generation))
-                .or_insert(id.0);
-            if *mint < id.0 {
-                *mint = id.0;
-            }
-        }
-
         // Absorb only THIS SCOPE'S share of the carry-forward slot.
         //
         // Rescued debt has a scope - the domain of the report it came from - and
@@ -2047,10 +2094,8 @@ impl PendingCoverage {
         // The stream restriction is not tidiness. `PublicationStream::Change` also supersedes,
         // and live changes never consult the capacity gate, so inheriting there
         // would make a subscriber that drains without acknowledging grow one
-        // entry's `subsumed` without bound - each retained id holding its
-        // `PublicationReceipt`, which carries a whole coverage claim. Only
-        // backfill has a bound to keep honest, so only backfill keeps the
-        // history.
+        // entry's `subsumed` without bound. Only backfill has a bound to keep
+        // honest, so only backfill keeps the history.
         let mut subsumed = Vec::new();
         let charged = matches!(stream, PublicationStream::Backfill(..));
         if stream.supersedes()
@@ -2059,14 +2104,14 @@ impl PendingCoverage {
             })
         {
             let previous = ledger.ring.boundaries.remove(index);
-            let superseded = previous.id.clone();
+            let superseded = previous.id;
             if charged {
                 subsumed = previous.subsumed;
                 // Its own stamp and its own receipt travel with it. The
                 // survivor's say nothing about who could read, or did read, the
                 // page it displaced.
                 subsumed.push(SubsumedPage {
-                    id: superseded.clone(),
+                    number: superseded.0,
                     delivered_at: previous.delivered_at,
                     readers: previous.readers,
                 });
@@ -2091,10 +2136,8 @@ impl PendingCoverage {
                     .claims
                     .folded
                     .entry((stream.clone(), claim.lane_generation))
-                    .or_insert(superseded.clone());
-                if *mark < superseded {
-                    *mark = superseded;
-                }
+                    .or_insert(superseded.0);
+                *mark = (*mark).max(superseded.0);
             }
         }
 
@@ -2120,8 +2163,17 @@ impl PendingCoverage {
             if let PublicationStream::Backfill(scope, _) = &evicted.stream {
                 let fence = ledger.fences.scope_fence(scope);
                 if !fence.excludes(&evicted.id) {
-                    self.loss
-                        .record(scope, 1 + evicted.subsumed.len(), self.segment, fence);
+                    let lowest = evicted
+                        .subsumed
+                        .iter()
+                        .map(|page| page.number)
+                        .fold(evicted.id.0, std::cmp::Ord::min);
+                    self.loss.record(
+                        scope,
+                        1 + evicted.subsumed.len(),
+                        LostFrom::Publication(lowest),
+                        fence,
+                    );
                 }
             }
             tracing::warn!(
@@ -2130,12 +2182,9 @@ impl PendingCoverage {
                 dropped = ?evicted.checkpoint,
                 "boundary registrations at capacity; dropping the oldest outstanding broadcast"
             );
-            for dropped in
-                std::iter::once(evicted.id).chain(evicted.subsumed.into_iter().map(|page| page.id))
-            {
-                if let Some(old) = ledger.claims.pending.remove(&dropped) {
-                    carry_forward(&mut ledger.claims.carried, old.claim.debt_only());
-                }
+            // The subsumed pages' claims were folded into this one.
+            if let Some(old) = ledger.claims.pending.remove(&evicted.id) {
+                carry_forward(&mut ledger.claims.carried, old.claim.debt_only());
             }
         }
 
@@ -2173,22 +2222,18 @@ impl PendingCoverage {
     /// or backfill checkpoint, and a scope-less stream is refused like a stale
     /// fence: nothing registers and the claim comes back.
     ///
-    /// Deliberately excludes `fenced_backfill`: that is a receipt bound, not a
-    /// producer generation. An unbounded discard runs after the orchestrator
-    /// stops the failed walk (or during teardown), awaits both retirement passes
-    /// around the row delete, then permits a retry to mint. A bounded discard
-    /// comes from a completion marker, the last publication of its walk, and
-    /// must leave an already running retry alone. Comparing either receipt bound
-    /// to the retry's scope-fence snapshot would refuse valid replacement pages
-    /// forever. Late receipts are checked against that bound by `claim_in`;
-    /// scope and account resets still revoke producers through this comparison.
+    /// `fenced_backfill` is not compared against the scope-fence snapshot: a
+    /// settlement raises it without replacing the scope's producers of live
+    /// changes. A backfill walk is compared against it through the floor of the
+    /// authority it read the lane under (`walk`), which a settlement after that
+    /// read overtakes. `None` compares nothing: change publications.
     /// Users get missing inventory replayed without interrupting live changes.
     pub(crate) fn register_if_fence(
         &self,
         checkpoint: Checkpoint,
         claim: CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
-        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        walk: Option<BackfillAuthority>,
         lineage: &LineageClaim,
         terminal: bool,
     ) -> Result<AckToken, CoverageClaim> {
@@ -2196,7 +2241,7 @@ impl PendingCoverage {
             checkpoint,
             claim,
             expected_fence,
-            walk_watermark,
+            walk,
             lineage,
             terminal,
             None,
@@ -2211,7 +2256,7 @@ impl PendingCoverage {
         checkpoint: Checkpoint,
         claim: CoverageClaim,
         expected_fence: crate::cursor::ScopeFence,
-        walk_watermark: Option<crate::cursor::UndeliveredMark>,
+        walk: Option<BackfillAuthority>,
         lineage: &LineageClaim,
         terminal: bool,
         chain: Option<crate::cursor::ChainPosition>,
@@ -2219,7 +2264,7 @@ impl PendingCoverage {
         self.register_in(
             checkpoint,
             claim,
-            walk_watermark,
+            walk,
             Some(expected_fence),
             lineage,
             terminal,
@@ -2307,7 +2352,7 @@ impl PendingCoverage {
         ledger
             .lineages
             .insert(scope.clone(), crate::cursor::lineage::LineageGate::Unknown);
-        let debt = self.invalidate_held(&mut ledger, scope, None, None, false);
+        let debt = self.invalidate_held(&mut ledger, scope, None, false);
         let minted = ledger.fences.scope_fence(scope);
         drop(ledger);
         self.wake_capacity();
@@ -2316,28 +2361,17 @@ impl PendingCoverage {
 
     /// A committed lineage begin retired every lane of `scope` in the store,
     /// the backfill rows a loss recorded before the begin condemned with them.
-    /// Settle that request, so it is not left standing stale to condemn, and
-    /// delete, the progress the new lineage earns. A request recorded under
-    /// `minted` or a later fence belongs to a walk after the begin and stays.
-    /// Writer only, after the begin's store write committed.
-    pub(crate) fn settle_backfill_discard_by_lineage(
-        &self,
-        scope: &CursorScope,
-        minted: ScopeFence,
-    ) {
+    /// Settle that loss, so it is not left standing to condemn, and delete,
+    /// the progress the new lineage earns. One recorded under `minted` or a
+    /// later fence belongs to a walk after the begin and stays. Writer only,
+    /// after the begin's store write committed.
+    pub(crate) fn settle_backfill_loss_by_lineage(&self, scope: &CursorScope, minted: ScopeFence) {
         let ledger = self.guard();
-        let mut requests = self
-            .loss
-            .discard_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if requests
-            .get(scope)
-            .is_some_and(|stamp| stamp.fence < minted)
-        {
-            requests.remove(scope);
+        let mut standing = self.loss.standing();
+        if standing.get(scope).is_some_and(|loss| loss.fence < minted) {
+            standing.remove(scope);
         }
-        drop(requests);
+        drop(standing);
         drop(ledger);
     }
 
@@ -2562,9 +2596,7 @@ impl PendingCoverage {
             .claims
             .folded
             .retain(|(stream, _), _| stream.scope().is_none());
-        ledger.last_backfill_mint.clear();
         ledger.chain_successors.clear();
-        ledger.fences.fenced_backfill_generations.clear();
         drop(ledger);
         self.wake_capacity();
     }
@@ -2690,27 +2722,21 @@ impl PendingCoverage {
     }
 
     /// [`Self::invalidate_account`] for the account clear, which also takes
-    /// every outstanding discard request in the same critical section as the
-    /// fence raise.
+    /// every standing loss in the same critical section as the fence raise,
+    /// answering their scopes.
     ///
     /// Same cut, not a later take: loss recording holds the primary ledger
-    /// lock across its watermark bump and request insert, so every request in
-    /// the map at the raise is one the raise outdated (the account fence
-    /// dominates every fence a request could carry), and every request
-    /// recorded after it is current and stays. A take in a later critical
-    /// section would carry away a current request recorded in between - the
-    /// clear awaits between its second raise and anything after it - and drop
-    /// it with a committed clear, though it is about a walk the clear did not
-    /// outdate. Not a staleness filter in a later section either: the map has
-    /// one slot per scope, so a current loss could overwrite the stale entry
-    /// first, and a failed clear would then owe no purge for the older loss.
-    pub(crate) fn invalidate_account_taking_discards(
-        &self,
-    ) -> (CoverageClaim, Vec<BackfillDiscard>) {
+    /// lock across its watermark bump and its insert, so every loss standing at
+    /// the raise is one the raise outdated, and every one recorded after it is
+    /// about a walk that follows and stays. A take in a later critical section
+    /// would carry away one recorded in between - the clear awaits between its
+    /// second raise and anything after it - and drop it with a committed
+    /// clear, though it is about a walk the clear did not outdate.
+    pub(crate) fn invalidate_account_taking_losses(&self) -> (CoverageClaim, Vec<CursorScope>) {
         self.invalidate_account_cut(true)
     }
 
-    fn invalidate_account_cut(&self, take_discards: bool) -> (CoverageClaim, Vec<BackfillDiscard>) {
+    fn invalidate_account_cut(&self, take_losses: bool) -> (CoverageClaim, Vec<CursorScope>) {
         let mut ledger = self.guard();
         ledger
             .ring
@@ -2735,8 +2761,8 @@ impl PendingCoverage {
         }
         let fence = self.burn_fence(&mut ledger);
         ledger.fences.raise_account(fence);
-        let taken = if take_discards {
-            self.take_backfill_discards()
+        let taken = if take_losses {
+            self.take_backfill_losses()
         } else {
             Vec::new()
         };
@@ -2841,30 +2867,63 @@ impl PendingCoverage {
         id.1.account == self.account && id.1.issuer == Some(self.issuer)
     }
 
-    /// Prove `id` was minted by this ledger, for use as a discard ceiling.
-    ///
-    /// A ceiling is compared by publication NUMBER, and a foreign id's number
-    /// has no order against this ledger's ids, so only an id that passes
-    /// [`Self::minted_here`] may bound a discard. `None` here is a refusal, not
-    /// the unbounded discard a `None` ceiling means downstream.
-    #[must_use]
-    pub(crate) fn own_publication(&self, id: &AckToken) -> Option<OwnPublication> {
-        self.minted_here(id).then_some(OwnPublication {
-            number: id.0,
-            issuer: self.issuer,
-            generation: id.1.claim.lane_generation,
-        })
+    /// `id`'s number, if it has a place in this ledger's order: a foreign id
+    /// can carry the very number of a live publication here.
+    fn own_number(&self, id: &AckToken) -> Option<PublicationNumber> {
+        self.minted_here(id).then_some(id.0)
     }
 
-    /// The number of a ceiling proven against THIS ledger. A ceiling proven
-    /// against another ledger is a caller bug, refused loudly rather than
-    /// compared by a number that means nothing here.
-    fn own_number(&self, ceiling: OwnPublication) -> PublicationNumber {
-        assert_eq!(
-            ceiling.issuer, self.issuer,
-            "a discard ceiling was proven against another coverage ledger"
-        );
-        ceiling.number
+    /// The writer is about to make a backfill row durable. Called before the
+    /// store await, whatever the store then answers: see [`WrittenRows`].
+    pub(crate) fn note_backfill_write(
+        &self,
+        row: &bifrost_types::BackfillCheckpoint,
+        write: BackfillWrite,
+    ) {
+        let mut written = self.loss.written();
+        let rows = written.entry(row.scope.clone()).or_default();
+        match write {
+            BackfillWrite::Through(number) => rows.through = rows.through.max(Some(number)),
+            BackfillWrite::Unordered => {
+                rows.unordered.insert(row.partition.clone(), row.clone());
+            }
+        }
+    }
+
+    /// The store confirmed `row`. An ordered row leaves no unordered one that
+    /// it replaced or, by the store's own compaction rule, removed.
+    pub(crate) fn confirm_backfill_write(
+        &self,
+        row: &bifrost_types::BackfillCheckpoint,
+        write: BackfillWrite,
+    ) {
+        if matches!(write, BackfillWrite::Through(_))
+            && let Some(rows) = self.loss.written().get_mut(&row.scope)
+        {
+            rows.unordered.retain(|partition, stored| {
+                *partition != row.partition
+                    && !crate::cursor::store::backfill_checkpoint_compacts(row, stored)
+            });
+        }
+    }
+
+    /// The row write acknowledging `id` makes. A foreign id has no place in
+    /// the order.
+    pub(crate) fn backfill_write_of(&self, id: &AckToken) -> BackfillWrite {
+        self.own_number(id)
+            .map_or(BackfillWrite::Unordered, BackfillWrite::Through)
+    }
+
+    /// The store confirmed that no backfill row of `scope` is left, so the
+    /// next walk of it starts over and its ground is new again.
+    pub(crate) fn backfill_rows_gone(&self, scope: &CursorScope) {
+        self.loss.written().remove(scope);
+        self.backfill_rewound(scope);
+    }
+
+    /// [`Self::backfill_rows_gone`] for every scope of the account.
+    pub(crate) fn account_backfill_rows_gone(&self) {
+        self.loss.written().clear();
     }
 
     /// Record that a backfill batch has actually been BROADCAST, and how
@@ -2916,6 +2975,7 @@ impl PendingCoverage {
         id: &AckToken,
         receiver_seq: crate::delivery::ReceiverSequence,
     ) {
+        let number = self.own_number(id);
         let freed = {
             let mut ledger = self.guard();
             if matches!(id.checkpoint(), Some(Checkpoint::Change(_))) {
@@ -2933,7 +2993,12 @@ impl PendingCoverage {
                     freed = record_reader(&mut entry.readers, receiver_seq);
                     break;
                 }
-                if let Some(page) = entry.subsumed.iter_mut().rev().find(|page| page.id == *id) {
+                if let Some(page) = entry
+                    .subsumed
+                    .iter_mut()
+                    .rev()
+                    .find(|page| Some(page.number) == number)
+                {
                     freed = record_reader(&mut page.readers, receiver_seq);
                     break;
                 }
@@ -3076,8 +3141,9 @@ impl PendingCoverage {
     }
 
     /// A complete rebaseline End of `scope` was minted as `id`: it reconciles
-    /// every live send before it (the attempt's lease kept them out of the
-    /// attempt), so it certifies the scope's uncertified suffix.
+    /// every live send before it (the enumeration or the rebased cursor's
+    /// continuation covers them; `cursor::delivery_gap`), so it certifies the
+    /// scope's uncertified suffix.
     pub(crate) fn certify_by_rebaseline_end(&self, scope: &CursorScope, id: &AckToken) {
         if self.minted_here(id) {
             self.guard().delivery_gaps.certify_suffix(scope, id.0.0);
@@ -3249,8 +3315,8 @@ impl PendingCoverage {
     ///
     /// Production reaches this through `ChangeDelivery::begin_teardown`, under
     /// the delivery lock the sweep itself holds, so a sweep that was admitted
-    /// before the flag finishes recording its loss and its discard request
-    /// before `detach` drains the requests. A bare store here is not ordered
+    /// before the flag finishes recording its loss before `detach` asks for the
+    /// standing losses to be settled. A bare store here is not ordered
     /// against that; tests that call it directly have no concurrent sweep.
     pub(crate) fn begin_teardown(&self) {
         self.loss.tearing_down.store(true, Ordering::Release);
@@ -3298,8 +3364,8 @@ impl PendingCoverage {
     /// cannot see, and this sweep records that loss so the walk is not settled
     /// over it. A receiver that departs while `detach` is running is a different
     /// case, and it has a window with two halves and one outcome. Dropped after
-    /// `detach`'s drain of the outstanding discard requests, the sweep records a
-    /// request nobody can act on, because the writer is gone; dropped after
+    /// `detach` had the standing losses settled, the sweep records one nobody
+    /// can act on, because the writer is gone; dropped after
     /// `detach` returns, no sweep runs at all, because the receiver's weak handle
     /// to the delivery gate no longer upgrades. Either way nothing durable
     /// changes. The only thing the sweep could do in that window is bite when
@@ -3328,9 +3394,19 @@ impl PendingCoverage {
     ) -> usize {
         // Which scope each retirement belongs to, so the record lands on the
         // walk it is evidence about and on no other.
-        let mut by_scope: HashMap<CursorScope, usize> = HashMap::new();
+        // With each count, the lowest page lost: the rows acknowledged before
+        // it stay a valid resume position (`LossLedger::remove`).
+        let mut by_scope: HashMap<CursorScope, (usize, PublicationNumber)> = HashMap::new();
+        let mut lost = |scope: &CursorScope, number: PublicationNumber| {
+            let (count, lowest) = by_scope.entry(scope.clone()).or_insert((0, number));
+            *count += 1;
+            *lowest = (*lowest).min(number);
+        };
         {
+            // Subsumed pages hold no claim of their own any more, so only
+            // survivors are carried; both count for the caller's log.
             let mut retired = Vec::new();
+            let mut subsumed_retired = 0;
             // First, PER PAGE within each surviving entry. A page and the page
             // that superseded it can have different readers, so a survivor whose
             // own stamp is still reachable may be carrying pages that are not.
@@ -3343,9 +3419,9 @@ impl PendingCoverage {
                 let scope = entry.stream.scope().cloned();
                 entry.subsumed.retain(|page| {
                     if BoundaryEntry::sent_beyond_reach(page.delivered_at, min_live) {
-                        retired.push(page.id.clone());
+                        subsumed_retired += 1;
                         if let Some(scope) = &scope {
-                            *by_scope.entry(scope.clone()).or_insert(0) += 1;
+                            lost(scope, page.number);
                         }
                         false
                     } else {
@@ -3375,7 +3451,7 @@ impl PendingCoverage {
                 {
                     // Pause must not wait for a token nobody could take.
                     // Delivery gaps already account for lost live data.
-                    // Only backfill loss calls for a walk discard.
+                    // Only a backfill loss puts stored rows in doubt.
                     retired.push(entry.id.clone());
                     return false;
                 }
@@ -3383,17 +3459,17 @@ impl PendingCoverage {
                     && entry.undeliverable(min_live)
                 {
                     retired.push(entry.id.clone());
-                    retired.extend(entry.subsumed.iter().map(|page| page.id.clone()));
+                    subsumed_retired += entry.subsumed.len();
                     if let Some(scope) = entry.stream.scope() {
+                        lost(scope, entry.id.0);
                         // Count only pages sent to the departing readers. A
                         // folded page without a stamp can still reach the next
                         // subscriber if its producer publishes it.
-                        let sent = 1 + entry
-                            .subsumed
-                            .iter()
-                            .filter(|page| page.delivered_at.is_some())
-                            .count();
-                        *by_scope.entry(scope.clone()).or_insert(0) += sent;
+                        for page in &entry.subsumed {
+                            if page.delivered_at.is_some() {
+                                lost(scope, page.number);
+                            }
+                        }
                     }
                     false
                 } else {
@@ -3408,21 +3484,22 @@ impl PendingCoverage {
             // fenced the id anyway - so the obligation reached only the volatile
             // `carried` slot and was lost at detach. Retirement and debt
             // extraction are the same decision and must not be two.
-            ledger.claims.carry_and_forget(retired.iter().cloned());
-            for (scope, retired) in &by_scope {
+            let count = retired.len() + subsumed_retired;
+            ledger.claims.carry_and_forget(retired);
+            for (scope, (lost, lowest)) in &by_scope {
                 self.loss.record(
                     scope,
-                    *retired,
-                    self.segment,
+                    *lost,
+                    LostFrom::Publication(*lowest),
                     ledger.fences.scope_fence(scope),
                 );
             }
-            retired.len()
+            count
         }
     }
 
     /// Record that this backfill publication reached nobody who could
-    /// acknowledge it, unless a reset or discard has already fenced it.
+    /// acknowledge it, unless a reset or settlement has already fenced it.
     ///
     /// A monotonic per-scope counter, and monotonic on purpose: a backfill walk
     /// snapshots its scope's reading before it starts and compares afterwards,
@@ -3436,37 +3513,27 @@ impl PendingCoverage {
     /// Per scope because the verdict is per walk: a shared counter would let one
     /// scope's undelivered page withhold another scope's completion marker and
     /// send a walk that delivered everything round again.
-    /// Recording a loss also REQUESTS the durable discard of that scope's
-    /// backfill rows, and requests it here rather than only at the end of the
-    /// walk. The three triggers that ran at walk end all live in the attachment
-    /// that observed the loss, and the orchestrator returns on shutdown from
-    /// inside its partition loop - so a detach between the loss and the walk's
-    /// end left the rows that point PAST the hole in the store with no marker
-    /// above them. A `Fixed` plan re-walks everything and survives that; an
-    /// `OpenPages` plan resumes from those rows and never replays the hole.
-    /// The request is stamped with this attachment's segment and the scope's
-    /// fence at recording time, which identify the entry and do not limit it:
-    /// it condemns the scope's rows until something settles or takes it,
-    /// whatever raises the fence meanwhile. A fence raise deletes nothing (a
-    /// lineage begin the store refused, a reattach's selection reset waiting
-    /// for its restart), so a reader that dropped a request for an older
-    /// fence would resume past the hole. The writer alone settles it, two
-    /// ways: a successful unbounded discard bound to it
-    /// (`finish_backfill_discard`), or a committed completion marker of a
-    /// replay that began with the request standing
-    /// (`settle_backfill_discard_by_proof`). Whatever is left at teardown is copied by
-    /// `detach` (`outstanding_backfill_discards`) and sent before the writer
-    /// goes, and the writer looks again once its channel closes
-    /// (`Writer::settle_final_discards`), which catches one recorded after
-    /// the copy; the map keeps each entry until the writer settles or takes it.
-    /// A reset or account clear that outdates a request does not leave it
-    /// behind: a row-preserving reset takes it after each fence raise and owes
-    /// a durable backfill purge mark in its place (`carry_backfill_loss`), a
-    /// deletion settles it in the same cut as each fence raise (it owes its
-    /// own backfill purge), and the account clear takes every request in the
-    /// same cut as each of its fence raises and owes
-    /// the mark only while its clear failed. A detach copy that reaches the
-    /// writer after such a reset is refused, the reset having taken the entry.
+    ///
+    /// The recorded loss also STANDS, with the lowest page it covers, until the
+    /// writer settles it: the scope's durable rows may point past the hole, and
+    /// a walk resuming from one would never replay it. It is recorded here
+    /// rather than at the end of the walk, because the orchestrator returns on
+    /// shutdown from inside its partition loop.
+    ///
+    /// The writer settles it by scope, in one turn that takes it
+    /// ([`Self::take_backfill_loss`]) and, unless every stored row stops before
+    /// the first lost page, owes the lane a durable purge mark in its place. Every read
+    /// of the lane takes it first, so no walk or permit begins over it; a walk
+    /// in progress when it is recorded is already poisoned by the watermark.
+    /// `detach` asks for whatever is left ([`Self::standing_backfill_losses`]),
+    /// and the writer looks again once its channel closes, which catches one
+    /// recorded after that. It stands whatever raises the scope fence
+    /// meanwhile: a raise deletes nothing (a lineage begin the store refused, a
+    /// reattach's selection reset waiting for its restart). A row-preserving
+    /// reset takes it after each fence raise on the same terms, a deletion in
+    /// the same cut as each fence raise (it owes its own backfill purge), and
+    /// the account clear takes every one in the same cut as each of its raises
+    /// and owes the mark only while its clear failed.
     pub(crate) fn note_undelivered_publication(&self, id: &AckToken) {
         let Some(Checkpoint::Backfill(checkpoint)) = id.1.checkpoint.as_ref() else {
             return;
@@ -3479,7 +3546,6 @@ impl PendingCoverage {
         // may already have removed it, without making a current loss harmless.
         if !self.minted_here(id)
             || ledger.fences.scope_fence(scope).excludes(id)
-            || ledger.fences.excludes_backfill_generation(scope, id)
             || ledger
                 .fences
                 .fenced_backfill
@@ -3488,45 +3554,77 @@ impl PendingCoverage {
         {
             return;
         }
-        self.loss
-            .record(scope, 1, self.segment, ledger.fences.scope_fence(scope));
+        self.loss.record(
+            scope,
+            1,
+            LostFrom::Publication(id.0),
+            ledger.fences.scope_fence(scope),
+        );
         drop(ledger);
     }
 
     /// Imported debt invalidates a walk's coverage and resume position just
-    /// like an undelivered page. Use the same fence and replay request so an
-    /// in-flight or settled walk cannot certify the old coverage.
+    /// like an undelivered page, so an in-flight or settled walk cannot
+    /// certify the old coverage. Nothing orders it against the rows, those of
+    /// an earlier attachment included.
     pub(crate) fn reopen_backfill_for_debt(&self, scope: &CursorScope) {
         let ledger = self.guard();
-        self.loss
-            .record(scope, 1, self.segment, ledger.fences.scope_fence(scope));
+        self.loss.record(
+            scope,
+            1,
+            LostFrom::Everything,
+            ledger.fences.scope_fence(scope),
+        );
     }
 
-    /// Inject a current loss in tests that do not model publication delivery.
+    /// Inject a current loss, of no known page, in tests that do not model
+    /// publication delivery.
     #[cfg(test)]
     pub(crate) fn note_undelivered(&self, scope: &CursorScope, count: usize) {
         let ledger = self.guard();
-        self.loss
-            .record(scope, count, self.segment, ledger.fences.scope_fence(scope));
+        self.loss.record(
+            scope,
+            count,
+            LostFrom::Everything,
+            ledger.fences.scope_fence(scope),
+        );
     }
 
-    /// Take ONE scope's outstanding discard request, reporting whether there was
-    /// one.
+    /// Take `scope`'s standing loss for the writer, retiring and fencing its
+    /// backfill publications in the same cut. `None`, changing nothing, when
+    /// none stands. Writer only.
     ///
-    /// Per scope, because a walk may only answer for itself. A walk-end drain
-    /// that took every scope's request would carry away a request belonging to a
-    /// scope whose own loss the ack-time refusal and the pre-retry discard have
-    /// already repaired - and act on it arbitrarily later, deleting a durable
-    /// marker that scope had since re-earned and refusing the consumer's
-    /// acknowledgement of it. Every producer of a request has a scope; so does
-    /// every consumer of one.
+    /// One cut: a loss recorded after it is a new one, about whatever follows,
+    /// and every publication minted before it is refused from here on. A page a
+    /// running walk still had in flight is retired without being counted lost,
+    /// which is safe because a loss standing during a walk was recorded after
+    /// its baseline: the walk is already poisoned and runs again.
+    ///
+    /// The caller owes the lane a purge mark unless the answer is `sound`,
+    /// persists the debt, and announces boundary progress for the retired
+    /// publications a pause may have been waiting on.
+    pub(crate) fn take_backfill_loss(&self, scope: &CursorScope) -> Option<TakenLoss> {
+        let mut ledger = self.guard();
+        let sound = self.loss.remove(scope)?;
+        let kind = Some(PublicationStreamKind::Backfill);
+        let debt = self.invalidate_held(&mut ledger, scope, kind, false);
+        drop(ledger);
+        self.wake_capacity();
+        Some(TakenLoss { debt, sound })
+    }
+
+    /// Take `scope`'s standing loss for a reset that raised the scope fence
+    /// itself, answering whether every stored row stops before it.
+    pub(crate) fn take_backfill_loss_after_reset(&self, scope: &CursorScope) -> Option<bool> {
+        let ledger = self.guard();
+        let taken = self.loss.remove(scope);
+        drop(ledger);
+        taken
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_backfill_discard(&self, scope: &CursorScope) -> bool {
-        self.loss
-            .discard_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(scope)
-            .is_some()
+        self.take_backfill_loss_after_reset(scope).is_some()
     }
 
     /// Bind the pause snapshot loss recording keeps honest. Once per ledger,
@@ -3536,15 +3634,10 @@ impl PendingCoverage {
         let _ = self.loss.snapshot.0.set(forget);
     }
 
-    /// Run `announce` for a backfill row of `scope` unless a discard request
-    /// condemns the scope's rows, holding the primary ledger guard throughout,
-    /// so loss recording (which forgets the lanes before inserting its request,
-    /// under the same guard) cannot interleave. `None` when refused.
-    ///
-    /// Any standing request refuses, a row a scratch replay earned under it
-    /// included: the discard that answers the request deletes every row of
-    /// the scope. The replay's completion marker settles the request before
-    /// it is announced.
+    /// Run `announce` for a backfill row of `scope` unless a loss stands for
+    /// the scope, holding the primary ledger guard throughout, so loss
+    /// recording (which forgets the lanes before inserting the loss, under the
+    /// same guard) cannot interleave. `None` when refused.
     pub(crate) fn admit_backfill_announce<R>(
         &self,
         scope: &CursorScope,
@@ -3559,27 +3652,12 @@ impl PendingCoverage {
         Some(announced)
     }
 
-    /// Does this scope hold an outstanding discard request - a recorded loss
-    /// whose rows nothing has yet deleted, owed a purge for, or compacted?
-    ///
-    /// Asked by a backfill walk after it takes its loss baseline and before it
-    /// adopts a stored row as its resume position. The per-scope watermark
-    /// poisons a walk for every loss recorded after its baseline, but a loss
-    /// recorded BEFORE it is invisible to the walk: the scan's lost-page note
-    /// is per incarnation, so a scope omitted by one topology replacement and
-    /// rediscovered by the next starts with no history, reads the old walk's
-    /// row past the hole and resumes there, and a `Fixed` plan reads the old
-    /// durable marker and skips. The old marker's late ceilinged discard can
-    /// not repair that: it may delete the row after the read, or never run.
-    /// Asked by a consumer backfill permit's issue and a fusion marker too.
-    ///
-    /// A request recorded under an older fence counts: the raise deleted
-    /// nothing (see [`Self::note_undelivered_publication`]).
+    /// Does a loss stand for this scope that the writer has not settled? Asked
+    /// before a fusion marker is written, and by the progress projection.
     ///
     /// Read under the primary ledger lock, because loss recording holds it
     /// across both of its steps but bumps the watermark before inserting the
-    /// request: a walk whose baseline already counts a loss must not miss that
-    /// loss's request.
+    /// loss: a reader that already counted a loss must not miss it here.
     pub(crate) fn backfill_loss_outstanding(&self, scope: &CursorScope) -> bool {
         let ledger = self.guard();
         let outstanding = self.loss.condemns(scope);
@@ -3587,235 +3665,54 @@ impl PendingCoverage {
         outstanding
     }
 
-    /// Settle the scope's request on a committed replay: the writer has
-    /// just made durable a proven completion marker published by `marker`.
-    /// Answers whether a request was taken.
-    ///
-    /// The second settlement rule beside the unbounded delete. A proven
-    /// completion compacts every backfill row of its scope in the same store
-    /// write (`backfill_checkpoint_compacts`), so the rows past the hole the
-    /// request condemned are gone once it commits. And the walk that published
-    /// it was a replay: the marker's receipt carries the scope watermark its
-    /// walk began under, and while that still equals the current watermark
-    /// every loss behind the standing request is counted in that baseline, so
-    /// the request already stood when `BackfillScan::begin_walk` asked
-    /// `backfill_loss_outstanding` (after its watermark read) and the walk
-    /// started from scratch. Keeping the request past this point only made
-    /// consumer permits answer `Superseded` and let `detach` delete the
-    /// completion the replay earned. This is what closes the case where the
-    /// pre-retry delete failed and the from-scratch retry walked anyway.
-    ///
-    /// Everything is judged under the primary ledger lock, the lock loss
-    /// recording holds across its watermark bump and request insert: a loss
-    /// recorded during the store write moves the watermark and the request
-    /// stays; one recorded after this take is a new request. A publication a
-    /// reset or discard fenced proves nothing. A request recorded under an
-    /// older fence is settled like any other: a marker the present fence
-    /// admits was minted after the raise, by a walk that saw the request
-    /// standing. A marker another attachment minted carries no
-    /// reading here (`walk_watermark`), so it settles nothing; neither does a
-    /// consumer's own persist nor a fusion completion, which carry no receipt.
-    pub(crate) fn settle_backfill_discard_by_proof(&self, marker: &AckToken) -> bool {
-        let Some(Checkpoint::Backfill(checkpoint)) = marker.1.checkpoint.as_ref() else {
-            return false;
-        };
-        let scope = &checkpoint.scope;
-        let Some(baseline) = self.walk_watermark(marker) else {
-            return false;
-        };
-        let ledger = self.guard();
-        let fence = ledger.fences.scope_fence(scope);
-        if fence.excludes(marker)
-            || ledger.fences.excludes_backfill_generation(scope, marker)
-            || ledger
-                .fences
-                .fenced_backfill
-                .get(scope)
-                .is_some_and(|fenced| fenced.excludes(marker))
-            || self.undelivered_watermark(scope) != baseline
-        {
-            return false;
-        }
-        let settled = self.take_backfill_discard(scope);
-        drop(ledger);
-        settled
+    /// Whether any backfill loss was recorded for this scope in this
+    /// attachment, settled since or not.
+    pub(crate) fn backfill_ever_lost(&self, scope: &CursorScope) -> bool {
+        self.undelivered_watermark(scope) != Self::initial_undelivered_mark()
     }
 
-    /// Copy every outstanding request, leaving the map as it is. For the
-    /// owners that act while no walk is left to answer for its own scope:
-    /// `detach`, the writer's last look at exit, and the orchestrator's discard
-    /// service while it waits for a stream subscriber.
+    /// The scopes a loss still stands for, for the owners that ask the writer
+    /// to settle whatever is left: `detach`, and the writer's last look at
+    /// exit.
     ///
-    /// Each copy is bound to the exact entry and carries the scope fence as it
-    /// is now, not the one the entry was recorded under: a raise that deleted
-    /// nothing must not cost the loss its delete. A raise after the copy still
-    /// refuses it, and the entry stands for the next owner. Read under the
-    /// primary ledger guard, the order loss recording takes the two locks in.
-    ///
-    /// A copy, not a drain, because `detach` runs outside writer order. A
-    /// reset or account clear queued ahead of the copy must still find the
-    /// request in its own turn and carry the loss as a durable purge mark; a
-    /// drained request was invisible to it, reached the writer stale after it
-    /// and was refused, and the next attachment resumed past the lost page. A
-    /// consumer permit issued in that window likewise must still see the loss.
-    /// The writer accepts a copy only while an equal entry stands
-    /// (`backfill_discard_is_current`), so a copy whose request was settled or
-    /// taken first is refused rather than deleting again.
+    /// Names, not a drain, because `detach` runs outside writer order. A reset
+    /// or account clear queued ahead of its request must still find the loss
+    /// in its own turn; one that took it leaves the request nothing to do.
     #[must_use]
-    pub(crate) fn outstanding_backfill_discards(&self) -> Vec<BackfillDiscard> {
+    pub(crate) fn standing_backfill_losses(&self) -> Vec<CursorScope> {
         let ledger = self.guard();
-        let copies = self
-            .loss
-            .discard_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(scope, stamp)| BackfillDiscard {
-                scope: scope.clone(),
-                segment: self.segment,
-                fence: ledger.fences.scope_fence(scope),
-                expects: Some(*stamp),
-            })
-            .collect();
+        let scopes = self.loss.standing().keys().cloned().collect();
         drop(ledger);
-        copies
+        scopes
     }
 
-    /// What a backfill walk that started under `walk_fence` may do about the
-    /// scope's loss evidence: resume from the stored lane, delete through a
-    /// request bound to the exact entry it observed, or replan.
-    ///
-    /// Read under the primary ledger guard. A request recorded under an older
-    /// fence (a lineage begin the store refused raises the fence without
-    /// deleting the rows the request condemned) is not `Clear`: its rows may
-    /// still be there, so the walk keeps the conservative scratch replay, and
-    /// its delete is bound to that observed entry under the walk's current
-    /// fence, so a newer loss replacing it before the writer turn refuses it.
-    pub(crate) fn backfill_loss_authority(
-        &self,
-        scope: &CursorScope,
-        walk_fence: ScopeFence,
-    ) -> LossAuthority {
-        let ledger = self.guard();
-        if ledger.fences.scope_fence(scope) != walk_fence {
-            return LossAuthority::Replaced;
-        }
-        let stamp = self
-            .loss
-            .discard_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(scope)
-            .copied();
-        drop(ledger);
-        match stamp {
-            None => LossAuthority::Clear,
-            Some(stamp) => LossAuthority::Condemned(BackfillDiscard {
-                scope: scope.clone(),
-                segment: self.segment,
-                fence: walk_fence,
-                expects: Some(stamp),
-            }),
-        }
-    }
-
-    /// Take every outstanding request. Production takes them only in the
-    /// account clear's fence cut (`invalidate_account_taking_discards`), which
-    /// calls this under the primary ledger guard.
+    /// Take every standing loss, naming its scope. Production takes them only
+    /// in the account clear's fence cut
+    /// (`invalidate_account_taking_losses`), which calls this under the
+    /// primary ledger guard.
     #[must_use]
-    pub(crate) fn take_backfill_discards(&self) -> Vec<BackfillDiscard> {
+    pub(crate) fn take_backfill_losses(&self) -> Vec<CursorScope> {
         self.loss
-            .discard_requests
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .standing()
             .drain()
-            .map(|(scope, stamp)| BackfillDiscard::copy_of(&scope, stamp))
+            .map(|(scope, _)| scope)
             .collect()
     }
 
-    /// Bind an orchestrator decision to the walk that observed the loss. Never
-    /// resnapshot here: a reset may already have replaced that walk.
-    /// Test-only: every production delete is bound to the request it answers
-    /// for (`backfill_loss_authority`, `outstanding_backfill_discards`).
-    #[cfg(test)]
-    pub(crate) fn backfill_discard_for_walk(
-        &self,
-        scope: &CursorScope,
-        fence: ScopeFence,
-    ) -> BackfillDiscard {
-        BackfillDiscard {
-            scope: scope.clone(),
-            segment: self.segment,
-            fence,
-            expects: None,
-        }
-    }
-
-    /// Check before any writer mutation or await. The writer serializes resets
-    /// with deletion, and the segment also rejects a different attachment.
-    ///
-    /// A recorded copy must also still be in the request map. The fence and
-    /// the entry are read under the primary ledger lock, the order loss
-    /// recording takes them in, so a fence raised outside the writer turn
-    /// cannot fall between the two reads.
-    pub(crate) fn backfill_discard_is_current(&self, request: &BackfillDiscard) -> bool {
-        if self.segment != request.segment {
-            return false;
-        }
-        let ledger = self.guard();
-        if ledger.fences.scope_fence(&request.scope) != request.fence {
-            return false;
-        }
-        let current = request.expects.is_none_or(|expected| {
-            self.loss
-                .discard_requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&request.scope)
-                == Some(&expected)
-        });
-        drop(ledger);
-        current
-    }
-
     /// Whether no scope or account reset has closed since the walk stamped
-    /// `stamp` started, and, for a backfill walk, no lost-page discard that
+    /// `stamp` started, and, for a backfill walk, no lost-page settlement that
     /// replaced its attempt.
     pub(crate) fn walk_is_current(&self, stamp: &WalkStamp) -> bool {
         let ledger = self.guard();
         ledger.fences.scope_fence(&stamp.scope) == stamp.fence
-            && stamp.backfill_floor.is_none_or(|floor| {
-                ledger
-                    .fences
-                    .fenced_backfill
-                    .get(&stamp.scope)
-                    .is_none_or(|fence| *fence <= floor)
-                    && stamp.lane_generation.is_none_or(|generation| {
-                        ledger
-                            .fences
-                            .fenced_backfill_generations
-                            .get(&(stamp.scope.clone(), generation))
-                            .is_none_or(|fence| *fence <= floor)
-                    })
-            })
-    }
-
-    /// The scope fence and backfill floor a backfill walk starts under, read
-    /// under ONE lock so no writer turn can fall between them.
-    pub(crate) fn backfill_walk_start(&self, scope: &CursorScope) -> (ScopeFence, ScopeFence) {
-        let ledger = self.guard();
-        (
-            ledger
-                .fences
-                .scope_fence(scope)
-                .observed(ledger.fences.observation(scope).epoch),
-            ScopeFence(ledger.mint.next, 0),
-        )
+            && stamp
+                .backfill_floor
+                .is_none_or(|floor| !ledger.fences.supersedes_backfill(&stamp.scope, floor))
     }
 
     /// The backfill floor as of now. The writer samples it at the end of a
-    /// discard turn so a retry's own discard does not fence the retry, while
-    /// any later discard still does.
+    /// lane read, after every fence that turn raised, so the walk the read
+    /// starts is not fenced by it while any later settlement still fences it.
     pub(crate) fn backfill_floor(&self) -> ScopeFence {
         ScopeFence(self.guard().mint.next, 0)
     }
@@ -3832,7 +3729,7 @@ impl PendingCoverage {
 
     /// [`Self::close_observation`], refused too while the scope's backfill
     /// holds its turn. The worker asked before it spawned the attempt, but the
-    /// attempt then waited for its owner, lease and admission, and a walk can
+    /// attempt then waited for its owner and admission, and a walk can
     /// have started or got further meanwhile. Decided under the ledger guard,
     /// so no page is published between the answer and the closed gate.
     pub(crate) fn close_observation_in_turn(&self, scope: &CursorScope, attempt: [u8; 16]) -> bool {
@@ -3972,6 +3869,8 @@ impl PendingCoverage {
             .fences
             .terminals
             .retain(|_, open| open.completing);
+        // The walks behind them are of no use any more.
+        self.wake_capacity();
     }
 
     /// The writer installed the rebased cursor of `attempt`'s complete End:
@@ -4109,6 +4008,18 @@ impl PendingCoverage {
         }
     }
 
+    /// Resolves once `over` holds, asked again after every departure and
+    /// every topology cut.
+    pub(crate) async fn once_over(&self, over: impl Fn() -> bool) {
+        loop {
+            let wake = self.capacity.notified();
+            if over() {
+                return;
+            }
+            wake.await;
+        }
+    }
+
     /// Wake anything parked on backfill capacity.
     pub(crate) fn wake_capacity(&self) {
         self.capacity.notify_waiters();
@@ -4124,8 +4035,9 @@ impl PendingCoverage {
     /// in-flight publication.
     pub(crate) fn acknowledge_publication(&self, id: AckToken) {
         {
+            let number = self.own_number(&id);
             let mut ledger = self.guard();
-            ledger.ring.acknowledge(&id);
+            ledger.ring.acknowledge(&id, number);
         }
         self.wake_capacity();
     }
@@ -4168,8 +4080,8 @@ impl PendingCoverage {
     }
 
     /// Run a synchronous send while the expected producer fence still holds.
-    /// A supplied backfill receipt must also remain registered and survive
-    /// discard. Change-lane receipts are not supplied: supersession may fold them.
+    /// A supplied backfill receipt must also remain registered and above the
+    /// backfill fence. Change-lane receipts are not supplied: supersession may fold them.
     /// The caller must already hold delivery membership and must not acquire
     /// delivery, coverage or writer locks inside `send`.
     pub(crate) fn with_scope_fence<T>(
@@ -4204,12 +4116,11 @@ impl PendingCoverage {
                 .iter()
                 .find(|entry| entry.id == *id)?;
             if matches!(entry.stream, PublicationStream::Backfill(..))
-                && (ledger.fences.excludes_backfill_generation(scope, id)
-                    || ledger
-                        .fences
-                        .fenced_backfill
-                        .get(scope)
-                        .is_some_and(|fence| fence.excludes(id)))
+                && ledger
+                    .fences
+                    .fenced_backfill
+                    .get(scope)
+                    .is_some_and(|fence| fence.excludes(id))
             {
                 return None;
             }
@@ -4247,7 +4158,7 @@ impl PendingCoverage {
             crate::PurgeLane::Backfill => PublicationStreamKind::Backfill,
             crate::PurgeLane::Change => PublicationStreamKind::Change,
         };
-        self.invalidate_in(scope, Some(kind), None, lane == crate::PurgeLane::Backfill)
+        self.invalidate_in(scope, Some(kind), lane == crate::PurgeLane::Backfill)
     }
 
     /// Retire every checkpoint publication for one scope, fence late
@@ -4266,94 +4177,44 @@ impl PendingCoverage {
     /// runs, on both of its passes, with nothing to remember at the call site
     /// and no window between retiring a publication and releasing its capacity.
     pub(crate) fn invalidate_scope(&self, scope: &CursorScope) -> CoverageClaim {
-        self.invalidate_in(scope, None, None, false)
+        self.invalidate_in(scope, None, false)
     }
 
     /// [`Self::invalidate_scope`] for a scope deletion, which also settles the
-    /// scope's discard request under the same lock that raises the fence. The
-    /// deletion owes its own backfill purge, so the request has nothing left
-    /// to ask; left in the map it would be stale but still taken, by scope, by
-    /// a later restart or failed account clear, which would then owe a purge
-    /// against the replacement walk's rows. A loss recorded after the raise is
-    /// current and stays.
+    /// scope's standing loss under the same lock that raises the fence. The
+    /// deletion owes its own backfill purge, so the loss has nothing left to
+    /// ask; left standing it would still be taken, by scope, by a later restart
+    /// or failed account clear, which would then owe a purge against the
+    /// replacement walk's rows. A loss recorded after the raise stays.
     pub(crate) fn invalidate_scope_deleting(&self, scope: &CursorScope) -> CoverageClaim {
-        self.invalidate_in(scope, None, None, true)
+        self.invalidate_in(scope, None, true)
     }
 
     /// The BACKFILL half of the same operation: retire and fence only this
     /// scope's backfill publications, leaving its live-stream ones acknowledgeable.
     ///
-    /// For the discard that follows a walk which lost pages. That discard is
-    /// about backfill ROWS, and fencing the whole scope made it refuse a
-    /// replacement consumer's acknowledgement of live batches it had genuinely
-    /// received - an `Unknown` no retry can ever satisfy, after which the live
-    /// cursor advances past changes nothing replayed. The reset keeps the full
-    /// scope-wide fence, because a reset really does invalidate every stream's
-    /// durable rows.
-    /// `through` bounds it in TIME as well: only publications at or below that
-    /// id are retired and fenced. The ack path passes the refused marker's own
-    /// id, which is the newest id its attempt ever minted, so a delayed
-    /// acknowledgement of an old walk's marker cannot retire the pages of the
-    /// retry already in flight - re-work and a stream of unanswerable refusals,
-    /// on a walk that has done nothing wrong. The orchestrator's own discard
-    /// passes `None`, because it runs before the retry mints anything.
-    pub(crate) fn invalidate_scope_backfill(
-        &self,
-        scope: &CursorScope,
-        through: Option<OwnPublication>,
-    ) -> CoverageClaim {
-        self.invalidate_in(scope, Some(PublicationStreamKind::Backfill), through, false)
-    }
-
-    /// Has this scope minted a BACKFILL publication above `ceiling`?
+    /// Fencing the whole scope made a backfill settlement refuse a replacement
+    /// consumer's acknowledgement of live batches it had genuinely received - an
+    /// `Unknown` no retry can ever satisfy, after which the live cursor advances
+    /// past changes nothing replayed. The reset keeps the full scope-wide fence,
+    /// because a reset really does invalidate every stream's durable rows.
     ///
-    /// The question a ceilinged discard has to ask before it deletes rows.
-    /// `invalidate_scope_backfill`'s bound stops the RETIREMENT at the refused
-    /// marker. Within the same lane generation the store has no publication
-    /// order, so a delayed acknowledgement of an old walk's marker could
-    /// delete rows a later attempt earned, including durable completion. Answered
-    /// from `last_backfill_mint` rather than from the live entries, because the
-    /// later attempt's own publications are gone the moment they are
-    /// acknowledged, which is exactly the case that has rows worth protecting.
-    pub(crate) fn backfill_minted_after(
-        &self,
-        scope: &CursorScope,
-        ceiling: OwnPublication,
-    ) -> bool {
-        let number = self.own_number(ceiling);
-        self.guard()
-            .last_backfill_mint
-            .get(&(scope.clone(), ceiling.generation))
-            .is_some_and(|mint| *mint > number)
-    }
-
-    /// Retire the final discard window and settle its request under the same
-    /// lock used by publication loss recording. A concurrent new loss must
-    /// survive even when it lands before the writer next yields.
-    pub(crate) fn finish_backfill_discard(
-        &self,
-        scope: &CursorScope,
-        through: Option<OwnPublication>,
-        succeeded: bool,
-    ) -> CoverageClaim {
-        self.invalidate_in(
-            scope,
-            Some(PublicationStreamKind::Backfill),
-            through,
-            through.is_none() && succeeded,
-        )
+    /// Used by a lane read that found the rows condemned and could not delete
+    /// them: what was minted before it is not the replay's, so an
+    /// acknowledgement that passes afterwards was minted by a walk that read no
+    /// position.
+    pub(crate) fn invalidate_scope_backfill(&self, scope: &CursorScope) -> CoverageClaim {
+        self.invalidate_in(scope, Some(PublicationStreamKind::Backfill), false)
     }
 
     fn invalidate_in(
         &self,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<OwnPublication>,
-        settle_discard: bool,
+        settle_loss: bool,
     ) -> CoverageClaim {
         let mut ledger = self.guard();
-        let carried =
-            self.invalidate_held(&mut ledger, scope, stream_kind, through, settle_discard);
+        let carried = self.invalidate_held(&mut ledger, scope, stream_kind, settle_loss);
         drop(ledger);
         self.wake_capacity();
         carried
@@ -4366,45 +4227,21 @@ impl PendingCoverage {
         ledger: &mut Ledger,
         scope: &CursorScope,
         stream_kind: Option<PublicationStreamKind>,
-        through: Option<OwnPublication>,
-        settle_discard: bool,
+        settle_loss: bool,
     ) -> CoverageClaim {
-        let limit = through.map(|ceiling| self.own_number(ceiling));
-        let generation = through.and_then(|ceiling| ceiling.generation);
         let mut ids: Vec<AckToken> = Vec::new();
         // Removing the ENTRY is what frees the capacity - including the pages it
         // subsumed, which is the whole reason the charge lives on the entry
         // rather than in a list of ids somebody has to remember to extend. The
-        // ids collected here are for the CLAIMS and their debt, which is a
-        // different question with a different answer.
+        // ids collected here are for the CLAIMS and their debt, which a subsumed
+        // page folded into its survivor.
         ledger.ring.boundaries.retain(|entry| {
-            if entry.stream.belongs_to(scope)
-                && stream_kind.is_none_or(|kind| entry.stream.kind() == kind)
-                // The ceiling bounds the RETIREMENT, not only the fence. Fencing
-                // an old attempt while retiring the whole scope's entries takes
-                // the retry's pages with it: they lose their charge, so the bound
-                // stops binding for as many pages as it holds, and the retry's own
-                // registered marker loses the walk watermark tagged on it - after
-                // which its acknowledgement reads `None`, is refused as
-                // `WalkNotWhole`, and runs a second discard over rows the consumer
-                // had already answered for.
-                //
-                // A survivor ABOVE the ceiling that subsumed ids below it keeps
-                // them: they are folded into a live entry of the newer attempt,
-                // and splitting that entry to retire half of it would be a second
-                // rule with no second benefit - the retry re-publishes those
-                // windows anyway.
-                // Every ring entry was minted here, and so was the ceiling
-                // (`OwnPublication`), so the numbers share one order.
-                && limit.is_none_or(|ceiling| entry.id.0 <= ceiling)
-                && through.is_none_or(|ceiling| entry.id.1.claim.lane_generation == ceiling.generation)
-            {
+            let retire = entry.stream.belongs_to(scope)
+                && stream_kind.is_none_or(|kind| entry.stream.kind() == kind);
+            if retire {
                 ids.push(entry.id.clone());
-                ids.extend(entry.subsumed.iter().map(|page| page.id.clone()));
-                false
-            } else {
-                true
             }
+            !retire
         });
         let mut carried = CoverageClaim {
             lane_generation: None,
@@ -4444,10 +4281,7 @@ impl PendingCoverage {
                 });
             }
         }
-        // The fence is an EXCLUSIVE bound, so a bounded invalidation fences one
-        // past the ceiling: everything the old attempt minted, and nothing the
-        // retry will.
-        let watermark = limit.map_or_else(|| self.burn_fence(ledger), ScopeFence::after_number);
+        let watermark = self.burn_fence(ledger);
         match stream_kind {
             // No narrowing: the whole scope is invalidated, every stream with it.
             None | Some(PublicationStreamKind::Other) => {
@@ -4458,37 +4292,19 @@ impl PendingCoverage {
                 ledger.fences.establishments.clear(scope);
             }
             Some(PublicationStreamKind::Backfill) => {
-                if let Some(generation) = generation {
-                    let fence = ledger
-                        .fences
-                        .fenced_backfill_generations
-                        .entry((scope.clone(), generation))
-                        .or_insert(watermark);
-                    *fence = (*fence).max(watermark);
-                } else {
-                    ledger.fences.raise_backfill(scope, watermark);
-                }
+                ledger.fences.raise_backfill(scope, watermark);
             }
         }
-        if through.is_none() {
-            let keep = |stream: &PublicationStream| {
-                !stream.belongs_to(scope) || stream_kind.is_some_and(|kind| stream.kind() != kind)
-            };
-            ledger
-                .claims
-                .persisted
-                .retain(|(stream, _), _| keep(stream));
-            ledger.claims.folded.retain(|(stream, _), _| keep(stream));
-            if stream_kind.is_none_or(|kind| kind == PublicationStreamKind::Backfill) {
-                ledger.last_backfill_mint.retain(|(key, _), _| key != scope);
-                ledger
-                    .fences
-                    .fenced_backfill_generations
-                    .retain(|(key, _), _| key != scope);
-            }
-        }
-        if settle_discard {
-            self.take_backfill_discard(scope);
+        let keep = |stream: &PublicationStream| {
+            !stream.belongs_to(scope) || stream_kind.is_some_and(|kind| stream.kind() != kind)
+        };
+        ledger
+            .claims
+            .persisted
+            .retain(|(stream, _), _| keep(stream));
+        ledger.claims.folded.retain(|(stream, _), _| keep(stream));
+        if settle_loss {
+            self.loss.remove(scope);
         }
         carried
     }
@@ -4695,15 +4511,13 @@ impl PendingCoverage {
                 watermark.excludes(&id) || (watermark.is_raised() && !self.minted_here(&id))
             });
             let stream_wide = stream.kind() == PublicationStreamKind::Backfill
-                && (ledger.fences.excludes_backfill_generation(scope, &id)
-                    || ledger
-                        .fences
-                        .fenced_backfill
-                        .get(scope)
-                        .is_some_and(|watermark| {
-                            watermark.excludes(&id)
-                                || (watermark.is_raised() && !self.minted_here(&id))
-                        }));
+                && ledger
+                    .fences
+                    .fenced_backfill
+                    .get(scope)
+                    .is_some_and(|watermark| {
+                        watermark.excludes(&id) || (watermark.is_raised() && !self.minted_here(&id))
+                    });
             let account_wide = ledger.fences.fenced_account.excludes(&id)
                 || (ledger.fences.fenced_account.is_raised() && !self.minted_here(&id));
             let change_wide = stream.kind() == PublicationStreamKind::Change
@@ -4757,14 +4571,14 @@ impl PendingCoverage {
                         .claims
                         .persisted
                         .get(&key)
-                        .is_some_and(|watermark| *watermark >= id)
+                        .is_some_and(|watermark| *watermark >= id.0)
                 {
                     ClaimLookup::AlreadyPersisted
                 } else if ledger
                     .claims
                     .folded
                     .get(&key)
-                    .is_some_and(|watermark| mine && *watermark >= id)
+                    .is_some_and(|watermark| mine && *watermark >= id.0)
                 {
                     // Superseded, and its coverage moved to a successor that is
                     // still outstanding. The BOUNDARY is real - the consumer
@@ -4859,10 +4673,8 @@ impl PendingCoverage {
             .claims
             .persisted
             .entry((stream, id.1.claim.lane_generation))
-            .or_insert(id.clone());
-        if *watermark < id {
-            *watermark = id;
-        }
+            .or_insert(id.0);
+        *watermark = (*watermark).max(id.0);
         completion
     }
 
@@ -4908,7 +4720,7 @@ impl PendingCoverage {
                     let debt = publication.claim.debt_only();
                     carry_forward(&mut ledger.claims.carried, debt);
                 }
-                ledger.ring.acknowledge(&id);
+                ledger.ring.retire(&id, self.own_number(&id));
             }
         }
         self.wake_capacity();
@@ -5002,7 +4814,7 @@ mod tests {
             .guard()
             .fences
             .fenced_backfill
-            .insert(scope.clone(), super::ScopeFence::after_number(id.0));
+            .insert(scope.clone(), super::ScopeFence::for_test(id.0.0 + 1));
         assert_eq!(pending.scope_fence(&scope), fence);
         assert_eq!(pending.pending_checkpoints(), 1);
         let sent = std::cell::Cell::new(false);
@@ -6076,7 +5888,7 @@ mod tests {
         let cp = backfill_checkpoint(b"page");
         let scope = scope();
         let current = PendingCoverage::new();
-        let _ = current.invalidate_scope_backfill(&scope, None);
+        let _ = current.invalidate_scope_backfill(&scope);
 
         let later = PendingCoverage::new();
         let foreign = later.register(
@@ -6087,7 +5899,7 @@ mod tests {
             ),
         );
         assert!(
-            super::ScopeFence::after_number(foreign.0)
+            super::ScopeFence::for_test(foreign.0.0 + 1)
                 > current.guard().fences.fenced_backfill[&scope],
             "the foreign number sits above the fence"
         );
@@ -6104,20 +5916,21 @@ mod tests {
     fn an_exhausted_mint_counter_takes_a_fresh_segment() {
         let cp = checkpoint(b"rollover");
         let pending = PendingCoverage::new();
-        pending.guard().mint.next = (pending.segment << PendingCoverage::SEGMENT_SHIFT)
-            | super::PublicationMint::COUNTER_MASK;
+        let segment = pending.guard().mint.next >> PendingCoverage::SEGMENT_SHIFT;
+        pending.guard().mint.next =
+            (segment << PendingCoverage::SEGMENT_SHIFT) | super::PublicationMint::COUNTER_MASK;
         let claim =
             || CoverageClaim::new(degraded("x"), crate::cursor::WalkGeneration::for_test(1));
         // Allocated after `pending`, so it holds a segment above it - the one a
         // carry would land in when nothing else allocates in between.
-        let newer = PendingCoverage::new();
+        let newer = PendingCoverage::new().guard().mint.next >> PendingCoverage::SEGMENT_SHIFT;
         let last = pending.register(cp.clone(), claim());
         let first_of_fresh = pending.register(cp, claim());
 
-        assert_eq!(last.0.0 >> PendingCoverage::SEGMENT_SHIFT, pending.segment);
+        assert_eq!(last.0.0 >> PendingCoverage::SEGMENT_SHIFT, segment);
         assert!(first_of_fresh.0 > last.0, "numbers stay increasing");
         assert!(
-            first_of_fresh.0.0 >> PendingCoverage::SEGMENT_SHIFT > newer.segment,
+            first_of_fresh.0.0 >> PendingCoverage::SEGMENT_SHIFT > newer,
             "the fresh segment is allocated, not the neighbour's"
         );
         assert_eq!(first_of_fresh.0.0 & super::PublicationMint::COUNTER_MASK, 0);
@@ -6708,24 +6521,16 @@ mod retirement_generation_tests {
     }
 
     #[test]
-    fn ckpt_resolution_bounded_discard_preserves_replacement_boundary() {
+    fn generations_do_not_fold_into_each_other() {
         let coverage = PendingCoverage::new();
         let scope = CursorScope::Account;
         let replacement = backfill(&scope, 2);
         let current = coverage.register(replacement.clone(), claim(&coverage, 2));
-        let old = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
+        coverage.register(backfill(&scope, 1), claim(&coverage, 1));
         assert_eq!(
             coverage.pending_checkpoints(),
             2,
             "old generation folded away the replacement"
-        );
-        let ceiling = coverage.own_publication(&old).unwrap();
-        coverage.invalidate_scope_backfill(&scope, Some(ceiling));
-        coverage.finish_backfill_discard(&scope, Some(ceiling), true);
-        assert_eq!(
-            coverage.pending_checkpoints(),
-            1,
-            "old discard retired the replacement"
         );
         assert!(matches!(
             coverage.claim_checkpoint(current, &replacement),
@@ -6733,28 +6538,155 @@ mod retirement_generation_tests {
         ));
     }
 
+    fn register_under(
+        coverage: &PendingCoverage,
+        scope: &CursorScope,
+        items: u64,
+        authority: BackfillAuthority,
+    ) -> Result<AckToken, CoverageClaim> {
+        coverage.register_if_fence(
+            backfill(scope, items),
+            claim(coverage, 1),
+            coverage.scope_fence(scope),
+            Some(authority),
+            &LineageClaim::Unchecked,
+            false,
+        )
+    }
+
+    /// A settlement replaces the attempt that lost the page. A producer still
+    /// holding that attempt's authority must be refused before its page joins,
+    /// or displaces, the replacement's: nothing else tells the two apart when
+    /// the lane generation did not move.
+    ///
+    /// Ablation: dropping the floor comparison from registration folds the
+    /// replacement's page into the old walk's.
     #[test]
-    fn ckpt_resolution_discard_fences_only_its_generation_of_walk() {
+    fn a_settlement_refuses_the_authority_it_replaced() {
         let coverage = PendingCoverage::new();
         let scope = CursorScope::Account;
-        let (fence, backfill_floor) = coverage.backfill_walk_start(&scope);
-        let walk = |lane| WalkStamp {
-            scope: scope.clone(),
-            fence,
-            backfill_floor: Some(backfill_floor),
-            lane_generation: claim(&coverage, lane).lane_generation,
+        let authority = || BackfillAuthority {
+            baseline: coverage.undelivered_watermark(&scope),
+            floor: coverage.backfill_floor(),
         };
-        let old = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
-        let ceiling = coverage.own_publication(&old).unwrap();
-        coverage.invalidate_scope_backfill(&scope, Some(ceiling));
+        let old = authority();
+        let lost = register_under(&coverage, &scope, 1, old).expect("current");
+        coverage.note_undelivered_publication(&lost);
+        assert!(coverage.take_backfill_loss(&scope).is_some());
+
+        let replacement = authority();
+        let current = register_under(&coverage, &scope, 1, replacement).expect("current");
+        assert!(register_under(&coverage, &scope, 2, old).is_err());
+        assert!(register_under(&coverage, &scope, 2, BackfillAuthority::unstated()).is_err());
+        assert_eq!(coverage.retained_history(), 0);
+        assert!(matches!(
+            coverage.claim_checkpoint(current, &backfill(&scope, 1)),
+            ClaimLookup::Apply(_)
+        ));
+    }
+
+    fn row_at(scope: &CursorScope, partition: &[u8]) -> bifrost_types::BackfillCheckpoint {
+        let Checkpoint::Backfill(mut row) = backfill(scope, 1) else {
+            unreachable!("backfill fixture");
+        };
+        row.partition = bifrost_types::Partition(partition.to_vec());
+        row
+    }
+
+    /// A consumer's own row stops counting once the store confirmed an ordered
+    /// row over it: one of the same partition, or a completion, which compacts
+    /// the scope. An unconfirmed write, or one of another partition, may leave
+    /// it stored.
+    #[test]
+    fn a_replaced_unordered_row_no_longer_condemns_its_successor() {
+        let scope = CursorScope::Account;
+        let sound = |partition: &[u8], confirmed: bool| {
+            let coverage = PendingCoverage::new();
+            coverage.note_backfill_write(&row_at(&scope, b"full"), BackfillWrite::Unordered);
+            let earned = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
+            let lost = coverage.register(backfill(&scope, 2), claim(&coverage, 1));
+            let (row, order) = (
+                row_at(&scope, partition),
+                coverage.backfill_write_of(&earned),
+            );
+            coverage.note_backfill_write(&row, order);
+            if confirmed {
+                coverage.confirm_backfill_write(&row, order);
+            }
+            coverage.note_undelivered_publication(&lost);
+            coverage.take_backfill_loss(&scope).expect("standing").sound
+        };
+        let completion = crate::backfill::partitioner::completion_partition();
+        assert!(sound(b"full", true));
+        assert!(sound(&completion.0, true));
+        assert!(!sound(b"full", false));
+        assert!(!sound(b"page:0:10", true));
+    }
+
+    /// Which rows a loss leaves standing: those written by publications before
+    /// the first lost page, and those of an earlier attachment. Never past a
+    /// loss nothing orders, and never a row nothing orders.
+    #[test]
+    fn a_loss_spares_only_the_rows_that_stop_before_it() {
+        let scope = CursorScope::Account;
+        let sound = |write: Option<usize>, unordered: bool, lost: &[usize], debt: bool| {
+            let coverage = PendingCoverage::new();
+            let pages: Vec<_> = (0..4)
+                .map(|items| coverage.register(backfill(&scope, items), claim(&coverage, 1)))
+                .collect();
+            if let Some(page) = write {
+                let order = coverage.backfill_write_of(&pages[page]);
+                coverage.note_backfill_write(&row_at(&scope, b"page:0:10"), order);
+            }
+            if unordered {
+                coverage.note_backfill_write(&row_at(&scope, b"own"), BackfillWrite::Unordered);
+                // A later ordered write does not order what may be stored.
+                let order = coverage.backfill_write_of(&pages[0]);
+                coverage.note_backfill_write(&row_at(&scope, b"page:0:10"), order);
+            }
+            for page in lost {
+                coverage.note_undelivered_publication(&pages[*page]);
+            }
+            if debt {
+                coverage.reopen_backfill_for_debt(&scope);
+            }
+            coverage.take_backfill_loss(&scope).expect("standing").sound
+        };
         assert!(
-            !coverage.walk_is_current(&walk(1)),
-            "old walk still owns the lane"
+            sound(None, false, &[2], false),
+            "an earlier attachment's row"
         );
+        assert!(sound(Some(1), false, &[2], false));
+        assert!(!sound(Some(2), false, &[1], false));
         assert!(
-            coverage.walk_is_current(&walk(2)),
-            "old discard fenced the replacement walk"
+            !sound(Some(1), false, &[3, 1], false),
+            "the lowest loss counts"
         );
+        assert!(!sound(Some(0), true, &[3], false));
+        assert!(!sound(None, false, &[3], true));
+    }
+
+    /// The ledger lets a folded page's receipt go: what it needs of the page is
+    /// its number, stamp and readers, and the consumer's own copy is the
+    /// restart evidence.
+    ///
+    /// Ablation: keeping the token in `SubsumedPage`, or in the folded or
+    /// persisted watermark, keeps the receipt alive.
+    #[test]
+    fn the_ledger_keeps_no_receipt_of_a_folded_page() {
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        let first = coverage.register(backfill(&scope, 1), claim(&coverage, 1));
+        let receipt = std::sync::Arc::downgrade(&first.1);
+        coverage.register(backfill(&scope, 2), claim(&coverage, 1));
+        assert_eq!(coverage.retained_history(), 1);
+        assert!(matches!(
+            coverage.claim_checkpoint(first.clone(), &backfill(&scope, 1)),
+            ClaimLookup::Folded(_)
+        ));
+        coverage.settle_checkpoint(first.clone(), &backfill(&scope, 1));
+        drop(first);
+        assert_eq!(receipt.strong_count(), 0);
     }
 
     #[test]

@@ -28,35 +28,37 @@ writing a truncated prefix.
 
 ### Unreadable rows
 
-An unreadable row is classified where it is found:
+The engine checks the outer envelope and asks the provider to
+[validate the payload](../types/sync-vocabulary.md#retired-payload-versions)
+before using a stored cursor. A scope-local refusal retires the change lane
+through the same path as a selection change. Backfill keeps its progress.
+The engine never installs the retired position, so backfill cannot read a
+calendar without its window while a sibling rebuilds.
 
 - **At attach**: attach first inspects the raw row of every discovered scope
   for its schema verdict alone, before any classified read can settle a purge
-  that deletes it, then pre-reads every scope before establishing any. An
-  unreadable envelope or failed outer validation clears every checkpoint row
-  of the account, undiscovered scopes included, and atomically records an
-  account rebaseline demand beside the existing coverage debt. Every scope
-  then establishes fresh.
+  that deletes it. It checks the classified rows after saved receipt adoption
+  before establishing any scope. For an unreadable envelope or a payload
+  requiring account recovery, the engine clears every checkpoint row,
+  undiscovered scopes included, and atomically records an account rebaseline
+  demand beside the existing coverage debt. Every scope then establishes
+  fresh.
 - **At runtime**: `run_establish` translates an unreadable row into an
   `AccountError` with `Engine(SchemaIncompatible)`, and live per-scope
   recovery routes it to the account clear at once rather than retrying the
   row. A lifecycle `Created` restart reads and classifies a preexisting row
   before deleting it, including a scope absent from discovery at attach.
-- **At replacement attach**: the row is rejected and left untouched. The
-  candidate can abort while the installed account stays live, and rollback
-  cannot restore acknowledgements persisted meanwhile, so its rollback may
-  delete only rows that attempt created. A consumer-driven reattach returns
-  the failure; automatic account restart applies its reopen retry budget.
+- **At replacement attach**: the candidate leaves the row untouched and
+  stages a resume. After cutover the live owner reads it again and applies
+  the current verdict. An aborted candidate cannot undo a reset while the
+  installed account continues to accept acknowledgements.
 
 Corruption and downgrade take the same account-wide path because the signal
-cannot prove the provenance of retained ids. A per-scope reset is refused for
-the same reason: an unreadable row has no evidence of its blast radius, and
-with no compatibility owed across builds a full re-sync is an accepted cost.
-Enterprise users expect every id affected by a schema change to be reminted,
-rather than losing one folder's evidence. A fresh establishment that still
-reports schema incompatibility after the clear terminates visibly instead of
-resetting the account forever. These are engine `Error` variants, not
-`RecoveryClass` variants.
+cannot prove the provenance of retained ids. Enterprise users expect the
+engine to remint every affected id. A missing IMAP identity on a retired
+payload must never reduce an account reset to a folder restart.
+A fresh establishment that still reports schema incompatibility after the
+clear terminates visibly instead of resetting the account forever.
 
 Before the cursor pre-read, attach loads the ledger. A row the store read but
 cannot decode (`Error::LedgerUnreadable`: `TooOld`, `TooNew` or `Corrupt`) is
@@ -92,20 +94,19 @@ checks still reject requests for replaced accounts or deleted scopes, and
 per-scope reset fences refuse change receipts minted by other attachments,
 including foreign ids above this process's numeric watermark.
 
-An account clear moves every scope's fence, so every earlier backfill discard
-request would be refused by its stamp, and teardown cannot use an old request
-to delete the new walk's rows. Teardown takes the requests outstanding after
-each pass instead:
+An account clear takes every standing backfill loss under the lock that raises
+the account fence, in each of its two passes, so none is left to condemn the
+rows of the walk that follows:
 
-- **After pass 1**: they become backfill purge marks on the live ledger before
+- **In pass 1**: they become backfill purge marks on the live ledger before
   the clear's staged ledger. A committed clear forgets them with the rows; a
   failed one keeps them and its failure-path write makes them durable, so the
   rows past each lost page are never resumed.
-- **After pass 2**: they are dropped after a committed clear (their rows are
+- **In pass 2**: they are dropped after a committed clear (their rows are
   gone and nothing could have recreated them in that writer turn) and owe a
   mark after a failed one.
 
-A request recorded after the takes is current and stays outstanding.
+A loss recorded after pass 2 belongs to a later walk and stands.
 
 ### Outer and inner versions
 
@@ -230,7 +231,7 @@ the older per-entry counters, which disagreed for a split lineage.
 | 31 | `InventorySighting` rebaseline reason | unchanged |
 | 32 | directive restart intent table | empty |
 | 33 | shared vocabulary version 33 (IMAP UID coverage with its message view, coordinate tag 5) | tag 2 decodes as `LegacyUidRange` with unknown view. Legacy UID proofs cannot discharge debt, and only a full walk can discharge legacy UID coverage debt. |
-| 34 | sighting identities: per observation after its error, and the entry's repaired history after its first sighting | none, so each sighting reads as fresh evidence to a later copy |
+| 34 | sighting identities: per observation after its error, and the entry's settled history after its first sighting | none, so each sighting reads as fresh evidence to a later copy |
 
 The payload sections follow the proofs in this order: discharge audits,
 lineage budgets, the backfill then change purge tables, the backfill then

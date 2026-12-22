@@ -21,21 +21,6 @@ an entry wrong.
 Each entry names the hunt scope(s) that reported it. The raw reports are in the
 commit that precedes this file's.
 
-## BUG-1170 - A subsumed backfill page retains its whole receipt where it needs only identity and delivery facts
-
-**Reported by:** BUG-176 spar (lateral, a proposal rather than a defect).
-
-`SubsumedPage` in `crates/sync/src/cursor/coverage.rs` holds a full `AckToken`
-(an `Arc<PublicationReceipt>` with its coverage claim), but the departure sweep
-and capacity accounting read only its identity, `delivered_at` and readers, and
-a folded acknowledgement reads evidence from the token the consumer presents.
-Since claims share storage (`ReportList`), retention is already linear; slimming
-the record to identity plus the small authority fields would also let old proof
-branches be reclaimed once no consumer token or pending claim names them. The
-same applies to the folded watermarks that hold whole tokens only to compare
-them. Check every reader of `page.id` (retire, ack lookup in reverse, eviction
-carry-forward of `claims.pending`) before narrowing.
-
 ## BUG-190 - A Graph subscription row this process does not know still 409s every subscribe for its resource
 
 **Reported by:** the Graph calendar and contact scope discovery work (spar
@@ -126,28 +111,6 @@ for `draft_send`. Graph's MIME create body carries the original octets in
 base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
-
-## BUG-396 - A copy of a proof-closed sighting still reopens it
-
-**Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
-traced from source, not reproduced). Narrowed by the sighting-identity change:
-every claim report carries a `ReportOrigin`, each obligation a
-`(origin, ordinal)` identity, and a copy of a sighting an entry holds open or
-a bound repair closed is no admission (see "Sighting identity" in
-`reference/sync/coverage.md`).
-
-Residue: a proof sweep records no identity, so a later copy of a sighting a
-proof closed (a carried copy outliving a receipt whose acknowledgement proved
-it, an older prefix's folded acknowledgement after the survivor's) reopens
-it: a redundant repair per surviving copy, or `OperatorBlocked` in a spent
-lineage. Cost, never loss. Recording proof closure is unsafe as it stands:
-the survivor ingests its claim in order, and a proof ahead of a degraded
-report a folded prefix already admitted must leave that report owed. Closing
-it needs a proof-ordering contract that says when a proof was entitled to
-settle a sighting at its position in the claim. Also cost-only: an
-observation's alias list is capped, so a report with more than the cap of
-same-evidence obligations for one key loses its earliest identities.
-
 
 ## BUG-687 - Graph `$search` escaping is unprobed
 
@@ -260,50 +223,6 @@ treatment. Until it is settled a patch carrying one all-day bound is refused
 `Unsupported` (`graph_event_from_patch`); with the stored civil date and zone
 established, such a patch could be written in the untouched bound's zone and
 ordered against it.
-
-## BUG-736 - An outstanding backfill discard request can outlive every owner in its attachment
-
-**Reported by:** T-sync5 spar (codex), lateral; narrowed by T-sync6 and by
-the BUG-736 landings (spar codex 01a254d4, 01a255aa).
-
-Landed: a replay's committed completion marker settles the scope's current
-request (`settle_backfill_discard_by_proof`); the orchestrator's subscriber
-gate settles current requests while no stream subscriber exists
-(`wait_for_subscriber_servicing_discards`); every orchestrator delete is bound
-to the exact request-map entry it observed, which carries a loss revision
-(`LossStamp`, `backfill_loss_authority`), and a walk with no request standing
-resumes instead of deleting. Residue:
-
-- While a stream subscriber stays, a retry whose marker never commits
-  (withheld for `OpenDebt`, never acknowledged, store write refused) leaves
-  the request standing and helper permits answer `Superseded` until the
-  subscriber leaves or detach. The retry's own deletes are now bound to the
-  request, so a reopen at `select` bound the same way is no longer refused for
-  deleting a committed proof; it still needs backoff charged when a retry
-  starts and has the ack-starvation loop on a delete-refusing store with a
-  slow consumer.
-- Fusion-owned scopes are excluded from the gate's service (the set is fixed
-  at attach), so a helper-only consumer on one stays refused while the
-  request stands. Whether the service may delete under a fusion walk in
-  flight was not established.
-- Cross-attachment: if detach's delete fails, the row past the hole survives
-  into the next attachment. JMAP and Gmail mail now continue from such a row, so
-  the pages in the hole reach the consumer only through the rebaseline sweep the
-  scope owes. A bare durable purge mark was refused (every
-  backfill read settles it first, and `run_backfill_orchestrator` records a
-  failed attempt on a read error without walking, which is the refused
-  hold-the-walk across detach). The shape is durable scratch-replay intent:
-  reads expose the lane generation for a scratch walk and ignore position and
-  marker, cleared in the same store write as a qualifying completion. If it
-  is taken from the copy's failure path, recheck and claim the request under
-  the coverage guard after the failed await, so a stale request a scope
-  deletion or reset owns is left to it.
-
-Verified not a defect: a delayed duplicate request under the same reset fence.
-Recorded copies are refused unless an equal map entry stands (070d1b67), and
-every orchestrator walk discard is awaited inline before the next selection.
-Separately, a loss recorded while a consumer persist's store write is in
-flight is not seen by that persist's watermark check.
 
 ## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
 

@@ -67,10 +67,14 @@ hot-path history without forgetting a partial union still in progress.
 Between passes a dead proof can stay retained; see Ledger compaction for why
 repair does not prune.
 
-Fusion checks the coverage scope on each inventory batch and completion
+Fusion and backfill check the coverage scope on every batch and completion
 before judging the report or publishing the event. A different scope
 terminates the walk with a scoped `Internal(AccountContract)` error.
-Acknowledging one folder must only raise or discharge debt in that folder.
+Even a clean batch could remove mail from the wrong folder.
+
+Backfill checks the folder generation before recording or crossing a barrier.
+Publication repeats the check under the coverage lock. A stale page must
+neither block the current folder nor consume its waiver.
 
 ### Proof and policy are separate axes
 
@@ -197,15 +201,13 @@ to stick. The backfill runner returns the `Superseded`, and fusion ends as
 `Invalidated`, the way a fence-refused publication ends each. A report whose
 domain names a different scope from the walk's is a producer contract breach
 and fails the walk with `Error::Other`. A backfill walk's stamp also carries
-its `backfill_floor`, the publication mint position when its attempt began. A
-lost-page discard moves only the backfill receipt fence, so the floor is what
-refuses a barrier from an attempt a discard replaced. That is reachable at
-detach, which aborts the worker without joining it and then drains outstanding
-discards. The comparison is by order, not equality. An unbounded discard burns
-a fence above every id minted before it, while a ceilinged ack-path discard
-fences one past an older walk's marker and leaves a later attempt current. A
-retry takes its floor from its own discard's writer reply, so that discard
-does not fence the retry. Fusion carries no floor.
+its `backfill_floor`, the publication mint position when its lane read
+finished. Settling a lost page moves only the backfill receipt fence, so the
+floor is what refuses a barrier from an attempt the settlement replaced. That
+is reachable at detach, which aborts the worker without joining it and then
+settles the losses that stand. The comparison is by order, not equality: a
+settlement burns a fence above every id minted before it, and the lane read
+samples the floor after every fence of its own turn. Fusion carries no floor.
 
 An incident admitted before an account schema reset stays in the ledger the
 reset keeps, as debt does. Writer order cannot tell "just before the reset"
@@ -420,7 +422,7 @@ reports through the ordinary path, as can a later prefix that folded them, a
 replay of a retired claim's receipt, and the carried copy a later publication
 or reset ingests after receiver departure. Each copy carries its sighting
 identities (see "Sighting identity" below), so a copy of a sighting the entry
-holds open, or one a bound repair closed, changes nothing.
+holds open, or one closed for good, changes nothing.
 
 #### One entry, many sightings
 
@@ -475,19 +477,26 @@ carries an identity instead:
   in `report.obligations()`, barriers counted. One report may name a key
   twice with different targets; both are owed.
 - An observation keeps every identity that coalesced into it. An entry keeps
-  `repaired`: the identities of observations a bound repair closed
-  (`close_bound`, so a discharge and a split alike). One repair answers every
-  alias, since coalescing needs the same domain and target and refreshes the
-  revision a result binds to.
-- Admission strips every identity the entry remembers, open or repaired,
+  `settled`: the identities of sightings closed for good, by a bound repair or
+  by an entitled proof. A bound repair (`close_bound`, so a discharge and a
+  split alike) settles every alias, since coalescing needs the same domain and
+  target and refreshes the revision a result binds to.
+- A proof settles a sighting for good only if the walk that made the sighting
+  also made the proof, and made it later. The ledger decides that per alias:
+  the sighting's report stands before the proof in the same claim, both have
+  the same walk generation, and the proof alone covers the observation
+  (`DebtLedger::ingest_claim`, `replay_ack_claim`).
+- Any other closure by a proof is not remembered, so a later copy of the
+  sighting reopens the entry. Position alone is not enough: a claim puts
+  carried debt before its own reports, so another walk's proof can stand behind
+  a sighting made after its enumeration passed the ground. Generation alone is
+  not enough either: a proof ahead of a degraded report that a folded prefix
+  already admitted must leave that report owed when the survivor reaches it.
+  The cost is a redundant repair, or `OperatorBlocked` in a spent lineage,
+  accepted over a gap nobody records.
+- Admission strips every identity the entry remembers, open or settled,
   before anything changes: no reopen, no fresh revision, no generation raise.
   An observation left with none is dropped; one that never had any is kept.
-- A proof sweep records nothing. The survivor ingests its claim in order, and
-  a proof ahead of a degraded report a folded prefix already admitted must
-  leave that report owed when the survivor reaches it. So a copy of a
-  proof-closed sighting reopens it: a redundant repair per surviving copy, or
-  `OperatorBlocked` in a spent lineage, accepted over loss. That is the residue, reachable when
-  a carried copy outlives a receipt whose acknowledgement proved it.
 - Each list keeps at most `SIGHTING_HISTORY_CAP` identities, oldest evicted.
   Eviction forgets an identity, never evidence, and compaction drops an entry
   with its history; a copy presented after either is fresh evidence again.
@@ -1002,12 +1011,11 @@ no proof; the claim's debt is kept, and the consumer is answered
 included. Registration folding on the backfill lane keeps a predecessor's
 proof only when its receipt carries the survivor's reading. A page evicted at
 the registration cap is counted as lost, because the departure sweep can no
-longer see it. `BackfillScan::begin_walk` re-checks the previous attempt's
-baseline, so a loss landing between selection and the next walk restarts that
-walk from scratch rather than becoming its baseline. A loss recorded while the
-writer awaits the store, after its check, is handled by the completion
-marker discard: the walk's discard removes the row, but
-the proof stands.
+longer see it. A loss recorded between selection and the next walk is settled
+by that walk's lane read, before the walk takes a position from the store. A
+loss recorded while the writer awaits the store, after its check, still
+condemns the row if the row stands past the lost page, because the writer notes
+each backfill write before its await. The proof stands.
 
 Fusion cannot use a loss count: its checkpoint-free pages are never registered,
 so their loss is recorded nowhere, and its terminal `Done` installs the change

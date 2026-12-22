@@ -1050,7 +1050,8 @@ async fn basic_unchanged_uidnext_and_count_skip_uid_search() {
 /// A mailbox that answers the CONDSTORE select with `[NOMODSEQ]` downgrades to
 /// Basic on the connection it already holds - two commands total, no second
 /// checkout - and checkpoints a Basic cursor so the next round does not ask
-/// for mod-sequences again.
+/// for mod-sequences again. Flag changes since the cursor's MODSEQ can no
+/// longer be asked for, so every surviving message is reported `Updated`.
 #[tokio::test]
 async fn nomodseq_mailbox_downgrades_condstore_to_basic_on_the_selected_connection() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
@@ -1106,9 +1107,11 @@ async fn nomodseq_mailbox_downgrades_condstore_to_basic_on_the_selected_connecti
         warnings[0].kind,
         WarningKind::StrategyDowngraded(bifrost_types::StrategyDowngrade::CondstoreToBasic)
     );
-    assert!(
-        !events.iter().any(|e| matches!(e, SyncEvent::Batch(_))),
-        "nothing moved, so the downgrade must not manufacture a batch"
+    let epoch = crate::types::UidValidity::new(9).expect("nonzero epoch");
+    assert_eq!(
+        change_labels(&events),
+        vec![(id(epoch, 1), "updated"), (id(epoch, 2), "updated")],
+        "the lost flag changes are owed as a refresh of every survivor"
     );
     match done_cursor(&events) {
         FolderCursor::Basic {
@@ -1125,6 +1128,129 @@ async fn nomodseq_mailbox_downgrades_condstore_to_basic_on_the_selected_connecti
         other => panic!("a NOMODSEQ mailbox must checkpoint Basic, got {other:?}"),
     }
     let _server = script.await.unwrap();
+}
+
+/// A pass gives its session back before its pages go out, in every strategy.
+/// A consumer that reads the first page and hydrates it gets the account's
+/// only session, though the rest of the pass waits for the consumer.
+#[tokio::test]
+async fn a_large_pass_leaves_the_session_to_its_consumer() {
+    use bifrost_types::Account as _;
+    use futures::StreamExt as _;
+    // More pages than the stream buffers.
+    const MESSAGES: u32 = 10_000;
+    let uidvalidity = crate::types::UidValidity::new(9).expect("nonzero epoch");
+    let modseq = crate::types::ModSeq::new(40).expect("valid protocol test value");
+    let all = UidSet::from_numbers(1..=MESSAGES);
+    let first = UidSet::from_numbers([1]);
+    for (cursor, keeps_modseqs) in [
+        (
+            FolderCursor::QResync {
+                uidvalidity,
+                modseq,
+                baseline: crate::account::envelope::UidBaseline::Complete(first.clone()),
+            },
+            true,
+        ),
+        (
+            FolderCursor::Condstore {
+                uidvalidity,
+                modseq,
+                known_uids: first,
+            },
+            true,
+        ),
+        (
+            FolderCursor::Condstore {
+                uidvalidity,
+                modseq,
+                known_uids: all.clone(),
+            },
+            false,
+        ),
+        (
+            FolderCursor::BasicRebase {
+                uidvalidity,
+                known_uids: all.clone(),
+            },
+            false,
+        ),
+    ] {
+        let (conn, mut server) =
+            driver_pair(&preauth_greeting("IMAP4rev1 ENABLE CONDSTORE QRESYNC")).await;
+        let qresync = matches!(cursor, FolderCursor::QResync { .. });
+        if qresync {
+            let enable = crate::account::pool::enable_qresync(&conn, Duration::from_secs(5));
+            let answer = async {
+                let enable = read_line(&mut server).await;
+                respond(
+                    &mut server,
+                    &format!(
+                        "* ENABLED QRESYNC\r\n{} OK ENABLE done\r\n",
+                        tag_of(&enable)
+                    ),
+                )
+                .await;
+            };
+            let (enabled, ()) = tokio::join!(enable, answer);
+            enabled.unwrap();
+        }
+        let account = scripted_sync_account(conn, 1, qresync, None, inbox_registry());
+        let script = tokio::spawn(async move {
+            let select = read_line(&mut server).await;
+            assert_eq!(select.contains("QRESYNC (9 40"), qresync, "{select}");
+            let modseqs = if keeps_modseqs {
+                "HIGHESTMODSEQ 50"
+            } else {
+                "NOMODSEQ"
+            };
+            respond(
+                &mut server,
+                &format!(
+                    "{SELECT_PREAMBLE}* {MESSAGES} EXISTS\r\n* OK [UIDVALIDITY 9] ok\r\n\
+                     * OK [UIDNEXT 10001] ok\r\n* OK [{modseqs}] ok\r\n\
+                     {} OK [READ-ONLY] EXAMINE done\r\n",
+                    tag_of(&select)
+                ),
+            )
+            .await;
+            let mut search = read_line(&mut server).await;
+            if search.contains("CHANGEDSINCE") {
+                respond(&mut server, &format!("{} OK done\r\n", tag_of(&search))).await;
+                search = read_line(&mut server).await;
+            }
+            let uids: Vec<_> = (1..=MESSAGES).map(|uid| uid.to_string()).collect();
+            respond(
+                &mut server,
+                &format!(
+                    "* SEARCH {}\r\n{} OK UID SEARCH done\r\n",
+                    uids.join(" "),
+                    tag_of(&search)
+                ),
+            )
+            .await;
+            server
+        });
+        let mut changes = account.changes_stream(cursor_for(&cursor));
+        let mut events = Vec::new();
+        while !matches!(events.last(), Some(SyncEvent::Batch(_))) {
+            events.push(changes.next().await.expect("a page"));
+        }
+        let session = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            account.checkout_for_folder(&inbox()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the pass holds the session while it waits: {cursor:?}"))
+        .expect("a session");
+        drop(session);
+        events.extend(changes.collect::<Vec<_>>().await);
+        assert_eq!(done_cursor(&events).known_uids(), &all);
+        // Every page came out: all arrivals, or every survivor once.
+        let told: std::collections::BTreeSet<_> = change_labels(&events).into_iter().collect();
+        assert_eq!(told.len(), MESSAGES as usize - usize::from(keeps_modseqs));
+        let _server = script.await.unwrap();
+    }
 }
 
 /// The `[NOMODSEQ]` SELECT carries changed-message FETCH data, and RFC 7162

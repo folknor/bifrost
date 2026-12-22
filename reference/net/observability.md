@@ -64,13 +64,20 @@ with these fields:
 
 - **`method`**: standard and DAV methods by name, else `other`
 - **`class`**: work class
-- **`host`**: only a host the account declared in a `RateLimit`, a
-  configured literal never expanded from a provider template that could
-  hold an id
+- **`host`**: the first hop's host when it matches a `RateLimit` or the
+  configured server host
 - **`trace_mode`**, **`trace_id`**
 - **`attempts`**: wire attempts dispatched
+- **`stop_reason`**: the [retry stop reason](errors.md#error-variants)
+  for `RetryBudgetExhausted`
 - **`status`**, **`outcome`**: `response`, an `Error::kind_name`, or
   `cancelled` when the future drops
+
+JMAP and DAV call `AccountNet::with_server_url_for_tracing` with the
+configured base URL. The handle keeps only the normalized host, separately
+for each leg of a composed account. This declaration grants no credential
+trust and sets no rate limit. Never supply a discovered or expanded URL.
+Provider templates can put an object id in a host label.
 
 Net knows no account: the span nests under whatever is current, which in the
 engine is the account's span. Events: `attempt answered` and `attempt failed

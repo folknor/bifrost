@@ -101,7 +101,7 @@ fn record_publication(event: &MultiplexerEvent) {
         SyncEvent::CaughtUp { .. } => "caught_up",
         _ => "other",
     };
-    crate::telemetry::publication(kind, event.publication.is_some());
+    crate::telemetry::change_publication(kind, event);
 }
 
 /// A numbered change receiver or a best-effort observer.
@@ -272,6 +272,7 @@ pub(crate) enum BackfillSightingRepair {
 pub struct PagePublisher {
     pub(crate) backfill_sighting_repair: Option<BackfillSightingRepair>,
     pub(crate) lane_generation: Option<crate::LaneGeneration>,
+    pub(crate) backfill_authority: Option<crate::cursor::coverage::BackfillAuthority>,
     pub(crate) delivery: Arc<ChangeDelivery>,
     pub(crate) control: crate::control::SyncControl,
     pub(crate) coverage: Arc<crate::cursor::PendingCoverage>,
@@ -527,6 +528,7 @@ impl PagePublisher {
             coverage,
             writer: writer.into(),
             lane_generation: None,
+            backfill_authority: None,
             backfill_sighting_repair: None,
             shutdown,
         }
@@ -535,14 +537,55 @@ impl PagePublisher {
     /// Stamp every position this publisher mints with the lane generation the
     /// producer's input was read under. The generation must come from the same
     /// read as the position the walk resumes (or, for a fresh walk, the read
-    /// that found the lane empty): `BackfillCheckpointWriter::lane_generation`
-    /// for the backfill lane. The writer compares it with the stored lane, so a
-    /// position of a lane retired since (a provider deletion, a discard, an
-    /// account reset) is refused rather than resurrected.
+    /// that found the lane empty). The writer compares it with the stored lane,
+    /// so a position of a lane retired since (a provider deletion, a lost page,
+    /// an account reset) is refused rather than resurrected. A backfill walk
+    /// uses [`Self::with_backfill_attempt`], which carries more than this.
     #[must_use]
     pub fn with_lane_generation(mut self, generation: crate::LaneGeneration) -> Self {
         self.lane_generation = Some(generation);
         self
+    }
+
+    /// Publish backfill pages as the attempt `helper` was issued for: under
+    /// the lane generation, the loss baseline and the publication floor its
+    /// resume position was read with.
+    ///
+    /// The generation alone cannot vouch for a position. A lost page that no
+    /// stored row stands past leaves the generation as it is, and so does a
+    /// store that refuses to delete condemned rows; the baseline and the floor
+    /// are what refuse the pages of an attempt either has replaced. A backfill
+    /// page published without this is judged as if its walk had begun with the
+    /// attachment, so it stops landing once its scope has lost any page.
+    #[must_use]
+    pub fn with_backfill_attempt(self, helper: &crate::backfill::BackfillCheckpointWriter) -> Self {
+        self.under_backfill_authority(helper.lane_generation(), helper.authority())
+    }
+
+    #[must_use]
+    pub(crate) fn under_backfill_authority(
+        mut self,
+        generation: crate::LaneGeneration,
+        authority: crate::cursor::coverage::BackfillAuthority,
+    ) -> Self {
+        self.lane_generation = Some(generation);
+        self.backfill_authority = Some(authority);
+        self
+    }
+
+    /// The authority a backfill publication of this publisher is registered
+    /// under. `baseline` is the walk's own reading where the caller tracks one.
+    fn backfill_walk(
+        &self,
+        baseline: Option<crate::cursor::UndeliveredMark>,
+    ) -> crate::cursor::coverage::BackfillAuthority {
+        let stated = self
+            .backfill_authority
+            .unwrap_or_else(crate::cursor::coverage::BackfillAuthority::unstated);
+        crate::cursor::coverage::BackfillAuthority {
+            baseline: baseline.unwrap_or(stated.baseline),
+            ..stated
+        }
     }
 
     #[must_use]
@@ -594,7 +637,7 @@ impl PagePublisher {
             .admit(|admission| {
                 let Ok(mut id) = self.control.publish_walk_marker_if_fence(
                     checkpoint,
-                    watermark,
+                    self.backfill_walk(Some(watermark)),
                     fence,
                     self.lane_generation,
                 ) else {
@@ -746,17 +789,12 @@ impl PagePublisher {
         claim.lane_generation = self.lane_generation;
         let generation = claim.generation;
         let mut claim = Some(claim);
+        let walk = backfill.then(|| self.backfill_walk(walk_watermark));
         reservation
             .admit(|admission| {
                 let claim = claim.take().expect("admit runs once");
                 let mut id = match self.control.publish_checkpoint_if_fence_at(
-                    checkpoint,
-                    claim,
-                    fence,
-                    lineage,
-                    walk_watermark,
-                    terminal,
-                    chain,
+                    checkpoint, claim, fence, lineage, walk, terminal, chain,
                 ) {
                     Ok(id) => id,
                     Err(claim) => return PagePublish::Refused(claim),
@@ -773,7 +811,7 @@ impl PagePublisher {
                 );
                 let reached = sent == FencedSend::Sent(true);
                 if !reached {
-                    // Keep the discard even if detach just closed delivery. Closing
+                    // Record the loss even if detach just closed delivery. Closing
                     // delivery does not fence acknowledgements of already sent pages
                     // or prove retained resume rows stop before this unsent page.
                     // Retiring only its receipt cannot establish that proof. Users
@@ -1905,13 +1943,12 @@ impl ChangeDelivery {
     /// The flag lives on the ledger, but it is set HERE, under this lock,
     /// because the sweep runs under this lock from start to finish
     /// ([`Self::depart`]: atomically retire and record the
-    /// loss and insert the discard request). A bare atomic store raced a
-    /// sweep already admitted: it had recorded the watermark, was preempted
-    /// before inserting the request, and `detach` then drained an empty
-    /// request set and finished the writer - so a loss recorded BEFORE
+    /// loss). A bare atomic store raced a sweep already admitted: it had moved
+    /// the watermark, was preempted before the loss was standing, and `detach`
+    /// then found none and finished the writer - so a loss recorded BEFORE
     /// teardown, which the guarantee still covers, left rows a later attach
     /// could resume past. Taking the lock means every sweep that read `false`
-    /// has completed, request included, before this returns.
+    /// has completed before this returns.
     pub fn begin_teardown(&self, coverage: &crate::cursor::PendingCoverage) {
         let state = self.guard();
         coverage.begin_teardown();
@@ -2129,9 +2166,9 @@ impl DeliveryAdmission<'_> {
         let issued = self.state.next;
         // Non-live observations - a backfill page or marker, and a repair
         // hint (a checkpoint-free acknowledgeable batch) - are refused across
-        // a rebaseline attempt. Live, fusion and the attempt's own pages are
-        // excluded from the attempt by the drive lease and the establishment
-        // owner instead.
+        // a rebaseline attempt. Live pages go out beside it: the attempt's
+        // rebased cursor reports what they carry again. Fusion is kept out by
+        // the establishment owner.
         let observed = backfill || (event.checkpoint.is_none() && publication.is_some());
         let result = coverage.with_scope_fence(scope, fence, receipt, lineage, observed, || {
             self.send(lead, event);

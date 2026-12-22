@@ -139,6 +139,8 @@ impl Exempt for Vec<crate::ThrottleKey> {}
 impl Exempt for crate::cursor::CursorDescriptor {}
 // Rebaseline domain classification only inspects the installed cursor.
 impl Exempt for Result<crate::RebaselineDomain, AccountError> {}
+// Payload compatibility reads the cursor and the provider's static schema.
+impl Exempt for Result<(), crate::CursorDecodeFault> {}
 impl Exempt for crate::events::InventoryPartitioning {}
 impl Exempt for crate::FlagTargetState {}
 impl Exempt for Vec<crate::PushLaneSpec> {}

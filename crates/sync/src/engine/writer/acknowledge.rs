@@ -268,6 +268,26 @@ impl Writer {
         }
         match result {
             Ok(AckPersistOutcome::Withheld(reason)) => {
+                // A refused completion marker means its walk lost a page. If
+                // that loss still stands, rows past the hole may be stored:
+                // settle it now rather than at the next lane read. Whichever
+                // walk lost the page, any walk running now began before it and
+                // runs again. If none stands, a lane read or a reset already
+                // answered for it and the stored rows are a later attempt's.
+                if reason == CompletionRefusal::WalkNotWhole
+                    && let Checkpoint::Backfill(row) = &req.checkpoint
+                    && crate::backfill::marker::BackfillKey::decode(&row.partition).is_completion()
+                    && let Err(error) = self.settle_backfill_loss(&req.scope).await
+                {
+                    tracing::warn!(
+                        target: "bifrost.sync.backfill",
+                        account = ?account_id,
+                        scope = ?req.scope,
+                        error = %error,
+                        "could not drop the rows of a walk that lost pages; they stay under \
+                         their purge mark"
+                    );
+                }
                 // Only the ledger may have landed. Retire the boundary so
                 // waiters can proceed without announcing or settling the position.
                 control.retire_publication(req.publication);
@@ -284,6 +304,7 @@ impl Writer {
                 // commit to the boundary or advance their local evidence.
                 let mut fused_completion = None;
                 let mut clear_restart_guard = false;
+                let order = coverage.backfill_write_of(&req.publication);
                 let change_row = matches!(&req.checkpoint, Checkpoint::Change(_));
                 let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
                     let (clean_prefix, fused_generation) =
@@ -311,7 +332,11 @@ impl Writer {
                         if matches!(&req.checkpoint, Checkpoint::Change(_)) {
                             provisional.remove(&req.scope);
                         }
-                        control.announce_durable(req.checkpoint);
+                        // A replay's row written under a purge mark is not
+                        // progress `pause` may report: a later settle deletes it.
+                        if change_row || !ledger.purge_owed(&req.scope, PurgeLane::Backfill) {
+                            control.announce_durable(req.checkpoint);
+                        }
                     }
                     true
                 } else {
@@ -369,7 +394,8 @@ impl Writer {
                 // returned has had its marker attempted: a detach right after
                 // it still leaves the scope complete for the next attach.
                 if let Some(generation) = fused_completion {
-                    self.record_fused_completion(&req.scope, generation).await;
+                    self.record_fused_completion(&req.scope, generation, order)
+                        .await;
                 }
                 // The splice's own settlement first, so its answer is the
                 // consumer's; then any other accepted End this row may have
@@ -516,6 +542,8 @@ impl Writer {
         &mut self,
         scope: &CursorScope,
         generation: crate::LaneGeneration,
+        // The change publication that confirmed the establishment.
+        order: crate::cursor::coverage::BackfillWrite,
     ) {
         let retirements = self.control.lane_retirements();
         let Ok(admission) = retirements.admit(scope, &[PurgeLane::Backfill]) else {
@@ -537,7 +565,7 @@ impl Writer {
         let checkpoint = fused_completion_marker(scope);
         let written = self
             .store
-            .apply_transition(
+            .apply_transition_ordered(
                 &self.account_id,
                 CheckpointTransition {
                     row_tag: None,
@@ -545,6 +573,7 @@ impl Writer {
                     checkpoint: checkpoint.clone(),
                     ledger: ledger.clone(),
                 },
+                order,
             )
             .await;
         if let Err(error) = written {
@@ -698,9 +727,9 @@ pub(super) enum AckFailure {
 /// the marker goes out; it only has to do so before the replacement acknowledges
 /// it, and the retirement warning arrives BEHIND the marker in the same ring.
 ///
-/// A marker whose registration is already gone reports no watermark, and that is
-/// refused too: an abandoned or evicted marker is precisely the case where
-/// delivery cannot be vouched for.
+/// The watermark rides the receipt, so a marker whose registration is gone is
+/// still judged. One that carries no reading of this ledger's cannot be, and is
+/// refused as `Unvouchable`.
 fn completion_refusal(
     coverage: &PendingCoverage,
     ledger: &crate::cursor::DebtLedger,
@@ -714,11 +743,6 @@ fn completion_refusal(
     // sitting in the store, so a detach before the in-memory retry hands a fresh
     // attach a resume position beyond the hole. Debt is a property of the scope;
     // this is a property of the walk.
-    // The watermark rides the RECEIPT, so "absent" does not mean "the
-    // registration is gone": a marker whose store write failed once, or whose
-    // entry a later publication superseded, still carries its reading and is
-    // still judged here. What is left over is an acknowledgement replayed across
-    // a detach, and that one is `Unvouchable` - withheld, with nothing touched.
     match coverage.walk_watermark(publication) {
         Some(recorded) if recorded != coverage.undelivered_watermark(&checkpoint.scope) => {
             return Some(CompletionRefusal::WalkNotWhole);
@@ -766,8 +790,8 @@ fn record_withheld(reason: CompletionRefusal) {
 /// earn the marker once the debt is discharged.
 ///
 /// `WalkNotWhole` says the walk itself is void - its pages did not all reach a
-/// consumer - so the rows it left are a resume position PAST a hole and must go,
-/// together with the outstanding publications of the attempt that wrote them.
+/// consumer - so a row it left may be a resume position PAST a hole. The loss
+/// that says so is settled by the writer, which knows which rows precede it.
 ///
 /// `Unvouchable` says this ledger cannot answer the question at all: the marker
 /// was minted by a PRIOR attachment, so the reading its receipt carries belongs
@@ -818,8 +842,8 @@ impl CompletionRefusal {
 /// The outcome distinguishes "the checkpoint is durable" from "only the ledger
 /// was written because the position was withheld". The caller must
 /// not settle the watermark or announce a durable boundary for the latter.
-// A free function for the reason `discard_backfill` is one: the writer state it
-// updates is borrowed piecewise, and each argument is a distinct piece of it.
+// A free function because the writer state it updates is borrowed piecewise, and
+// each argument is a distinct piece of it.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(super) async fn persist_ack_request(
@@ -959,18 +983,16 @@ pub(super) async fn persist_ack_with_gap(
             }
             // In claim order, with identities: a sighting a folded prefix or
             // a replayed receipt already admitted is not admitted again while
-            // open or after its repair, and one an earlier proof of this
-            // claim closed is re-admitted at its own position.
-            for stamped in &claim.reports {
-                candidate.ingest_stamped(stamped, now);
-            }
+            // open or once settled, and one an earlier proof of this claim
+            // closed is re-admitted at its own position.
+            candidate.ingest_claim(&claim.reports, now);
         }
         ClaimLookup::Replay(reports) => {
             let now = jiff::Timestamp::now().as_second();
             for report in &reports {
                 store.accrue(ledger).replay_ack_debt(report, now);
-                candidate.replay_ack_report(report, now, true);
             }
+            candidate.replay_ack_claim(&reports, now);
         }
         // The receipt is admitted whole, not report by report: see
         // `DebtLedger::admit_folded_debt`.
@@ -993,10 +1015,7 @@ pub(super) async fn persist_ack_with_gap(
                 return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
             }
             let current = match lane {
-                PurgeLane::Backfill => store
-                    .read_backfill_lane(account_id, &req.scope)
-                    .await
-                    .map(|read| read.generation),
+                PurgeLane::Backfill => store.read_backfill_generation(account_id, &req.scope).await,
                 PurgeLane::Change => store
                     .read_change_metadata(account_id, &req.scope)
                     .await
@@ -1047,13 +1066,14 @@ pub(super) async fn persist_ack_with_gap(
     // acknowledging now may be one that joined behind the lost page. Its row
     // would be a resume position past the hole, and the walk's proof, which
     // rides the last data page, would discharge debt the lost page was the
-    // delivery of. Deleting earlier rows stays with the walk's own discard and
-    // the completion marker's refusal; this arm only refuses to write a new row
-    // over a known hole. The completion marker is judged by
-    // `completion_refusal`, against the same reading.
+    // delivery of. What becomes of earlier rows is the loss's own settlement;
+    // this arm only refuses to write a new row over a known hole. The
+    // completion marker is judged by `completion_refusal`, against the same
+    // reading.
     //
     // A loss recorded during the store write lands after this check, as for
-    // the completion marker. The walk's discard removes the row. Its proof
+    // the completion marker. The write was noted before its await, so settling
+    // that loss condemns the row if it stands past the lost page. Its proof
     // stands because the acknowledgement certified the prefix in the shared
     // consumer state when submitted.
     if !walk_whole(coverage, req) {
@@ -1070,48 +1090,8 @@ pub(super) async fn persist_ack_with_gap(
         return Ok(AckPersistOutcome::Withheld(CompletionRefusal::WalkNotWhole));
     }
 
-    // An owed deletion purge of this acknowledgement's lane is settled before
-    // it writes a row of that lane, or a later settle would delete the row the
-    // consumer was told is durable. After the claim lookup, so a receipt that
-    // names the wrong publication keeps its `Rejected` answer, and after the
-    // claim's debt reached the live ledger, so a failed settle (answered as a
-    // store failure, which retires the publication) loses no obligation. The
-    // candidate was staged with the mark; it drops exactly that lane's mark to
-    // match what settling made durable, or its write would put the mark back
-    // over a fresh row. The other lane's mark is kept: it is still owed. A
-    // provisional row's birth mark is not settled (see `ProvisionalRows`):
-    // dropping it from the candidate makes this write replace the row and
-    // release the mark atomically, with no delete in between.
-    //
-    // Only this attachment's own publications reach here: a receipt the
-    // deleted folder's consumer retained from an earlier attachment was
-    // withheld above, so it cannot write that folder's position back.
-    let lane = match &req.checkpoint {
-        Checkpoint::Backfill(_) => PurgeLane::Backfill,
-        _ => PurgeLane::Change,
-    };
-    let retirement = ledger.owed_retirement(&req.scope, lane);
-    if retirement.is_some() || ledger.purge_owed(&req.scope, lane) {
-        super::reset::settle_purge(
-            account_id,
-            store,
-            ledger,
-            completed_backfills,
-            provisional,
-            &req.scope,
-            lane,
-        )
-        .await
-        .map_err(AckFailure::Store)?;
-        candidate.settle_purge(&req.scope, lane);
-        if lane == PurgeLane::Change && !ledger.restart_intents.contains(&req.scope) {
-            candidate.discharge_restart_intent(&req.scope);
-        }
-        if let Some(op) = retirement {
-            candidate.settle_retirement(&req.scope, lane, op);
-        }
-    }
-
+    // Before the purge below: a refused marker writes no row, so it must
+    // neither delete the lane's rows nor release the mark they stand under.
     if let Checkpoint::Backfill(b) = &req.checkpoint
         && crate::backfill::marker::BackfillKey::decode(&b.partition).is_completion()
         && let Some(reason) = completion_refusal(coverage, &candidate, b, &req.publication)
@@ -1132,37 +1112,11 @@ pub(super) async fn persist_ack_with_gap(
             // certify that the consumer received the ground it claims covered.
             // Retain accrued debt in the live ledger: an Outlook user expects
             // missing pages to be offered again, never healed by an empty marker.
-            // The rows this walk left behind are a resume position PAST a hole,
-            // so they go, and the attempt that wrote them is fenced with them.
-            // Withholding the marker alone would leave an `OpenPages` re-attach
-            // resuming beyond the pages nobody received - the marker is the only
-            // artefact the withholding touched, and it was never the one that
-            // carried the position.
-            // Bounded by the refused marker's own id. The marker is the last
-            // thing its walk published, so everything of that attempt sits at or
-            // below it - and a retry that has already started publishing sits
-            // above it and is left alone.
-            //
-            // The ceiling must be this ledger's own: a foreign number has no
-            // order against its ids. The foreign-backfill withhold above
-            // already returned for any other receipt, so a refusal here is the
-            // same `Unvouchable` answer, never an unbounded discard.
-            let Some(ceiling) = coverage.own_publication(&req.publication) else {
-                return Ok(AckPersistOutcome::Withheld(CompletionRefusal::Unvouchable));
-            };
-            discard_backfill(
-                account_id,
-                store,
-                coverage,
-                ledger,
-                &b.scope,
-                Some(ceiling),
-                crate::RetireExpect::Generation(generation),
-                completed_backfills,
-                permits,
-            )
-            .await
-            .map_err(AckFailure::Store)?;
+            // What the walk's loss means for the stored rows is `Writer::ack`'s
+            // to settle.
+            persist_ledger_only(account_id, store, ledger)
+                .await
+                .map_err(AckFailure::Store)?;
             return Ok(AckPersistOutcome::Withheld(reason));
         }
         persist_ledger_only(account_id, store, &candidate)
@@ -1172,9 +1126,61 @@ pub(super) async fn persist_ack_with_gap(
         return Ok(AckPersistOutcome::Withheld(reason));
     }
 
-    let completion_generation =
-        matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row))
-            .then_some(generation);
+    // An owed deletion purge of this acknowledgement's lane is settled before
+    // it writes a row of that lane, or a later settle would delete the row the
+    // consumer was told is durable. After the claim lookup, so a receipt that
+    // names the wrong publication keeps its `Rejected` answer, and after the
+    // claim's debt reached the live ledger, so a failed settle (answered as a
+    // store failure, which retires the publication) loses no obligation. The
+    // candidate was staged with the mark; it drops exactly that lane's mark to
+    // match what settling made durable, or its write would put the mark back
+    // over a fresh row. The other lane's mark is kept: it is still owed. A
+    // provisional row's birth mark is not settled (see `ProvisionalRows`):
+    // dropping it from the candidate makes this write replace the row and
+    // release the mark atomically, with no delete in between.
+    //
+    // Only this attachment's own publications reach here: a receipt the
+    // deleted folder's consumer retained from an earlier attachment was
+    // withheld above, so it cannot write that folder's position back.
+    //
+    // A replay's backfill page is the exception (`BackfillPermits::replays`):
+    // the store refused this very delete when the replay's lane was read, and
+    // one landing now would retire the generation the replay publishes under.
+    // Its row is written under the mark; its completion replaces every
+    // condemned row, so that write releases the mark.
+    let lane = match &req.checkpoint {
+        Checkpoint::Backfill(_) => PurgeLane::Backfill,
+        _ => PurgeLane::Change,
+    };
+    let completes =
+        matches!(&req.checkpoint, Checkpoint::Backfill(row) if proves_backfill_completion(row));
+    let retirement = ledger.owed_retirement(&req.scope, lane);
+    if lane == PurgeLane::Backfill && retirement.is_none() && permits.replaying(&req.scope) {
+        if completes {
+            candidate.settle_purge(&req.scope, lane);
+        }
+    } else if retirement.is_some() || ledger.purge_owed(&req.scope, lane) {
+        super::reset::settle_purge(
+            account_id,
+            store,
+            ledger,
+            completed_backfills,
+            provisional,
+            &req.scope,
+            lane,
+        )
+        .await
+        .map_err(AckFailure::Store)?;
+        candidate.settle_purge(&req.scope, lane);
+        if lane == PurgeLane::Change && !ledger.restart_intents.contains(&req.scope) {
+            candidate.discharge_restart_intent(&req.scope);
+        }
+        if let Some(op) = retirement {
+            candidate.settle_retirement(&req.scope, lane, op);
+        }
+    }
+
+    let completion_generation = completes.then_some(generation);
 
     // A deeper position of the same chain (or of a chain the drive restarted
     // onto after this one) is already the stored row: this is
@@ -1245,7 +1251,7 @@ pub(super) async fn persist_ack_with_gap(
     // it (`cursor::chain`), so a successor's saved receipt can tell after a
     // restart that it descends from this row.
     store
-        .apply_transition(
+        .apply_transition_ordered(
             account_id,
             CheckpointTransition {
                 row_tag: matches!(req.checkpoint, Checkpoint::Change(_)).then(|| {
@@ -1258,17 +1264,13 @@ pub(super) async fn persist_ack_with_gap(
                 checkpoint: req.checkpoint.clone(),
                 ledger: (*candidate).clone(),
             },
+            coverage.backfill_write_of(&req.publication),
         )
         .await
         .map_err(AckFailure::Store)?;
     candidate.commit(ledger);
-    // A committed proven completion of a walk that is still whole is a
-    // replay that already compacted the rows an outstanding discard request
-    // condemns, so it settles that request (see
-    // `PendingCoverage::settle_backfill_discard_by_proof`). Only on this fresh
-    // write: an `AlreadyPersisted` answer or a failed write proves nothing now.
-    if completion_generation.is_some() {
-        coverage.settle_backfill_discard_by_proof(&req.publication);
+    if completes {
+        permits.replays.remove(&req.scope);
     }
     Ok(AckPersistOutcome::Committed {
         completion: completion_generation,

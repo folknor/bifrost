@@ -107,6 +107,12 @@ During reattach it runs on the prospective replacement account. A provider
 deferring repair of an installed cursor must let the ordinary drive raise
 recovery again when capacity returns.
 
+`Account::inventory_resume_covers_prefix` classifies a saved inventory
+position without I/O, even after close. Return true only if live changes
+after a successful resume include changes to the part already acknowledged.
+The default is false. A composed account asks the provider that owns the
+scope.
+
 ## Work class
 
 `WorkClass` (`work_class.rs`) identifies the purpose of a provider call.
@@ -422,6 +428,12 @@ It authorizes desired-state reassertion only: it is not replay-token
 deduplication (`replay_safety`) and gives no lost-update guarantee, since a
 reassertion may overwrite a concurrent writer's later change. Moves have no
 field and are never reasserted.
+
+`Account::can_read_back_move` decides whether the submitted id can verify
+destination membership after an uncertain move. The default permits
+read-back. A provider can use the target and item error to distinguish
+routes that change identity, as [Graph does for EWS](../graph/mail-writes.md#moves).
+The decision requires no I/O and remains available after close.
 
 ## Push sessions
 

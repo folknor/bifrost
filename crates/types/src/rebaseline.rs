@@ -3,7 +3,8 @@
 use tokio::time::Instant;
 
 use crate::{
-    CursorScope, FolderId, IdentityGeneration, ObjectType, PrincipalId, SkippedScope, TimeWindow,
+    CursorScope, FlagSet, FolderId, IdentityGeneration, MembershipScope, ObjectId, ObjectType,
+    PrincipalId, SkippedScope, ThreadId, TimeWindow,
 };
 
 /// Provider proof that a successful live continuation covered changes through
@@ -232,6 +233,41 @@ pub enum TopologyVerdict {
     Unresolved,
 }
 
+/// One object a sweep listed without reading its content.
+///
+/// A sweep has to state what exists and what can change. Reading the content
+/// again of mail the consumer already holds would cost hours on a large
+/// mailbox, so a provider that can list the changeable state yields these
+/// instead of `InventoryEntry` values.
+///
+/// It is an observation at read time, like any staged entry: the changes that
+/// follow the attempt's End complete it. `memberships` is the whole set and
+/// `flags` the whole flag state, on the same footing as hydrated flags, so
+/// whatever refreshes or invalidates those on a later change does so here.
+///
+/// The consumer applies it at a complete End. An object it holds gets these
+/// memberships and flags, and no read. An object it does not hold is created
+/// and its content recorded as outstanding in the same transaction. The End's
+/// acknowledgement does not wait for that content, or one unreadable message
+/// would hold the whole repair. An object already waiting for its content
+/// keeps waiting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub id: ObjectId,
+    pub thread_id: Option<ThreadId>,
+    pub memberships: Vec<MembershipScope>,
+    pub flags: FlagSet,
+}
+
+/// One page of listed objects, yielded by [`crate::Account::rebaseline_stream`]
+/// as [`crate::InventoryEvent::Listed`].
+#[derive(Debug, Clone)]
+pub struct ListingPage {
+    pub items: Vec<ListedObject>,
+    pub server_latency: std::time::Duration,
+    pub bytes_in: u64,
+}
+
 /// Engine-issued markers for a reconciliation attempt. Demand and attempt
 /// identities carry UUID bytes in canonical order.
 #[derive(Debug, Clone)]
@@ -250,11 +286,22 @@ pub enum Rebaseline {
     /// Topology marker of ANOTHER `discovery` abandons a stage; a reissue of
     /// the same discovery leaves it open.
     Entries { demand: [u8; 16], attempt: [u8; 16] },
+    /// One object of the attempt's enumeration, staged like the entries.
+    /// Only in a batch that `Entries` leads.
+    Listed(ListedObject),
     /// Closes the attempt. Delivered only to receivers that took its Begin.
     /// A complete End carries the rebased change checkpoint and an
     /// acknowledgement token (`MultiplexerEvent::ack_token`): apply the
     /// stage, delete the domain's edges it does not hold, commit with the
-    /// checkpoint, then acknowledge. An incomplete one carries neither and
+    /// checkpoint, then acknowledge.
+    ///
+    /// Live data may have arrived since the Begin, outside the stage. The End
+    /// replaces what that data wrote in the domain too, and the live changes
+    /// after the End bring back what still stands. For an object whose edge
+    /// the End deletes, drop the flags and other changeable state with the
+    /// edge: it may return as a bare membership and must then be read again.
+    ///
+    /// An incomplete End carries neither checkpoint nor token and
     /// discards the stage. A committed cutover's Topology marker abandons
     /// every attempt still open, as if an incomplete End had arrived.
     End {

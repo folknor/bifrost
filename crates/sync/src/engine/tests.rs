@@ -235,16 +235,11 @@ async fn a_discarded_backfill_attempt_cannot_be_rebuilt_by_a_late_ack() {
         .generation;
     let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
 
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::DiscardBackfillProgress {
-        request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),
-        done,
-    })
-    .await
-    .expect("writer accepts the discard");
-    wait.await
-        .expect("writer answers")
-        .expect("the discard succeeds");
+    coverage.note_undelivered(&scope, 1);
+    WriterHandle::new(tx.clone())
+        .settle_backfill_loss(scope.clone())
+        .await
+        .expect("the loss is settled");
 
     // The page was in the consumer's hand the whole time, and it answers now.
     let (done, wait) = oneshot::channel();
@@ -394,16 +389,11 @@ async fn a_discard_fences_the_backfill_lane_and_leaves_live_acks_alone() {
         .generation;
     let page_publication = publish_versioned_page(&control, &coverage, &page, generation);
 
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::DiscardBackfillProgress {
-        request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),
-        done,
-    })
-    .await
-    .expect("writer accepts the discard");
-    wait.await
-        .expect("writer answers")
-        .expect("the discard succeeds");
+    coverage.note_undelivered(&scope, 1);
+    WriterHandle::new(tx.clone())
+        .settle_backfill_loss(scope.clone())
+        .await
+        .expect("the loss is settled");
 
     // The live batch was received before the discard and is acknowledged after
     // it. It has nothing to do with the backfill rows.
@@ -548,8 +538,8 @@ async fn a_marker_ack_retried_after_a_store_failure_keeps_the_scopes_rows() {
 /// swept undelivered between the failure and the retry: the walk really is holed,
 /// and only a reading that survived the retirement can say so. With the reading
 /// on the entry the retry reads `Unvouchable` instead, withholds without
-/// discarding, and leaves the walk's rows in place as a resume position past the
-/// hole.
+/// settling the loss, and leaves the walk's rows in place as a resume position
+/// past the hole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
     let failures = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -565,9 +555,21 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
         .await
         .expect("read authority")
         .generation;
-    // A page of the walk, acknowledged and durable: the resume position that must
-    // not survive.
-    let page = backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec()));
+    // A page delivered and unacknowledged - what the sweep will strand.
+    let stranded = register(
+        &coverage,
+        &backfill_checkpoint(bifrost_types::Partition(b"page:0:10".to_vec())),
+        crate::cursor::CoverageClaim {
+            lane_generation: Some(generation),
+            reports: Default::default(),
+            generation: crate::cursor::WalkGeneration::for_test(0),
+        },
+    );
+    coverage.mark_delivered(&stranded, crate::delivery::ReceiverSequence::for_test(1));
+
+    // The next page of the walk, acknowledged and durable: the resume position
+    // past the hole that must not survive.
+    let page = backfill_checkpoint(bifrost_types::Partition(b"page:10:20".to_vec()));
     let page_publication = register(
         &coverage,
         &page,
@@ -583,18 +585,6 @@ async fn a_marker_ack_retried_after_a_loss_still_discards_the_walks_rows() {
             .expect("the page persists"),
         crate::AckOutcome::Durable,
     );
-
-    // A second page, delivered and unacknowledged - what the sweep will strand.
-    let stranded = register(
-        &coverage,
-        &backfill_checkpoint(bifrost_types::Partition(b"page:10:20".to_vec())),
-        crate::cursor::CoverageClaim {
-            lane_generation: Some(generation),
-            reports: Default::default(),
-            generation: crate::cursor::WalkGeneration::for_test(0),
-        },
-    );
-    coverage.mark_delivered(&stranded, crate::delivery::ReceiverSequence::for_test(1));
 
     let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
     let marker_publication =
@@ -745,155 +735,294 @@ async fn a_replayed_marker_does_not_create_a_completion_the_new_attachment_never
     let _ = writer.await;
 }
 
-/// A failed delete does NOT settle the request it could not satisfy.
-///
-/// The rows are exactly where they were, so a request consumed by a delete that
-/// did not happen is a repair nobody will attempt again: the teardown drain finds
-/// nothing to retry, and the next attach resumes from a position past the hole.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_discard_leaves_the_request_for_the_next_attempt() {
+/// An old attachment's durable marker, over a store that refuses deletes, with
+/// a loss recorded that nothing orders against it.
+async fn condemned_lane_over_a_refusing_store() -> (
+    bifrost_types::AccountId,
+    Arc<crate::cursor::InMemoryCheckpointStore>,
+    Arc<crate::cursor::PendingCoverage>,
+    mpsc::Sender<WriterRequest>,
+    tokio::task::JoinHandle<()>,
+) {
+    let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let account = bifrost_types::AccountId("acct".into());
+    let seed = inner.claim_attachment(&account).await.expect("seed claim");
+    let bifrost_types::Checkpoint::Backfill(old) =
+        backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 50)
+    else {
+        unreachable!("backfill fixture");
+    };
+    inner
+        .put_backfill(&account, seed, old)
+        .await
+        .expect("old marker seeded");
     let store: Arc<DynCheckpointStore> = Arc::new(FailingDeleteStore {
-        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+        inner: Arc::clone(&inner),
     });
-    let (_account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
+    let (account, coverage, tx, writer) = writer_harness_over(store);
+    coverage.note_undelivered(&email_scope(), 1);
+    (account, inner, coverage, tx, writer)
+}
+
+/// A loss does not outlive the writer turn that settles it, whatever the store
+/// answers: a refused delete leaves the rows under a durable purge mark, so the
+/// next attachment replays instead of resuming past the lost page.
+///
+/// Ablation: dropping the `owe_purge` from `take_backfill_loss` attempts no
+/// delete, and leaves the next attachment the old marker to skip on.
+#[tokio::test]
+async fn a_refused_delete_leaves_a_durable_purge_mark_for_the_next_attachment() {
     let scope = email_scope();
-
-    // A loss recorded: the request is outstanding.
-    coverage.note_undelivered(&scope, 1);
-
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::DiscardBackfillProgress {
-        request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),
-        done,
-    })
-    .await
-    .expect("writer accepts the discard");
+    let (account, inner, coverage, tx, writer) = condemned_lane_over_a_refusing_store().await;
+    let handle = WriterHandle::new(tx.clone());
     assert!(
-        wait.await.expect("writer answers").is_err(),
+        handle.settle_backfill_loss(scope.clone()).await.is_err(),
         "the store refuses the delete"
     );
-
+    assert!(!coverage.backfill_loss_outstanding(&scope));
     assert!(
-        coverage.take_backfill_discard(&scope),
-        "the request must still be outstanding after a delete that failed - the rows it \
-         was asked to remove are still there, and consuming the request would leave \
-         teardown with nothing to retry"
+        inner
+            .get_ledger(&account)
+            .await
+            .expect("ledger")
+            .purge_owed(&scope, crate::PurgeLane::Backfill)
     );
+    drop((handle, tx));
+    writer.await.expect("writer exits");
 
-    drop(tx);
-    let _ = writer.await;
-}
-
-/// A replay whose completion marker commits settles the request its failed
-/// pre-retry delete left standing.
-///
-/// The pre-retry delete failed, the retry walked from scratch anyway (its
-/// baseline counts the loss), and its marker is acknowledged: the committed
-/// completion compacts every row of the scope, the rows past the hole with
-/// them. Leaving the request standing kept consumer permits answering
-/// `Superseded` for the rest of the attachment and let detach delete the
-/// completion the replay had just earned. A loss recorded after the settle is
-/// a new request.
-///
-/// Ablation: dropping the settle from the acknowledgement's commit leaves the
-/// request outstanding.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_committed_replay_settles_the_request_its_failed_delete_left() {
-    let store: Arc<DynCheckpointStore> = Arc::new(FailingDeleteStore {
-        inner: Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
-    });
-    let (_account, coverage, tx, writer) = writer_harness_over(Arc::clone(&store));
-    let scope = email_scope();
-
-    coverage.note_undelivered(&scope, 1);
-    // The request was recorded under a fence raised since, as a refused
-    // lineage begin leaves it; the replay runs under the new one.
-    coverage.raise_scope_fence(&scope);
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::DiscardBackfillProgress {
-        request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),
-        done,
-    })
-    .await
-    .expect("writer accepts the discard");
-    assert!(wait.await.expect("writer answers").is_err());
-    assert!(coverage.backfill_loss_outstanding(&scope));
-
-    // The replay, begun under the post-loss reading, publishes its marker.
-    let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
-    let publication = publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
+    let (_account, _coverage, tx, writer) =
+        writer_harness_over(Arc::clone(&inner) as Arc<DynCheckpointStore>);
     assert_eq!(
-        ack(&tx, marker, publication).await.expect("ack honoured"),
-        crate::AckOutcome::Durable,
+        WriterHandle::new(tx.clone())
+            .get_backfill(scope.clone())
+            .await
+            .expect("read"),
+        None,
+        "the recovered store drops the condemned marker before the walk resumes"
     );
-    assert!(
-        !coverage.backfill_loss_outstanding(&scope),
-        "the committed replay compacted the rows the request condemned"
-    );
-
-    coverage.note_undelivered(&scope, 1);
-    assert!(
-        coverage.backfill_loss_outstanding(&scope),
-        "a later loss is a request of its own"
-    );
-
+    assert_eq!(inner.get_backfill(&account, &scope).await.unwrap(), None);
     drop(tx);
-    let _ = writer.await;
+    writer.await.expect("writer exits");
 }
 
-/// A CEILINGED discard does not answer the outstanding request, so it must not
-/// take it.
+/// A store that refuses deletes holds nobody's mail back. The walk starts over
+/// under the lane's current generation, a consumer's permit is issued with no
+/// position rather than refused, their rows land under the mark, and the
+/// completion replaces the condemned rows and releases it.
 ///
-/// The ack path's discard is bounded by the refused marker's id - it retires that
-/// attempt and no newer one - while its delete takes every row of the scope. A
-/// delayed W1 marker acknowledgement arriving during W2 therefore leaves W2's own
-/// loss unrepaired: W2's consumer goes on acknowledging pages that rebuild rows
-/// past W2's hole, and a detach before W2's walk end would find nothing left to
-/// drain. Only an unbounded discard - the orchestrator's, which runs when no
-/// newer attempt exists - is the whole repair the request asks for.
+/// Ablation: letting the acknowledgement settle the purge first fails every
+/// page of the replay; keeping the mark on completion leaves it owed.
+#[tokio::test]
+async fn a_replay_completes_over_a_store_that_refuses_deletes() {
+    let scope = email_scope();
+    let (account, inner, coverage, tx, writer) = condemned_lane_over_a_refusing_store().await;
+    let handle = WriterHandle::new(tx.clone());
+
+    let walk = handle
+        .begin_backfill_walk(scope.clone())
+        .await
+        .expect("the walk is not held");
+    assert_eq!(
+        walk.lane.checkpoint, None,
+        "the old marker is not a position"
+    );
+    let (permit, resume) = handle
+        .issue_backfill_permit(scope.clone())
+        .await
+        .expect("the consumer's permit is issued beside the replay");
+    assert_eq!(resume, None);
+
+    let publish = |checkpoint: &bifrost_types::Checkpoint| {
+        coverage
+            .register_if_fence(
+                checkpoint.clone(),
+                crate::cursor::CoverageClaim {
+                    lane_generation: Some(walk.lane.generation),
+                    reports: Default::default(),
+                    generation: crate::cursor::WalkGeneration::for_test(0),
+                },
+                coverage.scope_fence(&scope),
+                Some(walk.authority),
+                &crate::cursor::coverage::LineageClaim::Current,
+                false,
+            )
+            .expect("the permit did not fence the replay it joined")
+    };
+    let page = lane_page(&scope, "page:0:10", 5);
+    let publication = publish(&page);
+    assert_eq!(
+        ack(&tx, page, publication).await.expect("replay page"),
+        crate::AckOutcome::Durable
+    );
+    let bifrost_types::Checkpoint::Backfill(own) = lane_page(&scope, "own:0", 1) else {
+        unreachable!("backfill fixture");
+    };
+    assert_eq!(
+        handle.persist_backfill(permit, own).await.expect("persist"),
+        crate::AckOutcome::Durable
+    );
+    let owed = |ledger: crate::cursor::DebtLedger| {
+        ledger.purge_owed(&email_scope(), crate::PurgeLane::Backfill)
+    };
+    assert!(
+        owed(inner.get_ledger(&account).await.unwrap()),
+        "a data row cannot vouch for the marker still stored beside it"
+    );
+
+    let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
+    let publication = publish(&marker);
+    assert_eq!(
+        ack(&tx, marker.clone(), publication).await.expect("marker"),
+        crate::AckOutcome::Durable
+    );
+    assert!(!owed(inner.get_ledger(&account).await.unwrap()));
+    let read = handle.get_backfill(scope.clone()).await.expect("read");
+    assert_eq!(read.map(bifrost_types::Checkpoint::Backfill), Some(marker));
+
+    drop((handle, tx));
+    writer.await.expect("writer exits");
+}
+
+/// A receipt minted before the lane was condemned is not the replay's. Its
+/// number, baseline and lane generation can all still look right to a writer
+/// that reuses the ledger which minted it, so the read that starts the replay
+/// fences it.
+///
+/// Ablation: dropping the fence from the lane read commits the old marker and
+/// releases the mark.
+#[tokio::test]
+async fn a_receipt_from_before_a_replay_cannot_complete_it() {
+    let scope = email_scope();
+    let inner = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
+    let store: Arc<DynCheckpointStore> = Arc::new(FailingDeleteStore {
+        inner: Arc::clone(&inner),
+    });
+    let account = bifrost_types::AccountId("acct".into());
+    // Condemned by some other attachment: this ledger recorded no loss.
+    let seed = inner.claim_attachment(&account).await.expect("seed claim");
+    let mut owed = crate::cursor::DebtLedger::new();
+    owed.owe_purge(&scope, crate::PurgeLane::Backfill);
+    inner
+        .put_ledger(&account, seed, owed)
+        .await
+        .expect("mark seeded");
+    let (_account, coverage, tx, writer) = writer_harness_over(store);
+    let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
+    let old = publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
+
+    WriterHandle::new(tx.clone())
+        .begin_backfill_walk(scope.clone())
+        .await
+        .expect("replay");
+    assert!(matches!(
+        ack(&tx, marker, old).await,
+        Err(Error::AckRejected(_))
+    ));
+    assert!(
+        inner
+            .get_ledger(&account)
+            .await
+            .unwrap()
+            .purge_owed(&scope, crate::PurgeLane::Backfill)
+    );
+    drop(tx);
+    writer.await.expect("writer exits");
+}
+
+/// A page lost after the consumer acknowledged earlier ones costs only the
+/// pages after the acknowledged row: the walk continues from it, for JMAP and
+/// Gmail hours of history in. A restart in between changes nothing. A loss the
+/// row stands past still takes it.
+///
+/// Ablation: treating every loss as unsound starts the walk over.
+#[tokio::test]
+async fn a_departed_consumers_acknowledged_row_is_still_the_resume_position() {
+    for restart in [false, true] {
+        for lost_first in [false, true] {
+            let (account, store, coverage, tx, writer, control) = writer_harness_observed();
+            let handle = WriterHandle::new(tx.clone());
+            let scope = email_scope();
+            let walk = handle
+                .begin_backfill_walk(scope.clone())
+                .await
+                .expect("walk");
+            let publish = |checkpoint: &bifrost_types::Checkpoint| {
+                publish_versioned_page(&control, &coverage, checkpoint, walk.lane.generation)
+            };
+            let row = lane_page(&scope, "page:10:20", 20);
+            let other = lane_page(&scope, "page:20:30", 30);
+            let (acknowledged, _lost) = if lost_first {
+                let lost = publish(&other);
+                (publish(&row), lost)
+            } else {
+                let acknowledged = publish(&row);
+                (acknowledged, publish(&other))
+            };
+            assert_eq!(
+                ack(&tx, row.clone(), acknowledged).await.expect("ack"),
+                crate::AckOutcome::Durable
+            );
+            assert_eq!(coverage.release_undelivered(None), 1);
+            if restart {
+                handle
+                    .reset_scope_for_restart(scope.clone())
+                    .await
+                    .expect("restart");
+            }
+            let resumed = handle
+                .get_backfill(scope.clone())
+                .await
+                .expect("read")
+                .map(bifrost_types::Checkpoint::Backfill);
+            assert_eq!(
+                resumed,
+                (!lost_first).then_some(row),
+                "restart {restart}, lost first {lost_first}"
+            );
+            assert_eq!(
+                store
+                    .get_backfill(&account, &scope)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                !lost_first
+            );
+            drop((handle, tx));
+            writer.await.expect("writer exits");
+        }
+    }
+}
+
+/// A refused completion marker settles the loss that refused it, so the rows
+/// past the hole do not wait for the next walk to be dropped.
+///
+/// Ablation: dropping the settlement from the withheld arm leaves the loss
+/// standing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_ceilinged_discard_leaves_the_request_outstanding() {
+async fn a_refused_marker_settles_the_loss_that_refused_it() {
     let (_account, _store, coverage, tx, writer, _control) = writer_harness_observed();
     let scope = email_scope();
 
-    // W1's marker, published under the reading of its own walk.
     let marker = backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
     let marker_publication =
         publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
 
-    // A consumer backfill attempt that read the rows before the discard. Issued
-    // BEFORE W2's loss: a permit asked for after it is refused while the loss
-    // is outstanding.
+    // A consumer backfill attempt that read the rows before the loss.
     let handle = WriterHandle::new(tx.clone());
     let (permit, _) = handle
         .issue_backfill_permit(scope.clone())
         .await
         .expect("permit");
-
-    // W2 loses a page: the watermark moves and W2's request is outstanding.
     coverage.note_undelivered(&scope, 1);
 
-    // The delayed W1 acknowledgement is refused and discards - ceilinged at W1's
-    // marker.
     assert_eq!(
         ack(&tx, marker, marker_publication)
             .await
             .expect("ack honoured"),
         crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
     );
+    assert!(!coverage.backfill_loss_outstanding(&scope));
 
-    assert!(
-        coverage.take_backfill_discard(&scope),
-        "W2's request must still be outstanding: the ceilinged discard retired W1's \
-         attempt only, so nothing has answered W2's loss, and clearing it here leaves \
-         teardown with nothing to drain"
-    );
-
-    // The ceilinged discard still DELETED the rows (no newer attempt had
-    // published), so the attempt that read them is revoked. Its backfill fence
-    // reading would not show it: both discard passes use the same ceiling. (W2's
-    // loss after the permit refuses the persist on its own too, through the
-    // permit's watermark.)
     let bifrost_types::Checkpoint::Backfill(stale_position) = lane_page(&scope, "page:0:10", 5)
     else {
         unreachable!("backfill fixture");
@@ -911,14 +1040,10 @@ async fn a_ceilinged_discard_leaves_the_request_outstanding() {
 /// And a delayed acknowledgement of an OLD walk's marker must not DELETE the
 /// rows a later attempt earned.
 ///
-/// The ceiling bounds the ledger retirement; `delete_backfill` takes every row of
-/// the scope and knows nothing of publication ids. So the refusal that protects
-/// the retry's publications was still deleting the retry's durable completion -
-/// acknowledged by the consumer, legitimately earned, and the only thing standing
-/// between the next attach and a full re-walk of the scope. The fence is the whole
-/// of what a ceilinged discard may safely do once a newer attempt has published:
-/// the request it cannot answer stays outstanding, and the newer attempt's own
-/// repair is what removes rows if any need removing.
+/// The later attempt began with a lane read, which settled the old walk's loss
+/// and fenced its marker. So the delayed acknowledgement names a publication
+/// nobody honours, and it must find nothing left to act on: not the retry's
+/// rows, and not its pages in flight, whose charge a retirement would take.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
     let (account, store, coverage, tx, writer, control) = writer_harness_observed();
@@ -936,10 +1061,10 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
     // W2's resume position, and it is the only thing standing between the next
     // attach and a re-walk of everything W2 has already offered.
     let retry_page = lane_page(&scope, "page:0:10", 5);
-    let generation = store
-        .read_backfill_lane(&account, &scope)
+    let generation = WriterHandle::new(tx.clone())
+        .read_backfill_lane(scope.clone())
         .await
-        .expect("read authority")
+        .expect("the retry's lane read")
         .generation;
     let retry_publication = publish_versioned_page(&control, &coverage, &retry_page, generation);
     assert_eq!(
@@ -957,13 +1082,20 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
         "the staging is only meaningful with the later attempt's row durable"
     );
 
-    // Only now does W1's marker acknowledgement arrive.
-    assert_eq!(
-        ack(&tx, stale, stale_publication)
-            .await
-            .expect("the consumer's acknowledgement is honoured"),
-        crate::AckOutcome::Withheld(crate::CompletionRefusal::WalkNotWhole),
+    publish_versioned_page(
+        &control,
+        &coverage,
+        &lane_page(&scope, "page:10:20", 5),
+        generation,
     );
+    let in_flight = coverage.backfill_in_flight();
+
+    // Only now does W1's marker acknowledgement arrive.
+    assert!(matches!(
+        ack(&tx, stale, stale_publication).await,
+        Err(Error::AckRejected(_))
+    ));
+    assert_eq!(coverage.backfill_in_flight(), in_flight);
 
     let stored = store
         .get_backfill(&account, &scope)
@@ -973,139 +1105,6 @@ async fn a_stale_marker_ack_leaves_a_later_attempts_rows_alone() {
         stored.is_some(),
         "the later attempt's rows are not the refused attempt's to delete: taking them \
          throws away everything W2 has offered so far and costs a walk from scratch"
-    );
-
-    drop(tx);
-    let _ = writer.await;
-}
-
-/// A delayed acknowledgement of an OLD walk's marker must not retire the retry
-/// that has already started.
-///
-/// The refusal is right and the discard it triggers is right; its reach is the
-/// question. The marker is the last thing its walk published, so everything of
-/// that attempt sits at or below its id - and a retry that is already publishing
-/// sits above it. Retiring those too costs the retry its in-flight pages and
-/// hands the consumer a stream of refusals it can do nothing about.
-///
-/// A LEDGER-level pin of the ceiling, and staged as one: the orchestrator cannot
-/// actually produce this exact state, because its pre-retry discard retires the
-/// old attempt before the retry publishes anything. What is being pinned is the
-/// reach of `invalidate_scope_backfill`'s bound, which the writer's own path
-/// reaches from a delayed acknowledgement. The refusal here goes through the
-/// watermark COMPARISON - asserted below - and not through the "no reading at
-/// all" arm, which refuses nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stale_marker_ack_leaves_the_retrys_pages_alone() {
-    let (account, store, coverage, tx, writer, control) = writer_harness_observed();
-    let scope = CursorScope::Account;
-
-    let generation = store
-        .read_backfill_lane(&account, &scope)
-        .await
-        .expect("read authority")
-        .generation;
-    // The old walk: a page, then its marker, published under a watermark that
-    // then moves - a page of that walk reached nobody.
-    publish_versioned_page(
-        &control,
-        &coverage,
-        &lane_page(&scope, "page:0:10", 1),
-        generation,
-    );
-    let marker = bifrost_types::Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
-        scope: scope.clone(),
-        partition: crate::backfill::partitioner::completion_partition(),
-        progress_marker: None,
-        progress: bifrost_types::BackfillProgress {
-            items_done: 99,
-            items_estimated: None,
-        },
-        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
-    });
-    let marker_publication =
-        publish_a_marker(&coverage, &marker, coverage.undelivered_watermark(&scope));
-    coverage.note_undelivered(&scope, 1);
-
-    // The RETRY is already under way: a page of its own, and its own marker
-    // registered and tagged - both of which the stale acknowledgement must leave
-    // exactly as it found them.
-    let retry_page = lane_page(&scope, "page:20:30", 2);
-    let retry_publication = publish_versioned_page(&control, &coverage, &retry_page, generation);
-    let retry_marker = bifrost_types::Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
-        scope: scope.clone(),
-        partition: crate::backfill::partitioner::completion_partition(),
-        progress_marker: None,
-        progress: bifrost_types::BackfillProgress {
-            items_done: 199,
-            items_estimated: None,
-        },
-        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
-    });
-    let retry_tag = coverage.undelivered_watermark(&scope);
-    let _retry_marker_publication = publish_a_marker(&coverage, &retry_marker, retry_tag);
-    let in_flight_before = coverage.backfill_in_flight();
-
-    // STAGING, not an assertion about the retirement: the reading lives on an
-    // immutable receipt field, so neither of these can be moved by anything under
-    // test. What they establish is that the acknowledgement below takes the
-    // watermark COMPARISON arm - the old marker still reports the reading it was
-    // published under, and the scope's has moved - rather than the "no reading at
-    // all" arm, which refuses nothing and would leave the charge assertion
-    // measuring a discard that never ran.
-    assert_eq!(
-        coverage.walk_watermark(&marker_publication),
-        Some(crate::cursor::UndeliveredMark::for_test(0))
-    );
-    assert_ne!(
-        coverage.undelivered_watermark(&scope),
-        crate::cursor::UndeliveredMark::for_test(0)
-    );
-
-    // Now the stale marker is acknowledged. It is refused, and its attempt is
-    // discarded.
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
-        scope: scope.clone(),
-        checkpoint: marker,
-        publication: marker_publication,
-        admitted_whole: false,
-        complete: Some(done),
-    }))
-    .await
-    .expect("writer accepts the request");
-    let _ = wait
-        .await
-        .expect("writer answers")
-        .expect("the consumer's acknowledgement is honoured");
-
-    // The retry's own registrations are untouched. Acknowledgeability alone does
-    // not prove that: `claim_checkpoint` falls back to the publication RECEIPT,
-    // so a page whose claim was retired still answers - which is exactly why the
-    // earlier version of this test passed against an unbounded retirement. The
-    // CHARGE and the tagged watermark are what the retirement takes away.
-    assert_eq!(
-        coverage.backfill_in_flight(),
-        in_flight_before - 2,
-        "exactly the refused marker's own attempt loses its charge - its page and the \
-         marker itself - and nothing of the retry's: taking the retry's pages too stops \
-         the bound binding for as many pages as it held"
-    );
-
-    // The retry's page must still be acknowledgeable.
-    let (done, wait) = oneshot::channel();
-    tx.send(WriterRequest::Ack(crate::engine::writer::AckRequest {
-        scope,
-        checkpoint: retry_page,
-        publication: retry_publication,
-        admitted_whole: false,
-        complete: Some(done),
-    }))
-    .await
-    .expect("writer accepts the request");
-    let _ = wait.await.expect("writer answers").expect(
-        "a page the RETRY published is newer than the marker being refused and must \
-                 stay acknowledgeable",
     );
 
     drop(tx);
@@ -1591,8 +1590,8 @@ impl crate::cursor::store::CheckpointStore for FailingTransitionStore {
 /// Wraps a store and parks inside `delete_change_cursor` until released, so
 /// a test can act inside the writer's await window rather than around it.
 /// An in-memory store whose `delete_backfill` always FAILS.
-struct FailingDeleteStore {
-    inner: Arc<crate::cursor::InMemoryCheckpointStore>,
+pub(super) struct FailingDeleteStore {
+    pub(super) inner: Arc<crate::cursor::InMemoryCheckpointStore>,
 }
 
 impl CheckpointStore for FailingDeleteStore {
@@ -3953,6 +3952,7 @@ fn a_downgraded_mutation_keeps_its_bucket_and_is_not_retried_or_read_back() {
 
     let forwarded = classify_item_outcome(
         item,
+        None,
         &mut outcomes,
         &mut retry,
         &mut dedupe,
@@ -3995,6 +3995,7 @@ fn per_item_engine_failure_returns_the_directive_for_forwarding() {
     let account = bifrost_types::AccountId("acc".into());
     let (directive, forwarded) = classify_item_outcome(
         item,
+        None,
         &mut outcomes,
         &mut retry,
         &mut dedupe,
@@ -4263,7 +4264,7 @@ async fn a_failed_second_pass_ledger_write_fails_the_account_reset() {
     account_reset_during_clear(true).await;
 }
 
-/// An account clear turns every outstanding backfill discard request into a
+/// An account clear turns every standing backfill loss into a
 /// purge mark: one recorded before the clear (pass 1) and one recorded while
 /// the clear's await is open (pass 2). A committed clear forgets the marks
 /// with the rows; a failed one deleted nothing, so the rows past each lost
@@ -5291,274 +5292,68 @@ async fn writer_reply_loss_is_shutdown_but_store_refusal_stays_intact() {
     }
 }
 
-// Model detach being descheduled after its drain and before queue admission.
-// Queue order is explicit, so this needs neither scheduling luck nor a timer.
+// A settlement decided before a reset can reach the writer after it, from
+// detach or from a walk's end. It names only the scope, so it must find nothing
+// to do once the reset took the loss, and leave the replacement's progress and
+// its pages in flight alone. Queue order is explicit, so this needs neither
+// scheduling luck nor a timer.
 #[tokio::test]
-async fn drained_discards_cannot_delete_post_reset_backfill() {
+async fn a_late_settlement_leaves_post_reset_backfill_alone() {
     for account_reset in [false, true] {
-        for drain_before_reset in [false, true] {
-            let (account, store, coverage, tx, task, _control) = writer_harness_observed();
-            let writer = WriterHandle::new(tx.clone());
-            let scope = CursorScope::Account;
-            coverage.note_undelivered(&scope, 1);
-            let mut requests = if drain_before_reset {
-                coverage.take_backfill_discards()
-            } else {
-                Vec::new()
-            };
-            if account_reset {
-                writer
-                    .reset_account_for_schema_recovery()
-                    .await
-                    .expect("account reset");
-            } else {
-                writer
-                    .reset_scope_for_restart(scope.clone())
-                    .await
-                    .expect("scope reset");
-            }
-            if !drain_before_reset {
-                requests = coverage.take_backfill_discards();
-            }
-            let bifrost_types::Checkpoint::Backfill(checkpoint) =
-                lane_page(&scope, "replacement", 7)
-            else {
-                unreachable!("backfill fixture");
-            };
-            let (permit, _) = writer
-                .issue_backfill_permit(scope.clone())
-                .await
-                .expect("permit");
-            let _ = writer
-                .persist_backfill(permit, checkpoint.clone())
-                .await
-                .expect("replacement progress");
-            for request in requests {
-                writer
-                    .enqueue_discard(request)
-                    .await
-                    .expect("enqueue")
-                    .await
-                    .expect("reply")
-                    .expect("stale discard is harmless");
-            }
-            assert_eq!(
-                store.get_backfill(&account, &scope).await.expect("read"),
-                Some(checkpoint)
-            );
-
-            // An unrelated reset must not suppress a current loss on this scope.
-            coverage.note_undelivered(&scope, 1);
-            let request = coverage
-                .outstanding_backfill_discards()
-                .pop()
-                .expect("current loss");
+        let (account, store, coverage, tx, task, control) = writer_harness_observed();
+        let writer = WriterHandle::new(tx.clone());
+        let scope = email_scope();
+        coverage.note_undelivered(&scope, 1);
+        assert_eq!(coverage.standing_backfill_losses(), vec![scope.clone()]);
+        if account_reset {
             writer
-                .reset_scope_for_restart(email_scope())
+                .reset_account_for_schema_recovery()
                 .await
-                .expect("sibling reset");
+                .expect("account reset");
+        } else {
             writer
-                .enqueue_discard(request)
+                .reset_scope_for_restart(scope.clone())
                 .await
-                .expect("enqueue current")
-                .await
-                .expect("reply")
-                .expect("current discard applies");
-            assert!(
-                store
-                    .get_backfill(&account, &scope)
-                    .await
-                    .expect("read")
-                    .is_none()
-            );
-            drop(writer);
-            drop(tx);
-            task.await.expect("writer exits");
+                .expect("scope reset");
         }
+        let generation = writer
+            .read_backfill_lane(scope.clone())
+            .await
+            .expect("read replacement authority")
+            .generation;
+        let earned = lane_page(&scope, "replacement", 11);
+        let publication = publish_versioned_page(&control, &coverage, &earned, generation);
+        let _ = ack(&tx, earned.clone(), publication)
+            .await
+            .expect("replacement ack");
+        let pending = lane_page(&scope, "replacement-next", 12);
+        let pending_publication = publish_versioned_page(&control, &coverage, &pending, generation);
+
+        writer
+            .settle_backfill_loss(scope.clone())
+            .await
+            .expect("a late settlement is harmless");
+        let bifrost_types::Checkpoint::Backfill(expected) = earned else {
+            unreachable!("backfill fixture");
+        };
+        assert_eq!(
+            store.get_backfill(&account, &scope).await.expect("read"),
+            Some(expected)
+        );
+        assert_eq!(
+            ack(&tx, pending, pending_publication)
+                .await
+                .expect("replacement remains acknowledgeable"),
+            crate::AckOutcome::Durable
+        );
+        drop(writer);
+        drop(tx);
+        task.await.expect("writer exits");
     }
 }
 
 #[tokio::test]
-async fn drained_discard_from_an_old_attachment_cannot_delete_new_attachment_progress() {
-    let (account, store, coverage, tx, task, control) = writer_harness_observed();
-    let scope = CursorScope::Account;
-    coverage.note_undelivered(&scope, 1);
-    let request = coverage.take_backfill_discards().pop().expect("old loss");
-    drop(tx);
-    task.await
-        .expect("old writer exits before lifecycle reservation releases");
-    drop(control);
-
-    // Reuse the account and durable store, with a fresh attachment's ledger.
-    let coverage = Arc::new(crate::cursor::PendingCoverage::new());
-    let (boundary, _view) = crate::cancel::Boundary::new();
-    let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
-    let (bandwidth, _b) = tokio::sync::watch::channel(None);
-    let control = crate::control::SyncControl::new_with_publications(
-        account.clone(),
-        boundary,
-        priority,
-        bandwidth,
-        Arc::clone(&coverage),
-    );
-    let (tx, rx) = mpsc::channel(8);
-    let task = tokio::spawn(ack_writer(
-        account.clone(),
-        Arc::clone(&store) as Arc<DynCheckpointStore>,
-        control,
-        coverage,
-        rx,
-    ));
-    let writer = WriterHandle::new(tx);
-    let bifrost_types::Checkpoint::Backfill(checkpoint) = lane_page(&scope, "new attachment", 9)
-    else {
-        unreachable!("backfill fixture");
-    };
-    let (permit, _) = writer
-        .issue_backfill_permit(scope.clone())
-        .await
-        .expect("permit");
-    let _ = writer
-        .persist_backfill(permit, checkpoint.clone())
-        .await
-        .expect("new progress");
-    writer
-        .enqueue_discard(request)
-        .await
-        .expect("enqueue old request")
-        .await
-        .expect("reply")
-        .expect("foreign discard ignored");
-    assert_eq!(
-        store.get_backfill(&account, &scope).await.expect("read"),
-        Some(checkpoint)
-    );
-    drop(writer);
-    task.await.expect("new writer exits");
-}
-
-// Exercise the orchestrator's actual send helper with queue admission blocked.
-// Reset and replacement writes are explicitly ordered before forwarding the
-// captured request to the real writer, without sockets, sleeps or scheduler luck.
-#[tokio::test]
-async fn orchestrator_discard_keeps_its_walk_fence_across_queue_admission() {
-    for account_reset in [false, true] {
-        for decide_after_reset in [false, true] {
-            let (account, store, coverage, tx, task, control) = writer_harness_observed();
-            let writer = WriterHandle::new(tx.clone());
-            let scope = email_scope();
-            let walk_fence = coverage.scope_fence(&scope);
-            coverage.note_undelivered(&scope, 1);
-            let before = coverage.backfill_discard_for_walk(&scope, walk_fence);
-            if decide_after_reset {
-                if account_reset {
-                    writer
-                        .reset_account_for_schema_recovery()
-                        .await
-                        .expect("account reset");
-                } else {
-                    writer
-                        .reset_scope_for_restart(scope.clone())
-                        .await
-                        .expect("scope reset");
-                }
-            }
-            // A parked walk can notice loss only after reset. Stamping must use
-            // its saved fence, never the coverage owner's current fence.
-            let request = if decide_after_reset {
-                coverage.backfill_discard_for_walk(&scope, walk_fence)
-            } else {
-                before
-            };
-            let (queued_tx, mut queued_rx) = mpsc::channel(1);
-            let (done, _reply) = oneshot::channel();
-            queued_tx
-                .send(WriterRequest::GetLedger { done })
-                .await
-                .expect("fill queue");
-            let queued_writer = WriterHandle::new(queued_tx);
-            let mut discard = Box::pin(super::backfill::discard_backfill_progress(
-                &queued_writer,
-                &account,
-                request,
-            ));
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(discard.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            if !decide_after_reset {
-                if account_reset {
-                    writer
-                        .reset_account_for_schema_recovery()
-                        .await
-                        .expect("account reset");
-                } else {
-                    writer
-                        .reset_scope_for_restart(scope.clone())
-                        .await
-                        .expect("scope reset");
-                }
-            }
-
-            let generation = writer
-                .read_backfill_lane(scope.clone())
-                .await
-                .expect("read replacement authority")
-                .generation;
-            let checkpoint = lane_page(&scope, "replacement", 11);
-            let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
-            let _ = ack(&tx, checkpoint.clone(), publication)
-                .await
-                .expect("replacement ack");
-            let pending_checkpoint = lane_page(&scope, "replacement-next", 12);
-            let pending_publication =
-                publish_versioned_page(&control, &coverage, &pending_checkpoint, generation);
-            coverage.note_undelivered(&scope, 1);
-            queued_rx.recv().await.expect("remove queue filler");
-            // Poll once to admit the request; it then waits for the writer reply.
-            std::future::poll_fn(|cx| {
-                assert!(std::future::Future::poll(discard.as_mut(), cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-            tx.send(queued_rx.recv().await.expect("orchestrator request"))
-                .await
-                .expect("forward to writer");
-            assert_eq!(
-                discard.await,
-                super::backfill::DiscardOutcome::Stale,
-                "a stale request deletes nothing and says so, so the walk it was made for \
-                 does not start as if it had"
-            );
-            let bifrost_types::Checkpoint::Backfill(expected) = checkpoint else {
-                unreachable!("backfill fixture");
-            };
-            assert_eq!(
-                store.get_backfill(&account, &scope).await.expect("read"),
-                Some(expected)
-            );
-            assert!(
-                coverage.take_backfill_discard(&scope),
-                "stale reply must retain the new loss"
-            );
-            // The stale request must not invalidate the replacement publication.
-            assert_eq!(
-                ack(&tx, pending_checkpoint, pending_publication)
-                    .await
-                    .expect("replacement remains acknowledgeable"),
-                crate::AckOutcome::Durable
-            );
-            drop(queued_writer);
-            drop(writer);
-            drop(tx);
-            task.await.expect("writer exits");
-        }
-    }
-}
-
-#[tokio::test]
-async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_loss() {
+async fn a_settlement_survives_a_sibling_reset() {
     let (account, store, coverage, tx, task, control) = writer_harness_observed();
     let writer = WriterHandle::new(tx.clone());
     let scope = email_scope();
@@ -5571,15 +5366,14 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
     let publication = publish_versioned_page(&control, &coverage, &checkpoint, generation);
     let _ = ack(&tx, checkpoint, publication).await.expect("page ack");
     coverage.note_undelivered(&scope, 1);
-    let request = coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
     writer
         .reset_scope_for_restart(CursorScope::Account)
         .await
         .expect("sibling reset");
-    assert!(matches!(
-        super::backfill::discard_backfill_progress(&writer, &account, request).await,
-        super::backfill::DiscardOutcome::Deleted(_)
-    ));
+    writer
+        .settle_backfill_loss(scope.clone())
+        .await
+        .expect("settled");
     assert!(
         store
             .get_backfill(&account, &scope)
@@ -5596,8 +5390,10 @@ async fn current_orchestrator_discard_survives_a_sibling_reset_and_settles_its_l
     task.await.expect("writer exits");
 }
 
+/// A settlement takes the loss before its first store await, so one recorded
+/// during the delete is a new loss and stands for the next lane read.
 #[tokio::test]
-async fn discard_retains_loss_recorded_during_final_ledger_write() {
+async fn a_loss_recorded_during_a_settlement_stands() {
     let account = bifrost_types::AccountId("discard-window".into());
     let scope = email_scope();
     let coverage = Arc::new(crate::cursor::PendingCoverage::new());
@@ -5627,36 +5423,17 @@ async fn discard_retains_loss_recorded_during_final_ledger_write() {
     ));
     coverage.note_undelivered(&scope, 1);
     let handle = WriterHandle::new(tx);
-    let request = coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope));
-    let discard = async {
-        handle
-            .enqueue_discard(request)
-            .await
-            .unwrap()
-            .await
-            .unwrap()
-    };
     let loss = async {
-        gate.entered.acquire().await.unwrap().forget();
-        // Give pass two real debt, forcing its final ledger write to yield.
-        register(
-            &coverage,
-            &lane_page(&scope, "page:10:20", 1),
-            degraded_claim("during-delete"),
-        );
-        gate.gate_ledger
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        gate.release.add_permits(1);
         gate.entered.acquire().await.unwrap().forget();
         let token = register(
             &coverage,
             &lane_page(&scope, "page:20:30", 1),
-            degraded_claim("during-ledger"),
+            degraded_claim("during-delete"),
         );
         coverage.note_undelivered_publication(&token);
         gate.release.add_permits(1);
     };
-    let (result, ()) = tokio::join!(discard, loss);
+    let (result, ()) = tokio::join!(handle.settle_backfill_loss(scope.clone()), loss);
     result.unwrap();
     assert!(
         coverage.take_backfill_discard(&scope),

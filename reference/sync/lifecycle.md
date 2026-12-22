@@ -136,7 +136,7 @@ teardown order.
 
 Each teardown PHASE carries its own fresh `detach_timeout`; they do not share one
 deadline. There are four: the worker awaits, then the writer phase (the teardown
-discard drain and the ack writer's final drain, which run while the writer is the
+loss settlement and the ack writer's final drain, which run while the writer is the
 last worker alive), then the wait for the slot's reopen lock, then
 `Account::close()`. The four timed waits total up to `4 * detach_timeout` (20s at
 the default), plus any repair child drain beyond the worker deadline.
@@ -470,7 +470,7 @@ while the account waits its turn.
 
 Detach is sequential. Cancel-first already lets cooperative workers across all
 accounts wind down concurrently; sequential cleanup limits the overlap of
-discard processing and provider closes without changing failure attribution.
+loss settlement and provider closes without changing failure attribution.
 The timed phases sum to `4 * N * detach_timeout`; that is not a shutdown
 deadline, since repair child drains beyond the worker deadline and overhead
 come on top.
@@ -612,7 +612,7 @@ user-authorized release of an unresolved provider claim.
 ### Attachment teardown ownership
 
 Detach removes the slot's writer endpoint synchronously, before spawning its
-owned teardown task. The task keeps it through the discard drain, then drops
+owned teardown task. The task keeps it through the loss settlement, then drops
 it before awaiting the writer. Workers and callers retaining a slot Arc cannot
 pin that endpoint or obtain the next attachment's writer. Already cloned writer
 handles still receive the documented bounded final drain. After account close,
@@ -685,32 +685,32 @@ invalidation drops the lanes it names; a lineage begin drops the scope's
 backfill lanes, and its change lane when it deletes the change cursor
 (`forget_scope_durable`); an account clear drops everything
 (`forget_all_durable`). That covers acknowledgements, purge settles on every
-lane, discards, resets, establishment, reattach provisional inserts and
+lane, loss settlements, resets, establishment, reattach provisional inserts and
 rollbacks, consumer `persist_backfill`, and the deletes made when the ledger
 cannot load. A committed acknowledgement announces its own row again after the
 write. A path that retires publications in memory before its first store call
-(a scope reset, the account clear, a lineage begin, a backfill discard on
-either the orchestrator's or the acknowledgement path) can release a pause
+(a scope reset, the account clear, a lineage begin, the settlement of a lost
+backfill page) can release a pause
 waiter before any await, so it also drops its lanes ahead of that retirement
 (`forget_lanes_durable`); so do the paths that condemn rows to a later purge
 (a carried backfill loss, an imported foreign change debt, a lane retirement's
 registration, a topology verdict's absent scopes). A row still present but
 condemned to a later delete is withheld like one already gone: a consumer
 handed it would hold progress that is about to vanish. A recorded page loss
-condemns its scope's backfill rows: the loss recording drops them from the
-snapshot before inserting its discard request, under the coverage ledger guard,
-and a backfill announcement holds the same guard while it checks the request
-map and is refused while any request for its scope stands
+puts its scope's backfill rows in doubt until the writer settles it: the loss
+recording drops them from the snapshot before the loss stands, under the
+coverage ledger guard, and a backfill announcement holds the same guard while
+it checks for a standing loss and is refused if one stands
 (`PendingCoverage::admit_backfill_announce`), so no announcement slips
-between the two. That includes a row a scratch replay earned under a request
-whose delete failed, since the next delete takes it too. A fusion change acknowledgement that will write a completion marker
+between the two. A row a replay writes under a purge mark is not announced
+either, since a later delete can take it. A fusion change acknowledgement that will write a completion marker
 drops the rows that marker compacts before releasing its publication, decided
 by the same eligibility check the marker write repeats. The value form
 `SyncControl::record_checkpoint`, on an attached control, runs as one writer
 turn, so no writer row mutation lands between its read and its announcement,
 and announces only the exact row the store answers for the lane at the named
 generation, with no owed purge or retirement, no provisional change row, and no
-discard request for a backfill scope; anything else is
+standing page loss for a backfill scope; anything else is
 refused. A scope taken out of service (a quarantine, or a scope a reattach
 swap drops into its tail disable) is condemned at its cut, which runs under
 the registry write lock with the cursor delete: the cut raises the fence,

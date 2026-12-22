@@ -1122,6 +1122,19 @@ impl Account for ImapAccount {
         scopes::scope_lifecycle_stream(self.clone())
     }
 
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        match route_scope(self, &cursor.scope, AccountOperation::EstablishCursor) {
+            Ok(ScopeHandler::Delegate(sub)) => sub.validate_cursor_payload(cursor),
+            Ok(ScopeHandler::Folder(_)) => envelope::PAYLOAD.open(cursor).map(drop),
+            // No owner can judge this layout. Leave unsupported scopes to
+            // normal routing, since a missing DAV leg cannot condemn mail.
+            Err(_) => Ok(()),
+        }
+    }
+
     // Account: mints an engine cursor from folder state; direct users call select_for_sync().
     fn establish_initial_cursor(
         &self,
@@ -1207,6 +1220,17 @@ impl Account for ImapAccount {
         cursor: ChangeCursor,
     ) -> Option<AccountStream<InventoryEvent>> {
         inventory::resume_inventory_stream(self.clone(), cursor)
+    }
+
+    fn inventory_resume_covers_prefix(&self, cursor: &ChangeCursor) -> bool {
+        match route_scope(self, &cursor.scope, AccountOperation::SyncInventory) {
+            Ok(ScopeHandler::Delegate(sub)) => sub.inventory_resume_covers_prefix(cursor),
+            // A successful folder resume keeps the original MODSEQ, so
+            // changes include flag updates and expunges in earlier bands.
+            Ok(ScopeHandler::Folder(_)) => envelope::decode_inventory_progress(cursor)
+                .is_some_and(|progress| progress.view == Some(self.wire_view())),
+            Err(_) => false,
+        }
     }
 
     fn defer_changes(&self, cursor: &ChangeCursor) -> bool {

@@ -1,8 +1,10 @@
 //! Attach wiring: scope discovery, cursor establishment, and the
 //! per-slot worker spawn block.
 
+use super::establish::StoredCursor;
 use super::*;
 use crate::engine::writer::ChangeRead;
+use crate::multiplexer::FusionOutcome;
 use tracing::instrument::WithSubscriber as _;
 
 /// What attach's establishment of one discovered scope came to.
@@ -536,10 +538,9 @@ impl SyncEngine {
         // downgrade take the same path, conservatively: those signals cannot be
         // told apart from an encoding change. A failed clear fails the attach -
         // establishing fresh over surviving markers would recreate the defect.
-        // A per-scope reset was considered and refused: it needs independent
-        // evidence of the blast radius (a persisted format or identity epoch)
-        // that an unreadable row does not carry, and with no compatibility
-        // owed across builds a full re-sync is an accepted cost.
+        // Only the provider's schema can certify that a retired payload
+        // leaves ids and other scopes intact. Restart those scopes at
+        // establishment, before any backfill can use their old positions.
         //
         // A scope whose change lane owes a purge the store refuses to complete
         // (a provider deletion's or a restart's mark) is the one exception to
@@ -566,7 +567,10 @@ impl SyncEngine {
         // still purge a condemned row unread: account-wide schema detection is
         // this preflight's, and a runtime reader meets an unreadable row it
         // is handed as a decode failure.
-        if writer.inspect_change_rows(discovered.clone()).await? {
+        if writer
+            .inspect_change_rows(Arc::clone(&opened), discovered.clone())
+            .await?
+        {
             tracing::warn!(
                 target: "bifrost.sync.attach",
                 account = ?account_id,
@@ -615,34 +619,70 @@ impl SyncEngine {
         // handed to a parked wake once the slot exists, but the wake is a
         // `Resume`: their change row is not condemned.
         let mut deferred: HashMap<CursorScope, crate::cursor::LifecycleEpoch> = HashMap::new();
-        // The deferred scopes whose CHANGE lane a writer-owned retirement
-        // refused. Their receipts are not adopted: adoption is fenced on that
-        // lane, and an owed op may condemn the row it would adopt into, so the
-        // receipts are sorted with every unestablished scope's instead.
-        let mut change_pending: std::collections::HashSet<CursorScope> =
-            std::collections::HashSet::new();
+        // The consumer's saved change receipts, by scope. Adopted per scope
+        // before its establishment reads the row, so the establishment, the
+        // lineage judgement and the chain the install starts all stand on the
+        // adopted row. Nothing of this attachment publishes yet.
+        let mut saved_by_scope: HashMap<CursorScope, Vec<crate::cursor::AckToken>> = HashMap::new();
+        for token in &saved {
+            if let Some(bifrost_types::Checkpoint::Change(cursor)) = token.checkpoint() {
+                saved_by_scope
+                    .entry(cursor.scope.clone())
+                    .or_default()
+                    .push(token.clone());
+            }
+        }
+        let mut adopted: Vec<crate::cursor::AckToken> = Vec::new();
         for scope in &scopes {
-            match writer
+            let mut read = writer
                 .get_change_cursor_classified(scope.clone(), None)
-                .await
+                .await;
+            // Only an admitted change lane can adopt. Check the resulting
+            // row before establishing ANY scope. A saved position can have
+            // crossed a payload bump since its receipt was issued.
+            if matches!(read, Ok(_) | Err(ChangeRead::BackfillDeferred(_)))
+                && let Some(receipts) = saved_by_scope.remove(scope)
             {
+                // A store failure fails the attach, as a failed row read does:
+                // resuming from the older row would publish from it, and its
+                // first acknowledgement would make the handed token
+                // ineligible for good, keeping a deleted object the user can
+                // never get rid of. The consumer retries the attach with the
+                // same tokens, as it retries any failed attach.
+                //
+                // A scope deferred on its backfill lane adopts too: adoption
+                // is fenced on the change lane alone, so the parked resume
+                // continues from the adopted position instead of handing the
+                // receipts back for a later attach.
+                let adoption = writer.adopt_saved(scope.clone(), receipts.clone()).await?;
+                if adoption.lost_authority {
+                    // A change retirement took the scope: it is not
+                    // established here, and the receipts it did not adopt
+                    // take the path of every unestablished scope.
+                    let rest: Vec<_> = receipts
+                        .into_iter()
+                        .filter(|token| !adoption.adopted.contains(token))
+                        .collect();
+                    adopted.extend(adoption.adopted);
+                    saved_by_scope.insert(scope.clone(), rest);
+                    deferred
+                        .entry(scope.clone())
+                        .or_insert_with(|| cursors.lifecycle_epoch(scope));
+                    continue;
+                }
+                adopted.extend(adoption.adopted);
+                if read.is_ok() {
+                    read = writer
+                        .get_change_cursor_classified(scope.clone(), None)
+                        .await;
+                }
+            }
+            match read {
                 Ok(lane) => {
-                    // The outer envelope only, deliberately: a payload the
-                    // provider refuses (JMAP's retired id encoding) is met at
-                    // the changes door after a `Ready` establishment, and that
-                    // runtime clear writes the account rebaseline demand whose
-                    // sweep re-keys the consumer in this same session. A
-                    // provider preflight door would move the clear earlier,
-                    // not deliver any mail the runtime clear misses.
-                    if lane.checkpoint.as_ref().is_some_and(|cursor| {
-                        crate::engine_errors::classify_envelope(
-                            cursor,
-                            crate::engine_errors::CursorOrigin::Stored,
-                            bifrost_types::AccountOperation::EstablishCursor,
-                            scope,
-                        )
-                        .is_err()
-                    }) {
+                    if let Some(cursor) = &lane.checkpoint
+                        && StoredCursor::classify(opened.as_ref(), scope, cursor)?
+                            == StoredCursor::ResetAccount
+                    {
                         unreadable = true;
                     }
                     stored.insert(scope.clone(), lane);
@@ -666,7 +706,6 @@ impl SyncEngine {
                 Err(ChangeRead::Pending(error)) => {
                     log_change_pending(&account_id, scope, &error);
                     deferred.insert(scope.clone(), cursors.lifecycle_epoch(scope));
-                    change_pending.insert(scope.clone());
                 }
                 Err(ChangeRead::BackfillDeferred(error)) => {
                     log_backfill_deferred(&account_id, scope, &error);
@@ -701,106 +740,20 @@ impl SyncEngine {
             // or change retirement can still refuse; the reread below finds
             // out, and a deferral is decided again on the cleared rows.
             deferred.clear();
-            change_pending.clear();
         }
-        // The consumer's saved change receipts, by scope. Adopted per scope
-        // before its establishment reads the row, so the establishment, the
-        // lineage judgement and the chain the install starts all stand on the
-        // adopted row. Nothing of this attachment publishes yet.
-        let mut saved_by_scope: HashMap<CursorScope, Vec<crate::cursor::AckToken>> = HashMap::new();
-        for token in &saved {
-            if let Some(bifrost_types::Checkpoint::Change(cursor)) = token.checkpoint() {
-                saved_by_scope
-                    .entry(cursor.scope.clone())
-                    .or_default()
-                    .push(token.clone());
-            }
-        }
-        let mut adopted: Vec<crate::cursor::AckToken> = Vec::new();
         let mut deferred_inventory_scopes = Vec::new();
         for scope in scopes.clone() {
-            // A purge-blocked scope's row is condemned: nothing descends from
-            // it, so its receipts are only sorted, below.
-            if blocked.contains_key(&scope) || change_pending.contains(&scope) {
+            if blocked.contains_key(&scope) || deferred.contains_key(&scope) {
                 continue;
             }
-            // A reread refused by an unsettled backfill retirement or a
-            // writer-owned change retirement defers the scope like preflight
-            // does, and a refused bare purge blocks it, rather than failing
-            // the attach.
-            let lane = if deferred.contains_key(&scope) {
-                None
-            } else {
-                match stored.remove(&scope) {
-                    Some(lane) => Some(lane),
-                    // The schema clear advanced the generation, even for lanes
-                    // that were empty during preflight.
-                    None => match writer
-                        .get_change_cursor_classified(scope.clone(), None)
-                        .await
-                    {
-                        Ok(lane) => Some(lane),
-                        Err(ChangeRead::BackfillDeferred(error)) => {
-                            log_backfill_deferred(&account_id, &scope, &error);
-                            deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
-                            None
-                        }
-                        Err(ChangeRead::Pending(error)) => {
-                            log_change_pending(&account_id, &scope, &error);
-                            deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
-                            continue;
-                        }
-                        Err(ChangeRead::PurgeBlocked(_)) => {
-                            blocked.insert(scope.clone(), (cursors.lifecycle_epoch(&scope), None));
-                            continue;
-                        }
-                        Err(read) => return Err(read.into_error()),
-                    },
-                }
-            };
-            let mut adopted_here = false;
-            if let Some(receipts) = saved_by_scope.remove(&scope) {
-                // A store failure fails the attach, as a failed row read does:
-                // resuming from the older row would publish from it, and its
-                // first acknowledgement would make the handed token
-                // ineligible for good, keeping a deleted object the user can
-                // never get rid of. The consumer retries the attach with the
-                // same tokens, as it retries any failed attach.
-                //
-                // A scope deferred on its backfill lane adopts too: adoption
-                // is fenced on the change lane alone, so the parked resume
-                // continues from the adopted position instead of handing the
-                // receipts back for a later attach.
-                let adoption = writer.adopt_saved(scope.clone(), receipts.clone()).await?;
-                if adoption.lost_authority {
-                    // A change retirement took the scope: it is not
-                    // established here, and the receipts it did not adopt
-                    // take the path of every unestablished scope.
-                    let rest: Vec<_> = receipts
-                        .into_iter()
-                        .filter(|token| !adoption.adopted.contains(token))
-                        .collect();
-                    adopted.extend(adoption.adopted);
-                    saved_by_scope.insert(scope.clone(), rest);
-                    deferred
-                        .entry(scope.clone())
-                        .or_insert_with(|| cursors.lifecycle_epoch(&scope));
-                    continue;
-                }
-                adopted.extend(adoption.adopted);
-                adopted_here = true;
-            }
-            let Some(mut lane) = lane else {
-                continue;
-            };
-            if adopted_here {
-                lane = match writer
+            let lane = match stored.remove(&scope) {
+                Some(lane) => lane,
+                // The schema clear advanced even empty lane generations.
+                None => match writer
                     .get_change_cursor_classified(scope.clone(), None)
                     .await
                 {
                     Ok(lane) => lane,
-                    // The receipts are adopted into the row already, so the
-                    // parked resume continues from the adopted position.
                     Err(ChangeRead::BackfillDeferred(error)) => {
                         log_backfill_deferred(&account_id, &scope, &error);
                         deferred.insert(scope.clone(), cursors.lifecycle_epoch(&scope));
@@ -816,8 +769,8 @@ impl SyncEngine {
                         continue;
                     }
                     Err(read) => return Err(read.into_error()),
-                };
-            }
+                },
+            };
             let established = Self::establish_one(
                 &control,
                 &writer,
@@ -1413,12 +1366,18 @@ impl SyncEngine {
     ) -> Result<Established, Error> {
         let mut fence = fence;
         // A crash immediately after a slot cutover can leave the previous
-        // native selection's row durable. Reject it before any live drive.
-        if lane
-            .checkpoint
-            .as_ref()
-            .is_some_and(|cursor| account.cursor_selection_changed(cursor))
-        {
+        // native selection's row durable. Only a compatible payload can
+        // answer the selection question. Both refusals retire the change
+        // lane without throwing away the user's completed backfill.
+        let restart = match &lane.checkpoint {
+            Some(cursor) => match StoredCursor::classify(account, &scope, cursor)? {
+                StoredCursor::Resume => account.cursor_selection_changed(cursor),
+                StoredCursor::RestartScope => true,
+                StoredCursor::ResetAccount => return Err(Error::SchemaIncompatible),
+            },
+            None => false,
+        };
+        if restart {
             let epoch = cursors.lifecycle_epoch(&scope);
             let (op, reset) =
                 super::establish::retire_for_classified_restart(control, writer, &scope).await;
@@ -1446,11 +1405,15 @@ impl SyncEngine {
                 }
                 Err(read) => return Err(read.into_error()),
             };
+            if lane.checkpoint.is_some() {
+                // Never hand a replacement row to inventory unchecked.
+                return Err(Error::Superseded);
+            }
         }
         let fresh = lane.checkpoint.is_none();
         let decision =
             super::establish::establishment(account, &scope, lane.checkpoint.clone()).await?;
-        if let Some(reason) = super::establish::rebaseline_reason(fresh, &decision) {
+        if let Some(reason) = super::establish::rebaseline_reason(account, fresh, &decision) {
             writer
                 .ensure_rebaseline_demand(scope.clone(), fence, reason, None)
                 .await?;
@@ -1851,107 +1814,178 @@ pub(super) fn spawn_deferred_walks(
         });
 }
 
+impl QueuedEstablishment {
+    fn requeue(mut self, until: tokio::time::Instant) -> Step {
+        self.until = until;
+        Step::Requeue(Box::new(self))
+    }
+
+    fn retry(mut self, hint: Option<Duration>) -> Step {
+        let until = tokio::time::Instant::now() + walk_retry_delay(self.failures, hint);
+        self.failures = self.failures.saturating_add(1);
+        self.reread = true;
+        self.requeue(until)
+    }
+
+    fn await_retirement(mut self) -> Step {
+        self.reread = true;
+        self.requeue(tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK)
+    }
+
+    fn superseded(&self, scope: CursorScope) -> SupervisorRequest {
+        SupervisorRequest::SupersededWalk {
+            scope,
+            epoch: self.inventory.epoch,
+            generation: self.provenance,
+            walked_fence: None,
+        }
+    }
+}
+
+/// Resources for one attempt. Keep the writer the slot owned when the
+/// attempt started, through any pause and the final barrier check.
+struct DeferredWalk {
+    ctx: SlotContext,
+    scope: CursorScope,
+    writer: WriterHandle,
+}
+
 /// One attempt at one deferred establishment.
-#[allow(clippy::too_many_lines)]
 async fn walk_deferred_item(
     ctx: SlotContext,
     item: QueuedEstablishment,
     memberships: Arc<AsyncMutex<()>>,
 ) -> Step {
-    let account = Arc::clone(&ctx.current);
-    let account_id = ctx.account_id.clone();
-    let control = ctx.control.clone();
-    let cursors = Arc::clone(&ctx.cursors);
-    let coverage = Arc::clone(&ctx.coverage);
-    let scheduler = ctx.scheduler.clone();
-    let shutdown = ctx.shutdown.clone();
-    let throttles = Arc::clone(&ctx.throttles);
-    let writer_tx = ctx.writer();
-    let QueuedEstablishment {
-        mut inventory,
-        parked: parked_generation,
-        mut provenance,
-        rank,
-        failures,
-        mut reread,
-        ..
-    } = item;
-    let requeue = |inventory: DeferredInventory,
-                   until: tokio::time::Instant,
-                   parked: Option<crate::types::AccountGeneration>,
-                   provenance: crate::types::AccountGeneration,
-                   failures: u32,
-                   reread: bool| {
-        Step::Requeue(Box::new(QueuedEstablishment {
-            inventory,
-            until,
-            parked,
-            provenance,
-            rank,
-            failures,
-            reread,
-        }))
-    };
+    let writer = ctx.writer();
     // Subscription is not permanent: the last reader may leave during a
     // walk or between scopes. Keep undelivered work here until a reader
     // joins, without spending recovery retries or polling the provider.
-    if !wait_for_real_subscriber(&ctx.delivery, &ctx.subscriber_notify, &shutdown).await {
+    if !wait_for_real_subscriber(&ctx.delivery, &ctx.subscriber_notify, &ctx.shutdown).await {
         return Step::Finished;
     }
-    let scope = inventory.scope().clone();
-    if shutdown.is_cancelled() {
+    let scope = item.inventory.scope().clone();
+    if ctx.shutdown.is_cancelled() {
         return Step::Finished;
     }
-    if cursors.lifecycle_epoch(&scope) != inventory.epoch
-        || parked_generation.is_some_and(|generation| generation != account.load().generation())
+    if ctx.cursors.lifecycle_epoch(&scope) != item.inventory.epoch
+        || item
+            .parked
+            .is_some_and(|generation| generation != ctx.current.load().generation())
     {
         return Step::Finished;
     }
-    {
-        // Superseded before it was popped: a reset or deletion of this scope
-        // closed since attach recorded the item. Skip the walk and hand the
-        // scope to the listener, which establishes it only if it is still
-        // absent and was not deleted since (`epoch`). Re-checked after
-        // admission below, and again once the walk has returned: a sibling
-        // walk's recovery can move this fence at any point in between.
-        //
-        // The request is a `Restart` even when an account schema clear is
-        // what moved the fence and the reset is therefore redundant. A moved
-        // fence does not say which operation moved it or whether its purge
-        // committed, and no counter of completed clears proves that nothing
-        // condemned the row after the clear (an item can adopt a fence after
-        // one and then be invalidated by a scoped restart). The redundant
-        // reset costs one re-walk of one folder after a rare schema clear; a
-        // wrong resume would serve the user a condemned position. Considered
-        // and refused on that asymmetry.
-        //
-        // It goes as a `SupersededWalk`, which yields to an obligation that
-        // already owns the scope (a clear's post-clear park) and joins a pending
-        // account clear, rather than run a scope restart that clear would undo.
-        if coverage.scope_fence(&scope) != inventory.fence {
-            let request = SupervisorRequest::SupersededWalk {
-                scope,
-                epoch: inventory.epoch,
-                generation: provenance,
-                walked_fence: None,
-            };
-            tokio::select! {
-                () = shutdown.cancelled() => {}
-                _ = ctx.reopen_tx.send(request) => {},
-            }
-            return Step::Finished;
+    let attempt = DeferredWalk { ctx, scope, writer };
+    // Superseded before it was popped: a reset or deletion of this scope
+    // closed since attach recorded the item. Skip the walk and hand the
+    // scope to the listener, which establishes it only if it is still
+    // absent and was not deleted since (`epoch`). Re-checked after
+    // admission below, and again once the walk has returned: a sibling
+    // walk's recovery can move this fence at any point in between.
+    //
+    // The request is a `Restart` even when an account schema clear is
+    // what moved the fence and the reset is therefore redundant. A moved
+    // fence does not say which operation moved it or whether its purge
+    // committed, and no counter of completed clears proves that nothing
+    // condemned the row after the clear (an item can adopt a fence after
+    // one and then be invalidated by a scoped restart). The redundant
+    // reset costs one re-walk of one folder after a rare schema clear; a
+    // wrong resume would serve the user a condemned position. Considered
+    // and refused on that asymmetry.
+    //
+    // It goes as a `SupersededWalk`, which yields to an obligation that
+    // already owns the scope (a clear's post-clear park) and joins a pending
+    // account clear, rather than run a scope restart that clear would undo.
+    if attempt.ctx.coverage.scope_fence(&attempt.scope) != item.inventory.fence {
+        return attempt
+            .handoff(item.superseded(attempt.scope.clone()))
+            .await;
+    }
+    attempt.run(item, &memberships).await
+}
+
+/// A handoff must wait until the caller has released the scope owner.
+enum Preparation {
+    Ready { reobserve_barrier: bool },
+    Finished,
+    Retry,
+    Pending,
+    Handoff(SupervisorRequest),
+}
+
+impl DeferredWalk {
+    async fn handoff(&self, request: SupervisorRequest) -> Step {
+        tokio::select! {
+            () = self.ctx.shutdown.cancelled() => {}
+            _ = self.ctx.reopen_tx.send(request) => {},
         }
-        // The generation of the incarnation the walk last ran against. A
-        // terminated walk's recovery is stamped with it: dispatched in-task, it
-        // can still reach the listener's arms after a reattach, and must not act
-        // on the replacement, whose own reattach discovery establishes the
-        // scope afresh.
-        let mut walked_generation: crate::types::AccountGeneration;
-        // The account resets completed when the walk was admitted: what its
-        // failure is an observation of.
-        let mut observed_reset: super::recovery::ResetCount;
-        let (outcome, stamp) = loop {
-            if !control.wait_until_running(&shutdown).await {
+        Step::Finished
+    }
+
+    /// Check barriers and refresh a retry's durable position under the
+    /// establishment owner, before spending an admission.
+    async fn prepare(&self, item: &mut QueuedEstablishment) -> Preparation {
+        let Self { ctx, scope, writer } = self;
+        let ledger = writer.get_ledger().await;
+        if matches!(ledger, Err(Error::ShuttingDown)) {
+            return Preparation::Finished;
+        }
+        if let Err(error) = &ledger {
+            tracing::warn!(%error, ?scope, "deferred inventory barrier query failed");
+        }
+        let Some(ledger) = ledger
+            .ok()
+            .filter(|ledger| !ledger.scope_has_blocked_barrier(scope))
+        else {
+            // Keep ownership of a blocked scope so releasing or
+            // waiving its barrier lets it continue on the next check.
+            return Preparation::Retry;
+        };
+        // A clean resumed suffix cannot prove the region behind a
+        // barrier. Revisit the whole scope while re-observation is owed.
+        let reobserve_barrier = ledger.barriers().any(|barrier| {
+            barrier.domain.scope == *scope
+                && matches!(barrier.policy, crate::cursor::BarrierPolicy::Undecided)
+        });
+        drop(ledger);
+        // A retry after a transient failure starts from the scope's
+        // durable row as it stands now, read under the owner.
+        if item.reread {
+            let observed_reset = ctx.deferred_schema_reset.completed();
+            let current = ctx.current.load_full();
+            match reread_deferred(current.as_ref().as_ref(), ctx, scope, item.inventory.fence).await
+            {
+                Reread::Walk(lane_generations, kind) => {
+                    item.inventory.lane_generations = lane_generations;
+                    item.inventory.kind = kind;
+                    item.reread = false;
+                }
+                found @ (Reread::Listener | Reread::Unreadable | Reread::Invalidated) => {
+                    return Preparation::Handoff(SupervisorRequest::EstablishIfAbsent {
+                        scope: scope.clone(),
+                        epoch: item.inventory.epoch,
+                        generation: Some(item.provenance),
+                        observed_reset,
+                        repair: if matches!(found, Reread::Listener | Reread::Unreadable) {
+                            super::recovery::ScopeRepair::Resume
+                        } else {
+                            super::recovery::ScopeRepair::Restart
+                        },
+                    });
+                }
+                Reread::Superseded => return Preparation::Handoff(item.superseded(scope.clone())),
+                Reread::Pending => return Preparation::Pending,
+                Reread::Failed => return Preparation::Retry,
+            }
+        }
+        Preparation::Ready { reobserve_barrier }
+    }
+
+    async fn run(&self, mut item: QueuedEstablishment, memberships: &AsyncMutex<()>) -> Step {
+        let ctx = &self.ctx;
+        let scope = &self.scope;
+        let shutdown = &ctx.shutdown;
+        let (outcome, stamp, observed_reset) = loop {
+            if !ctx.control.wait_until_running(shutdown).await {
                 return Step::Finished;
             }
             // The scope's establishment owner, before admission (the lock
@@ -1963,144 +1997,44 @@ async fn walk_deferred_item(
             // walk stops at its next provider poll and queues the scope again
             // rather than holding the reopen lock hostage on a stream that may
             // never yield (see `EstablishmentOwner`).
-            let owner = coverage.establishment_owner(&scope);
+            let owner = ctx.coverage.establishment_owner(scope);
             let (owner_guard, walk) = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return Step::Finished,
-                held = owner.acquire_preemptible(&shutdown) => held,
+                held = owner.acquire_preemptible(shutdown) => held,
             };
             // Another establishment (a reattach's, a restart's) may have
             // installed the scope while this waited: nothing is left to do.
-            if cursors.snapshot(&scope).is_some() {
+            if ctx.cursors.snapshot(scope).is_some() {
                 return Step::Finished;
             }
-            let ledger = writer_tx.get_ledger().await;
-            if matches!(ledger, Err(Error::ShuttingDown)) {
-                return Step::Finished;
-            }
-            if let Err(error) = &ledger {
-                tracing::warn!(%error, ?scope, "deferred inventory barrier query failed");
-            }
-            let Some(ledger) = ledger
-                .ok()
-                .filter(|ledger| !ledger.scope_has_blocked_barrier(&scope))
-            else {
-                // Keep ownership of a blocked scope so releasing or
-                // waiving its barrier lets it continue on the next check.
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now() + walk_retry_delay(failures, None),
-                    parked_generation,
-                    provenance,
-                    failures.saturating_add(1),
-                    true,
-                );
-            };
-            // A clean resumed suffix cannot prove the region behind a
-            // barrier. Revisit the whole scope while re-observation is owed.
-            let reobserve_barrier = ledger.barriers().any(|barrier| {
-                barrier.domain.scope == scope
-                    && matches!(barrier.policy, crate::cursor::BarrierPolicy::Undecided)
-            });
-            drop(ledger);
-            // A retry after a transient failure starts from the scope's
-            // durable row as it stands now, read under the owner.
-            if reread {
-                let observed_reset = ctx.deferred_schema_reset.completed();
-                let current = account.load_full();
-                match reread_deferred(current.as_ref().as_ref(), &ctx, &scope, inventory.fence)
-                    .await
-                {
-                    Reread::Walk(lane_generations, kind) => {
-                        inventory.lane_generations = lane_generations;
-                        inventory.kind = kind;
-                        reread = false;
-                    }
-                    found @ (Reread::Listener | Reread::Unreadable | Reread::Invalidated) => {
-                        drop(owner_guard);
-                        let request = SupervisorRequest::EstablishIfAbsent {
-                            scope,
-                            epoch: inventory.epoch,
-                            generation: Some(provenance),
-                            observed_reset,
-                            repair: if matches!(found, Reread::Listener | Reread::Unreadable) {
-                                super::recovery::ScopeRepair::Resume
-                            } else {
-                                super::recovery::ScopeRepair::Restart
-                            },
-                        };
-                        tokio::select! {
-                            () = shutdown.cancelled() => {}
-                            _ = ctx.reopen_tx.send(request) => {},
-                        }
-                        return Step::Finished;
-                    }
-                    Reread::Superseded => {
-                        drop(owner_guard);
-                        let request = SupervisorRequest::SupersededWalk {
-                            scope,
-                            epoch: inventory.epoch,
-                            generation: provenance,
-                            walked_fence: None,
-                        };
-                        tokio::select! {
-                            () = shutdown.cancelled() => {}
-                            _ = ctx.reopen_tx.send(request) => {},
-                        }
-                        return Step::Finished;
-                    }
-                    Reread::Pending => {
-                        drop(owner_guard);
-                        return requeue(
-                            inventory,
-                            tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
-                            parked_generation,
-                            provenance,
-                            failures,
-                            true,
-                        );
-                    }
-                    Reread::Failed => {
-                        drop(owner_guard);
-                        return requeue(
-                            inventory,
-                            tokio::time::Instant::now() + walk_retry_delay(failures, None),
-                            parked_generation,
-                            provenance,
-                            failures.saturating_add(1),
-                            true,
-                        );
-                    }
+            let reobserve_barrier = match self.prepare(&mut item).await {
+                Preparation::Ready { reobserve_barrier } => reobserve_barrier,
+                Preparation::Finished => return Step::Finished,
+                Preparation::Retry => return item.retry(None),
+                Preparation::Pending => {
+                    drop(owner_guard);
+                    return item.await_retirement();
                 }
-            }
-            let gate = super::drive_start::DriveStart {
-                current: &account,
-                control: &control,
-                scheduler: &scheduler,
-                throttles: &throttles,
-                account_id: &account_id,
-                shutdown: &shutdown,
+                Preparation::Handoff(request) => {
+                    drop(owner_guard);
+                    return self.handoff(request).await;
+                }
             };
+            let gate = ctx.drive_start(&ctx.account_id);
             // The admission wait races the preemption: a recovery path that
             // needs the scope must not wait out this worker's queue position.
             let admission = tokio::select! {
                 biased;
                 () = walk.cancelled(), if !shutdown.is_cancelled() => None,
                 admission = gate.admit_drive(
-                    bifrost_types::ThrottleWork::Scope(&scope),
+                    bifrost_types::ThrottleWork::Scope(scope),
                     crate::scheduler::WorkKind::Backfill,
                 ) => Some(admission),
             };
             let Some(admission) = admission else {
                 drop(owner_guard);
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now(),
-                    parked_generation,
-                    provenance,
-                    failures,
-                    reread,
-                );
+                return item.requeue(tokio::time::Instant::now());
             };
             let admitted = match admission {
                 Ok(admitted) => admitted,
@@ -2109,35 +2043,21 @@ async fn walk_deferred_item(
                 Err(super::drive_start::StartRefused::Held { until, .. }) => {
                     // Never sleep out a hold while owning the scope.
                     drop(owner_guard);
-                    return requeue(
-                        inventory,
-                        until,
-                        parked_generation,
-                        provenance,
-                        failures,
-                        reread,
-                    );
+                    return item.requeue(until);
                 }
             };
             // Preempted while waiting for admission: give the scope up to the
             // recovery path and come back to it.
             if walk.is_cancelled() && !shutdown.is_cancelled() {
                 drop(admitted);
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now(),
-                    parked_generation,
-                    provenance,
-                    failures,
-                    reread,
-                );
+                return item.requeue(tokio::time::Instant::now());
             }
-            observed_reset = ctx.deferred_schema_reset.completed();
-            let acc_arc = &admitted.incarnation;
-            walked_generation = acc_arc.generation();
-            let acc: &dyn Account = acc_arc.as_ref().as_ref();
-            if cursors.lifecycle_epoch(&scope) != inventory.epoch
-                || parked_generation.is_some_and(|generation| generation != walked_generation)
+            let observed_reset = ctx.deferred_schema_reset.completed();
+            let walked_generation = admitted.incarnation.generation();
+            if ctx.cursors.lifecycle_epoch(scope) != item.inventory.epoch
+                || item
+                    .parked
+                    .is_some_and(|generation| generation != walked_generation)
             {
                 return Step::Finished;
             }
@@ -2146,22 +2066,18 @@ async fn walk_deferred_item(
             // row the cutover's commit may have condemned) belongs to the
             // retired incarnation. Read the lane again under the owner, as the
             // replacement's own worker does, before walking anything.
-            if walked_generation != provenance {
+            if walked_generation != item.provenance {
                 drop(admitted);
                 drop(owner_guard);
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now(),
-                    parked_generation,
-                    walked_generation,
-                    failures,
-                    true,
-                );
+                item.provenance = walked_generation;
+                item.reread = true;
+                return item.requeue(tokio::time::Instant::now());
             }
             // Attribute the walk under its establishment owner. A healthy
             // folder installed after its verdict keeps syncing, even if a
             // later restart removes that cursor before recovery dispatch.
-            let stamp = Stamp::for_scope(walked_generation, &cursors, &scope, inventory.epoch);
+            let stamp =
+                Stamp::for_scope(walked_generation, &ctx.cursors, scope, item.inventory.epoch);
             // The pre-walk fence check again, now that every wait above - a
             // pause, a throttle, admission - is behind us. A reset can commit
             // inside any of them (a schema reset parked under a pause runs the
@@ -2172,94 +2088,27 @@ async fn walk_deferred_item(
             // the walk's first publication, but only after that provider call.
             // Admission is released first: the follow-up `EstablishIfAbsent`
             // must not be sent while holding it.
-            if coverage.scope_fence(&scope) != inventory.fence {
+            if ctx.coverage.scope_fence(scope) != item.inventory.fence {
                 drop(admitted);
-                break (Ok(crate::multiplexer::FusionOutcome::Invalidated), stamp);
+                break (Ok(FusionOutcome::Invalidated), stamp, observed_reset);
             }
             // A restart condemned this scope's row and its purge has not
             // committed: a `Resume` item holds a cursor of that row, and a
             // `Start` walk could install over it unpurged. Hand the scope to
             // recovery, which resets before it walks. Checked here, holding
             // the scope's establishment owner, after every wait.
-            if ctx.deferred_repairs.owes_purge(&scope, inventory.epoch) {
+            if ctx.deferred_repairs.owes_purge(scope, item.inventory.epoch) {
                 drop(admitted);
-                break (Ok(crate::multiplexer::FusionOutcome::Invalidated), stamp);
+                break (Ok(FusionOutcome::Invalidated), stamp, observed_reset);
             }
-            if acc.defer_establishment(&scope) {
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
-                    Some(walked_generation),
-                    provenance,
-                    failures,
-                    reread,
-                );
+            if admitted.incarnation.account().defer_establishment(scope) {
+                item.parked = Some(walked_generation);
+                return item
+                    .requeue(tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK);
             }
-            let fusion = crate::multiplexer::InventoryFusion {
-                expected_fence: inventory.fence,
-                cursors: Arc::clone(&cursors),
-                publisher: crate::delivery::PagePublisher::new(
-                    Arc::clone(&ctx.delivery),
-                    control.clone(),
-                    writer_tx.clone(),
-                    walk.clone(),
-                ),
-                generation: coverage.next_generation(),
-                lane_generations: inventory.lane_generations,
-                adopted: std::sync::Mutex::new(None),
-            };
-            let admission = Some(crate::engine::drive_start::StreamAdmission {
-                scheduler: &ctx.scheduler,
-                account_id: &account_id,
-                control: &control,
-                permit: Some(admitted.permit),
-                kind: crate::scheduler::WorkKind::Backfill,
-            });
-            // The walk was admitted as backfill, so its provider calls run as
-            // backfill in net admission too: an open the user makes meanwhile
-            // goes ahead of its pages.
-            let result = crate::scheduler::WorkKind::Backfill
-                .class()
-                .scope(async {
-                    match (&inventory.kind, reobserve_barrier) {
-                        (DeferredKind::Start(_), _) | (_, true) => {
-                            fusion.run_admitted(acc, scope.clone(), admission).await
-                        }
-                        (DeferredKind::Resume(cursor), false) => {
-                            fusion
-                                .run_resume_admitted(acc, cursor.clone(), admission)
-                                .await
-                        }
-                    }
-                })
+            let result = self
+                .fuse(&mut item, admitted, &walk, reobserve_barrier)
                 .await;
-            // The item has walked: what it holds now is this incarnation's
-            // observation.
-            provenance = walked_generation;
-            // A lineage begin by this walk moved the fence itself; the queued
-            // retry continues under it rather than reading it as a reset.
-            if let Some((fence, generations)) = fusion.adopted_lineage() {
-                inventory.fence = fence;
-                if let Some(generations) = generations {
-                    // A deleting begin retired the stored resume row. On a
-                    // retry, enumerate the prefix again under the new lineage.
-                    inventory.lane_generations = generations;
-                    inventory.kind = DeferredKind::Start(scope.clone());
-                }
-            }
-            if matches!(result, Ok(crate::multiplexer::FusionOutcome::Established)) {
-                // Outlook users expect push as soon as the folder starts
-                // syncing, even if a push refusal excluded it while it
-                // had no cursor. Restore on the same account under the
-                // establishment owner, before refreshing memberships.
-                cursors.with_live_scope(&scope, inventory.epoch, || {
-                    if account.load().generation() == walked_generation && !shutdown.is_cancelled()
-                    {
-                        acc.push_restore_scope(&scope);
-                    }
-                });
-            }
-            drop(admitted.activity);
             if matches!(result, Err(Error::Paused)) {
                 continue;
             }
@@ -2270,159 +2119,175 @@ async fn walk_deferred_item(
                 // Preempted mid-walk by a recovery path. It owns the scope
                 // now; this item comes back round and finds it established,
                 // or walks it again.
-                return requeue(
-                    inventory,
-                    tokio::time::Instant::now(),
-                    parked_generation,
-                    provenance,
-                    failures,
-                    reread,
-                );
+                return item.requeue(tokio::time::Instant::now());
             }
-            break (result, stamp);
+            break (result, stamp, observed_reset);
         };
+        // No establishment owner, admission or activity reaches recovery.
+        self.finish(item, memberships, outcome, stamp, observed_reset)
+            .await
+    }
+
+    /// Run the provider stream and adopt any lineage it began while the
+    /// caller still owns the scope. Restore push before releasing activity.
+    async fn fuse(
+        &self,
+        item: &mut QueuedEstablishment,
+        admitted: super::drive_start::Admitted,
+        walk: &CancellationToken,
+        reobserve_barrier: bool,
+    ) -> Result<FusionOutcome, Error> {
+        let Self { ctx, scope, writer } = self;
+        let inventory = &mut item.inventory;
+        let walked_generation = admitted.incarnation.generation();
+        let acc = admitted.incarnation.account().as_ref();
+        let fusion = crate::multiplexer::InventoryFusion {
+            expected_fence: inventory.fence,
+            cursors: Arc::clone(&ctx.cursors),
+            publisher: crate::delivery::PagePublisher::new(
+                Arc::clone(&ctx.delivery),
+                ctx.control.clone(),
+                writer.clone(),
+                walk.clone(),
+            ),
+            generation: ctx.coverage.next_generation(),
+            lane_generations: inventory.lane_generations,
+            adopted: std::sync::Mutex::new(None),
+        };
+        let admission = Some(crate::engine::drive_start::StreamAdmission {
+            scheduler: &ctx.scheduler,
+            account_id: &ctx.account_id,
+            control: &ctx.control,
+            permit: Some(admitted.permit),
+            kind: crate::scheduler::WorkKind::Backfill,
+        });
+        // The walk was admitted as backfill, so its provider calls run as
+        // backfill in net admission too: an open the user makes meanwhile
+        // goes ahead of its pages.
+        let result = crate::scheduler::WorkKind::Backfill
+            .class()
+            .scope(async {
+                match (&inventory.kind, reobserve_barrier) {
+                    (DeferredKind::Start(_), _) | (_, true) => {
+                        fusion.run_admitted(acc, scope.clone(), admission).await
+                    }
+                    (DeferredKind::Resume(cursor), false) => {
+                        fusion
+                            .run_resume_admitted(acc, cursor.clone(), admission)
+                            .await
+                    }
+                }
+            })
+            .await;
+        // The item has walked: what it holds now is this incarnation's
+        // observation.
+        item.provenance = walked_generation;
+        // A lineage begin by this walk moved the fence itself; the queued
+        // retry continues under it rather than reading it as a reset.
+        if let Some((fence, generations)) = fusion.adopted_lineage() {
+            inventory.fence = fence;
+            if let Some(generations) = generations {
+                // A deleting begin retired the stored resume row. On a
+                // retry, enumerate the prefix again under the new lineage.
+                inventory.lane_generations = generations;
+                inventory.kind = DeferredKind::Start(scope.clone());
+            }
+        }
+        if matches!(result, Ok(FusionOutcome::Established)) {
+            // Outlook users expect push as soon as the folder starts
+            // syncing, even if a push refusal excluded it while it
+            // had no cursor. Restore on the same account under the
+            // establishment owner, before refreshing memberships.
+            ctx.cursors.with_live_scope(scope, inventory.epoch, || {
+                if ctx.current.load().generation() == walked_generation
+                    && !ctx.shutdown.is_cancelled()
+                {
+                    acc.push_restore_scope(scope);
+                }
+            });
+        }
+        drop(admitted.activity);
+        result
+    }
+
+    async fn finish(
+        &self,
+        item: QueuedEstablishment,
+        memberships: &AsyncMutex<()>,
+        outcome: Result<FusionOutcome, Error>,
+        stamp: Stamp,
+        observed_reset: super::recovery::ResetCount,
+    ) -> Step {
+        let Self { ctx, scope, writer } = self;
+        let inventory = &item.inventory;
         // A sibling walk's recovery, or any other reset or repair, can have
         // superseded this scope while the walk ran. Its outcome is then an
         // observation of a lineage nobody owns any more: whatever it reports,
         // the scope goes to the listener as an invalidated walk, which
         // establishes it only if still absent under the item's epoch.
         let outcome = match outcome {
-            Ok(crate::multiplexer::FusionOutcome::Established) => outcome,
-            _ if coverage.scope_fence(&scope) != inventory.fence => {
-                Ok(crate::multiplexer::FusionOutcome::Invalidated)
+            Ok(FusionOutcome::Established) => outcome,
+            _ if ctx.coverage.scope_fence(scope) != inventory.fence => {
+                Ok(FusionOutcome::Invalidated)
             }
             other => other,
         };
-        match outcome {
-            Ok(crate::multiplexer::FusionOutcome::Undelivered) => {
+        let error = match outcome {
+            Ok(FusionOutcome::Undelivered) => {
                 // Keep the queued walk authority. If a reset or
                 // deletion superseded this walk, the next queue turn hands it
                 // to the listener instead of resurrecting an obsolete cursor.
-                requeue(
-                    inventory,
-                    tokio::time::Instant::now(),
-                    parked_generation,
-                    provenance,
-                    failures,
-                    reread,
-                )
+                return item.requeue(tokio::time::Instant::now());
             }
             // The walk's lineage begin found the item's lane read stale (a
             // lane retirement pending, registered or settled since it): no
             // verdict about the row and no lost ownership, so the item waits
             // out the retirement and reads the lane again under its owner. A
             // moved fence was answered as `Invalidated` above.
-            Ok(crate::multiplexer::FusionOutcome::Deferred) => requeue(
-                inventory,
-                tokio::time::Instant::now() + super::recovery::CAPACITY_RECHECK,
-                parked_generation,
-                provenance,
-                failures,
-                true,
-            ),
+            Ok(FusionOutcome::Deferred) => return item.await_retirement(),
             // A reset or deletion superseded the walk. Hand it to the listener
             // with no admission or activity held; it establishes only if the
             // scope is absent and its lifecycle epoch has not moved since attach.
             // A moved fence goes as a `SupersededWalk` (see the pre-walk
             // check); an owed purge alone keeps the plain `Restart`, the
             // condemnation being the evidence that the row must go.
-            Ok(crate::multiplexer::FusionOutcome::Invalidated) => {
-                let request = if coverage.scope_fence(&scope) != inventory.fence {
-                    SupervisorRequest::SupersededWalk {
-                        scope,
-                        epoch: inventory.epoch,
-                        generation: provenance,
-                        walked_fence: None,
-                    }
+            Ok(FusionOutcome::Invalidated) => {
+                let request = if ctx.coverage.scope_fence(scope) != inventory.fence {
+                    item.superseded(scope.clone())
                 } else {
                     SupervisorRequest::EstablishIfAbsent {
-                        scope,
+                        scope: scope.clone(),
                         epoch: inventory.epoch,
-                        generation: Some(provenance),
+                        generation: Some(item.provenance),
                         observed_reset,
                         repair: super::recovery::ScopeRepair::Restart,
                     }
                 };
-                tokio::select! {
-                    () = shutdown.cancelled() => {}
-                    _ = ctx.reopen_tx.send(request) => {},
-                }
-                Step::Finished
+                return self.handoff(request).await;
             }
-            Ok(crate::multiplexer::FusionOutcome::Established) => {
-                let _turn = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => return Step::Finished,
-                    turn = memberships.lock() => turn,
-                };
-                // The account and the topology it belongs to, read in one
-                // cut: a cutover swaps the handle and advances the
-                // generation together, so this refresh can never link an
-                // old account's memberships into the replaced topology.
-                let (generation, current) =
-                    cursors.topology_generation_with(|| account.load_full());
-                // Give each listing its own budget once it has the turn.
-                // Push routing is best effort. A stalled listing must let
-                // later folders start without repeating this establishment.
-                let linked = tokio::select! {
-                    biased;
-                    () = shutdown.cancelled() => return Step::Finished,
-                    () = tokio::time::sleep(ctx.reopen_step_wait) => {
-                        tracing::warn!(
-                            target: "bifrost.sync.changes",
-                            account = ?account_id,
-                            scope = ?scope,
-                            timeout = ?ctx.reopen_step_wait,
-                            "deferred inventory: membership refresh timed out"
-                        );
-                        return Step::Finished;
-                    }
-                    result = link_discovered_memberships_at(
-                        current.as_ref().as_ref(), &cursors, generation,
-                    ) => result,
-                };
-                if let Err(err) = linked {
-                    tracing::warn!(
-                        target: "bifrost.sync.changes",
-                        account = ?account_id,
-                        scope = ?scope,
-                        error = %err,
-                        "deferred inventory: membership refresh failed"
-                    );
-                }
-                Step::Finished
-            }
-            Ok(crate::multiplexer::FusionOutcome::NoCursor) => {
+            Ok(FusionOutcome::Established) => return self.refresh_memberships(memberships).await,
+            Ok(FusionOutcome::NoCursor) => {
                 // A persisted barrier made this inventory incomplete. Keep
                 // the folder queued so an operator can say "look again"
                 // without detaching the account. A failed ledger read also
                 // leaves the worker without a verdict about completion.
-                match writer_tx.get_ledger().await {
+                match writer.get_ledger().await {
                     Ok(ledger)
                         if !ledger
                             .barriers()
-                            .any(|barrier| barrier.domain.scope == scope) => {}
+                            .any(|barrier| barrier.domain.scope == *scope) => {}
                     Err(Error::ShuttingDown) => return Step::Finished,
-                    _ => {
-                        return requeue(
-                            inventory,
-                            tokio::time::Instant::now() + walk_retry_delay(failures, None),
-                            parked_generation,
-                            provenance,
-                            failures.saturating_add(1),
-                            true,
-                        );
-                    }
+                    _ => return item.retry(None),
                 }
                 tracing::warn!(
                     target: "bifrost.sync.changes",
-                    account = ?account_id,
+                    account = ?ctx.account_id,
                     scope = ?scope,
                     "deferred inventory completed without a cursor"
                 );
-                Step::Finished
+                return Step::Finished;
             }
-            Ok(crate::multiplexer::FusionOutcome::Terminated(error)) => {
+            Ok(FusionOutcome::Terminated(error)) => {
                 // Fusion publishes the termination; this owner records its
                 // recovery effects once, and owns the retry of a transient
                 // one. The reopen listener only logs a retry it is handed
@@ -2437,7 +2302,7 @@ async fn walk_deferred_item(
                 match crate::recovery::dispatch_stream_failure(
                     error.clone(),
                     &ctx.throttles,
-                    &account_id,
+                    &ctx.account_id,
                 ) {
                     plan @ (crate::recovery::RecoveryPlan::Retry(_)
                     | crate::recovery::RecoveryPlan::Reconcile(_)) => {
@@ -2447,32 +2312,15 @@ async fn walk_deferred_item(
                                 .map(|hint| hint.min_delay(std::time::SystemTime::now())),
                             _ => None,
                         };
-                        requeue(
-                            inventory,
-                            tokio::time::Instant::now() + walk_retry_delay(failures, hint),
-                            parked_generation,
-                            provenance,
-                            failures.saturating_add(1),
-                            true,
-                        )
+                        return item.retry(hint);
                     }
-                    _ => {
-                        ctx.recover_walk(
-                            error,
-                            walked_generation,
-                            (scope, inventory.epoch, stamp),
-                            inventory.fence,
-                            observed_reset,
-                        )
-                        .await;
-                        Step::Finished
-                    }
+                    _ => error,
                 }
             }
             Err(err) => {
                 tracing::warn!(
                     target: "bifrost.sync.changes",
-                    account = ?account_id,
+                    account = ?ctx.account_id,
                     scope = ?scope,
                     error = %err,
                     "deferred inventory failed; restarting the scope"
@@ -2482,20 +2330,69 @@ async fn walk_deferred_item(
                 // transient store failure (a lineage begin's, say) must not
                 // cost a folder its sync. The scoped restart retries under its
                 // own bounded budget and terminates the scope when spent.
-                ctx.recover_walk(
-                    crate::engine_errors::restart_scope_error(
-                        scope.clone(),
-                        bifrost_types::AccountOperation::EstablishCursor,
-                    ),
-                    walked_generation,
-                    (scope, inventory.epoch, stamp),
-                    inventory.fence,
-                    observed_reset,
+                crate::engine_errors::restart_scope_error(
+                    scope.clone(),
+                    bifrost_types::AccountOperation::EstablishCursor,
                 )
-                .await;
-                Step::Finished
             }
+        };
+        // The item still names the incarnation that walked, even if a
+        // replacement won the slot between releasing the owner and dispatch.
+        ctx.recover_walk(
+            error,
+            item.provenance,
+            (scope.clone(), inventory.epoch, stamp),
+            inventory.fence,
+            observed_reset,
+        )
+        .await;
+        Step::Finished
+    }
+
+    async fn refresh_memberships(&self, memberships: &AsyncMutex<()>) -> Step {
+        let ctx = &self.ctx;
+        let _turn = tokio::select! {
+            biased;
+            () = ctx.shutdown.cancelled() => return Step::Finished,
+            turn = memberships.lock() => turn,
+        };
+        // The account and the topology it belongs to, read in one
+        // cut: a cutover swaps the handle and advances the
+        // generation together, so this refresh can never link an
+        // old account's memberships into the replaced topology.
+        let (generation, current) = ctx
+            .cursors
+            .topology_generation_with(|| ctx.current.load_full());
+        // Give each listing its own budget once it has the turn.
+        // Push routing is best effort. A stalled listing must let
+        // later folders start without repeating this establishment.
+        let linked = tokio::select! {
+            biased;
+            () = ctx.shutdown.cancelled() => return Step::Finished,
+            () = tokio::time::sleep(ctx.reopen_step_wait) => {
+                tracing::warn!(
+                    target: "bifrost.sync.changes",
+                    account = ?ctx.account_id,
+                    scope = ?self.scope,
+                    timeout = ?ctx.reopen_step_wait,
+                    "deferred inventory: membership refresh timed out"
+                );
+                return Step::Finished;
+            }
+            result = link_discovered_memberships_at(
+                current.as_ref().as_ref(), &ctx.cursors, generation,
+            ) => result,
+        };
+        if let Err(err) = linked {
+            tracing::warn!(
+                target: "bifrost.sync.changes",
+                account = ?ctx.account_id,
+                scope = ?self.scope,
+                error = %err,
+                "deferred inventory: membership refresh failed"
+            );
         }
+        Step::Finished
     }
 }
 
@@ -2564,18 +2461,13 @@ async fn reread_deferred(
         Err(ChangeRead::Failed(Error::SchemaIncompatible)) => return Reread::Unreadable,
         Err(ChangeRead::Failed(_)) => return Reread::Failed,
     };
-    // A row outside the migration window is as unreadable as one that failed
-    // to decode, and must not reach the provider's inventory hooks.
-    if lane.checkpoint.as_ref().is_some_and(|cursor| {
-        crate::engine_errors::classify_envelope(
-            cursor,
-            crate::engine_errors::CursorOrigin::Stored,
-            bifrost_types::AccountOperation::EstablishCursor,
-            scope,
-        )
-        .is_err()
-    }) {
-        return Reread::Unreadable;
+    // The listener rechecks under its owner before any retirement.
+    if let Some(cursor) = &lane.checkpoint {
+        match StoredCursor::classify(account, scope, cursor) {
+            Ok(StoredCursor::Resume) => {}
+            Ok(StoredCursor::ResetAccount) => return Reread::Unreadable,
+            Ok(StoredCursor::RestartScope) | Err(_) => return Reread::Listener,
+        }
     }
     let generations = lane.generations();
     let (kind, reason) = match lane.checkpoint {
@@ -2589,7 +2481,7 @@ async fn reread_deferred(
             if !resumable {
                 return Reread::Listener;
             }
-            let reason = super::establish::inventory_resume_demand(&cursor);
+            let reason = super::establish::inventory_resume_demand(account, &cursor);
             (DeferredKind::Resume(cursor), reason)
         }
     };

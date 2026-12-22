@@ -102,9 +102,7 @@ pub(super) struct ScriptedRest {
     /// REST and aux request answers from the script, and an exhausted
     /// script panics rather than reaching the network.
     wire: Option<Arc<bifrost_net::test_support::ScriptedDispatch>>,
-    /// The `AccountNet` bound to `wire`. Preferred over the client's own
-    /// `account_net` slot while scripting is active, so a client derived
-    /// AFTER the script was installed still answers from it.
+    /// Every derived client uses this registration while scripting is active.
     wire_net: Option<AccountNet>,
     requests: Vec<RestRequest>,
     aux_requests: Vec<AuxRequest>,
@@ -224,6 +222,19 @@ impl ScriptedDownload {
 }
 
 impl GraphClient {
+    /// Wire fixtures bypass the account factory. Open their scripted
+    /// registration at its supplied id before constructing the test account.
+    pub(crate) fn with_account_net(
+        net: AccountNet,
+        api_base: impl Into<String>,
+        source: Arc<dyn bifrost_net::TokenSource>,
+    ) -> Self {
+        let id = net.account().clone();
+        Self::with_net(net, api_base, source)
+            .open_transport(id)
+            .unwrap()
+    }
+
     pub(super) fn record_aux(
         &self,
         method: &str,
@@ -418,10 +429,7 @@ impl GraphClient {
             .requests()
     }
 
-    /// The scripted transport, when one is installed. Resolved through the
-    /// SHARED scripting state rather than this client's own `account_net`
-    /// slot, so a client derived after the script was installed still
-    /// answers from it.
+    /// Look up the scripted transport in the shared scripting state.
     pub(super) fn scripted_net(&self) -> Option<AccountNet> {
         self.inner
             .scripted

@@ -41,6 +41,11 @@ impl CollectionSnapshot {
 pub struct DavCollectionAccount<D: Dialect>(PhantomData<D>);
 
 impl<D: Dialect> DavCollectionAccount<D> {
+    // Version 1 named resources relative to the request URL. Its ids are
+    // disowned, so a retired version resets the account.
+    pub const PAYLOAD: PayloadSchema =
+        PayloadSchema::new(D::PROTOCOL_KIND, PayloadVersion::new(D::CURSOR_VERSION));
+
     pub fn validate_scope(
         scope: &CursorScope,
         operation: AccountOperation,
@@ -210,16 +215,11 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 .builder(D::DAV.protocol(), AccountOperation::SyncChanges)
                 .scope(ErrorScope::Cursor(cursor.scope.clone()))
         };
-        // Version 1 named resources relative to the request URL. Its ids are
-        // disowned, so the default meaning of a retired version (reset the
-        // account) is the right one for it.
-        let view = PayloadSchema::new(D::PROTOCOL_KIND, PayloadVersion::new(D::CURSOR_VERSION))
-            .open(cursor)
-            .map_err(|fault| {
-                scoped(fault)
-                    .try_build()
-                    .expect("valid cursor header fault")
-            })?;
+        let view = Self::PAYLOAD.open(cursor).map_err(|fault| {
+            scoped(fault)
+                .try_build()
+                .expect("valid cursor header fault")
+        })?;
         let decoded =
             decode_snapshot(D::CURSOR_MAGIC, D::DAV.label(), &view.bytes).map_err(|error| {
                 scoped(CursorDecodeFault::Malformed)

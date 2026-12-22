@@ -87,6 +87,19 @@ fn account(shared_fails: bool) -> common::StubAccount {
     account_with(shared_fails, true)
 }
 
+/// Let the backfill finish empty, so no sweep waits out its turn.
+fn finish_backfill(stub: &mut common::StubAccount) {
+    stub.partition_hook = Some(Arc::new(|scope, _partition| {
+        vec![InventoryEvent::Done(
+            bifrost_types::InventoryCompletion::complete(
+                bifrost_types::CoverageDomain::full(scope.clone()),
+                None,
+                bifrost_types::PartitionEnd::Exhausted,
+            ),
+        )]
+    }));
+}
+
 /// A store holding the account demand an account clear leaves.
 async fn seeded(id: &AccountId) -> Arc<InMemoryCheckpointStore> {
     let store = Arc::new(InMemoryCheckpointStore::new());
@@ -681,6 +694,525 @@ async fn an_abandoned_attempt_ends_incomplete_after_its_staged_pages() {
     );
     pausing.abort();
     drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// The sweep's walk leaves the scope's live lane alone: mail that arrives
+/// during it reaches the consumer before the End. The same walk still
+/// completes, installs the rebased cursor over the position the live lane
+/// reached, and has the live lane replay from it at once.
+#[tokio::test(start_paused = true)]
+async fn new_mail_arrives_while_a_sweep_is_walking() {
+    let id = AccountId("rebaseline-live-beside".into());
+    let store = seeded(&id).await;
+    let (open, hold) = tokio::sync::watch::channel(false);
+    let mut stub = account(false);
+    stub.rebaseline_hold = Some(hold);
+    let object = bifrost_types::ListedObject {
+        id: bifrost_types::ObjectId("kept".into()),
+        thread_id: None,
+        memberships: Vec::new(),
+        flags: ["\\Seen".to_owned()].into_iter().collect(),
+    };
+    let listed = object.clone();
+    let complete = stub.rebaseline_hook.take().expect("a completing walk");
+    stub.rebaseline_hook = Some(Arc::new(move |cursor| {
+        let mut events = vec![InventoryEvent::Listed(bifrost_types::ListingPage {
+            items: vec![listed.clone()],
+            server_latency: Duration::ZERO,
+            bytes_in: 0,
+        })];
+        events.extend(complete(cursor));
+        events
+    }));
+    finish_backfill(&mut stub);
+    let replayed = Arc::new(std::sync::Mutex::new(None));
+    let replay = Arc::clone(&replayed);
+    let calls = Arc::clone(&stub.rebaseline_calls);
+    // Every poll moves the live position, so the one under the End is not the
+    // one the walk began at.
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    stub.changes_hook = Some(Arc::new(move |cursor| {
+        let poll = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if cursor.server_state.bytes == REBASED {
+            replay
+                .lock()
+                .unwrap()
+                .get_or_insert_with(tokio::time::Instant::now);
+        }
+        vec![
+            SyncEvent::Batch(bifrost_types::Batch {
+                items: vec![Change::ObjectChange(bifrost_types::ObjectChange {
+                    id: bifrost_types::ObjectId("arrived".into()),
+                    kind: bifrost_types::ObjectChangeKind::Created,
+                })],
+                page_boundary: bifrost_types::PageBoundary::Page,
+                server_latency: Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: None,
+            }),
+            SyncEvent::Done(Some(Checkpoint::Change(common::cursor_for(
+                &cursor.scope,
+                format!("live {poll}").as_bytes(),
+            )))),
+        ]
+    }));
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let mut began = false;
+    tokio::time::timeout(Duration::from_secs(600), async {
+        loop {
+            let event = receiver.recv().await.expect("open");
+            assert_eq!(end_of(&event), None, "the walk is held");
+            began |= begins(&event);
+            if let Some(token) = event.ack_token().cloned() {
+                let _ = engine.ack(&id, token).await;
+            }
+            if began
+                && let SyncEvent::Batch(batch) = event.event.as_ref()
+                && batch.items.iter().any(|item| {
+                    matches!(item, Change::ObjectChange(change)
+                        if change.id.0 == "arrived"
+                            && change.kind == bifrost_types::ObjectChangeKind::Created)
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the live lane publishes while the sweep is open");
+    open.send(true).expect("hold");
+    let mut staged = Vec::new();
+    let end = loop {
+        let event = tokio::time::timeout(Duration::from_secs(600), receiver.recv())
+            .await
+            .expect("an End")
+            .expect("open");
+        if let SyncEvent::Batch(batch) = event.event.as_ref()
+            && let [Change::Rebaseline(Rebaseline::Entries { .. }), items @ ..] =
+                batch.items.as_slice()
+        {
+            staged.extend(items.iter().map(|item| match item {
+                Change::Rebaseline(Rebaseline::Listed(object)) => object.clone(),
+                other => panic!("only listed objects are staged: {other:?}"),
+            }));
+        }
+        if let Some(complete) = end_of(&event) {
+            assert!(complete, "the live lane's progress does not void the walk");
+            break event;
+        }
+    };
+    let ended = tokio::time::Instant::now();
+    assert_eq!(staged, [object], "the stage holds what the walk listed");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        end.checkpoint,
+        Some(Checkpoint::Change(common::cursor_for(&inbox(), REBASED)))
+    );
+    assert!(matches!(
+        engine
+            .ack(&id, end.ack_token().cloned().expect("token"))
+            .await
+            .expect("ack"),
+        AckOutcome::RebaselineSettled { .. }
+    ));
+    // The End took the arrival back; the replay brings it again.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = receiver.recv().await.expect("open");
+            if let SyncEvent::Batch(batch) = event.event.as_ref()
+                && batch.items.iter().any(|item| {
+                    matches!(item, Change::ObjectChange(change)
+                        if change.id.0 == "arrived"
+                            && change.kind == bifrost_types::ObjectChangeKind::Created)
+                })
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the arrival comes back");
+    let replayed = replayed.lock().unwrap().expect("a drive from the rebase");
+    assert!(replayed - ended < Duration::from_secs(1));
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// The splice shares the drive lease with polls and pushes: a finished walk
+/// waits for a drive in flight, so no drive extends the position the End
+/// replaced. A pause ends that wait.
+#[tokio::test(start_paused = true)]
+async fn the_splice_waits_for_the_drive_in_flight() {
+    use crate::Control as _;
+    for paused in [false, true] {
+        let id = AccountId(format!("rebaseline-splice-lease-{paused}"));
+        let store = seeded(&id).await;
+        let stub = account(false);
+        let calls = Arc::clone(&stub.rebaseline_calls);
+        let engine = SyncEngine::builder(Arc::clone(&store) as Arc<crate::DynCheckpointStore>)
+            .build()
+            .expect("engine");
+        let control = engine
+            .attach(
+                id.clone(),
+                Arc::new(common::StubFactory::queue(vec![Arc::new(stub)])),
+            )
+            .await
+            .expect("attach");
+        let slot = engine.slot(&id).expect("slot");
+        let lease = slot.cursors.claim_drive(&inbox()).await;
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        tokio::time::timeout(Duration::from_secs(1800), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the walk needs no lease");
+        let quiet = tokio::time::Instant::now() + Duration::from_secs(120);
+        while let Ok(event) = tokio::time::timeout_at(quiet, receiver.recv()).await {
+            assert_eq!(
+                end_of(&event.expect("open")),
+                None,
+                "a drive holds the lease"
+            );
+        }
+        let mut lease = Some(lease);
+        let pausing = paused.then(|| tokio::spawn(async move { control.pause().await }));
+        if !paused {
+            lease = None;
+        }
+        let complete = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let event = receiver.recv().await.expect("open");
+                if let Some(complete) = end_of(&event) {
+                    break complete;
+                }
+            }
+        })
+        .await
+        .expect("an End");
+        assert_eq!(complete, !paused);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        if let Some(pausing) = pausing {
+            pausing.abort();
+        }
+        drop(lease);
+        drop(receiver);
+        engine.detach(&id).await.expect("detach");
+    }
+}
+
+/// An account with many folders to verify walks two at a time, so the polls
+/// keep the other sync permits. A folder left out gets its turn as soon as
+/// one ends. A provider that can spare fewer walks beside its polls (an IMAP
+/// session pool) gets fewer.
+#[tokio::test(start_paused = true)]
+async fn at_most_two_sweeps_of_an_account_walk_at_once() {
+    for (spare, walks) in [
+        (None, 2),
+        (std::num::NonZeroUsize::new(1), 1),
+        (std::num::NonZeroUsize::new(5), 2),
+    ] {
+        let id = AccountId(format!("rebaseline-two-at-once-{spare:?}"));
+        let folders: Vec<_> = (0..4)
+            .map(|n| CursorScope::Folder(FolderId(format!("folder-{n}"))))
+            .collect();
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        let (open, hold) = tokio::sync::watch::channel(false);
+        let mut stub = account(false);
+        stub.topology = None;
+        stub.scopes = folders.clone();
+        stub.rebaseline_hold = Some(hold);
+        stub.establishment_concurrency = spare;
+        finish_backfill(&mut stub);
+        let calls = Arc::clone(&stub.rebaseline_calls);
+        let engine = attach(&id, &store, stub).await;
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        let window = tokio::time::Instant::now() + Duration::from_secs(1800);
+        while let Ok(event) = tokio::time::timeout_at(window, receiver.recv()).await {
+            let event = event.expect("open");
+            assert_eq!(end_of(&event), None, "the walks are held");
+            if let Some(token) = event.ack_token().cloned() {
+                let _ = engine.ack(&id, token).await;
+            }
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), walks);
+        open.send(true).expect("hold");
+        let mut swept = std::collections::HashSet::new();
+        while swept.len() < folders.len() {
+            let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+            swept.insert(end.scope.cursor().cloned().expect("a folder's End"));
+            let _ = engine
+                .ack(&id, end.ack_token().cloned().expect("token"))
+                .await
+                .expect("ack");
+        }
+        drop(receiver);
+        engine.detach(&id).await.expect("detach");
+    }
+}
+
+/// A walk that proves too little stops at the page that says so, and the next
+/// one waits at least as long as this one ran, up to an hour: a mailbox that
+/// can never be verified must not spend all its quota on trying.
+#[tokio::test(start_paused = true)]
+async fn an_unproven_walk_stops_at_once_and_waits_out_its_cost() {
+    for (warned, cost, wait) in [(true, 1000, 1000), (false, 1000, 1000), (true, 9000, 3600)] {
+        let (cost, wait) = (Duration::from_secs(cost), Duration::from_secs(wait));
+        let id = AccountId(format!("rebaseline-unproven-{warned}"));
+        let store = seeded(&id).await;
+        let (open, hold) = tokio::sync::watch::channel(false);
+        let mut stub = account(false);
+        stub.rebaseline_hold = Some(hold);
+        stub.rebaseline_hook = Some(Arc::new(move |cursor| {
+            let unproven = if warned {
+                InventoryEvent::Warning(bifrost_types::Warning::user_safe(
+                    bifrost_types::WarningKind::Other,
+                    "one message cannot be represented",
+                ))
+            } else {
+                // A page of a selection other than the installed cursor's.
+                let InventoryEvent::Batch(mut page) =
+                    page_of(&cursor.scope, "foreign", bifrost_types::PageBoundary::Page)
+                else {
+                    unreachable!()
+                };
+                page.identity = Some(bifrost_types::IdentityGeneration(vec![1]));
+                InventoryEvent::Batch(page)
+            };
+            vec![
+                unproven,
+                page_of(&cursor.scope, "after", bifrost_types::PageBoundary::Page),
+            ]
+        }));
+        let engine = attach(&id, &store, stub).await;
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        let mut began = None;
+        let mut ended = None;
+        let retried = tokio::time::timeout(Duration::from_secs(20_000), async {
+            loop {
+                let event = receiver.recv().await.expect("open");
+                assert!(
+                    !lists(&event, "after").0 && !lists(&event, "foreign").0,
+                    "the walk went on"
+                );
+                if begins(&event) {
+                    if ended.is_some() {
+                        break tokio::time::Instant::now();
+                    }
+                    began = Some(tokio::time::Instant::now());
+                    tokio::time::sleep(cost).await;
+                    open.send(true).expect("hold");
+                }
+                if let Some(complete) = end_of(&event) {
+                    assert!(!complete);
+                    ended = Some(tokio::time::Instant::now());
+                }
+            }
+        })
+        .await
+        .expect("a retry");
+        let (began, ended) = (began.expect("a Begin"), ended.expect("an End"));
+        assert!(ended - began >= cost);
+        let waited = retried - ended;
+        assert!(
+            waited >= wait && waited < wait + Duration::from_secs(120),
+            "{waited:?}"
+        );
+        drop(receiver);
+        engine.detach(&id).await.expect("detach");
+    }
+}
+
+/// A reattach that stages a demand over a delivered End and then aborts puts
+/// the old demand back. Its End still settles it, whether acknowledged after
+/// the abort or while the reattach was undecided, and the scope is not swept
+/// again. The account demand keeps the writer re-evaluating meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_end_outlives_an_aborted_staged_demand() {
+    for acked_while_staged in [false, true] {
+        let id = AccountId(format!(
+            "rebaseline-held-through-abort-{acked_while_staged}"
+        ));
+        let store = seeded(&id).await;
+        let stub = account(false);
+        let calls = Arc::clone(&stub.rebaseline_calls);
+        let engine = attach(&id, &store, stub).await;
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+        let token = end.ack_token().cloned().expect("token");
+        let slot = engine.slot(&id).expect("slot");
+        let writer = slot.writer();
+        let attempt = crate::engine::ReattachAttempt::for_test(9);
+        writer
+            .prepare_selection_resets(
+                attempt,
+                vec![(inbox(), slot.coverage.scope_fence(&inbox()))],
+            )
+            .await
+            .expect("staged");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        if acked_while_staged {
+            assert_eq!(
+                engine.ack(&id, token.clone()).await.expect("ack"),
+                AckOutcome::RebaselinePending
+            );
+        }
+        assert!(writer.reattach_abort(attempt).await);
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        if !acked_while_staged {
+            assert!(matches!(
+                engine.ack(&id, token).await.expect("ack"),
+                AckOutcome::RebaselineSettled { .. }
+            ));
+        }
+        assert!(
+            !demands(&store, &id)
+                .await
+                .contains(&RebaselineTarget::Scope(inbox())),
+            "the End settled the restored demand"
+        );
+        drop(receiver);
+        engine.detach(&id).await.expect("detach");
+    }
+}
+
+/// Folders whose long sweeps keep failing take turns with the others: a
+/// healthy folder is swept although there are always failing ones ready.
+#[tokio::test(start_paused = true)]
+async fn failing_folders_do_not_keep_a_healthy_one_waiting() {
+    let id = AccountId("rebaseline-fair-slots".into());
+    let folders: Vec<_> = (0..7)
+        .map(|n| CursorScope::Folder(FolderId(format!("folder-{n}"))))
+        .collect();
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let walked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut stub = account(false);
+    stub.topology = None;
+    stub.scopes = folders.clone();
+    // Each walk runs longer than the one before, so that one has waited out
+    // its cost and is ready again when a slot comes free.
+    stub.rebaseline_delay = Some(|walk| Duration::from_secs(600 + 50 * walk as u64));
+    let log = Arc::clone(&walked);
+    stub.rebaseline_hook = Some(Arc::new(move |cursor| {
+        log.lock().unwrap().push(cursor.scope.clone());
+        vec![InventoryEvent::Warning(bifrost_types::Warning::user_safe(
+            bifrost_types::WarningKind::Other,
+            "one message cannot be represented",
+        ))]
+    }));
+    finish_backfill(&mut stub);
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let reader = tokio::spawn(async move { while receiver.recv().await.is_ok() {} });
+    tokio::time::sleep(Duration::from_secs(6000)).await;
+    let walked = walked.lock().unwrap().clone();
+    for folder in &folders {
+        assert!(walked.contains(folder), "{folder:?} never ran: {walked:?}");
+    }
+    reader.abort();
+    engine.detach(&id).await.expect("detach");
+}
+
+/// Once every receiver of the Begin is gone, or a topology cut had the stage
+/// discarded, the attempt is of no use: it ends and another walk starts. The
+/// provider may not have answered yet, or the walk may be waiting for a live
+/// drive to finish.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_ends_once_no_end_can_follow() {
+    for (waits_for_drive, cut) in [(false, false), (true, false), (false, true), (true, true)] {
+        let id = AccountId(format!("rebaseline-over-{waits_for_drive}-{cut}"));
+        let store = seeded(&id).await;
+        let (_never, hold) = tokio::sync::watch::channel(false);
+        let mut stub = account(false);
+        if !waits_for_drive {
+            stub.rebaseline_hold = Some(hold);
+        }
+        let calls = Arc::clone(&stub.rebaseline_calls);
+        let engine = attach(&id, &store, stub).await;
+        let slot = engine.slot(&id).expect("slot");
+        let lease = if waits_for_drive {
+            Some(slot.cursors.claim_drive(&inbox()).await)
+        } else {
+            None
+        };
+        // The next one subscribes before the last one leaves.
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        for walks in 1..=2 {
+            tokio::time::timeout(Duration::from_secs(1800), async {
+                while !begins(&receiver.recv().await.expect("open")) {}
+            })
+            .await
+            .expect("a Begin for this receiver");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), walks);
+            if cut {
+                slot.coverage.void_open_rebaseline_terminals();
+            } else {
+                receiver = engine.account_changes_stream(&id).expect("subscribe");
+            }
+        }
+        drop(lease);
+        engine.detach(&id).await.expect("detach");
+    }
+}
+
+/// A finished walk can wait long for a live drive that does not end. It gives
+/// its slot back first, so another folder is repaired meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_walk_waiting_for_a_drive_leaves_its_slot_to_others() {
+    let id = AccountId("rebaseline-slot-while-leased".into());
+    let folders: Vec<_> = (0..3)
+        .map(|n| CursorScope::Folder(FolderId(format!("folder-{n}"))))
+        .collect();
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let mut stub = account(false);
+    stub.topology = None;
+    stub.scopes = folders.clone();
+    finish_backfill(&mut stub);
+    let engine = attach(&id, &store, stub).await;
+    let slot = engine.slot(&id).expect("slot");
+    let leases = (
+        slot.cursors.claim_drive(&folders[0]).await,
+        slot.cursors.claim_drive(&folders[1]).await,
+    );
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let (end, _) = until_complete_end(&engine, &id, &mut receiver, true).await;
+    assert_eq!(end.scope.cursor(), Some(&folders[2]));
+    drop(leases);
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
+/// What a walk cost says nothing about a folder whose continuation was
+/// replaced since: the new one is not made to wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_continuation_does_not_wait_out_an_old_walks_cost() {
+    let id = AccountId("rebaseline-backoff-replaced".into());
+    let store = seeded(&id).await;
+    let (open, hold) = tokio::sync::watch::channel(false);
+    let mut stub = account_with(false, false);
+    stub.rebaseline_hold = Some(hold);
+    finish_backfill(&mut stub);
+    let calls = Arc::clone(&stub.rebaseline_calls);
+    let engine = attach(&id, &store, stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    let reader = tokio::spawn(async move { while receiver.recv().await.is_ok() {} });
+    let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(4500)).await;
+    assert_eq!(count(), 1);
+    open.send(true).expect("hold");
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(count(), 1, "the failed walk is waited out");
+    let slot = engine.slot(&id).expect("slot");
+    slot.coverage.raise_scope_fence(&inbox());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(count() > 1);
+    reader.abort();
     engine.detach(&id).await.expect("detach");
 }
 

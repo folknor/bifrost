@@ -614,6 +614,7 @@ impl Campaign {
     pub(crate) fn record_item(
         &mut self,
         item: ItemOutcome<MutationSuccess>,
+        account: &dyn Account,
         submission: &mut Submission,
         throttles: &crate::throttle::ThrottleBucket,
         account_id: &AccountId,
@@ -690,6 +691,7 @@ impl Campaign {
         };
         if let Some((directive, error)) = classify_item_outcome(
             item,
+            matches!(self.op, BulkPipelineOp::Move { .. }).then_some(account),
             &mut self.outcomes,
             &mut submission.retry_ids,
             &mut self.dedupe_count,
@@ -1519,15 +1521,17 @@ fn keep_longer_advice(current: &mut Option<RetryAdvice>, candidate: RetryAdvice)
 ///     structured error plus directive target for the reopen listener.
 ///   - terminal -> `FailedTerminal`.
 /// - `Uncertain { error }` -> read-back where source identity can verify the
-///   write. EWS moves remain unresolved. This holds even if the carried
+///   write. Moves without that identity remain unresolved even if the carried
 ///   recovery says retryable; the uncertainty lane exists precisely
 ///   to avoid blindly replaying writes whose first attempt may have
 ///   landed. Reconcile dedupe, engine and terminal guidance protects such
 ///   uncertain targets from desired-state reassertion after observation.
 ///   An explicit `Engine(_)` recovery on an uncertain item is also
-///   returned for forwarding; the item itself stays in read-back.
+///   returned for forwarding independently of the item's read-back status.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_item_outcome(
     item: ItemOutcome<MutationSuccess>,
+    move_account: Option<&dyn Account>,
     outcomes: &mut HashMap<bifrost_types::ObjectId, MutationBucket>,
     retry_ids: &mut Vec<bifrost_types::ObjectId>,
     dedupe_count: &mut u64,
@@ -1632,8 +1636,8 @@ pub(crate) fn classify_item_outcome(
         ItemOutcome::Uncertain(uncertain) => {
             throttles.observe(account_id, &uncertain.error);
             let id = uncertain.item;
-            let bucket = if uncertain.error.protocol() == Some(bifrost_types::Protocol::Ews)
-                && uncertain.error.operation() == Some(bifrost_types::AccountOperation::BulkMove)
+            let bucket = if move_account
+                .is_some_and(|account| !account.can_read_back_move(&id, &uncertain.error))
             {
                 // The source id cannot address the moved item. Outlook users
                 // need an unresolved outcome until destination evidence exists.
@@ -1954,7 +1958,7 @@ mod campaign_tests {
     }
 
     #[test]
-    fn ews_move_report_retains_acknowledgements_and_omits_source_readback() {
+    fn move_report_honors_the_accounts_source_readback_decision() {
         use bifrost_types::{
             AccountErrorBuilder, AccountOperation, AttemptCause, BatchUncertain, Cause, FolderId,
             PrimaryCause, Protocol, TransmissionState, TransportCause, TransportErrorKind,
@@ -1971,13 +1975,15 @@ mod campaign_tests {
             ObjectId("unknown".into()),
             ObjectId("lost".into()),
         ];
+        let mut account = crate::test_common::StubAccount::new(Vec::new());
+        account.can_read_back_move = |target, _| target.0 != "lost";
         let mut campaign = Campaign::new(
             targets.clone().into(),
             BulkPipelineOp::Move {
                 destination: MembershipScope::Folder(FolderId("destination".into())),
                 source: None,
             },
-            &crate::test_common::StubAccount::new(Vec::new()),
+            &account,
             &account_id,
             &vendor,
             &crate::types::EngineConfig::default(),
@@ -1991,12 +1997,12 @@ mod campaign_tests {
             None,
         )))
         .operation(AccountOperation::BulkMove)
-        .protocol(Protocol::Ews)
+        .protocol(Protocol::Graph)
         .push_cause(Cause::Attempt(AttemptCause::new(
             TransmissionState::InFlight,
         )))
         .try_build()
-        .expect("lost EWS move response");
+        .expect("lost move response");
         let throttles = crate::throttle::ThrottleBucket::new();
         for item in [
             ItemOutcome::Succeeded(BatchSuccess::new(
@@ -2013,7 +2019,7 @@ mod campaign_tests {
         ] {
             assert!(
                 campaign
-                    .record_item(item, &mut submission, &throttles, &account_id)
+                    .record_item(item, &account, &mut submission, &throttles, &account_id)
                     .is_some()
             );
         }
@@ -2082,6 +2088,7 @@ mod campaign_tests {
                 campaign
                     .record_item(
                         item,
+                        &account,
                         &mut submission,
                         &crate::throttle::ThrottleBucket::new(),
                         &account_id,
@@ -2323,10 +2330,11 @@ mod campaign_tests {
         let mut targets = ["first", "second", "duplicate"]
             .map(|id| ObjectId(id.into()))
             .to_vec();
+        let account = crate::test_common::StubAccount::new(Vec::new());
         let mut campaign = Campaign::new(
             targets.clone().into(),
             BulkPipelineOp::Destroy,
-            &crate::test_common::StubAccount::new(Vec::new()),
+            &account,
             &account_id,
             &vendor,
             &crate::types::EngineConfig::default(),
@@ -2362,6 +2370,7 @@ mod campaign_tests {
                 campaign
                     .record_item(
                         ItemOutcome::Failed(BatchFailure::new(id, error.clone())),
+                        &account,
                         &mut submission,
                         &throttles,
                         &account_id,
@@ -2392,10 +2401,11 @@ mod campaign_tests {
             Box::new(|_| String::new()),
         );
         let mut targets = vec![ObjectId("terminal".into()), ObjectId("blocked".into())];
+        let account = crate::test_common::StubAccount::new(Vec::new());
         let mut campaign = Campaign::new(
             targets.clone().into(),
             BulkPipelineOp::Destroy,
-            &crate::test_common::StubAccount::new(Vec::new()),
+            &account,
             &account_id,
             &vendor,
             &crate::types::EngineConfig::default(),
@@ -2415,6 +2425,7 @@ mod campaign_tests {
                 campaign
                     .record_item(
                         ItemOutcome::Failed(BatchFailure::new(id, error)),
+                        &account,
                         &mut submission,
                         &throttles,
                         &account_id,
@@ -2456,6 +2467,7 @@ mod campaign_tests {
                     bifrost_types::ObjectId("a".into()),
                     error,
                 )),
+                None,
                 &mut outcomes,
                 &mut retry,
                 &mut dedupe,
@@ -2495,6 +2507,7 @@ mod campaign_tests {
         assert!(
             classify_item_outcome(
                 item,
+                None,
                 &mut outcomes,
                 &mut retries,
                 &mut dedupe,

@@ -226,15 +226,17 @@ impl BackfillScan {
             if entry.baseline.is_some_and(|baseline| baseline != watermark) && !entry.lost_pages {
                 entry.lost_pages = true;
                 tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
-                    "a previous backfill attempt lost pages; restarting from the beginning");
+                    "a previous backfill attempt lost pages; walking the scope again");
             }
             if fusion_owned.contains(&key.0)
                 && entry.retry.is_none()
                 && fusion_skipped.insert(key.0.clone())
             {
                 // A receipt imported before the first scan can already have
-                // invalidated the fusion walk's coverage.
-                if coverage.backfill_loss_outstanding(&key.0) {
+                // invalidated the fusion walk's coverage. Asked of the losses
+                // ever recorded: a consumer's permit may have settled this one
+                // since, which repairs the rows and re-reads nothing.
+                if coverage.backfill_ever_lost(&key.0) {
                     pending.push(key);
                     continue;
                 }
@@ -289,30 +291,23 @@ impl BackfillScan {
         // The previous attempt's baseline is checked once more before it is
         // replaced. `select` compared it, but the orchestrator can wait between
         // selection and here (other scopes, the subscriber gate), and a loss in
-        // that gap would otherwise be adopted as this walk's baseline: the walk
-        // would resume from the stored rows that sit past the hole and certify
-        // itself against the post-loss reading.
+        // that gap would otherwise be adopted as this walk's baseline unnoted.
         if entry.baseline.is_some_and(|baseline| baseline != watermark) && !entry.lost_pages {
             entry.lost_pages = true;
             tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
-                "a previous backfill attempt lost pages before this one began; restarting \
-                 from the beginning");
+                "a previous backfill attempt lost pages before this one began");
         }
-        // The same answer for a loss recorded before this walk began that no
-        // unbounded discard has repaired yet, whichever incarnation's walk lost
-        // it. The note above is per incarnation, so a scope omitted by one
-        // topology replacement and rediscovered by the next starts with no
-        // history: it would adopt the old walk's row past the hole (or its
-        // durable marker, and skip) while the old marker's ceilinged ack-path
-        // discard, which cannot see a walk that has read but not minted, is
-        // still on its way. Asked after the watermark read, so every loss this
-        // baseline counts is either repaired or visible here; a loss after it
-        // poisons this walk through the baseline instead.
+        // The same note for a loss recorded before this walk began that is not
+        // settled yet, whichever incarnation's walk lost the page: the note
+        // above is per incarnation, so a scope omitted by one topology
+        // replacement and rediscovered by the next starts with no history. It
+        // feeds the progress projection. What the walk may resume from is the
+        // writer's answer: the lane read that follows settles the loss first.
         if !entry.lost_pages && unrepaired_loss {
             entry.lost_pages = true;
             tracing::warn!(target: "bifrost.sync.backfill", scope = ?key.0,
-                "an earlier backfill attempt's lost pages are not yet repaired; restarting \
-                 from the beginning");
+                "an earlier backfill attempt lost pages; its rows are settled before this \
+                 walk resumes");
         }
         entry.baseline = Some(watermark);
         entry.phase = ScanPhase::Running;
@@ -333,10 +328,9 @@ impl BackfillScan {
             )
     }
 
-    /// The scan's own loss note. Production does not decide the restart on it:
-    /// the orchestrator asks the request map (`backfill_loss_authority`),
-    /// which knows whether a loss's rows are still there. The note feeds the
-    /// progress projection.
+    /// The scan's own loss note. Production does not decide the resume on it:
+    /// the writer's lane read does, which knows whether a loss's rows are
+    /// still there. The note feeds the progress projection.
     #[cfg(test)]
     pub(crate) fn restarts_from_scratch(&self, key: &ScanKey) -> bool {
         self.state
@@ -510,12 +504,11 @@ mod scan_projection_tests {
     }
 
     /// A rediscovered scope's new incarnation has no lost-page history, so an
-    /// earlier incarnation's unrepaired loss must still stop it resuming from
-    /// the rows past the hole: the old marker's late ceilinged discard cannot
-    /// see a walk that has read the rows but minted nothing.
+    /// earlier incarnation's unsettled loss must still show in its progress.
+    /// (What it may resume from is the writer's lane read to answer.)
     ///
-    /// Ablation: dropping the outstanding-request check from `begin_walk`
-    /// leaves the replacement's `restarts_from_scratch` false.
+    /// Ablation: dropping the standing-loss check from `begin_walk` leaves the
+    /// replacement's `restarts_from_scratch` false.
     #[test]
     fn an_earlier_incarnations_unrepaired_loss_restarts_the_replacement() {
         let mut scan = BackfillScan::default();
@@ -530,26 +523,43 @@ mod scan_projection_tests {
         scan.begin_walk(&replacement, &coverage);
         assert!(
             scan.restarts_from_scratch(&replacement),
-            "the old walk's loss is unrepaired, so its rows are not a resume position"
+            "the old walk's loss is not settled yet"
         );
 
-        // Only an unbounded successful discard repairs it (a ceilinged one
-        // leaves the request, pinned in the engine's discard tests), after
-        // which a further incarnation may resume.
-        let _ = coverage.finish_backfill_discard(&scope, None, true);
+        assert!(coverage.take_backfill_loss(&scope).is_some());
         let third = (scope, crate::cursor::ScopeIncarnation::for_test(3));
         scan.begin_walk(&third, &coverage);
         assert!(
             !scan.restarts_from_scratch(&third),
-            "an unbounded discard deleted the rows and settled the loss"
+            "a settled loss leaves the next incarnation nothing to note"
+        );
+    }
+
+    /// Fusion owns the first sighting of its scopes, unless a loss (debt a
+    /// saved receipt imported) already voided its coverage. A consumer's
+    /// permit can settle that loss before the first scan; the scope still owes
+    /// the walk.
+    ///
+    /// Ablation: asking `backfill_loss_outstanding` instead skips the scope.
+    #[test]
+    fn a_settled_loss_still_hands_a_fusion_owned_scope_to_the_walk() {
+        let mut scan = BackfillScan::default();
+        let coverage = PendingCoverage::new();
+        let scope = CursorScope::Account;
+        coverage.reopen_backfill_for_debt(&scope);
+        assert!(coverage.take_backfill_loss(&scope).is_some());
+        let key = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            scan.select(vec![key.clone()], &HashSet::from([scope]), now, &coverage),
+            vec![key]
         );
     }
 
     /// A fence raise alone (a lineage begin the store refused) leaves an
-    /// earlier loss unrepaired, so the replacement restarts for it. A
-    /// row-preserving reset also takes the request and owes a backfill purge in
-    /// its place, so the replacement's resume read finds the suspect rows
-    /// already gone and the walk need not restart. This test drives the
+    /// earlier loss unsettled, so the replacement notes it. A row-preserving
+    /// reset also takes the loss and owes a backfill purge in its place, so the
+    /// replacement's resume read finds the suspect rows already gone. This test drives the
     /// coverage alone; the writer half is pinned by
     /// `a_row_preserving_reset_carries_a_recorded_loss_as_a_purge`.
     #[test]
@@ -764,7 +774,7 @@ mod sequencing_tests {
     /// so a loss landing after those checks reopens the incarnation.
     ///
     /// The window is small and real: the writer refuses the completion marker and
-    /// discards the rows on exactly such a loss, and if the rescan adopts the same
+    /// settles the loss on exactly such an event, and if the rescan adopts the same
     /// event as its baseline it compares that reading against itself for ever - the
     /// two halves of one repair reading one event in opposite directions, with the
     /// scope never walked again for the rest of the attachment. `BackfillScan` takes
@@ -829,13 +839,9 @@ mod sequencing_tests {
     ///
     /// A departure sweep landing after a transient partition failure reaches nobody:
     /// `note_lost_pages` runs at a walk's END, and the next attempt takes the moved
-    /// reading as its own baseline, so it RESUMES past the hole, judges itself whole
-    /// and earns a durable marker. The discard request that loss raised then sits
-    /// outstanding until `detach` acts on it and deletes the marker the second walk
-    /// legitimately earned - a full re-walk on the next attach, once per flaky
-    /// partition, for as long as the provider keeps failing. The failed attempt's
-    /// baseline therefore SURVIVES the failure, and the rescan compares it exactly as
-    /// it compares a settled one.
+    /// reading as its own baseline. The failed attempt's baseline therefore SURVIVES
+    /// the failure, and the rescan compares it exactly as it compares a settled one,
+    /// so the loss shows in the scope's progress.
     #[tokio::test(start_paused = true)]
     async fn a_loss_after_a_failed_attempt_restarts_the_next_walk_from_scratch() {
         let scope = CursorScope::Type(ObjectType::Email);
@@ -873,9 +879,7 @@ mod sequencing_tests {
 
         assert!(
             scan.restarts_from_scratch(&key),
-            "the retry must start the walk over: resuming past the hole earns a durable \
-         marker while the discard request the loss raised waits for a repair that \
-         never comes, and detach then deletes the marker that walk earned"
+            "a loss after the failure belongs to the failed attempt, and is noted"
         );
     }
 }

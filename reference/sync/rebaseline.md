@@ -16,7 +16,8 @@ ids (see "Identity generations" in [stream.md](stream.md)).
 
 `run` reports the first failing step per script. `run_check` selects one id
 from `CHECKS`. The scripts check staged additions and removals, complete
-and empty sweeps, abandonment, topology verdicts and membership generations.
+and empty sweeps, live data during a sweep, abandonment, topology verdicts
+and membership generations.
 They compare the saved receipt and checkpoint with the End publication.
 They exercise one receiver in order and can't prove crash atomicity.
 `crates/sync/tests/stream_conformance.rs` shows the adapter and exercises
@@ -27,9 +28,13 @@ each script against consumers with deliberate defects.
 `SyncEngine::rebaseline_demands` reads the obligations for an attached or
 detached account. The writer records a scope demand before it installs a
 fresh Ready cursor or publishes establishment inventory from an absent row
-or an untrusted resume row. IMAP resumes from the original MODSEQ, which
-covers changes to the acknowledged prefix. Graph's nextLink gives no such
-guarantee. An outstanding scope demand keeps its identity through
+or an untrusted resume row. The engine asks
+[`Account::inventory_resume_covers_prefix`](../types/account.md#async-object-safe-surface)
+about the saved position at establishment and on deferred rereads.
+[IMAP folder resumes](../imap/sync.md#inventory-resume) keep the original
+MODSEQ. Graph's nextLink gives no such guarantee.
+
+An outstanding scope demand keeps its identity through
 establishment retries and reattach. A scope restart records a fresh identity
 in the ledger write that handles the retirement. An account clear replaces
 the previous demands with a fresh account demand in the same store operation
@@ -289,11 +294,21 @@ because these reads can carry memberships attributed to the previous
 primary. New hydration still routes by the object id through the
 replacement, including when the old primary is now a share.
 
+- **The walk reads as little as it can.** A sweep is not continued after an
+  interruption, so it has to fit in a session. A provider that can list what
+  exists and what can change yields `InventoryEvent::Listed` pages: ids with
+  their whole memberships and flags, and no content. The consumer reads only
+  what it lacks. Gmail does this ("Consumer rebaseline" in
+  [google/sync.md](../google/sync.md#consumer-rebaseline)), and one message
+  it can't serve no longer keeps its sweep incomplete. The other protocols
+  fetch entries by the page. The walk ends at the first page or warning that
+  makes it incomplete, and the next attempt then waits at least as long as
+  the failed walk ran, up to an hour.
 - **The backfill goes first.** A sweep refuses every backfill page of its
-  scope while it runs and cannot be continued once interrupted, and every
-  first attach owes one. So a sweep, whatever it is owed for, waits while the
-  scope's backfill is unfinished and gets further (`BackfillTurn` in
-  `cursor/coverage.rs`). An enterprise user expects the first download to
+  scope while it runs, every first attach owes one, and a sweep ahead of the
+  download would have the consumer read each message by itself. So a sweep,
+  whatever it is owed for, waits while the scope's backfill is unfinished and
+  gets further (`BackfillTurn` in `cursor/coverage.rs`). An enterprise user expects the first download to
   finish before the client reads the mailbox a second time.
 
   Getting further means a walk listed more items than any walk of the scope
@@ -303,15 +318,35 @@ replacement, including when the old primary is now a share.
   backfill another ten minutes. The worker asks before it starts an attempt,
   and the attempt asks again in the cut that closes the observation gate.
   While a sweep holds the gate the orchestrator does not start the scope's
-  walk, and a walk that was waiting for admission ends there. Two limits follow: an account whose backfill keeps failing and which
-  is never attached for ten minutes keeps its repair owed, and a Gmail mailbox
-  whose id listing alone takes longer than that can lose its turn before the
-  first message.
-- **Exclusion.** The attempt holds the scope's establishment owner and drive
-  lease (taken before scheduler admission) and its activity guard from before
-  Begin through the End or abandonment: no poll, push, fusion or
-  establishment publishes in the scope meanwhile. A pause, stop or
-  `checkpoint_now` abandons it.
+  walk, and a walk that was waiting for admission ends there. One limit follows: an account whose
+  backfill keeps failing and which is never attached for ten minutes keeps
+  its repair owed. A Gmail mailbox whose id listing alone takes longer than
+  that can lose its turn before the first message, which costs it one short
+  sweep.
+- **Exclusion.** The attempt holds the scope's establishment owner and its
+  activity guard from before Begin through the End or abandonment: no fusion
+  or establishment publishes in the scope meanwhile. It takes the scope's
+  drive lease for the splice only, after giving up its scheduler permit.
+  Polls and pushes publish during the walk, because an Outlook user expects
+  new mail while the mailbox is verified. A pause, stop or `checkpoint_now`
+  abandons the walk and the wait for the lease. Once the attempt has the
+  lease it waits for the writer's answer.
+- **Live data beside the walk.** The splice doesn't compare R with the live
+  position. R closes over the walk's own entries, the End replaces the domain
+  with exactly those, and the drives after it report everything since R
+  again. So a drive that ran during the walk must not have used up evidence
+  the continuation from R needs, which `Account::rebaseline_stream` asks of
+  the provider. Mail that arrived during the walk can be absent from the
+  stage. The End then takes it back until the next drive, which the attempt
+  asks for as soon as the End is out.
+- **Budget.** At most two attempts of an account walk at once, the scope that
+  waited longest first, and no more than `Account::establishment_concurrency`:
+  an IMAP walk keeps a session for its length, and at the default pool size a
+  second one would leave none to poll with. A walk that is done gives its slot
+  up before it waits for the drive lease. Each holds one sync permit while it walks, as a
+  backfill walk does, and gives it up only while delivery is full. An account
+  configured with a single sync permit, or two while two sweeps run, may get
+  no poll in before a walk is over. Provider calls run in the backfill class.
 - **Observation gate** (`ObservationGate` in `cursor/coverage.rs`). Begin
   closes the scope's gate and moves its epoch; the End or abandonment reopens
   it under a fresh epoch; a reset reopens it. A backfill page or marker and a
@@ -372,7 +407,8 @@ replacement, including when the old primary is now a share.
   it reached are the attempt's cohort. The provider's `rebaseline_stream`
   pages follow as checkpoint-free batches led by `Rebaseline::Entries {
   demand, attempt }`, through ordinary reservations, enqueued to the cohort
-  only. Begin and every page are published in the registry cut that rechecks
+  only. A listed object follows it as `Rebaseline::Listed`, an entry as
+  `Change::Inventory`. Begin and every page are published in the registry cut that rechecks
   the key and the domain (`CursorRegistry::with_continuation`, registry then
   delivery then coverage), so a view change voids the attempt rather than
   letting it speak for a view it did not walk. Complete means every page and
@@ -385,7 +421,10 @@ replacement, including when the old primary is now a share.
   whose receipt also names the demand and attempt (codec version 8).
   Observers and receivers that missed Begin get no complete End.
   An attempt that cannot complete sends a tokenless incomplete End to its
-  cohort and backs off (2 s doubling to 5 min) under a fresh attempt id.
+  cohort and backs off under a fresh attempt id: 2 s doubling to 5 min, and
+  no less than a failed walk took, up to an hour. A replaced continuation
+  starts without that wait. Until it has the drive lease, the attempt also ends
+  when its last cohort member leaves or a cut voids it.
   That holds however it ends, a panic or a cancellation included: an
   `AttemptGuard` armed before the Begin sends it on drop, then releases the
   gate, then the activity guard. Exactly one End follows a Begin that went
@@ -404,6 +443,9 @@ replacement, including when the old primary is now a share.
   while the demand id is still outstanding and the key and domain still hold;
   otherwise `AckOutcome::RebaselineStale` (a replayed receipt after a restart
   always is, and the scope is swept again; its row R is still made durable).
+  While a reattach has staged its own demand over the one the End names, the
+  End neither settles nor lapses: an acknowledgement answers
+  `RebaselinePending`, and an abort settles it against the restored demand.
   Durability: the acknowledgement first writes row R through the ordinary
   change acknowledgement; the stored row must be on the End's chain at or
   deeper than its position, else `RebaselinePending`, retried
@@ -433,15 +475,43 @@ replacement, including when the old primary is now a share.
   An Outlook user expects deleted mail to disappear even if the account
   sweep has already finished.
 
-Consumer contract. Between a Begin and its End nothing else publishes data
-into the domain (the lease and the gate exclude it). The attempt's tagged
-entries and removals are staged under the attempt, not applied. At a
-complete End, apply the stage, delete the domain's edges the stage does not
-hold, commit with the End's checkpoint, then acknowledge the End's token. An
-incomplete End, a Topology marker from a cutover, the end of the stream (a
-detach), or a restart discards the stage. A hydration result never creates an object or edge, and one for a
-domain object from a request issued before an applied complete End is
-discarded and re-requested.
+Consumer contract. The attempt's tagged entries, listed objects and removals
+are staged under the attempt, not applied. Live data can arrive in the same
+domain between a Begin and its End, on batches that `Rebaseline::Entries`
+doesn't lead. Apply it to the projection as always and leave the stage alone.
+At a complete End, apply the stage, delete the domain's edges the stage does
+not hold, what live data wrote included, commit with the End's checkpoint,
+then acknowledge the End's token. Three rules make that exact:
+
+- **A deleted edge takes the object's flags and other changeable state with
+  it.** The object can return as a bare membership (an IMAP arrival after R
+  that a drive already reported before the End), and state kept from before
+  may be out of date. Read it again. Content that never changes can stay.
+- **A listed object is complete without its content.** Held: set its
+  memberships and flags, and read nothing. Not held: create it, and record its
+  content as outstanding in the End's transaction. The acknowledgement doesn't
+  wait for that content. An object that was already waiting for it still is.
+  The flags stand on the same footing as hydrated ones, so a later label or
+  flag change updates or invalidates them the same way. A replayed `Created`
+  is a reason to read the object's memberships again, even for a held id:
+  Gmail can report a new message without its labels.
+- **What the user sees may lag the store.** A consumer can keep showing mail
+  the End took back until a later change or a short time limit settles it.
+  That is display only: reads, writes and comparisons use the committed
+  state. The limit is needed because the mail may be gone and never be
+  mentioned again.
+
+An incomplete End, a Topology marker from a cutover, the end of the stream (a
+detach), or a restart discards the stage.
+
+A read adds no object or edge by itself. It can when it answers a live change
+that reported the object, since a provider can report new mail without its
+memberships (Gmail, JMAP). The result then applies whole, edges included, but
+only while it is newer than the stream: if anything after the change it answers
+named the object, announced another generation of the scope or applied a
+complete End, discard it, and request it again if the object still stands. A
+late result would otherwise put archived mail back in the inbox, and nothing
+later would correct it.
 
 ### Live delivery gaps
 
@@ -470,8 +540,9 @@ the enumeration lacks).
   prefix through it. That is a dependency on the contract, not a check: an
   acknowledgement of a later position while the receiver holding earlier data
   has not committed it erases the evidence before the departure can see it.
-  A complete rebaseline End, when minted, certifies every live send before it
-  (the attempt's lease kept live sends out of it).
+  A complete rebaseline End, when minted, certifies every live send before
+  it: the End replaces what they wrote, and the continuation from R reports
+  again what the stage lacks.
 - **Gaps** are raised at a departure (front exposure beyond every live
   receiver) and at a readerless send of changes. A departure during detach
   teardown raises none, for the same reason the departure sweep is inert then

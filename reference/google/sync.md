@@ -68,16 +68,44 @@ the opened profile. The namespace key is the mailbox address in its
 case-insensitive form, and it contains `CursorScope::Account` even for an
 empty mailbox. People and Calendar operations sit outside this cursor.
 
-Consumer rebaseline treats a validated account cursor as covering all email
-objects and their authoritative label memberships, using the full inventory
-walk including Spam and Trash. It checks the live profile against the
-installed cursor before listing and again before the final page: users expect
-credentials rotated to another mailbox to stop a sweep before it can authorize
-removals. Pages and completion use the full account coverage domain and no
-separate identity generation. Each complete `Done`, empty mailbox included,
-has the change cursor built from the history id sampled before listing, so the
-engine can install it at End and the next live poll replays deletions of mail
-the sweep enumerated. Rebaseline pages have no cursor.
+### Consumer rebaseline
+
+A validated account cursor covers all email objects and their authoritative
+label memberships. The sweep (`account/listing.rs`) reads neither content nor
+headers: a Gmail message's content never changes and its flags are labels.
+
+1. Sample the profile and check it against the installed cursor. Users expect
+   credentials rotated to another mailbox to stop a sweep before it can
+   authorize removals.
+2. Fetch the label list, past the shared cache in both directions. A label
+   missing here would be missing from every message, so an answer without
+   `INBOX`, `STARRED` and `UNREAD`, which Gmail lists for every mailbox, ends
+   the sweep.
+3. List every id, then the ids under each label, eight labels at a time, all
+   with `includeSpamTrash=true`. An id only a label's listing holds is listed
+   too.
+4. Check the profile again, then yield the joined rows as
+   `InventoryEvent::Listed` pages and a complete `Done`. An empty mailbox
+   yields only the `Done`.
+
+`Done` has the change cursor built from the history id sampled first. The
+listings are read at different times, so the rows are a baseline and not a
+snapshot: a message moved between two listings can show both labels or
+neither. The history after that id reports each such change again, and
+deletions of mail the sweep listed.
+
+A label that can't be listed ends the sweep. If Gmail refused that user label
+alone and a fresh label list shows it is gone, the sweep goes on without it.
+Coverage is the full account domain with no identity generation.
+
+Cost: 5 quota units per 500 ids per label, and one request for a label with
+no mail. 100,000 messages with three labels each take about 4,000 units,
+where reading them takes 2,000,000. An account at Gmail's limit of 10,000
+labels spends 50,000 units on the labels alone.
+
+Two things are assumed of Gmail and not verified against it: a listing covers
+every message that matches it throughout its paging (the inventory walk
+assumes that too), and a label's listing holds every message that has it.
 
 ## Inventory, changes and hydration
 
@@ -116,8 +144,8 @@ the history feed reports it. Listing costs 5 quota units per 500 ids, against
 - A position of another mailbox, or one this build can't read, is refused.
 - A `messages.get` answered with another message is an obligation for the id
   that was asked for.
-- The rebaseline walk uses the same order. It shows nothing early and reports
-  no positions.
+- The sweep in [Consumer rebaseline](#consumer-rebaseline) is a separate walk
+  with no positions.
 
 Hydration failures in the walk split three ways:
 

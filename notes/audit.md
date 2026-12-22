@@ -34,40 +34,121 @@ Rules, as in the other findings documents:
 
 ### Defects
 
-#### AUD-90 - A rebaseline sweep cannot be continued, and stops new mail while it runs
+#### AUD-122 - Short sessions with a failing backfill never get their sweep
 
-**Live defect, severe on large mailboxes. Large. `sync`, `types`, and every
-account with `rebaseline_stream`.** Every first attach records a
-`MissingCheckpoint` demand, and every backfill page with entries records an
-`InventorySighting` one, so a sweep follows each cold start. The sweep lists and
-hydrates the whole scope again (about 5.5 hours for 100,000 Gmail messages, by
-quota arithmetic). `attempt` in `crates/sync/src/engine/rebaseline.rs` holds the
-scope's drive lease throughout, so no poll or push publishes: new mail does not
-arrive. A pause, `checkpoint_now`, detach or provider error discards all of it,
-and the next attempt starts from the beginning. The sweep now waits for the
-backfill, which only moves the problem behind the download. Traced, not run.
+**Latent. Small. `sync`.** A sweep waits while its scope's backfill is
+unfinished and got further in the last ten minutes (`BackfillTurn` in
+`crates/sync/src/cursor/coverage.rs`). If the backfill fails every time and the
+account is never attached for ten minutes, the repair stays owed, so mail
+deleted elsewhere stays visible. A Gmail sweep now takes about a minute, so for
+Gmail the sweep could go first, if the consumer lets the backfill fill in the
+objects it created without content. It would then have to be told which objects
+the backfill is going to deliver, or it reads each one by itself.
 
-It needs a design. Candidates: stage a sweep durably so it can continue; release
-the lease between pages; let a sweep compare ids first and hydrate only what the
-consumer lacks, which for Gmail costs seconds; skip the sweep on a first attach
-whose consumer says it holds nothing; or let a complete End also earn the
-backfill completion marker. The `BackfillTurn` limits in
-`reference/sync/rebaseline.md` go away with it.
+#### AUD-123 - A sweep that is not Gmail's still reads every entry again
 
-#### AUD-91 - Losing a page discards the backfill rows that precede it
+**Limit, not a defect. Medium. `jmap`, `imap`, `graph`.** Only Gmail lists
+without reading. JMAP, IMAP and Graph sweeps fetch entries by the page, start
+over after an interruption, and for one object they cannot represent stay
+incomplete for good, retried after as long as they ran, up to an hour. New mail
+arrives meanwhile. All three could yield `InventoryEvent::Listed`: JMAP
+`Email/get` with ids, mailboxes and keywords, IMAP `UID FETCH (UID FLAGS)`,
+Graph a delta query with a smaller `$select`. Measure first whether the time
+matters.
 
-**Live defect. Medium. `sync`.** A numbered receiver that departs holding
-unacknowledged pages records a loss, and the writer then deletes every backfill
-row of the scope (`discard_backfill`). That was free while a `Full` plan started
-over anyway. Now it throws away the stored position, so a consumer that
-reconnects its stream, or drops it just before `detach`, sends JMAP and Gmail
-back to the first message. The row need not go: a loss is always a live,
-unacknowledged publication, and for a plan of one partition a row acknowledged
-before the first lost publication ends before the hole. Record the lowest lost
-publication number with the request, and let the writer settle the request
-without deleting when the stored row's publication, or a row from an earlier
-attachment, precedes it. Check a row written while the loss was being recorded,
-and take this together with BUG-736.
+#### AUD-124 - Gmail label changes do not say that flags changed
+
+**Suspected. Small. `google`, consumer contract.** `changes_from_history` in
+`crates/google/src/account/changes.rs` reports a label change as a
+`ScopeChange` only. Gmail flags are labels (`\Seen` is the absence of
+`UNREAD`), so a consumer that applies the membership and keeps hydrated flags
+shows a message read elsewhere as unread for good. Either the changes stream
+adds an `Updated` for labels that carry a flag, or the contract says that a
+Gmail label change invalidates flags. Check what ratatoskr does. A message
+added to history without its labels has the same gap: `Created` arrives with no
+membership rows and nothing says they are missing.
+
+#### AUD-125 - An interrupted live drive can leave deleted mail visible for good
+
+**Live defect. Medium. `sync`, every snapshot-diff provider. Traced, not run.
+Older than the sweeps' overlap with live changes.** A drive publishes pages of
+arrivals without a checkpoint, the consumer applies them, and a pause or a
+provider error ends the drive before its checkpoint. If one of those messages
+is deleted before the next drive, that drive starts from a baseline that never
+held it, finds nothing to remove, and its acknowledged checkpoint certifies the
+earlier pages. No receiver left and nothing was sent unread, so no delivery gap
+is raised and no sweep is owed. IMAP is exposed in every strategy, with 128
+changes or more in one pass. JMAP can be too: a server may leave an object
+created and destroyed between two states out of the delta. Owe the scope a sweep
+when a drive that published changes ends without its checkpoint, or stage such
+pages until the checkpoint is ready.
+
+#### AUD-126 - CalDAV stores an event under a sync token that never held it
+
+**Live defect. Small. `caldav`, `dav-core`. Traced, not run. Not new.** A REPORT
+that returns an event beside a refused sibling makes `changes_from_cursor`
+(`crates/caldav/src/account.rs`) keep the old token but add the event to the
+snapshot it checkpoints. If the event is then deleted, the next REPORT from that
+token need not mention it, and it stays in the calendar for good. The first poll
+that gains a token has the same gap, since it samples the token before the
+listing; the repair walk brackets its listing for that reason. While the token
+stays behind, compare the snapshot with a full listing, or keep events the token
+does not cover marked until one confirms them.
+
+#### AUD-127 - An IMAP sweep of a large folder can fail every time
+
+**Suspected. Medium. `imap`. Traced, not run. Not new.** A sweep that gives its
+session back cannot continue (`WalkSession::ensure` in
+`crates/imap/src/account/inventory.rs`), and it gives it back whenever the
+64-page channel is full or a user opens a message on an exhausted pool. A folder
+with more than one band of 65,536 UIDs can hit that in every attempt, so its
+repair stays owed. With a MODSEQ the walk could select the folder again and go
+on, as the ordinary inventory does, if the count check at the end still holds
+over the gap.
+
+#### AUD-128 - A retained selection holds its session while its changes wait
+
+**Latent. Small. `imap`. Not new.** `run_held` in
+`crates/imap/src/account/changes.rs` publishes pages with the lease held. If a
+pass fills the stream and the consumer reads the first message from that same
+selection before taking the next page, both wait for each other. The other
+strategies put their pages aside and give the session back first. Here the lease
+also keeps the selection's generation alive until the checkpoint is out, so
+releasing it early needs the commit check the retained inventory walk uses.
+
+#### AUD-106 - A backfill acknowledgement sent before its receiver leaves can be withheld
+
+**Latent. Small. `sync`. Read from source, not run.** A consumer submits an
+acknowledgement and then drops its receiver. If the writer handles the request
+after the departure, the departure has already counted the page as lost, so the
+writer withholds the row and the page is walked again. The change lane judges
+this when the acknowledgement is submitted (`AckRequest::admitted_whole`); the
+backfill lane does not. A consumer that awaits the acknowledgement before
+dropping the receiver is not affected.
+
+#### AUD-107 - A backfill of more than 1,024 partitions cannot finish if acknowledgements wait for the end
+
+**Latent. `sync`. Read from source, not run.** Each partition keeps its own
+registration until it is acknowledged, and registering one more than
+`PENDING_BOUNDARY_CAP` in `crates/sync/src/cursor/coverage.rs` drops the oldest
+and counts it as a lost page, even if the consumer read it. A consumer that
+acknowledges everything at the completion marker never sees the marker: the walk
+is held to have lost a page and runs again, with backoff, for good.
+`reference/sync/backfill.md` "Backfill flow control" allows any acknowledgement
+schedule. Fixed plans over UID ranges can have that many partitions. Hold the
+walk back at the cap, or stop counting an evicted page that was read as lost.
+
+#### AUD-108 - Saved backfill tokens are cumulative for a restart that refuses them
+
+**Documentation defect, maybe a simplification. `sync`.**
+`reference/sync/backfill.md` "Backfill flow control" and the comment on
+`BoundaryEntry::subsumed` say that each page token stays whole so an application
+can save any one and acknowledge it after a crash. "Completion integrity across
+consumer replacement" says a prior attachment's backfill receipt is withheld
+before the claim lookup and imports nothing, and the writer does that. Decide
+which holds for backfill. If the second does, a backfill token need not encode
+its whole claim, and saved tokens stop growing with the square of the pages that
+carry debt.
 
 #### AUD-92 - Debt only a covering walk can close needs one uninterrupted walk
 
@@ -82,53 +163,14 @@ for open debt, so a repair that closes the debt completes the scope only at the
 next attach; and a complete rebaseline End carries no coverage report, so a sweep
 closes no debt either.
 
-#### AUD-93 - JMAP inventory claims coverage of ids the server left unanswered
+#### AUD-113 - Runtime schema test cites an attach-time refusal
 
-**Suspected. Small. `jmap`.** `email_walk` in `crates/jmap/src/sync/inventory.rs`
-drops an id that `Email/get` returns in neither `list` nor `notFound`, and still
-ends the walk as complete. The walk now stops reporting positions at that point,
-but nothing records the missing message. The rebaseline walk treats the same
-answer as a contract violation (`Repair::entries`). Raise an obligation, or end
-the walk the same way.
-
-#### AUD-5 - The engine learns what a retired cursor means too late
-
-**Latent defect. Medium. `types`, every account crate, `sync`. Land it before
-the next payload bump that resets a scope or an account. A bump that only
-migrates does not need it.**
-
-A provider now declares each payload bump in its `PayloadSchema`
-(`crates/types/src/cursor.rs`), but the engine meets the answer only at the
-first changes poll. Until then it installs the retired cursor as `Ready`. No
-tagged release has written a retired payload. Three cases go wrong:
-
-- An IMAP folder with a lineage and a payload needing an account reset:
-  `cursor_identity` answers `None`, so `ready_lineage` condemns the row and
-  restarts the folder alone. The evidence for the account reset is deleted.
-- Two retired Graph cursors under a scope reset, one a calendar with no
-  backfill completion marker. While the first scope is rebuilt, the calendar's
-  backfill calls `rebaseline_domain`, gets an error, and walks an ordinary
-  window without sighting repair. An event that leaves the window before the
-  calendar restarts, and is then deleted, stays with the user.
-- A returning folder whose stored row is the only evidence of an account reset:
-  `establish_if_absent` (`recovery/scoped.rs`) checks the outer envelope alone,
-  then deletes the row.
-
-Add a pure, fallible `Account` method that answers from the same schema, routed
-by scope in a composed account. Consult it at the raw attach preflight, before
-inventory detection, selection and lineage in establishment, and in
-`establish_if_absent`. A scope verdict must enter the classified retirement
-path, because attach contains only `DisableScope` errors. Test the three cases
-above, then declare Graph 2 to 5 as `ResetScope`: those bumps changed no ids.
-
-#### AUD-9 - The engine decides by protocol in two places
-
-**Latent defect. Medium. `types`, `graph`, `imap`, `sync`.**
-
-`classify_item_outcome` (`mutation/campaign.rs`) special-cases an EWS move, and
-`resume_covers_prefix` (`inventory_walk.rs`) trusts only IMAP to resume an
-interrupted inventory. Correct today, but a downstream provider with either
-property has no way to say so. Let the account declare both.
+**Documentation defect. Small. `sync`.** The comment above
+`a_runtime_schema_refusal_re_enumerates_the_scope_in_the_same_session` in
+`crates/sync/src/engine/rebaseline_tests.rs` uses JMAP's retired id encoding
+as an example of a payload refusal first found by a changes poll. Attach
+now checks that version through `validate_cursor_payload`. A malformed body
+under the current version still illustrates the runtime case.
 
 #### AUD-11 - Reference pages and comments state things that are false
 
@@ -166,34 +208,6 @@ With no receivers the repair worker skips the scope, so no replacement End
 supersedes the registration. Track actual cohort reachability and preserve
 both the outstanding repair demand and any token already read.
 
-#### AUD-63 - Backfill can project another folder's removals onto this folder
-
-**Suspected. `sync`.** `InventoryValidator::check_extent` allows a clean
-partition batch with an unrelated coverage domain, including another scope.
-The report proves nothing, but `PagePublisher::publish_inventory` projects
-the removals against the requested scope. A clean batch naming archive in an
-inbox walk can therefore remove inbox membership. Check scope independently
-of whether the batch reports debt. Keep same-scope extent policy separate.
-
-#### AUD-64 - Held backfill pages consume the same suppression twice
-
-**Latent. `sync`.** A caller of `BackfillRunner::run_partition` can supply a
-populated `LiveSupersedes`. The first `filter_inventory_supersedes` consumes
-the matching id and excludes it from the kept count. The runner holds the
-original batch. `HeldPage::publish` filters again with the id gone and sends
-the stale entry or removal. Preserve the first exclusion through publication.
-This needs no producer in the engine, which leaves the set empty.
-
-#### AUD-65 - Backfill can record a barrier before refusing its generation
-
-**Suspected. `sync`.** A folder batch can name a different identity generation
-while the walk fence still matches. `BackfillRunner::run_partition` calls
-`InventoryWalk::judge` before the publication lineage check. The writer's
-`admit_walk_request` checks the scope and walk fences, but `WalkStamp` has no
-page identity. A full-scope barrier can therefore block the folder or consume
-a waiver even when publication refuses the page. Check the batch identity
-before barrier judgment as well as at publication.
-
 #### AUD-60 - A second writer on an attachment's control can shut its retirements
 
 **Latent. Source-traced. `sync`.** `SyncEngine::attach` returns the attachment's
@@ -204,8 +218,8 @@ shared writer state `Exited` and seals the shared retirement registry while the
 engine's writer is still running. Later provider deletions then register no
 retirement and fall back to a queued reset, topology cuts refuse, and a pause
 in that window can report the deleted folder's rows. The second writer also
-drains the shared retirements and settles the shared discard requests against
-its own store, so over a different store it can clear a request whose rows the
+drains the shared retirements and settles the shared backfill losses against
+its own store, so over a different store it can take a loss whose rows the
 attachment still holds. Decide what a writer that does not own the control may
 touch, and enforce it at construction: guarding the seal alone leaves the
 drains.
@@ -213,21 +227,6 @@ drains.
 ### Behaviour to build
 
 The yardstick in `AGENTS.md` settles these.
-
-#### AUD-16 - Retirement of Graph's injected account transport
-
-**Medium. `graph`, `net`.** Retiring the injected `AccountNet`, `retag` and
-`bind_account` needs an equivalent way to supply an already attached handle
-with caller-owned account policy or an owner ruling.
-
-#### AUD-17 - Telemetry gaps
-
-**Medium. `net`, `dav-core`, `jmap`, `imap`, `smtp`, `sync`.** No server host
-recorded for JMAP and DAV. SMTP submission from a mail account logs nothing
-unless the consumer enables `bifrost-smtp`'s `tracing` feature. Sync has no
-histograms, and no counters for items, bytes, warnings or retries.
-`RetryStopReason` is discarded in `translate`, so nobody can tell a third
-failure from a first.
 
 #### AUD-20 - Background Graph batches carry 3 ids instead of 20
 
@@ -254,16 +253,6 @@ refresh as a poll without a shutdown arm. In `engine/attach.rs` that
 refresh selects shutdown both at the mutex and during the read. Remove
 the example and keep the explanation of separate phase budgets.
 
-#### AUD-96 - Give the stored cursor tags one source
-
-**Latent defect. Small. `types`.** The encoder in
-`crates/types/src/wire/cursor.rs` writes `ObjectType::cursor_tag` and
-`ProtocolKind::cursor_tag`; the decoder matches its own `OBJTYPE_*` and
-`PROTOCOL_*` constants. The values agree today. A tag added to one side only
-would write rows the decoder refuses. Decode from the same table and round-trip
-every variant; the DAV protocols, `ContactGroup` and `EmailSubmission` have no
-such test.
-
 #### AUD-23 - Decide the newest-first mail inventory contract
 
 **Open decision. `types` and mail providers.** Part 3 row 25 leaves the
@@ -274,11 +263,6 @@ no guaranteed order without `$orderby=receivedDateTime+desc`. Graph's EWS
 public-folder walk in `account/public_folder.rs` scans oldest first for its
 keyset watermark. Settle the guarantee and exceptions before promising
 newest-first delivery on the trait.
-
-#### AUD-25 - Consider splitting the deferred inventory walk
-
-**Refactor proposal. `sync`.** `walk_deferred_item` in
-`crates/sync/src/engine/attach.rs` spans about 630 lines. Consider splitting it.
 
 ---
 
@@ -303,7 +287,8 @@ other has the engine write to a store the consumer supplies. Agents built the
 second and added acknowledgement ordering. The crash windows are now mostly
 covered, at the cost of tokens, fences, generations, markers and sweeps. A user
 would probably notice nothing; a consumer would have far less to implement.
-BUG-736, 1190, 1191, 1195 and 396 are running costs of the current model. A
+Repeated defects in who owns a lost page, a retired lane or a copied debt
+report are running costs of the current model. A
 rewrite would be very large, so the question is whether it deserves a design
 before more is built on top.
 
@@ -401,7 +386,7 @@ A ruling given only in conversation would not have been found.
 | 14 | No global transport handle | Two global `Net`s behind the simple constructors | Agent | Neutral |
 | 15 | Rate-limit overrides per JMAP deployment | None for JMAP or DAV | Nobody | Slightly worse |
 | 16 | No protocol helpers in net | `status_line`, `pagination` and `resumable` live there | Agent, piece by piece | Neutral |
-| 17 | Transport handle built with its account | `retag`, registration tokens, generations | Nobody, as a whole | Worse to maintain; see AUD-16 |
+| 17 | Transport handle built with its account | Registration transfers, tokens, generations | Nobody, as a whole | Worse to maintain |
 
 ### Sync: planning and polling
 
@@ -432,7 +417,7 @@ A ruling given only in conversation would not have been found.
 | 35 | Restart a renumbered folder silently | Durable lineage, announced generations | Agent | Better |
 | 36 | Warnings for what cannot be represented | A durable debt ledger with proof and policy | Agent | Better idea, heavier than users need |
 | 37 | No error text in durable formats | The ledger stores a full error digest | Agent | Slightly worse; AUD-Q1 |
-| 38 | Nothing accumulates without bound | Unacknowledged backfill evidence does | Agent | A real trade; BUG-1170 slims it |
+| 38 | Nothing accumulates without bound | Unacknowledged backfill evidence does | Agent | A real trade; the ledger keeps a number, a stamp and the readers per page |
 | 39 | A broadcast that warns slow consumers | Bounded lossless queues, a lossy ring for observers | Agent | Better |
 | 40 | One consumer | Several acknowledging receivers | Agent, unargued | Unclear; AUD-Q3 |
 | 41 | The cursor envelope is internal | A public codec | Agent | Follows from the typed store |
@@ -452,7 +437,7 @@ A ruling given only in conversation would not have been found.
 | 51 | Read back, then mark skipped | May apply the change again | Agent | AUD-Q8 |
 | 52 | The engine never classifies | Two protocol checks | Agent | Worse; AUD-9 |
 | 53 | About ten engine errors, with `InvalidConfig` | 32, including `InvalidConfig`. Control waits still use account errors | Agent and nobody | Mixed |
-| 54 | A settled list of metrics and spans | About half, without account labels | Agent and nobody | Partly met; AUD-17 |
+| 54 | A settled list of metrics and spans | About half, without account labels | Agent and nobody | Partly met |
 | 55 | Hints dropped when the push queue is full; retries sleep in place | A lossless set; the scope is deferred | Agent | Better |
 
 ### Types and the error model

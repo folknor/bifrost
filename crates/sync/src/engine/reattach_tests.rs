@@ -1984,11 +1984,29 @@ async fn detach_closes_control_streams_with_a_retained_slot_and_control_clone() 
 
 #[tokio::test]
 async fn a_created_scope_classifies_a_preexisting_row_before_deleting_it() {
+    assert_created_scope_clears_account(false).await;
+}
+
+#[tokio::test]
+async fn retired_payload_of_a_returning_folder_clears_sibling_state() {
+    assert_created_scope_clears_account(true).await;
+}
+
+async fn assert_created_scope_clears_account(retired_payload: bool) {
+    use bifrost_types::{PayloadVersion, ProtocolKind, cursor::PayloadSchema};
+    let mut provider = account();
     let sibling = CursorScope::Type(ObjectType::Contact);
     let mut unreadable = common::cursor_for(&SCOPE, b"unreadable");
-    unreadable.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    if retired_payload {
+        provider.payload_schema = Some(PayloadSchema::new(
+            ProtocolKind::Jmap,
+            PayloadVersion::new(2),
+        ));
+    } else {
+        unreadable.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    }
     let fixture = Fixture::with_seed(
-        Arc::new(common::StubFactory::queue(vec![Arc::new(account())])),
+        Arc::new(common::StubFactory::queue(vec![Arc::new(provider)])),
         crate::EngineConfig {
             detach_timeout: Duration::from_secs(3600),
             ..crate::EngineConfig::default()
@@ -2017,6 +2035,68 @@ async fn a_created_scope_classifies_a_preexisting_row_before_deleting_it() {
     assert!(ctx.cursors.snapshot(&SCOPE).is_some());
     drop(lock);
     drop(writer);
+    fixture.detach_promptly().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_payload_scopes_never_expose_an_old_graph_calendar_to_backfill() {
+    use bifrost_types::{
+        PayloadVersion, ProtocolKind,
+        cursor::{PayloadBump, PayloadSchema},
+    };
+    let calendar = CursorScope::FolderType {
+        folder: bifrost_types::FolderId("calendar".into()),
+        ty: ObjectType::CalendarEvent,
+    };
+    let mail = CursorScope::FolderType {
+        folder: bifrost_types::FolderId("inbox".into()),
+        ty: ObjectType::Email,
+    };
+    let scopes = vec![mail.clone(), calendar.clone()];
+    let mut provider = common::StubAccount::new(scopes.clone());
+    provider.payload_schema = Some(
+        PayloadSchema::new(ProtocolKind::Graph, PayloadVersion::new(6))
+            .with_history(|_, _| PayloadBump::ResetScope),
+    );
+    provider.establishment = |_| CursorEstablishment::EstablishViaInventory;
+    provider.cursor_selection_changed = |_| panic!("retired positions cannot select a window");
+    let old = scopes.iter().map(|scope| {
+        let mut cursor = common::cursor_for(scope, b"old delta");
+        cursor.server_state.protocol = ProtocolKind::Graph;
+        cursor.server_state.envelope_version = PayloadVersion::new(5);
+        cursor
+    });
+    // With no subscriber both inventory walks still wait. Backfill can
+    // already see every Ready scope, including a calendar with no marker.
+    let fixture = Fixture::with_seed(
+        Arc::new(common::StubFactory::queue(vec![Arc::new(provider)])),
+        crate::EngineConfig::default(),
+        old,
+    )
+    .await;
+    for scope in [&calendar, &mail] {
+        assert!(fixture.slot.cursors.snapshot(scope).is_none());
+        assert!(
+            fixture
+                .engine
+                .checkpoints
+                .get_change_cursor(&fixture.id, scope)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        !fixture
+            .engine
+            .checkpoints
+            .get_ledger(&fixture.id)
+            .await
+            .unwrap()
+            .rebaseline_demands()
+            .iter()
+            .any(|demand| demand.target == crate::RebaselineTarget::Account)
+    );
     fixture.detach_promptly().await;
 }
 
@@ -3889,12 +3969,30 @@ async fn an_unreadable_row_behind_a_deferred_read_still_clears_the_account_at_at
 /// read, the settle deletes the row unclassified and no clear runs.
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_condemned_row_still_clears_the_account_at_attach() {
+    assert_condemned_row_clears_account(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_payload_preflight_sees_a_condemned_row_before_purge() {
+    assert_condemned_row_clears_account(true).await;
+}
+
+async fn assert_condemned_row_clears_account(retired_payload: bool) {
     use crate::cursor::CheckpointStore;
+    use bifrost_types::{PayloadVersion, ProtocolKind, cursor::PayloadSchema};
     let store = Arc::new(crate::cursor::InMemoryCheckpointStore::new());
     let id = AccountId("repair".into());
     let fence = store.claim_attachment(&id).await.expect("seed ownership");
     let mut invalid = common::cursor_for(&SCOPE, b"legacy-page");
-    invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    let mut provider = common::StubAccount::new(vec![SCOPE]);
+    if retired_payload {
+        provider.payload_schema = Some(PayloadSchema::new(
+            ProtocolKind::Jmap,
+            PayloadVersion::new(2),
+        ));
+    } else {
+        invalid.envelope_version = bifrost_types::TraitEnvelopeVersion::new(u32::MAX);
+    }
     store
         .put_change_cursor(&id, fence, invalid)
         .await
@@ -3911,9 +4009,7 @@ async fn an_unreadable_condemned_row_still_clears_the_account_at_attach() {
     engine
         .attach(
             id.clone(),
-            Arc::new(common::StubFactory::queue(vec![Arc::new(
-                common::StubAccount::new(vec![SCOPE]),
-            )])),
+            Arc::new(common::StubFactory::queue(vec![Arc::new(provider)])),
         )
         .await
         .expect("attach");

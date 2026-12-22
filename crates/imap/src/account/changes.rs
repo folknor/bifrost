@@ -580,37 +580,23 @@ async fn run_qresync_walk(
     }
     let mut live_uids = known_uids.clone();
     let mut fetch_change_seen = BTreeSet::new();
-    let mut removed_seen = BTreeSet::new();
-    let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut removed = BTreeSet::new();
+    let mut deltas = Vec::new();
     for range in selected.mailbox.vanished.clone() {
         walk.clear_modseq_ranges(uidvalidity, &[range]);
-        let removed = live_uids.remove_range(range);
-        for uid in removed.iter() {
-            if removed_seen.insert(uid) {
-                changes.push(removed_change(&folder, view, uidvalidity, uid));
-            }
-            if changes.len() >= BATCH_ITEMS {
-                flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
-            }
-        }
+        removed.extend(live_uids.remove_range(range).iter());
     }
     for fetch in selected.mailbox.changed_messages.clone() {
         if let (Some(uid), Some(modseq)) = (fetch.uid, fetch.mod_seq) {
             walk.record_modseq(uidvalidity, uid, modseq)?;
         }
         record_fetch_change(
-            &folder,
-            view,
-            uidvalidity,
             fetch.uid,
             &mut live_uids,
             &mut fetch_change_seen,
-            &mut removed_seen,
-            &mut changes,
+            &mut removed,
+            &mut deltas,
         );
-        if changes.len() >= BATCH_ITEMS {
-            flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
-        }
     }
     // With known UIDs supplied, SELECT need only report changes to that
     // set (RFC 7162 Section 3.2.5.1). Arrivals can appear only in EXISTS.
@@ -619,14 +605,10 @@ async fn run_qresync_walk(
     let live_set = if usize::try_from(selected.mailbox.exists).ok() != Some(live_uids.uid_count()) {
         let current = UidSet::from_numbers(search_all(&account, conn.connection()).await?);
         let diff = live_uids.diff(&current);
-        for uid in diff.added {
-            changes.push(added_change(&folder, view, uidvalidity, uid));
-            flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
-        }
+        deltas.extend(diff.added.into_iter().map(|uid| (Delta::Added, uid)));
         for uid in diff.removed {
             walk.clear_modseqs(uidvalidity, &[uid]);
-            changes.push(removed_change(&folder, view, uidvalidity, uid));
-            flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+            deltas.push((Delta::Removed, uid));
         }
         current
     } else {
@@ -640,7 +622,15 @@ async fn run_qresync_walk(
     let covered = covered_checks(&flag_checks, &fetch_change_seen, &live_set);
     let complete = complete && covered.len() == flag_checks.uids().len();
     let next = account.cursor_from_select(&selected.mailbox, Some(live_set))?;
-    let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+    // The last command is done. A consumer that hydrates the first page waits
+    // for this session, and a sweep of the folder can wait for it too.
+    let mut bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+    drop(conn);
+    let deltas = removed
+        .into_iter()
+        .map(|uid| (Delta::Removed, uid))
+        .chain(deltas);
+    let changes = publish_deltas(&tx, &folder, view, uidvalidity, deltas, &mut bytes_in).await?;
     finish_changes(
         walk,
         view,
@@ -821,44 +811,45 @@ async fn run_condstore_from_selected(
             },
     } = baseline;
     let all_uids = UidSetExpr::all();
-    let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_changed_since_stream(
-        all_uids.as_sequence_set(),
-        &[FetchAttr::Uid, FetchAttr::Flags, FetchAttr::ModSeq],
-        modseq,
-        account.command_timeout(),
-    )?;
-    tokio::pin!(fetch_fut);
-    let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    let mut deltas = Vec::new();
     let mut updated = BTreeSet::new();
-    let mut fetch_result = None;
-    loop {
-        tokio::select! {
-            result = &mut fetch_fut, if fetch_result.is_none() => {
-                fetch_result = Some(result);
-            }
-            item = fetch_rx.recv() => {
-                let Some(item) = item else {
-                    match fetch_result.take() {
-                        Some(result) => result?,
-                        None => (&mut fetch_fut).await?,
-                    }
-                    break;
-                };
-                let fetch = item?;
-                if let Some(uid) = fetch.uid {
-                    if let Some(modseq) = fetch.mod_seq {
-                        walk.record_modseq(uidvalidity, uid, modseq)?;
-                    }
-                    // CHANGEDSINCE also returns arrivals. Only a UID in the
-                    // complete prior baseline is an update; the live snapshot
-                    // diff below owns additions. A UID is announced once per
-                    // pass, across flushed pages: an unsolicited FETCH for a
-                    // UID the CHANGEDSINCE answer also names is a second row,
-                    // and `Updated` carries no data a second copy could add.
-                    // Every row still records its MODSEQ above.
-                    if known_uids.contains(uid) && updated.insert(uid) {
-                        changes.push(updated_change(&folder, view, uidvalidity, uid));
-                        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+    {
+        let (mut fetch_rx, fetch_fut) = conn.connection().uid_fetch_changed_since_stream(
+            all_uids.as_sequence_set(),
+            &[FetchAttr::Uid, FetchAttr::Flags, FetchAttr::ModSeq],
+            modseq,
+            account.command_timeout(),
+        )?;
+        tokio::pin!(fetch_fut);
+        let mut fetch_result = None;
+        loop {
+            tokio::select! {
+                result = &mut fetch_fut, if fetch_result.is_none() => {
+                    fetch_result = Some(result);
+                }
+                item = fetch_rx.recv() => {
+                    let Some(item) = item else {
+                        match fetch_result.take() {
+                            Some(result) => result?,
+                            None => (&mut fetch_fut).await?,
+                        }
+                        break;
+                    };
+                    let fetch = item?;
+                    if let Some(uid) = fetch.uid {
+                        if let Some(modseq) = fetch.mod_seq {
+                            walk.record_modseq(uidvalidity, uid, modseq)?;
+                        }
+                        // CHANGEDSINCE also returns arrivals. Only a UID in the
+                        // complete prior baseline is an update; the live snapshot
+                        // diff below owns additions. A UID is announced once per
+                        // pass: an unsolicited FETCH for a UID the CHANGEDSINCE
+                        // answer also names is a second row, and `Updated` carries
+                        // no data a second copy could add. Every row still records
+                        // its MODSEQ above.
+                        if known_uids.contains(uid) && updated.insert(uid) {
+                            deltas.push((Delta::Updated, uid));
+                        }
                     }
                 }
             }
@@ -868,21 +859,21 @@ async fn run_condstore_from_selected(
     let complete =
         warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
     let diff = known_uids.diff(&live_set);
-    for uid in diff.added {
-        changes.push(added_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
-    }
+    deltas.extend(diff.added.into_iter().map(|uid| (Delta::Added, uid)));
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
-        changes.push(removed_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+        deltas.push((Delta::Removed, uid));
     }
     let covered = covered_checks(&flag_checks, &updated, &live_set);
     // A taken flag check that was neither replayed nor removed still owes
     // an observation, so this pass can advance without certifying catch-up.
     let complete = complete && covered.len() == flag_checks.uids().len();
     let next = account.cursor_from_select(&selected, Some(live_set))?;
-    let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
+    // The last command is done. A consumer that hydrates the first page waits
+    // for this session, and a sweep of the folder can wait for it too.
+    let mut bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
+    drop(conn);
+    let changes = publish_deltas(&tx, &folder, view, uidvalidity, deltas, &mut bytes_in).await?;
     finish_changes(
         walk,
         view,
@@ -958,6 +949,10 @@ async fn run_basic_walk(
     let complete =
         warn_if_uid_count_mismatch(&tx, &folder, selected.mailbox.exists, live_set.uid_count())
             .await?;
+    // The last command is done. The pages below can cover the whole folder,
+    // and a consumer that hydrates the first one waits for this session.
+    let mut bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
+    drop(conn);
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -971,7 +966,7 @@ async fn run_basic_walk(
         &mut announced,
     )? {
         changes.push(change);
-        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     for change in flag_check_changes(
         &folder,
@@ -983,31 +978,30 @@ async fn run_basic_walk(
         &mut announced,
     ) {
         changes.push(change);
-        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     if matches!(cursor, FolderCursor::BasicRebase { .. }) {
         for uid in known_uids.iter() {
             if live_set.contains(uid) && announced.insert(uid) {
                 changes.push(updated_change(&folder, view, uidvalidity, uid));
-                flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+                flush_released(&tx, &mut changes, &mut bytes_in).await?;
             }
         }
     }
     for uid in diff.added {
         changes.push(added_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
         changes.push(removed_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), &mut previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     let next = FolderCursor::Basic {
         uidvalidity,
         uidnext: selected.mailbox.uid_next,
         known_uids: live_set,
     };
-    let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
     finish_changes(
         walk,
         view,
@@ -1078,6 +1072,10 @@ async fn run_basic_from_selected(
     let live_set = UidSet::from_numbers(live);
     let complete =
         warn_if_uid_count_mismatch(&tx, &folder, selected.exists, live_set.uid_count()).await?;
+    // The last command is done. The pages below can cover the whole folder,
+    // and a consumer that hydrates the first one waits for this session.
+    let mut bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
+    drop(conn);
     let diff = known_uids.diff(&live_set);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut announced = BTreeSet::new();
@@ -1091,7 +1089,7 @@ async fn run_basic_from_selected(
         &mut announced,
     )? {
         changes.push(change);
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     for change in flag_check_changes(
         &folder,
@@ -1103,23 +1101,32 @@ async fn run_basic_from_selected(
         &mut announced,
     ) {
         changes.push(change);
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
+    }
+    // The cursor promised every flag change after its MODSEQ, and the mailbox
+    // no longer answers that. The Basic cursor this pass leaves cannot ask
+    // either, so a message read on a phone would stay unread here for good.
+    // Have the consumer read every survivor's flags once.
+    for uid in known_uids.iter() {
+        if live_set.contains(uid) && announced.insert(uid) {
+            changes.push(updated_change(&folder, view, uidvalidity, uid));
+            flush_released(&tx, &mut changes, &mut bytes_in).await?;
+        }
     }
     for uid in diff.added {
         changes.push(added_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     for uid in diff.removed {
         walk.clear_modseqs(uidvalidity, &[uid]);
         changes.push(removed_change(&folder, view, uidvalidity, uid));
-        flush_page(&tx, &mut changes, conn.connection(), previous_bytes_in).await?;
+        flush_released(&tx, &mut changes, &mut bytes_in).await?;
     }
     let next = FolderCursor::Basic {
         uidvalidity,
         uidnext: selected.uid_next,
         known_uids: live_set,
     };
-    let bytes_in = super::measured_bytes_in(conn.connection(), previous_bytes_in);
     finish_changes(
         walk,
         view,
@@ -1193,9 +1200,10 @@ async fn finish_changes(
 }
 
 /// The at-most-`BATCH_ITEMS`-per-page guarantee holds by convention, not by
-/// construction. QRESYNC, CONDSTORE, and both Basic paths call this helper
-/// after adding changes; a new emission loop must keep doing so because the
-/// event types do not enforce a page-size limit.
+/// construction. QRESYNC, CONDSTORE and both Basic paths use
+/// [`flush_released`], and the retained selection calls this one; a new
+/// emission loop must use one of them because the event types do not enforce a
+/// page-size limit. Only this one publishes with the session held.
 ///
 /// Consolidating the three behind a `Strategy` trait was proposed and rejected:
 /// QRESYNC handles its SELECT-parse downgrade and discards the suspect
@@ -1223,25 +1231,59 @@ async fn flush_page(
     .map_err(|_| ChangeError::ChannelDropped)
 }
 
-/// A non-conformant server may name the same UID in both VANISHED and FETCH.
-/// While both are still buffered this retracts the removal into a single
-/// update, but once the `Removed` has ESCAPED in a flushed page it cannot be
-/// retracted, and the UID re-`Add`s instead.
-///
-/// That remove-then-re-add pair is deliberate and is not suppressed. It is a
-/// coherent sequence for the consumer - the object left and came back - and the
-/// alternative would be rewriting history a page after it was published, which
-/// the stream has no mechanism for and no right to do. Accepted, not open.
-#[allow(clippy::too_many_arguments)]
-fn record_fetch_change(
+/// Publish what a pass found, once it has given its session back. A pass can
+/// cover the whole folder, so it keeps UIDs until then and each page's changes
+/// are built only when the consumer has room for them. Answers the last,
+/// partial page.
+async fn publish_deltas(
+    tx: &tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     folder: &MailboxName,
     view: WireView,
     uidvalidity: crate::types::UidValidity,
+    deltas: impl IntoIterator<Item = (Delta, u32)>,
+    bytes_in: &mut u64,
+) -> Result<Vec<Change>, ChangeError> {
+    let mut changes = Vec::with_capacity(BATCH_ITEMS);
+    for (delta, uid) in deltas {
+        changes.push(match delta {
+            Delta::Added => added_change(folder, view, uidvalidity, uid),
+            Delta::Removed => removed_change(folder, view, uidvalidity, uid),
+            Delta::Updated => updated_change(folder, view, uidvalidity, uid),
+        });
+        flush_released(tx, &mut changes, bytes_in).await?;
+    }
+    Ok(changes)
+}
+
+/// [`flush_page`] for a pass that already gave its session back. The first
+/// page takes the bytes it read.
+async fn flush_released(
+    tx: &tokio::sync::mpsc::Sender<SyncEvent<Change>>,
+    changes: &mut Vec<Change>,
+    bytes_in: &mut u64,
+) -> Result<(), ChangeError> {
+    if changes.len() < BATCH_ITEMS {
+        return Ok(());
+    }
+    tx.send(batch(
+        std::mem::take(changes),
+        PageBoundary::Page,
+        None,
+        std::mem::take(bytes_in),
+    ))
+    .await
+    .map_err(|_| ChangeError::ChannelDropped)
+}
+
+/// A non-conformant server may name the same UID in both VANISHED and FETCH.
+/// Nothing of the pass is published yet, so the removal is retracted into a
+/// single update.
+fn record_fetch_change(
     uid: Option<u32>,
     live_uids: &mut UidSet,
     fetch_change_seen: &mut BTreeSet<u32>,
-    removed_seen: &mut BTreeSet<u32>,
-    changes: &mut Vec<Change>,
+    removed: &mut BTreeSet<u32>,
+    deltas: &mut Vec<(Delta, u32)>,
 ) {
     let Some(uid) = uid else {
         return;
@@ -1249,51 +1291,13 @@ fn record_fetch_change(
     if !fetch_change_seen.insert(uid) {
         return;
     }
-    if removed_seen.remove(&uid) {
-        let removed_was_buffered =
-            remove_buffered_removed_change(folder, view, uidvalidity, uid, changes);
-        live_uids.insert(uid);
-        if removed_was_buffered {
-            changes.push(updated_change(folder, view, uidvalidity, uid));
-        } else {
-            changes.push(added_change(folder, view, uidvalidity, uid));
-        }
-        return;
-    }
-    if live_uids.insert(uid) {
-        changes.push(added_change(folder, view, uidvalidity, uid));
+    let vanished = removed.remove(&uid);
+    let delta = if live_uids.insert(uid) && !vanished {
+        Delta::Added
     } else {
-        changes.push(updated_change(folder, view, uidvalidity, uid));
-    }
-}
-
-fn remove_buffered_removed_change(
-    folder: &MailboxName,
-    view: WireView,
-    uidvalidity: crate::types::UidValidity,
-    uid: u32,
-    changes: &mut Vec<Change>,
-) -> bool {
-    let id = wire_object_id(
-        folder,
-        view,
-        uidvalidity,
-        crate::types::Uid::new(uid).expect("wire UID is nonzero"),
-    );
-    let Some(index) = changes.iter().rposition(|change| {
-        matches!(
-            change,
-            Change::ScopeChange(ScopeChange {
-                id: change_id,
-                kind: ScopeChangeKind::Removed,
-                ..
-            }) if change_id == &id
-        )
-    }) else {
-        return false;
+        Delta::Updated
     };
-    changes.remove(index);
-    true
+    deltas.push((delta, uid));
 }
 
 fn added_change(
@@ -1554,13 +1558,7 @@ async fn run_held(
     let mut next_flags = std::collections::BTreeMap::new();
     for uid in known_uids.iter() {
         if !observed.contains_key(&uid) {
-            changes.push(held_change(
-                &folder,
-                held,
-                uidvalidity,
-                uid,
-                HeldDelta::Removed,
-            ));
+            changes.push(held_change(&folder, held, uidvalidity, uid, Delta::Removed));
             flush_page(&tx, &mut changes, connection, &mut previous_bytes_in).await?;
         }
     }
@@ -1573,18 +1571,18 @@ async fn run_held(
         // changes are news, including the first FLAGS of a UID announced
         // without them.
         let delta = if !known_uids.contains(uid) {
-            Some(HeldDelta::Added)
+            Some(Delta::Added)
         } else if undelivered.contains(uid) {
             if seen.is_some() {
-                Some(HeldDelta::Added)
+                Some(Delta::Added)
             } else {
                 next_undelivered.push(uid);
                 None
             }
         } else {
             match (delivered, seen) {
-                (Some(old), Some(new)) if old != new => Some(HeldDelta::Updated),
-                (None, Some(_)) => Some(HeldDelta::Updated),
+                (Some(old), Some(new)) if old != new => Some(Delta::Updated),
+                (None, Some(_)) => Some(Delta::Updated),
                 _ => None,
             }
         };
@@ -1615,8 +1613,8 @@ async fn run_held(
     finish_changes(walk, account.wire_view(), next, changes, tx, bytes_in, None).await
 }
 
-#[derive(Clone, Copy)]
-enum HeldDelta {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Delta {
     Added,
     Removed,
     Updated,
@@ -1627,7 +1625,7 @@ fn held_change(
     held: super::envelope::HeldGeneration,
     uidvalidity: crate::types::UidValidity,
     uid: u32,
-    delta: HeldDelta,
+    delta: Delta,
 ) -> Change {
     let id = super::envelope::held_object_id(
         folder,
@@ -1636,17 +1634,17 @@ fn held_change(
         crate::types::Uid::new(uid).expect("wire UID is nonzero"),
     );
     match delta {
-        HeldDelta::Added => Change::ScopeChange(ScopeChange {
+        Delta::Added => Change::ScopeChange(ScopeChange {
             id,
             membership: membership_scope(folder),
             kind: ScopeChangeKind::Added,
         }),
-        HeldDelta::Removed => Change::ScopeChange(ScopeChange {
+        Delta::Removed => Change::ScopeChange(ScopeChange {
             id,
             membership: membership_scope(folder),
             kind: ScopeChangeKind::Removed,
         }),
-        HeldDelta::Updated => Change::ObjectChange(ObjectChange {
+        Delta::Updated => Change::ObjectChange(ObjectChange {
             id,
             kind: ObjectChangeKind::Updated,
         }),
@@ -1825,22 +1823,6 @@ mod tests {
         account.close().await.expect("account cleanup");
     }
 
-    // Construct removal state for the FETCH ordering tests through the same
-    // range subtraction used by the stream.
-    fn record_removed_change(
-        folder: &MailboxName,
-        uidvalidity: crate::types::UidValidity,
-        uid: u32,
-        live_uids: &mut UidSet,
-        removed_seen: &mut BTreeSet<u32>,
-        changes: &mut Vec<Change>,
-    ) {
-        let removed = live_uids.remove_range(crate::types::UidRange::single(uid));
-        if !removed.is_empty() && removed_seen.insert(uid) {
-            changes.push(removed_change(folder, WireView::Legacy, uidvalidity, uid));
-        }
-    }
-
     #[test]
     fn uidvalidity_mismatch_requests_scope_restart() {
         let folder = MailboxName::new("INBOX").expect("valid mailbox");
@@ -1914,76 +1896,32 @@ mod tests {
         ));
     }
 
+    // VANISHED and FETCH may name the same UID on a non-conformant server.
+    // The message must surface exactly once, as an update, never as both
+    // expunge and update, and never as an arrival.
     #[test]
-    fn qresync_record_helpers_deduplicate_select_and_fetch_data() {
-        let folder = MailboxName::new("INBOX").expect("valid mailbox");
+    fn a_fetch_retracts_a_removal_and_counts_once() {
         let mut live_uids = UidSet::from_numbers([1, 2]);
         let mut fetch_seen = BTreeSet::new();
-        let mut removed_seen = BTreeSet::new();
-        let mut changes = Vec::new();
-
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            Some(3),
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
+        let mut deltas = Vec::new();
+        let mut removed: BTreeSet<u32> = live_uids
+            .remove_range(crate::types::UidRange::single(2))
+            .iter()
+            .collect();
+        for uid in [Some(3), Some(3), Some(2), Some(1), None] {
+            record_fetch_change(
+                uid,
+                &mut live_uids,
+                &mut fetch_seen,
+                &mut removed,
+                &mut deltas,
+            );
+        }
+        assert_eq!(
+            deltas,
+            [(Delta::Added, 3), (Delta::Updated, 2), (Delta::Updated, 1)]
         );
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            Some(3),
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
-        );
-        record_removed_change(
-            &folder,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            2,
-            &mut live_uids,
-            &mut removed_seen,
-            &mut changes,
-        );
-        record_removed_change(
-            &folder,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            2,
-            &mut live_uids,
-            &mut removed_seen,
-            &mut changes,
-        );
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            Some(2),
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
-        );
-
-        assert_eq!(changes.len(), 2);
-        assert!(matches!(
-            changes[0],
-            Change::ScopeChange(ScopeChange {
-                kind: ScopeChangeKind::Added,
-                ..
-            })
-        ));
-        assert!(matches!(
-            changes[1],
-            Change::ObjectChange(ObjectChange {
-                kind: ObjectChangeKind::Updated,
-                ..
-            })
-        ));
+        assert!(removed.is_empty());
         assert_eq!(live_uids, UidSet::from_numbers([1, 2, 3]));
     }
 
@@ -2062,114 +2000,6 @@ mod tests {
             };
             assert_eq!(warning.kind, WarningKind::StrategyDowngraded(downgrade));
         }
-    }
-
-    // The dedup only rewrites a Removed that is still buffered in THIS
-    // batch. Once the Removed has been flushed to the consumer, a later
-    // FETCH for the same UID is a genuine re-add, not an update.
-    #[test]
-    fn a_fetch_after_an_already_flushed_removal_reports_added() {
-        let folder = MailboxName::new("INBOX").expect("valid mailbox");
-        let mut live_uids = UidSet::from_numbers([1, 2]);
-        let mut fetch_seen = BTreeSet::new();
-        let mut removed_seen = BTreeSet::new();
-        let mut changes = Vec::new();
-
-        record_removed_change(
-            &folder,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            2,
-            &mut live_uids,
-            &mut removed_seen,
-            &mut changes,
-        );
-        // Simulate the batch flush: the Removed already left the process.
-        changes.clear();
-
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            Some(2),
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
-        );
-
-        assert_eq!(changes.len(), 1);
-        assert!(
-            matches!(
-                changes[0],
-                Change::ScopeChange(ScopeChange {
-                    kind: ScopeChangeKind::Added,
-                    ..
-                })
-            ),
-            "a flushed removal cannot be retracted, so the UID re-Adds",
-        );
-        assert!(live_uids.contains(2), "the UID is live again");
-    }
-
-    // VANISHED and FETCH may name the same UID on a non-conformant
-    // server. When both are still buffered, the message must surface
-    // exactly once, as an update, never as both expunge and update.
-    #[test]
-    fn a_buffered_removal_is_retracted_into_an_update() {
-        let folder = MailboxName::new("INBOX").expect("valid mailbox");
-        let mut live_uids = UidSet::from_numbers([1, 2]);
-        let mut fetch_seen = BTreeSet::new();
-        let mut removed_seen = BTreeSet::new();
-        let mut changes = Vec::new();
-
-        record_removed_change(
-            &folder,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            2,
-            &mut live_uids,
-            &mut removed_seen,
-            &mut changes,
-        );
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            Some(2),
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
-        );
-
-        assert_eq!(changes.len(), 1, "exactly one change for the UID");
-        assert!(matches!(
-            changes[0],
-            Change::ObjectChange(ObjectChange {
-                kind: ObjectChangeKind::Updated,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn a_fetch_without_a_uid_is_ignored() {
-        let folder = MailboxName::new("INBOX").expect("valid mailbox");
-        let mut live_uids = UidSet::default();
-        let mut fetch_seen = BTreeSet::new();
-        let mut removed_seen = BTreeSet::new();
-        let mut changes = Vec::new();
-        record_fetch_change(
-            &folder,
-            WireView::Legacy,
-            crate::types::UidValidity::new(99).expect("valid protocol test value"),
-            None,
-            &mut live_uids,
-            &mut fetch_seen,
-            &mut removed_seen,
-            &mut changes,
-        );
-        assert!(changes.is_empty());
-        assert!(live_uids.is_empty());
     }
 
     #[test]

@@ -542,7 +542,7 @@ impl RequestBuilder {
             field: "url",
             detail: error.to_string(),
         });
-        let credential_origin_error = account.inner.trusted_origins.as_ref().and_then(|origins| {
+        let credential_origin_error = account.trusted_origins().and_then(|origins| {
             if has_userinfo {
                 Some(Error::InvalidRequest {
                     field: "url",

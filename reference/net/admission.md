@@ -235,7 +235,7 @@ error attribution.
 The registries have different lifetimes: registration tokens own host
 references and meter counts ([account.md](account.md#registration-and-release)),
 holds last until expiry, claims own permits, and bandwidth grants can outlive
-a retag. Detach erases none of the last three.
+a registration transfer. Detach erases none of the last three.
 
 ## Bandwidth meter
 

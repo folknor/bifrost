@@ -796,6 +796,13 @@ impl Account for GraphAccount {
         ))
     }
 
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        cursor::PAYLOAD.open(cursor).map(drop)
+    }
+
     fn establish_initial_cursor(
         &self,
         scope: CursorScope,
@@ -883,6 +890,12 @@ impl Account for GraphAccount {
     // as far as those walks are concerned; other work can still take it.
     fn establishment_concurrency(&self) -> Option<std::num::NonZeroUsize> {
         std::num::NonZeroUsize::new(3)
+    }
+
+    fn can_read_back_move(&self, _target: &ObjectId, error: &AccountError) -> bool {
+        // MoveItem can change even a mailbox source's id on its way to a
+        // public folder. Only the response can identify its replacement.
+        error.protocol() != Some(bifrost_types::Protocol::Ews)
     }
 
     fn flag_target(

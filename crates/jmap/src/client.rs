@@ -527,7 +527,8 @@ impl ClientBuilder {
             self.net,
             self.default_retry,
         )
-        .map_err(crate::Error::from)?;
+        .map_err(crate::Error::from)?
+        .with_server_url_for_tracing(url);
 
         let (session_url, session_bytes) = fetch_session(&transport, url)
             .await

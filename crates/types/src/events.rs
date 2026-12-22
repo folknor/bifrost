@@ -663,6 +663,10 @@ pub enum InventoryEvent {
     /// `inventory_partition_resume` stream; the engine then walks the
     /// partition from its start.
     PositionRefused,
+    /// Objects a sweep listed without reading their content. Legal only on
+    /// [`crate::Account::rebaseline_stream`]: no other inventory lane has a
+    /// place for an object without its entry, and the engine refuses one.
+    Listed(crate::ListingPage),
 }
 
 /// Lift a generic stream event into the inventory envelope, asserting COMPLETE

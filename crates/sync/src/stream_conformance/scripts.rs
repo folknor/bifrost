@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use bifrost_types::{
     AccountId, Batch, Change, ChangeCursor, Checkpoint, CursorScope, Fingerprint, FolderId,
-    IdentityGeneration, InventoryEntry, MembershipGeneration, MembershipScope,
+    IdentityGeneration, InventoryEntry, ListedObject, MembershipGeneration, MembershipScope,
     NamespaceDisposition, NamespaceFamily, NamespaceId, ObjectId, ObjectType, OpaqueChangeState,
     PageBoundary, PayloadVersion, ProtocolKind, Rebaseline, RebaselineDomain, RebaselineNamespace,
-    ServerVersion, SyncEvent, TopologyEvidence, TopologyVerdict, TraitEnvelopeVersion,
+    ScopeChange, ScopeChangeKind, ServerVersion, SyncEvent, TopologyEvidence, TopologyVerdict,
+    TraitEnvelopeVersion,
 };
 use uuid::Uuid;
 
@@ -87,6 +88,7 @@ impl Script {
 pub(super) fn build(id: &str, account: &AccountId) -> Option<Script> {
     Some(match id {
         "sweep" => sweep(account),
+        "interleaved" => interleaved(account),
         "empty" => empty(account),
         "abandonment" => abandonment(),
         "topology" => topology(),
@@ -323,6 +325,74 @@ fn sweep(account: &AccountId) -> Script {
             edge("inbox", "kept"),
             edge("inbox", "new"),
         ],
+    );
+    script
+}
+
+/// Live data runs beside a sweep. It reaches the projection at once and never
+/// the stage, the End replaces what it wrote, and the changes after the End
+/// decide what still stands.
+fn interleaved(account: &AccountId) -> Script {
+    let live = |id: &str| {
+        page(
+            EventScope::Cursor(mail("inbox")),
+            vec![Change::ScopeChange(ScopeChange {
+                id: ObjectId::from(id),
+                membership: MembershipScope::Folder(FolderId("inbox".into())),
+                kind: ScopeChangeKind::Added,
+            })],
+        )
+    };
+    let seed = [edge("inbox", "kept")];
+    let mut script = Script::new(&seed);
+    let demand = Uuid::new_v4();
+    let attempt = Uuid::new_v4();
+    script.step(
+        "bootstrap",
+        marker(Uuid::new_v4(), None, folders()),
+        &seed,
+        &[],
+    );
+    script.step("begin", begin(demand, attempt), &seed, &[]);
+    let arrived = [seed[0].clone(), edge("inbox", "arrived")];
+    script.step("live data during the sweep", live("arrived"), &arrived, &[]);
+    let listed = ["kept", "listed"].map(|id| {
+        Change::Rebaseline(Rebaseline::Listed(ListedObject {
+            id: ObjectId::from(id),
+            thread_id: None,
+            memberships: vec![MembershipScope::Folder(FolderId("inbox".into()))],
+            flags: Default::default(),
+        }))
+    });
+    let mut items = vec![Change::Rebaseline(Rebaseline::Entries {
+        demand: demand.into_bytes(),
+        attempt: attempt.into_bytes(),
+    })];
+    items.extend(listed);
+    script.step(
+        "stage listed objects",
+        page(EventScope::Cursor(mail("inbox")), items),
+        &arrived,
+        &[attempt],
+    );
+    let both = [
+        arrived[0].clone(),
+        arrived[1].clone(),
+        edge("inbox", "arrived later"),
+    ];
+    script.step(
+        "live data beside a stage",
+        live("arrived later"),
+        &both,
+        &[attempt],
+    );
+    let swept = [seed[0].clone(), edge("inbox", "listed")];
+    finish(&mut script, account, demand, attempt, &swept);
+    script.step(
+        "live data after the End",
+        live("arrived"),
+        &[swept[0].clone(), swept[1].clone(), arrived[1].clone()],
+        &[],
     );
     script
 }

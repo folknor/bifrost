@@ -1205,7 +1205,7 @@ pub fn backfill_checkpoint_is_later(
     // continue from. Only an open-ended page walk reads a page row back; a fixed
     // plan reads only completion, and a non-page row resumes a page walk from 0
     // anyway, so promoting page rows loses nothing. Rows past a known hole do
-    // not survive to be chosen: a walk that lost a page has its rows discarded.
+    // not survive to be chosen: once a page is lost, a row past it is condemned.
     //
     // One sort key compared lexicographically, so the order is total and
     // transitive whatever mix of row kinds a store retains: a store reducing its

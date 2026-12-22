@@ -346,7 +346,9 @@ pub enum AckOutcome {
     },
     /// A complete rebaseline End was accepted, but the change position its
     /// certificate stands on is not durable yet. It settles when the
-    /// acknowledgement of that position lands; acknowledge it as usual.
+    /// acknowledgement of that position lands; acknowledge it as usual. Also
+    /// the answer while a reattach that would replace the scope's repair is
+    /// undecided: the End settles if that reattach is abandoned.
     RebaselinePending,
     /// The End is no longer current (a reset, a superseded attempt, a
     /// replaced continuation, or a restart since it was issued): nothing was

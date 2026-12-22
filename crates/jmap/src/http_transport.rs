@@ -44,6 +44,11 @@ pub(crate) struct HttpTransport {
 }
 
 impl HttpTransport {
+    pub(crate) fn with_server_url_for_tracing(mut self, url: &str) -> Self {
+        self.net = self.net.with_server_url_for_tracing(url);
+        self
+    }
+
     #[cfg(feature = "websockets")]
     pub(crate) fn ws_authorization(&self) -> &Authorization {
         // The transport is the credential owner for HTTP, SSE and WebSocket.

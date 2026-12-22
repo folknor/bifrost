@@ -172,7 +172,8 @@ sends the proof's canonical URL.
 
 `AccountSpec::trusted_origins` restricts automatic bearer injection and
 caller-supplied `Authorization`. An empty set refuses everything. The loop
-checks it on every authenticated hop before token lookup, retags included.
+checks it on every authenticated hop before token lookup, including
+after a registration transfer.
 Graph sets it to its API origin and Google to its four configured bases
 (Gmail, People, Calendar, Drive). `None` leaves admission to the protocol:
 DAV has no account bearer (its hop policy mints each credential), and JMAP

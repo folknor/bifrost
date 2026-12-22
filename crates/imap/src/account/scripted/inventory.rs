@@ -38,6 +38,7 @@ async fn positions_and_repairs_of_another_view_restart_without_wire_io() {
         },
     );
     assert!(account.is_inventory_cursor(&position));
+    assert!(!account.inventory_resume_covers_prefix(&position));
     let events = tokio::time::timeout(
         Duration::from_secs(5),
         account
@@ -288,6 +289,7 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
     }
     let position = position.expect("the completed band offers a resume position");
     assert!(account.is_inventory_cursor(&position));
+    assert!(account.inventory_resume_covers_prefix(&position));
     assert_eq!(account.cursor_identity(&position), Some(epoch_five()));
     assert!(account.folders.get(&folder).unwrap().cursor().is_none());
 

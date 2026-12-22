@@ -36,7 +36,7 @@ bifrost-net = { workspace = true, optional = true }
 bifrost-caldav = { workspace = true, optional = true }
 bifrost-carddav = { workspace = true, optional = true }
 bifrost-sasl = { workspace = true }
-bifrost-smtp = { workspace = true, features = ["tokio"] }
+bifrost-smtp = { workspace = true, features = ["tokio", "tracing"] }
 bytes = { workspace = true }
 jiff = { workspace = true }
 futures = { workspace = true }

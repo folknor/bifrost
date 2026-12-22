@@ -79,6 +79,11 @@ impl Writer {
         let ledger = self.ledger.as_mut().expect("loaded retirement ledger");
         let mut staged = ledger.stage();
         for (scope, lane, op) in settled {
+            // Nothing writes a lane whose retirement is owed, so no row is
+            // newer than the confirmed op.
+            if lane == PurgeLane::Backfill {
+                self.store.backfill_rows_gone(&scope);
+            }
             staged.settle_retirement(&scope, lane, op);
             staged.settle_deleted_row(&scope, lane);
         }
@@ -131,8 +136,8 @@ impl Writer {
         let ledger = self.ledger.as_mut().expect("loaded retirement ledger");
         if retirement.lanes == [PurgeLane::Change] {
             for scope in &retirement.scopes {
-                // Restart preserves backfill rows, so carry any loss whose
-                // queued discard the restart's scope fence made stale.
+                // Restart preserves backfill rows, so carry any loss that
+                // still stands over them.
                 super::reset::carry_backfill_loss(
                     &self.coverage,
                     &self.store,
@@ -154,6 +159,9 @@ impl Writer {
             }
             for &lane in &retirement.lanes {
                 if confirmed.contains(&(scope.clone(), lane)) {
+                    if lane == PurgeLane::Backfill {
+                        self.store.backfill_rows_gone(scope);
+                    }
                     staged.settle_retirement(scope, lane, op);
                     staged.settle_deleted_row(scope, lane);
                 } else {

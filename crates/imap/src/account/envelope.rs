@@ -15,10 +15,11 @@ use super::UidSet;
 pub(crate) const ENVELOPE_VERSION: u32 = 1;
 /// Shared by change cursors and inventory positions. The first version: later
 /// layouts were added as tagged bodies within it, so nothing is retired.
-const PAYLOAD: bifrost_types::cursor::PayloadSchema = bifrost_types::cursor::PayloadSchema::new(
-    ProtocolKind::Imap,
-    bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
-);
+pub(super) const PAYLOAD: bifrost_types::cursor::PayloadSchema =
+    bifrost_types::cursor::PayloadSchema::new(
+        ProtocolKind::Imap,
+        bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
+    );
 const MAGIC: &[u8; 8] = b"IMAPCUR1";
 
 // protocol-specific: this is the IMAP payload carried inside OpaqueChangeState.

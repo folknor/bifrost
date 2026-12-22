@@ -840,6 +840,7 @@ async fn spawn_scope_poll_inner(
         // Recovery has already waited out any retry hint. Count that
         // time toward the minimum instead of adding a second delay.
         next_poll = if recovered == DriveRecovery::Failed {
+            crate::telemetry::retry("poll");
             finished
         } else {
             tokio::time::Instant::now()

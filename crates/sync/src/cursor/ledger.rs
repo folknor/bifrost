@@ -584,10 +584,11 @@ pub struct LedgerEntry {
     /// once it is discharged, the observations that were open when it closed,
     /// kept for audit and read for nothing else.
     pub(crate) observations: Vec<Observation>,
-    /// Identified sightings a bound repair closed (see [`SightingId`]), kept
-    /// across reopens so a later copy of the same report does not reopen
-    /// what the repair answered. Capped at [`SIGHTING_HISTORY_CAP`].
-    pub(crate) repaired: Vec<SightingId>,
+    /// Identified sightings closed for good, by a bound repair or by their own
+    /// walk's proof (see [`SightingId`]), kept across reopens so a later copy
+    /// of the same report does not reopen what was answered. Capped at
+    /// [`SIGHTING_HISTORY_CAP`].
+    pub(crate) settled: Vec<SightingId>,
 }
 
 /// One sighting of an obligation's gap: where a walk saw it, at which
@@ -647,22 +648,35 @@ impl ReportOrigin {
 /// Admission of a sighting the entry already remembers is a no-op
 /// ([`DebtLedger::upsert_evidence`]): no reopen, no fresh revision, no
 /// generation raise. The entry remembers a sighting while an OPEN
-/// observation holds it, and after a bound repair closed it (the entry's
-/// `repaired` history). A sighting closed by a proof sweep is NOT
-/// remembered: a claim ingests its reports in order, and a proof earlier in
-/// the survivor's claim than a degraded report a folded prefix already
-/// admitted must leave that report owed when the survivor reaches it, so
-/// the survivor re-admits it. A later duplicate of a proof-closed sighting
-/// therefore still costs one redundant repair; a duplicate of an open or
-/// repaired one costs nothing.
+/// observation holds it, and once it is closed for good (the entry's `settled`
+/// history): by a bound repair, or by a proof entitled to settle it.
+///
+/// A proof is entitled to settle a sighting for good only when the sighting's
+/// report stands before the proof in the same claim, both come from the same
+/// walk, and the proof alone covers the observation. Then the walk itself said
+/// so: its completion is cumulative and followed the sighting. Every other
+/// closure by a proof sweep is not remembered, and a later copy of the
+/// sighting reopens the entry. Neither position nor generation is enough on
+/// its own. A claim ingests its reports in order, and a proof earlier in the
+/// survivor's claim than a degraded report a folded prefix already admitted
+/// must leave that report owed when the survivor reaches it. And a claim puts
+/// carried debt of other publications before its own reports, so a later walk's
+/// proof can stand behind a sighting an overlapping walk made after that
+/// proof's enumeration had passed the ground. The cost of forgetting is a
+/// redundant repair, or a block once the lineage's budget is spent; the cost of
+/// remembering wrongly is a gap nobody records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SightingId {
     pub(crate) origin: ReportOrigin,
     pub(crate) ordinal: u32,
 }
 
+/// The reports a claim has presented so far while it is ingested, each with the
+/// generation of the walk that produced it.
+type PassedReports = HashMap<ReportOrigin, WalkGeneration>;
+
 /// How many sighting identities one observation's alias list, and one
-/// entry's repaired history, keep. Eviction drops the oldest identity only,
+/// entry's settled history, keep. Eviction drops the oldest identity only,
 /// never evidence: a duplicate of an evicted identity is admitted as fresh,
 /// which costs a redundant repair and never loses debt.
 pub(crate) const SIGHTING_HISTORY_CAP: usize = 32;
@@ -785,18 +799,18 @@ impl LedgerEntry {
             parent,
             first_seen_unix_seconds: now,
             observations: vec![observation],
-            repaired: Vec::new(),
+            settled: Vec::new(),
         }
     }
 
     /// Strip from `incoming` every sighting identity this entry remembers
-    /// (held by an open observation, or closed by a bound repair), dropping
+    /// (held by an open observation, or closed for good), dropping
     /// an identified observation left with none. An observation that never
     /// carried an identity is kept: it cannot be told from fresh evidence.
     fn forget_remembered(&self, incoming: &mut Vec<Observation>) {
         let open = self.is_open();
         let remembered = |id: &SightingId| {
-            self.repaired.contains(id)
+            self.settled.contains(id)
                 || (open
                     && self
                         .observations
@@ -891,7 +905,7 @@ impl LedgerEntry {
 
     /// Close the open observation `binding` names; the entry discharges with
     /// `evidence` when none is left. The caller has checked the binding.
-    /// Its sightings join the `repaired` history: one repair answered every
+    /// Its sightings join the `settled` history: one repair answered every
     /// alias the observation holds, since coalescing requires the same domain
     /// and target and refreshes the revision a result binds to.
     fn close_bound(&mut self, binding: RepairBinding, evidence: DischargeEvidence) {
@@ -899,7 +913,7 @@ impl LedgerEntry {
             return;
         };
         let answered = answered.sightings.clone();
-        remember(&mut self.repaired, answered);
+        remember(&mut self.settled, answered);
         if self.observations.len() == 1 {
             self.proof = ProofStatus::Discharged { evidence };
         } else {
@@ -1876,17 +1890,36 @@ impl DebtLedger {
         generation: crate::cursor::WalkGeneration,
         now: i64,
     ) {
-        self.ingest_identified(report, generation, None, now);
+        self.ingest_identified(report, generation, None, &PassedReports::new(), now);
     }
 
-    /// [`Self::ingest`] for a claim report, whose obligations carry their
-    /// sighting identities (see [`SightingId`]).
+    /// [`Self::ingest`] for an acknowledged claim: its reports in order, their
+    /// obligations carrying their sighting identities. The order is evidence:
+    /// it is what lets a walk's proof settle that walk's own earlier sightings
+    /// for good (see [`SightingId`]).
+    pub(crate) fn ingest_claim<'a>(
+        &mut self,
+        reports: impl IntoIterator<Item = &'a crate::cursor::coverage::StampedReport>,
+        now: i64,
+    ) {
+        let mut passed = PassedReports::new();
+        for stamped in reports {
+            let (report, generation) = (&stamped.report, stamped.generation);
+            self.ingest_identified(report, generation, stamped.origin, &passed, now);
+            if let Some(origin) = stamped.origin {
+                passed.insert(origin, generation);
+            }
+        }
+    }
+
+    /// [`Self::ingest_claim`] of one report on its own.
+    #[cfg(test)]
     pub(crate) fn ingest_stamped(
         &mut self,
         stamped: &crate::cursor::coverage::StampedReport,
         now: i64,
     ) {
-        self.ingest_identified(&stamped.report, stamped.generation, stamped.origin, now);
+        self.ingest_claim([stamped], now);
     }
 
     fn ingest_identified(
@@ -1894,6 +1927,7 @@ impl DebtLedger {
         report: &InventoryCoverageReport,
         generation: crate::cursor::WalkGeneration,
         origin: Option<ReportOrigin>,
+        passed: &PassedReports,
         now: i64,
     ) {
         // A barrier never becomes ledger debt here. It is recorded as a
@@ -1901,7 +1935,7 @@ impl DebtLedger {
         // a (waived, unresolved) entry when an operator authorizes crossing it.
         self.upsert_obligations(report, generation, origin, now);
         if report.is_complete() {
-            self.record_proof(report.domain.clone(), generation);
+            self.record_proof(report.domain.clone(), generation, passed);
         }
         self.compact_if_large();
         self.settle_lineages();
@@ -2154,12 +2188,34 @@ impl DebtLedger {
     // never operator policy or retry state. Keep rediscovery's history and policy
     // exactly as the ordinary report path does. Proof stays on the staged writer.
     pub(crate) fn replay_ack_report(&mut self, report: &Self, now: i64, proof: bool) {
+        self.replay_report(report, now, proof, &PassedReports::new());
+    }
+
+    /// A restored claim, proof included: [`Self::ingest_claim`] of the rows a
+    /// decoded token holds, one per report.
+    pub(crate) fn replay_ack_claim(&mut self, reports: &[Self], now: i64) {
+        let mut passed = PassedReports::new();
+        for report in reports {
+            self.replay_report(report, now, true, &passed);
+            for observation in report
+                .entries
+                .values()
+                .flat_map(|entry| &entry.observations)
+            {
+                for sighting in &observation.sightings {
+                    passed.insert(sighting.origin, observation.generation);
+                }
+            }
+        }
+    }
+
+    fn replay_report(&mut self, report: &Self, now: i64, proof: bool, passed: &PassedReports) {
         for restored in report.entries.values() {
             self.upsert_evidence(restored.clone(), now);
         }
         if proof {
             for (generation, domain) in &report.proved {
-                self.record_proof(domain.clone(), *generation);
+                self.record_proof(domain.clone(), *generation, passed);
             }
         }
         self.compact_if_large();
@@ -2207,9 +2263,9 @@ impl DebtLedger {
     /// record of a gap this acknowledgement commits the position past.
     /// Because an entry holds every observation, admitting an older one
     /// never displaces a newer one: both stay owed until each is covered or
-    /// repaired. A copy of a sighting the entry holds open or a bound repair
-    /// closed is recognised by its identity and changes nothing (see
-    /// [`SightingId`]); re-admitting one a proof closed costs a redundant
+    /// repaired. A copy of a sighting the entry holds open or that was closed
+    /// for good is recognised by its identity and changes nothing (see
+    /// [`SightingId`]); re-admitting one another walk's proof closed costs a redundant
     /// repair (or a block, if its lineage budget is spent); ignoring a new one
     /// loses a message an enterprise user never sees.
     ///
@@ -2246,7 +2302,7 @@ impl DebtLedger {
     // What IS refused is a copy of a sighting the entry already remembers by
     // identity (`SightingId`): the same report reaching the ledger through a
     // second door. Stripped before anything changes, so it neither reopens a
-    // repaired entry nor refreshes the revision an in-flight repair is bound
+    // settled entry nor refreshes the revision an in-flight repair is bound
     // to, nor raises the generation high-water.
     fn upsert_evidence(&mut self, mut restored: LedgerEntry, now: i64) {
         if let Some(entry) = self.entries.get(&restored.key) {
@@ -2305,7 +2361,17 @@ impl DebtLedger {
     /// holder of the `latest_generation` maximum, which seeds proof ordering
     /// after restart; and in `replace_obligation` a prune moved after the
     /// swap would count the residual children as targets.
-    fn record_proof(&mut self, domain: CoverageDomain, generation: crate::cursor::WalkGeneration) {
+    ///
+    /// `passed` names the reports the claim being ingested presented before
+    /// this proof. A sighting of one of them that this proof closes on its own,
+    /// at its own walk's generation, is closed for good ([`SightingId`]).
+    fn record_proof(
+        &mut self,
+        domain: CoverageDomain,
+        generation: crate::cursor::WalkGeneration,
+        passed: &PassedReports,
+    ) {
+        let proof = domain.clone();
         self.proved.push((generation, domain));
         let index = ProofIndex::new(&self.proved);
         for entry in self.entries.values_mut() {
@@ -2349,6 +2415,20 @@ impl DebtLedger {
                 .iter()
                 .map(|observation| index.covers(observation.generation, &observation.domain))
                 .collect();
+            // Per alias, at the generation its own report carried: a merged
+            // observation holds the newest one, and other reports' aliases.
+            let settled: Vec<SightingId> = entry
+                .observations
+                .iter()
+                .zip(&covered)
+                .filter(|(seen, covered)| {
+                    **covered && seen.generation <= generation && proof.covers(&seen.domain)
+                })
+                .flat_map(|(seen, _)| &seen.sightings)
+                .filter(|sighting| passed.get(&sighting.origin) == Some(&generation))
+                .copied()
+                .collect();
+            remember(&mut entry.settled, settled);
             if covered.iter().all(|covered| *covered) {
                 let domain = entry
                     .observations
@@ -2905,12 +2985,12 @@ impl DebtLedger {
         // `residue` stamp is what stops them, or any other retained proof,
         // from discharging the residue (see above).
         for domain in proved {
-            self.record_proof(domain.clone(), generation);
+            self.record_proof(domain.clone(), generation, &PassedReports::new());
         }
         for child in children {
             // A child is the repair's own fresh observation: it carries no
             // identity of the parent's report, so a later copy of that report
-            // is answered by the parent's repaired history, not here.
+            // is answered by the parent's settled history, not here.
             self.upsert(child, &answered.domain, residue, None, now);
             if let Some(entry) = self.entries.get_mut(child.key()) {
                 entry.parent = Some(root.clone());
@@ -3695,6 +3775,72 @@ mod tests {
         );
         assert!(!ledger.entry(&k).expect("kept").is_open());
         ledger.ingest_stamped(&stamped, 300);
+        assert!(ledger.entry(&k).expect("owed").is_open());
+    }
+
+    fn proof(domain: CoverageDomain, generation: u64) -> crate::cursor::coverage::StampedReport {
+        crate::cursor::coverage::StampedReport {
+            report: InventoryCoverageReport::complete(domain),
+            generation: g(generation),
+            origin: Some(super::ReportOrigin::mint()),
+        }
+    }
+
+    /// A walk's own proof settles that walk's earlier sighting for good, so a
+    /// copy of it (the debt a disturbed establishment carried, arriving after
+    /// the walk's receipt was acknowledged) does not reopen the entry. Through
+    /// the live and the restored door alike, and across the codec.
+    ///
+    /// Ablation: dropping the `remember` call from `record_proof` reopens it.
+    #[test]
+    fn a_walks_own_proof_settles_its_earlier_sighting_for_good() {
+        let k = ObligationKey(b"k".to_vec());
+        let seen = identified(time_domain(0, 10), &["k"], 8);
+        let proof = proof(time_domain(0, 10), 8);
+        let mut live = DebtLedger::new();
+        live.ingest_claim([&seen, &proof], 100);
+        let mut restored = DebtLedger::new();
+        restored.replay_ack_claim(&[receipt_of(&seen), receipt_of(&proof)], 100);
+        for ledger in [live, restored] {
+            let mut ledger = crate::cursor::decode_ledger_strict(
+                &crate::cursor::ledger_envelope::encode_ledger(&ledger),
+            )
+            .expect("round trip");
+            ledger.ingest_stamped_debt(&seen, 200);
+            ledger.admit_folded_debt(&[receipt_of(&seen)], 300);
+            assert!(!ledger.entry(&k).expect("kept").is_open());
+            // A fresh report of the same gap is no copy.
+            ledger.ingest_stamped_debt(&identified(time_domain(0, 10), &["k"], 9), 400);
+            assert!(ledger.entry(&k).expect("kept").is_open());
+        }
+    }
+
+    /// Position alone entitles nothing: a claim puts carried debt before its
+    /// own reports, so another walk's proof can stand behind a sighting made
+    /// after its enumeration passed the ground. Nor does a proof settle the
+    /// aliases of other reports it happens to close with its own.
+    ///
+    /// Ablation: remembering every passed origin, whatever its generation,
+    /// leaves the first entry closed; remembering whole observations leaves the
+    /// second closed.
+    #[test]
+    fn a_proof_settles_only_its_own_walks_earlier_sightings() {
+        let k = ObligationKey(b"k".to_vec());
+        let overlapping = identified(time_domain(0, 10), &["k"], 7);
+        let mut ledger = DebtLedger::new();
+        ledger.ingest_claim([&overlapping, &proof(time_domain(0, 10), 8)], 100);
+        assert!(!ledger.entry(&k).expect("kept").is_open());
+        ledger.ingest_stamped_debt(&overlapping, 200);
+        assert!(ledger.entry(&k).expect("owed").is_open());
+
+        let elsewhere = identified(time_domain(0, 10), &["k"], 8);
+        let own = identified(time_domain(0, 10), &["k"], 8);
+        let mut ledger = DebtLedger::new();
+        ledger.ingest_stamped_debt(&elsewhere, 100);
+        ledger.ingest_claim([&own, &proof(time_domain(0, 10), 8)], 200);
+        ledger.ingest_stamped_debt(&own, 300);
+        assert!(!ledger.entry(&k).expect("kept").is_open());
+        ledger.ingest_stamped_debt(&elsewhere, 400);
         assert!(ledger.entry(&k).expect("owed").is_open());
     }
 
@@ -5498,7 +5644,7 @@ mod tests {
             policy: EntryPolicy::Automatic,
             parent: parent.map(|key| ObligationKey(key.as_bytes().to_vec())),
             first_seen_unix_seconds: 100,
-            repaired: Vec::new(),
+            settled: Vec::new(),
         }
     }
 

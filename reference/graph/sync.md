@@ -249,18 +249,13 @@ end is confined to event collections. The outer scope still cross-checks that
 identity, including event aliases, since deriving identity from the scope
 alone would relabel an opaque delta link attached to the wrong collection.
 
-Every older envelope is refused as `SchemaIncompatible` before the payload is
-read, which drops every checkpoint of the account and re-establishes each
-scope through inventory. Shared-mailbox `ThreadId`s from the first envelope
-parse as primary, so resuming them would keep thread reads and writes at
-`/me`. Later envelopes changed no ids, but they reset the account as well: a
-scope reset would leave the other folders' retired cursors installed while
-each one is rebuilt, and backfill of a calendar in that state can deliver
-events its later repair has no authority to remove. The declaration is Graph's
-`PayloadSchema` (see
-[types/sync-vocabulary.md "Retired payload versions"](../types/sync-vocabulary.md#retired-payload-versions)).
-Outlook users expect a fresh inventory rather than a cursor misread under a
-changed format.
+Graph's [payload schema](../types/sync-vocabulary.md#retired-payload-versions)
+requires an account reset for version 1. Shared-mailbox `ThreadId`s from
+that layout parse as primary, so resuming them would route thread reads and
+writes to `/me`. Versions 2 through 5 changed no ids on the way to version 6.
+They restart only their own scope through inventory, so users keep progress
+in other folders. The engine checks every discovered scope before backfill
+can use a retired calendar position.
 
 The outer `advanced_through` is the only source of page progress. It
 overrides the payload's copy when present (the engine may have acknowledged a

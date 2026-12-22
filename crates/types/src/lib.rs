@@ -177,8 +177,9 @@ pub use events::{
 };
 
 pub use rebaseline::{
-    LiveFrontier, NamespaceDisposition, NamespaceFamily, NamespaceId, Rebaseline, RebaselineDomain,
-    RebaselineNamespace, ScopePresence, TopologyDiscovery, TopologyEvidence, TopologyVerdict,
+    ListedObject, ListingPage, LiveFrontier, NamespaceDisposition, NamespaceFamily, NamespaceId,
+    Rebaseline, RebaselineDomain, RebaselineNamespace, ScopePresence, TopologyDiscovery,
+    TopologyEvidence, TopologyVerdict,
 };
 
 // Provider-native repair of coverage debt.

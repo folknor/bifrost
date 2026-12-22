@@ -13,9 +13,11 @@ DSN) is in [smtp.md](../smtp.md) and its pages; the MIME renderer and header par
 own a `bifrost-smtp` transport (`submission.rs`, `SubmissionTransport`), built
 at open. `build_capabilities(.., submission_configured)` sets `send_message`
 and `draft_send` together with the implementations; without it both are
-`Unsupported`. `attachment_upload` stays false. `bifrost-imap` depends on
-`bifrost-smtp` (feature `tokio`), and SMTP has no path back, so this is
-acyclic.
+`Unsupported`. `attachment_upload` stays false.
+
+`bifrost-imap` enables `bifrost-smtp`'s `tokio` and `tracing` features.
+Your subscriber can collect [connection and submission telemetry](../smtp/transport.md#connection-and-submission-telemetry)
+without a direct SMTP dependency. SMTP has no dependency on IMAP.
 
 `bifrost_smtp::submission` handles default TLS modes, credentials, envelope
 conversion, HOLD and recipient receipt projection. The IMAP wrapper keeps

@@ -31,8 +31,9 @@ use super::{
 type MailAccount = crate::account::Account;
 type QueryPage<O> = (QueryResponse<O>, crate::Result<GetResponse<O>>);
 const ROUNDS: usize = 3;
-// A server that keeps moving the target cannot hold the live drive lease
-// indefinitely. Bound each drain as well as the number of closure rounds.
+// A server that keeps moving the target cannot keep a repair running, and the
+// scope's backfill waiting, indefinitely. Bound each drain as well as the
+// number of closure rounds.
 const MAX_CHANGE_PAGES: usize = 1024;
 
 pub(super) fn stream(

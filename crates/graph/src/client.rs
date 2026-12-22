@@ -8,7 +8,8 @@ pub(crate) use test_support::{RestRequest, ScriptedDownload, ScriptedRestRespons
 use std::sync::{Arc, RwLock};
 
 use bifrost_net::{
-    AccountId, AccountNet, AccountSpec, Net, RateLimit, StaticTokenSource, TokenSource,
+    AccountId, AccountNet, AccountSpec, AccountTransport, Net, RateLimit, StaticTokenSource,
+    TokenSource,
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -170,9 +171,15 @@ struct MailboxIdentity {
     concurrency_key: bifrost_net::LimitKey,
 }
 
+#[derive(Clone)]
+enum Transport {
+    Template(AccountTransport),
+    Open(AccountNet),
+}
+
+#[derive(Clone)]
 struct ClientInner {
-    net: Option<Net>,
-    account_net: RwLock<Option<AccountNet>>,
+    transport: Transport,
     /// One configuration owns both bearer-carrying service bases.
     cloud: MicrosoftCloud,
     rate_limit_host: String,
@@ -328,19 +335,6 @@ impl GraphClient {
         Self::with_cloud_net(Net::shared_default(), cloud, source)
     }
 
-    /// Inject an account transport with an explicit pair of cloud endpoints.
-    pub fn with_cloud_account_net(
-        net: AccountNet,
-        cloud: MicrosoftCloud,
-        source: Arc<dyn TokenSource>,
-    ) -> Self {
-        let mut client = Self::with_account_net(net, cloud.graph_base(), source);
-        Arc::get_mut(&mut client.inner)
-            .expect("new client is exclusive")
-            .cloud = cloud;
-        client
-    }
-
     // pub: consumers may need sovereign-cloud or test Graph API endpoints before registration.
     pub fn with_api_base(api_base: impl Into<String>, access_token: impl Into<String>) -> Self {
         let token_source: Arc<dyn TokenSource> =
@@ -356,188 +350,99 @@ impl GraphClient {
         Self::with_net(Net::shared_default(), api_base, source)
     }
 
-    /// Use your own proxy, TLS trust and bandwidth registry. Each factory
-    /// open attaches a fresh account with Graph's transport policy.
-    pub fn with_net(net: Net, api_base: impl Into<String>, source: Arc<dyn TokenSource>) -> Self {
+    /// Pass a `Net` for your own proxy, TLS trust and bandwidth registry.
+    /// Each open attaches a fresh account with Graph's transport policy.
+    /// Pass an existing `AccountNet` to retain its registration and policy.
+    /// All its clones then share the first engine id, even if discovery fails.
+    pub fn with_net(
+        net: impl Into<AccountTransport>,
+        api_base: impl Into<String>,
+        source: Arc<dyn TokenSource>,
+    ) -> Self {
         let graph = Base::parse(api_base);
         let outlook = derive_outlook_base(&graph);
         Self::with_cloud_net(net, MicrosoftCloud { graph, outlook }, source)
     }
 
     /// Like [`Self::with_net`] with an explicit pair of cloud endpoints.
-    pub fn with_cloud_net(net: Net, cloud: MicrosoftCloud, source: Arc<dyn TokenSource>) -> Self {
+    pub fn with_cloud_net(
+        net: impl Into<AccountTransport>,
+        cloud: MicrosoftCloud,
+        source: Arc<dyn TokenSource>,
+    ) -> Self {
+        let net = net.into();
         let rate_limit_host = host_from_api_base(&cloud.graph);
-        // Coordinated once here, so every registration `open` mints (an old
-        // and a new account overlap during a reopen) shares one token cache
-        // and one refresh flight; Net keeps a coordinating source as given.
-        let source = Arc::clone(bifrost_net::coordinate(source).as_source());
+        // Keep the original mailbox key when accounting transfers to an
+        // engine id. The handle already owns its coordinated REST source.
+        let (primary, source) = match &net {
+            AccountTransport::Attached(account) => (Some(account.account().0.clone()), source),
+            // All registrations from this template share a refresh flight.
+            _ => (
+                None,
+                Arc::clone(bifrost_net::coordinate(source).as_source()),
+            ),
+        };
         Self {
             tally: None,
             inner: Arc::new(ClientInner {
-                net: Some(net),
-                account_net: RwLock::new(None),
+                transport: Transport::Template(net),
                 cloud,
                 rate_limit_host,
                 token_source: source,
                 outlook_source: None,
                 mailbox_id: None,
                 primary: Arc::new(RwLock::new(PrimaryIdentity::default())),
-                primary_account: Arc::new(RwLock::new(None)),
+                primary_account: Arc::new(RwLock::new(primary)),
                 #[cfg(test)]
                 scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
             }),
         }
     }
 
-    /// Use an injected transport. The first factory open binds the transport
-    /// to its engine account id, including when provider discovery fails.
-    pub fn with_account_net(
-        net: AccountNet,
-        api_base: impl Into<String>,
-        token_source: Arc<dyn TokenSource>,
-    ) -> Self {
-        let api_base = Base::parse(api_base);
-        let outlook_base = derive_outlook_base(&api_base);
-        // Derived from the supplied base like every other constructor,
-        // not hardcoded: an injected net against a redirected base must
-        // meter under its own host bucket, not the production Graph
-        // host's.
-        let rate_limit_host = host_from_api_base(&api_base);
-        Self {
-            tally: None,
-            inner: Arc::new(ClientInner {
-                net: None,
-                account_net: RwLock::new(Some(net.clone())),
-                cloud: MicrosoftCloud {
-                    graph: api_base,
-                    outlook: outlook_base,
-                },
-                rate_limit_host,
-                token_source,
-                outlook_source: None,
-                mailbox_id: None,
-                primary: Arc::new(RwLock::new(PrimaryIdentity::default())),
-                primary_account: Arc::new(RwLock::new(Some(net.account().0.clone()))),
-                #[cfg(test)]
-                scripted: Arc::new(std::sync::Mutex::new(ScriptedRest::default())),
-            }),
+    fn account_spec(&self, id: &AccountId) -> AccountSpec {
+        let mut spec = AccountSpec::new(Some(Arc::clone(&self.inner.token_source)));
+        // EWS and Autodiscover choose credentials through a HopPolicy.
+        // Only the Graph base may receive the automatic REST bearer.
+        let mut origins = bifrost_net::TrustedOrigins::default();
+        if let Some(base) = self.inner.cloud.graph.url() {
+            let _unusable_base_trusts_nothing = origins.trust(base.as_str());
         }
+        spec.trusted_origins = Some(origins);
+        spec.execution_timeout = Some(GRAPH_EXECUTION_TIMEOUT);
+        spec.hosts = vec![
+            RateLimit::new(self.inner.rate_limit_host.clone(), 10.0, 1, 10)
+                .with_quota_scope(bifrost_net::QuotaScope::namespaced("graph.quota", &[&id.0])),
+        ];
+        spec
     }
 
-    /// Bind this client to the engine's account id so metering, priority,
-    /// caps and tracing use the real key.
-    ///
-    /// Audit boundary: the 2026-07 google+net bug sweep line-audited this
-    /// crate only along the reattach path through here; everything else in
-    /// `bifrost-graph` was covered by its own tests and the later 2026-09-04
-    /// hunt, not by that sweep. Listed so a future auditor knows where that
-    /// sweep's coverage stopped.
-    pub(crate) fn attach_account(&self, account_id: AccountId) {
-        self.fix_primary_account(&account_id.0);
-        if let Some(net) = self.inner.net.as_ref() {
-            let token_source = Arc::clone(&self.inner.token_source);
-            let mut spec = AccountSpec::new(Some(token_source));
-            // The account bearer goes only to the Graph api base: Outlook,
-            // EWS and Autodiscover select their own credential through a
-            // HopPolicy, and upload sessions suppress the bearer. The
-            // transport enforces that set too, so a funnel that skipped
-            // `Base::admit` still could not carry the bearer elsewhere. An
-            // unusable base trusts nothing. An injected handle
-            // (`with_account_net`) keeps the restriction its owner gave it.
-            let mut origins = bifrost_net::TrustedOrigins::default();
-            if let Some(base) = self.inner.cloud.graph.url() {
-                let _unusable_base_trusts_nothing = origins.trust(base.as_str());
-            }
-            spec.trusted_origins = Some(origins);
-            spec.execution_timeout = Some(GRAPH_EXECUTION_TIMEOUT);
-            spec.hosts = vec![
-                RateLimit::new(self.inner.rate_limit_host.clone(), 10.0, 1, 10).with_quota_scope(
-                    bifrost_net::QuotaScope::namespaced("graph.quota", &[&account_id.0]),
-                ),
-            ];
-            let account_net = net.attach_account(account_id, spec);
-            // Install the replacement first, then tear down whatever
-            // registration it displaced. `Net::attach_account` mints a
-            // fresh token on every call and no longer unregisters a
-            // previous attachment for the same id, so a reopen that
-            // dropped its old handle without detaching would leak one
-            // meter attachment and one governor attach count per
-            // cycle - the host bucket would never be reclaimed.
-            // Detaching after the install keeps the shared counts from
-            // dipping to zero, so in-flight requests on the old handle
-            // keep metering against the same counters.
-            let displaced = match self.inner.account_net.write() {
-                Ok(mut slot) => slot.replace(account_net),
-                Err(poisoned) => {
-                    tracing::warn!("account_net lock poisoned; recovering attachment slot");
-                    poisoned.into_inner().replace(account_net)
-                }
-            };
-            if let Some(displaced) = displaced {
-                displaced.detach();
-            }
-        }
-    }
-
-    /// The client one `AccountFactory::open` builds its account on: this
-    /// client's whole family (mailbox route, primary identity, sources,
-    /// cloud) with a transport slot of its own, attached under `account_id`.
-    ///
-    /// With a parent `Net` the fork gets a fresh registration and the
-    /// template's slot is never written, so each opened account owns its
-    /// transport and the last clone of it releases the registration (Net's
-    /// drop of the handle inner). A reopen that fails, is cancelled, or
-    /// whose replacement the engine discards therefore leaves the running
-    /// account on the transport, priority and registration it had: an
-    /// Outlook user whose reconnect fails expects the session they have to
-    /// keep working as it was. Old and new registrations coexist during a
-    /// cutover; the bandwidth budget is per id, so both draw on one budget.
-    ///
-    /// An injected handle binds once across all derived clients.
+    /// Only the fork can send. An Outlook user whose reconnect fails
+    /// expects the running account to keep its registration and priority.
     pub(crate) fn open_transport(
         &self,
         account_id: AccountId,
     ) -> Result<Self, bifrost_types::AccountError> {
-        let account_net = if self.inner.net.is_none() {
-            // Outlook users expect opening another account to leave their
-            // existing account's registration and metering in place. Keep
-            // the first binding even if discovery fails and needs a retry.
-            let seed = self.account_net().expect("injected Graph transport");
-            Some(
-                seed.bind_account(account_id.clone())
-                    .ok_or_else(crate::account::graph_error::injected_transport_already_bound)?,
-            )
-        } else {
-            None
+        let Transport::Template(transport) = &self.inner.transport else {
+            unreachable!("only factory templates open accounts");
         };
-        let fork = Self {
+        let account = transport
+            .open(account_id, |id| self.account_spec(id))
+            .ok_or_else(crate::account::graph_error::injected_transport_already_bound)?;
+        self.fix_primary_account(&account.account().0);
+        Ok(Self {
             tally: self.tally.clone(),
             inner: Arc::new(ClientInner {
-                net: self.inner.net.clone(),
-                account_net: RwLock::new(account_net),
-                cloud: self.inner.cloud.clone(),
-                rate_limit_host: self.inner.rate_limit_host.clone(),
-                token_source: Arc::clone(&self.inner.token_source),
-                outlook_source: self.inner.outlook_source.clone(),
-                mailbox_id: self.inner.mailbox_id.clone(),
-                primary: Arc::clone(&self.inner.primary),
-                primary_account: Arc::clone(&self.inner.primary_account),
-                #[cfg(test)]
-                scripted: Arc::clone(&self.inner.scripted),
+                transport: Transport::Open(account),
+                ..self.inner.as_ref().clone()
             }),
-        };
-        if fork.inner.net.is_some() {
-            fork.attach_account(account_id);
-        }
-        Ok(fork)
+        })
     }
 
     pub(crate) fn account_net(&self) -> Option<AccountNet> {
-        self.inner
-            .account_net
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        match &self.inner.transport {
+            Transport::Open(account) => Some(account.clone()),
+            Transport::Template(_) => None,
+        }
     }
 
     /// Origin for the Autodiscover + EWS surfaces.
@@ -653,20 +558,11 @@ impl GraphClient {
         Self {
             tally: self.tally.clone(),
             inner: Arc::new(ClientInner {
-                net: self.inner.net.clone(),
-                account_net: RwLock::new(self.account_net()),
                 cloud: MicrosoftCloud {
                     graph: self.inner.cloud.graph.clone(),
                     outlook: Base::parse(outlook_base),
                 },
-                rate_limit_host: self.inner.rate_limit_host.clone(),
-                token_source: Arc::clone(&self.inner.token_source),
-                outlook_source: self.inner.outlook_source.clone(),
-                mailbox_id: self.inner.mailbox_id.clone(),
-                primary: Arc::clone(&self.inner.primary),
-                primary_account: Arc::clone(&self.inner.primary_account),
-                #[cfg(test)]
-                scripted: Arc::clone(&self.inner.scripted),
+                ..self.inner.as_ref().clone()
             }),
         }
     }
@@ -834,7 +730,7 @@ impl GraphClient {
     /// The identity against one snapshot of the primary, so callers that
     /// derive several identities (a `$batch` partition) see one primary.
     fn mailbox_identity_in(&self, primary_identity: &PrimaryIdentity) -> MailboxIdentity {
-        // Retagging changes transport accounting, not mailbox identity. Both
+        // A registration transfer preserves mailbox identity. Both
         // admission and throttle fallback retain the first attached account.
         let primary = self
             .inner
@@ -1006,17 +902,8 @@ impl GraphClient {
         Self {
             tally: self.tally.clone(),
             inner: Arc::new(ClientInner {
-                net: self.inner.net.clone(),
-                account_net: RwLock::new(self.account_net()),
-                cloud: self.inner.cloud.clone(),
-                rate_limit_host: self.inner.rate_limit_host.clone(),
-                token_source: Arc::clone(&self.inner.token_source),
-                outlook_source: self.inner.outlook_source.clone(),
                 mailbox_id: Some(mailbox_id.into().to_ascii_lowercase()),
-                primary: Arc::clone(&self.inner.primary),
-                primary_account: Arc::clone(&self.inner.primary_account),
-                #[cfg(test)]
-                scripted: Arc::clone(&self.inner.scripted),
+                ..self.inner.as_ref().clone()
             }),
         }
     }
@@ -1694,26 +1581,16 @@ impl GraphClient {
     /// when a script is installed, otherwise this client's own attached
     /// `AccountNet`. In production this is always the latter.
     ///
-    /// An unattached client is unreachable: `GraphAccountFactory::open`
-    /// attaches before any `GraphAccount` exists, `with_account_net` fills
-    /// the slot at construction, derived clients copy a filled slot, and
-    /// nothing empties it. So an empty or poisoned slot is the client's own
-    /// invariant failing (`GraphError::Internal`), and it must not be
-    /// dressed as a network fault: a retry of the same request never
-    /// re-attaches, so a retryable classification could only loop.
+    /// A template reaching dispatch means open was skipped. Retrying
+    /// the request cannot attach it, so report an internal failure.
     fn attached_net(&self) -> Result<AccountNet, GraphError> {
         #[cfg(test)]
         if let Some(scripted) = self.scripted_net() {
             return Ok(scripted);
         }
-        match self.inner.account_net.read() {
-            Ok(slot) => slot.clone().ok_or_else(|| GraphError::Internal {
-                message: "Graph client is not attached to an account".to_string(),
-            }),
-            Err(_) => Err(GraphError::Internal {
-                message: "Graph client account_net lock poisoned".to_string(),
-            }),
-        }
+        self.account_net().ok_or_else(|| GraphError::Internal {
+            message: "Graph client is not attached to an account".to_string(),
+        })
     }
 }
 

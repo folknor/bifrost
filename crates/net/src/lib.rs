@@ -99,7 +99,8 @@ pub use exchange::RequestDeadline;
 pub use hold::{DownloadGate, ErrorStatusObserver, Held, HoldDeadline, HoldKind, SharedHold};
 pub use http::Method;
 pub use net::{
-    AccountNet, AccountSpec, Net, ResponseHeadersTimeout, SessionRequestBuilder, SessionUrl,
+    AccountNet, AccountSpec, AccountTransport, Net, ResponseHeadersTimeout, SessionRequestBuilder,
+    SessionUrl,
 };
 pub use rate::{RateGeneration, RateLimit, RateLimitGovernor, RequestCost};
 pub use redirect::{

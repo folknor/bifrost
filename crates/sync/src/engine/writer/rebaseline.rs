@@ -107,11 +107,14 @@ impl Writer {
     /// How `scope`'s pending live delivery gap rides the next write.
     ///
     /// A fresh `DeliveryGap` demand when the scope owes none, or when the
-    /// writer already issued a complete End for the one it owes: that End's
-    /// enumeration may predate the lost data (live sends resume once the
-    /// attempt releases its lease), so settling it must not discharge the
-    /// gap, and the fresh id makes it stale. Conservative: a late departure
-    /// revealing data sent before the End costs one more sweep.
+    /// writer already issued a complete End for the one it owes: the lost data
+    /// may have been sent after that End, so settling it must not discharge
+    /// the gap, and the fresh id makes it stale. Conservative: a late
+    /// departure revealing data sent before the End costs one more sweep.
+    ///
+    /// Before the End, a demand covers the gap even while its walk runs: if
+    /// the End still goes out, its enumeration holds what the lost data said
+    /// or the rebased cursor it installs reports it again.
     pub(super) fn gap_stage(&self, scope: &CursorScope) -> GapStage {
         let Some(revision) = self.coverage.delivery_gap(scope) else {
             return GapStage::Clear;
@@ -190,6 +193,22 @@ impl Writer {
                 current.id == demand
                     && current.target == crate::RebaselineTarget::Scope(scope.clone())
             }) && self.coverage.staged_demand_sweepable(ledger, demand)
+        })
+    }
+
+    /// Whether a reattach attempt still in flight staged its own demand over
+    /// `demand`. An abort restores it, id and all, with any End already
+    /// delivered for it: until the attempt is decided that End neither
+    /// settles nor lapses. Lapsing it would leave the restored demand owed
+    /// for good, since the worker does not sweep again while the End's
+    /// receiver is live.
+    fn displaced_by_staging(&self, demand: uuid::Uuid) -> bool {
+        self.ledger.as_ref().is_some_and(|ledger| {
+            ledger.staged_rebaselines.iter().any(|entry| {
+                matches!(&entry.prior, crate::cursor::ledger::StagedRebaselinePrior::Demand(prior)
+                    if prior.id == demand)
+                    && !self.coverage.staged_demand_sweepable(ledger, entry.staged)
+            })
         })
     }
 
@@ -357,9 +376,11 @@ impl Writer {
         };
         let scope = issuance.scope.clone();
         let (key, position) = (issuance.key, issuance.position);
-        if !self.outstanding_scope_demand(&scope, demand)
-            || !self.view_holds(&scope, key, &issuance.domain, &issuance.domain_of)
-        {
+        let holds = self.view_holds(&scope, key, &issuance.domain, &issuance.domain_of);
+        if holds && self.displaced_by_staging(demand) {
+            return Ok(AckOutcome::RebaselinePending);
+        }
+        if !holds || !self.outstanding_scope_demand(&scope, demand) {
             self.retire_issuance(demand);
             return Ok(AckOutcome::RebaselineStale);
         }
@@ -377,9 +398,11 @@ impl Writer {
         let Some(issuance) = self.rebaseline.issued.get(&demand) else {
             return Ok(AckOutcome::RebaselineStale);
         };
-        if !self.outstanding_scope_demand(&scope, demand)
-            || !self.view_holds(&scope, key, &issuance.domain, &issuance.domain_of)
-        {
+        let holds = self.view_holds(&scope, key, &issuance.domain, &issuance.domain_of);
+        if holds && self.displaced_by_staging(demand) {
+            return Ok(AckOutcome::RebaselinePending);
+        }
+        if !holds || !self.outstanding_scope_demand(&scope, demand) {
             self.retire_issuance(demand);
             return Ok(AckOutcome::RebaselineStale);
         }
@@ -511,7 +534,8 @@ impl Writer {
             .issued
             .iter()
             .filter(|(demand, issuance)| {
-                !self.outstanding_scope_demand(&issuance.scope, **demand)
+                (!self.outstanding_scope_demand(&issuance.scope, **demand)
+                    && !self.displaced_by_staging(**demand))
                     || !self.view_holds(
                         &issuance.scope,
                         issuance.key,

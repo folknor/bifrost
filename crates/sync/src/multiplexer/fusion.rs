@@ -395,7 +395,6 @@ impl InventoryFusion {
             scope: scope.clone(),
             fence,
             backfill_floor: None,
-            lane_generation: None,
         };
         loop {
             if let Some(admission) = &mut admission {
@@ -570,10 +569,10 @@ impl InventoryFusion {
                     // sweep the established cursor.
                     if let Some(Checkpoint::Change(established)) = &checkpoint
                         && resumed.is_none_or(|resumed| {
-                            crate::inventory_walk::resume_covers_prefix(resumed)
-                                || account.is_some_and(|account| {
-                                    account.rebaseline_domain(established).is_ok()
-                                })
+                            account.is_some_and(|account| {
+                                account.inventory_resume_covers_prefix(resumed)
+                                    || account.rebaseline_domain(established).is_ok()
+                            })
                         })
                         && completion.end == bifrost_types::PartitionEnd::Exhausted
                         && completion.coverage.is_complete()

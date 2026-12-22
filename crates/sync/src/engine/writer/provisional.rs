@@ -138,6 +138,11 @@ impl Writer {
         self.store
             .reconcile_ledger(&self.account_id, ledger)
             .await?;
+        // A replay's completion can commit with its reply lost. The mark it
+        // released is what made the scope a replay.
+        self.backfill_permits
+            .replays
+            .retain(|scope| ledger.purge_owed(scope, PurgeLane::Backfill));
         provisional.rows.retain(|scope, row| {
             let owns_row = metadata.get(scope).is_none_or(|current| {
                 row.generation = current.generation;

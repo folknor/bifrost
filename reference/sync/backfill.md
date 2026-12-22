@@ -19,8 +19,8 @@ durable checkpoint reconstruction. Current declared throttle keys are
 checked again, including after admission; another scope-local hold parks
 the same walk again. Scope removal or an incarnation change discards it.
 The original fence remains authoritative after admission and at completion.
-A changed undelivered watermark abandons the parked walk without completion
-and sends it through the existing scratch-restart path.
+A changed undelivered watermark abandons the parked walk without completion,
+and the scope is planned again from its next lane read.
 
 The rescan wait is shortened to the earliest parked, held or retry deadline,
 within the normal one-second discovery cadence, and selects shutdown.
@@ -186,13 +186,14 @@ lands authorizes nothing, and the scope is walked on the next attach.
 A walk resumed from an acknowledged page earns the marker as well, although
 it proves nothing (see [coverage.md](coverage.md)): the consumer acknowledged
 its prefix row by row, the ledger has that prefix's debt, and the writer
-refuses the marker while any of it is open. Changes behind the resume point
-need another owner. The resumed cursor covers them for IMAP. Every other
-protocol owes the scope a rebaseline demand before the resume publishes, so
-the marker also requires that the account's `rebaseline_domain` accepts the
-established cursor. For
-Graph calendars the clean fusion `Done` claims `Full` over the installed
-view, so that view satisfies cold-start backfill.
+refuses the marker while any of it is open.
+
+Fusion uses the same prefix guarantee as
+[rebaseline demands](rebaseline.md#consumer-rebaseline-demands). Without
+that guarantee, fusion authorizes the marker only if `rebaseline_domain`
+accepts the established cursor, so a sweep can cover changes behind the
+resume point. For Graph calendars the clean fusion `Done` claims `Full`
+over the installed view, so that view satisfies cold-start backfill.
 
 An empty fixed backfill plan falls back to one `InventoryPartition::Full`
 request. Zero UID and item-count hints cannot establish durable completion
@@ -318,16 +319,16 @@ pages in order before acknowledging (so an acknowledged row in a later window
 implies the earlier windows are persisted, across their different publication
 keys), a row moves past its window only when its batch closed it, and the ack
 writer writes no row for a walk that has recorded a lost page since it began
-(see "Only a walk's completion proves" in [coverage.md](coverage.md)). A read error falls back to a
-full walk.
+(see "Only a walk's completion proves" in [coverage.md](coverage.md)). A failed
+lane read retries the scope and starts no walk.
 
 Both decisions land in `BackfillPlan::resume`, which returns a
 `ScopeResume` of either `Skip` or `Walk(ScopeWalkDriver)`. That is the
 only place the two plan shapes differ: the orchestrator's walk loop
 below it is written once, so barrier handling, completion-marker
 withholding and the scan state projected by `BackfillRegistry` cannot drift
-apart between them. A read failure routes through `walk_from_scratch`, which
-is defined as the no-checkpoint answer rather than a second code path.
+apart between them. A whole-scope retry routes through `walk_from_scratch`,
+which is defined as the no-checkpoint answer rather than a second code path.
 
 Pause and checkpoint waiters observe backfill boundaries through the
 ack writer, which announces the committed checkpoint under the lane
@@ -347,7 +348,8 @@ published with an older position is listed again, which is safe.
 exactly that one partition. The walk still starts from the partition's
 beginning in these cases:
 
-- a lost page condemns the rows, or `needs_whole_scope_retry` applies
+- a lost page condemned the rows (see "A lost page and the stored position"
+  below), or `needs_whole_scope_retry` applies
 - the scope has a barrier no operator waived
 - the earlier walk reached its end (a closed window), and the scope owes debt
   that automatic repair will not close: an entry an operator or a spent budget
@@ -379,8 +381,10 @@ A continued walk follows these rules in `run_partition`:
 
 Changes to the skipped prefix belong to the change cursor, which attach stores
 before any backfill starts, or to the rebaseline demand its loss records. A
-receiver dropped while the account is still attached loses the pages it did
-not read, and that loss discards the scope's rows. Detach first to keep them.
+receiver dropped while the account is still attached loses the pages it had
+not acknowledged. The next walk continues from the last acknowledged row, so
+a client that reconnects its stream does not send the user back to the first
+message.
 
 ### Backfill flow control
 
@@ -505,13 +509,13 @@ ordinary trade on any channel, and with it the bound on how many superseded
 pages one partition's surviving entry retains (see `BoundaryEntry::subsumed`).
 That retained history is unbounded PER PARTITION, and for the `Full` plan -
 which is what JMAP Email uses - there is one partition per scope, so it is
-unbounded over the whole scope's backfill: one `AckToken`, its
-`PublicationReceipt` and its coverage claim per page the consumer read and did
-not acknowledge. Each such claim is cumulative, but the claims share storage:
-a claim's reports are a `ReportList`, and a fold makes the survivor's list a new
-segment over the folded live list, so each retained receipt costs only the
-reports its own publication added. Retained evidence is therefore linear in the
-partition's pages whatever the reports are. Debt-only projections (the
+unbounded over the whole scope's backfill. The ledger keeps a publication
+number, a delivery stamp and the readers per page the consumer read and did
+not acknowledge; the page's receipt lives only in the consumer's own token.
+Each token's claim is cumulative, but the claims share storage with the
+survivor's: a claim's reports are a `ReportList`, and a fold makes the
+survivor's list a new segment over the folded live list, so evidence is linear
+in the partition's pages whatever the reports are. Debt-only projections (the
 watermark-mismatch fold, the departure sweep's demotion) share the longest
 proof-free prefix, so repeated demotions do not copy the chain again.
 `CoverageClaim::absorb` also collapses every maximal run of adjacent `Complete`
@@ -557,8 +561,9 @@ doing, pulsing one `Notify`:
 - a numbered receiver's READ adds its sequence to the page's reader set, on the
   entry or on the `SubsumedPage` that holds it, and is the ordinary way capacity
   comes back - the charge lifts once the set covers every eligible live receiver;
-- an acknowledgement removes the entry, or strips the acknowledged id from its
-  survivor's `subsumed` when the page has since been superseded. It frees
+- an acknowledgement removes the entry, or strips the acknowledged page and
+  the ones before it from its survivor's `subsumed` when the page has since
+  been superseded (see "Supersession" below for which ones). It frees
   nothing further for a page that was already read - but removing the ENTRY
   frees every unread page folded into it as well, and it does so for every
   receiver, which is the narrowing described in the contract above;
@@ -601,7 +606,13 @@ of one partition and acknowledge only the last, for any N below the bound.
 Under the bare rule one partition could publish
 without limit while holding one record. The survivor therefore inherits the
 charge of what it displaced (`BoundaryEntry::subsumed`, each page with its own
-delivery stamp), and acknowledging a superseded id settles exactly that page.
+delivery stamp). Acknowledging a superseded id settles that page and every page
+before it that has the same delivery stamp: no receiver joined between the two
+sends, so whoever acknowledged the later page was handed the earlier one too.
+A page under an older stamp stays, since the acknowledger may have joined
+behind it. Without this rule a consumer that acknowledges every tenth page
+would lose nine certified pages at its departure. Retiring a publication
+settles only the one it names.
 Only the backfill stream inherits: `PublicationStream::Change` never consults
 the bound, and
 inheriting there would let a subscriber that drains without acknowledging grow
@@ -636,7 +647,7 @@ leaves pages nobody can answer for, and a subscriber count never sees it. So
 `ChangeDelivery` numbers every receiver it hands out, stamps each backfill
 publication with the numbering at send time (`delivered_at`), and on a
 receiver's drop retires every entry, and every subsumed page, whose stamp is at
-or beyond the lowest live number (`PendingCoverage::receiver_departed`, which
+or below the lowest live number (`PendingCoverage::receiver_departed`, which
 removes the departing number and sweeps against the ledger's own live set in
 one ledger transition). The retirement
 carries the pages' debt forward in the same ledger transition that removes
@@ -648,11 +659,11 @@ A page registered but not yet sent
 is never swept, since a receiver subscribing in that window really does receive
 it. One mutex orders a send with its stamp, a subscribe with its number, and a
 receiver's destruction with its unregister and sweep; the lock order is
-delivery then coverage, never the reverse. Live-lane publications are never
-stamped or swept, but one that expects an acknowledgement still goes through
-the gate (the fenced send), which takes the same lock only to answer
-whether a numbered receiver was live at the send; only events nobody
-acknowledges - warnings, terminations, barrier pages - use `publish_unacked`.
+delivery then coverage, never the reverse. The sweep also retires a live-lane
+publication no remaining receiver can take, so that `pause` does not wait for
+it, and records no backfill loss for it. A live-lane publication that expects
+an acknowledgement goes through the gate too (the fenced send); only events
+nobody acknowledges - warnings, terminations, barrier pages - use `publish_unacked`.
 The receiver holds a weak handle to the gate, so it can drain buffered events
 and reach `Closed` after the last gate owner drops. With the gate gone, sends
 and subscriptions have ended, and the receiver unregisters and sweeps under
@@ -674,8 +685,14 @@ early comparisons avoid starting work or parking capacity for a dead walk;
 the marker still registers conditionally to close the comparison-to-mint gap.
 
 Scope resets, provider deletion and account resets all move this fence.
-The backfill-lane discard fences `fenced_backfill`, which `scope_fence` does not
-read, so a walk that lost pages is still re-walked rather than aborted.
+Settling a page loss raises `fenced_backfill` instead, which `scope_fence` does
+not read, so live changes go on. A backfill producer is held to that fence
+through the authority its lane read answered (`BackfillAuthority`: the loss
+baseline, and the publication floor after the read). A page or marker
+registered under a floor the fence has passed is refused before it can fold.
+`PagePublisher::with_backfill_attempt` states that authority from the
+checkpoint helper; a publisher that states none is refused once its scope has
+lost a page.
 `MarkerOutcome` names
 `Published`, `Withheld` and `ShuttingDown`, so a withheld marker records an
 attempt and the orchestrator carries on with the next scope. The orchestrator
@@ -704,10 +721,9 @@ again. The engine re-walks to ensure those objects are offered again.
 unacknowledged at `detach` is the consumer's to have persisted or to forfeit,
 exactly as at a crash. The departure sweep goes inert the moment `detach`
 begins (`ChangeDelivery::begin_teardown`, which sets the ledger's flag under
-the delivery lock so a sweep already admitted finishes recording its loss and
-its discard request first), so a receiver dropped anywhere in
-the teardown window - during the discard drain, after it, or after `detach`
-returns - records no loss and requests no discard. This also holds when the
+the delivery lock so a sweep already admitted finishes recording its loss
+first), so a receiver dropped anywhere in the teardown window records no loss.
+This also holds when the
 receiver outlives the gate and unregisters directly through the ledger.
 Only the sweep goes inert: the same departure still disturbs every open
 establishment window, because a replacement acknowledging past a fusion
@@ -736,16 +752,15 @@ The attachment boundary closes the guarantee by contract rather than with a
 durable "scope lost pages" row: that row would need a new `CheckpointStore`
 method every downstream store implements, bought for a consumer already
 outside the persist-then-acknowledge contract.
-Detach still sends copies of the discard requests outstanding once the workers
-are awaited, and the writer takes one last snapshot of its own after its
-request channel closes and posted verdicts are served, dispatching each
-request through the ordinary currency check. That snapshot catches a loss
-recorded after the copies: a worker aborted inside the synchronous send that
+Detach still asks the writer to settle each loss that stands once the workers
+are awaited, and the writer looks once more after its request channel closes
+and posted verdicts are served. That look catches a loss recorded after
+detach asked: a worker aborted inside the synchronous send that
 records a refused publication (every engine publisher holds a writer sender
 through that send, so the channel cannot close before it), or a queued writer
-turn importing debt. The copies stay as the fallback for a writer a consumer
-call keeps open until it is aborted. Detach's copies have both
-its writer awaits clamped to the writer phase's own fresh `detach_timeout`
+turn importing debt. Detach's own requests stay as the fallback for a writer a
+consumer call keeps open until it is aborted. Both of their
+writer awaits are clamped to the writer phase's own fresh `detach_timeout`
 deadline, so a store that hangs in `retire_lane` or `put_ledger`
 cannot hang `detach`. A `pause` or `checkpoint_now` waiter parked on a
 registration that detach has made unacknowledgeable (the public ack sender
@@ -809,7 +824,7 @@ backfill receipt is withheld BEFORE the claim lookup and imports nothing. A
 change receipt is withheld right AFTER it: its debt reaches the live ledger and
 is persisted (its proof does not, staying in the dropped candidate), because a
 receipt can be the only surviving record of a repair obligation. That holds
-behind a reset or discard fence too: the lookup answers `Unknown` there, and
+behind a reset or settlement fence too: the lookup answers `Unknown` there, and
 the writer reads the receipt's debt itself (`receipt_debt`). The fence refuses
 a pre-reset POSITION; this attachment's own pending debt crosses the same
 reset, so a departed attachment's debt crosses it as well. Import is a
@@ -834,9 +849,9 @@ against the older snapshot, so an object the consumer committed in between and
 the server deleted since is in neither and its deletion is never reported. The
 stored row cannot order them either, since a snapshot cursor can return to the
 exact bytes of an earlier one. A backfill row is the position the next walk
-begins at, so replaying one a discard removed would resume past a hole; a
-marker would land a completion no ledger can vouch for, and discarding on one
-would delete a completion an earlier attachment earned. What a late
+begins at, so replaying one a lost page condemned would resume past a hole; a
+marker would record a completion no ledger can vouch for, and deleting rows on
+one would lose a completion an earlier attachment earned. What a late
 acknowledgement loses is the newer position: the fresh attachment re-reads
 from the older row it holds. That is user-visible in one window. On a
 snapshot-diff provider an object the consumer committed after that row's
@@ -864,222 +879,161 @@ raised backfill fence refuses every foreign receipt, as the scope and account
 fences do; the writer answers such a fenced foreign receipt `Withheld(
 Unvouchable)` too, importing nothing. Importing change debt also raises this
 attachment's walk-generation allocator past the imported generation, or no walk
-of this attachment could discharge it. A bounded backfill discard takes its
-ceiling as an `OwnPublication`, constructible only from an id this ledger
-minted.
+of this attachment could discharge it. The ledger's records of superseded pages
+and both watermarks hold publication numbers alone, so every lookup by a
+caller's token checks that this ledger minted it first.
 
-**A walk that lost pages forfeits its resume position, durably.** Withholding
-the marker is not enough for `BackfillPlan::OpenPages`, whose resume starts
-after the furthest acknowledged window, which sits past the hole. So
-`BackfillScan` marks the incarnation `lost_pages` and its next walk takes
-`walk_from_scratch`; and because that note dies with the attachment while the
-rows do not, the scope's backfill rows are also dropped
-(`WriterRequest::DiscardBackfillProgress`, rows only: no cursor, no ledger).
-A recorded request condemns the scope's backfill rows until something settles
-or takes it, whatever raises the scope fence meanwhile: a raise deletes
-nothing. A lineage begin the store refused, or a reattach's selection reset
-still waiting for its restart, leaves both the rows and the hole they point
-past. Detach sends a copy of each outstanding request through asynchronous
-writer queue admission, and leaves the request in the map. The copy carries the
-coverage instance segment, the scope fence as it stands at the copy (account-wide
-resets included), and the exact map entry it answers for. Before changing
-completion state, retiring publications or deleting rows, the writer drops a
-copy whose fence moved after it was made, one issued by another attachment, and
-one whose entry the map no longer holds (settled by an earlier discard, taken by
-a reset, or replaced by a newer loss). A reset takes or settles the entry in its
-own turn, so a copy queued behind it cannot touch the replacement walk.
-A recorded request carries a revision as well: the scope's loss watermark the
-loss raised (`LossStamp`). Two losses under one fence are therefore two
-requests, and a copy of the first is refused once the second replaced it, or
-once the first was settled and a later loss recorded an otherwise equal entry.
-Every orchestrator discard is bound to the request map: loss noticed when
-resuming a parked walk, cleanup before a from-scratch retry, and loss detected
-at walk completion each ask `PendingCoverage::backfill_loss_authority` with the
-walk's saved scope fence. It answers `Replaced` when that fence is no longer
-current (the walk replans), `Clear` when no request stands for the scope at all
-(nothing is deleted), and otherwise a delete stamped with the walk's fence and
-the coverage segment that the writer accepts only while the map still holds
-exactly the entry observed. No orchestrator delete is accepted on the fence
-alone any more, so a request settled while the orchestrator waited, and the
-progress earned since, cannot be undone by an older decision. At new walk
-entry the fence is read before revalidating the registry incarnation, closing
-the gap where an old scan entry could borrow a replacement's fence. Queue
-admission never adopts a replacement fence.
-The writer settles a request two ways: when an unbounded delete bound to it
-succeeds (`discard_backfill`), and when it freshly commits the proven
-completion marker of a replay that began with the request standing
-(`settle_backfill_discard_by_proof`, see "Loss attribution and discard
-settlement" in [page-loss.md](page-loss.md)). The orchestrator never settles. A reset moves the fence and removes the
-scope's request in its own writer turn: a
-restart, disable or account clear takes it and owes a backfill purge mark in
-its place (the account clear only while its clear failed, and only the
-requests its raise outdated: it takes them under the lock that raises the
-account fence, so a request recorded after either pass's raise stays current),
-and a scope deletion, which owes its own backfill purge, settles it
-under a lock that raises the fence, whether the deletion is a writer reset or an
-ingress retirement the writer resolves (`retire_lane_publications`). A stale
-success reply therefore cannot
-remove a replacement walk's newly recorded loss request.
-A sibling scope's reset leaves a request untouched. The lifecycle reservation keeps the old writer's drain, or its abort
-and observed exit, ahead of a same-account attach, and the instance check independently rejects foreign
-requests. A user refreshing or reattaching a mailbox expects its newly earned
-progress to survive an earlier walk's delayed loss cleanup.
+### A lost page and the stored position
 
-Other progress deletion producers have their own ownership boundaries. The
-marker acknowledgement path validates the receipt against reset and attachment
-fences before its publication-ceilinged discard; a newer minted backfill page
-suppresses row deletion even if already acknowledged. Reattach rollback deletes
-only cursor rows still provisional for that exact attempt: acknowledgement,
-live establishment, resume adoption and committed resets release or transfer
-ownership. Scoped restart, disable, establish-if-absent, schema recovery and
-post-cutover vanished-scope cleanup hold the reopen lock through writer replies
-and replacement establishment; attach-time schema clear runs before slot
-installation. These intentional topology transactions cannot queue a stale
-cleanup behind a concurrent replacement transaction.
+This section says what a lost backfill page means for the rows already stored,
+who settles that, and what a walk does when the store refuses to delete them.
+Withholding the completion marker is not enough: a replacement consumer can
+acknowledge a page behind the hole, and a walk continuing from that row would
+never offer the lost page again.
 
-`engine/tests.rs` pins orchestrator queue admission across both scope and account
-resets, decisions noticed after reset, replacement acknowledgements and retained
-replacement loss requests. `engine/reattach_tests.rs` pins provider deletion's
-retirement behind the topology lock. These tests use explicit future polling and
-in-process writers, without timing assumptions.
+**A recorded loss stands until the writer takes it.** The loss is recorded in
+the publication ledger with the lowest page it covers, one record per scope.
+Losses of one scope merge, and the lowest page wins. It stands whatever raises
+the scope fence meanwhile, because a raise deletes nothing: a lineage begin
+the store refused, or a reattach's selection reset still waiting for its
+restart, leaves the rows in place.
 
-The discard FENCES the attempt that wrote the rows, the way a reset does and
-twice around its store awaits, or a late acknowledgement from a consumer still
-holding one of that walk's pages rebuilds the row. It fences the backfill lane
-only (`invalidate_scope_backfill`, a second per-scope fence map), because
-fencing the whole scope refused live-lane acknowledgements the replacement
-had genuinely received. The ack-time discard is ceilinged at the refused
-marker's id, the newest id its attempt minted, so a delayed acknowledgement of
-an old walk's marker cannot retire a retry that is already publishing.
+The writer takes the loss in one step (`PendingCoverage::take_backfill_loss`).
+Under one lock it removes the record, retires the scope's backfill
+publications with their debt, and fences the backfill lane. A loss recorded
+after that is a new one. Requests name only the scope
+(`WriterRequest::SettleBackfillLoss`), so one that arrives after something else
+took the loss does nothing, and cannot touch the progress made since.
 
-A ceilinged discard compares the receipt's lane generation at the store.
-A mismatch leaves replacement rows, permits and completion evidence intact.
-Within the same generation, the ceiling protects the resume position earned
-by a later walk. A ceilinged discard performs the fence and skips the
-retirement once the scope has minted a backfill publication above the ceiling
-(`PendingCoverage::backfill_minted_after`, answered from a per-scope
-highest-minted record rather than from the live entries, because a later
-attempt's publications are gone the moment they are acknowledged). The request
-it cannot answer stays outstanding, exactly as before, and the later attempt's
-own repair - the rescan's reopen and its unbounded pre-retry discard - is what
-removes rows if any need removing.
+These operations take a standing loss:
 
-A later walk that has READ the rows but minted nothing is invisible to that
-check, so the delete can land under it. That is safe because resume validity is
-decided at the walk, not here: `BackfillScan::begin_walk` reads the scope's
-watermark, then asks `PendingCoverage::backfill_loss_outstanding` (under the
-primary ledger lock, so a loss the baseline counts cannot hide its request) and
-restarts from scratch while a request is unsettled, whichever
-incarnation's walk lost the page and whatever fence it was recorded under. A loss recorded after the baseline poisons the
-walk through the watermark: no row, no proof, a withheld marker and a fresh
-retry. Either way the delete costs re-work, never a resume past the hole. A
-consumer backfill permit is held to the same rule at issue and at `persist`
-(see "Lifecycle" ([lifecycle.md](lifecycle.md))). A reset leaves no request
-behind: a restart or disable, which keeps the backfill rows, takes the scope's
-request right after each of its fence raises and turns it into a durable
-backfill purge mark (`carry_backfill_loss` in the writer's reset), revoking the
-scope's consumer permits; every read, persist and acknowledgement of the lane
-settles that mark first, so the rows past the hole and a `Fixed` plan's
-completion marker are gone before anything resumes. A user whose folder
-restarted after a page was lost expects the missing mail replayed. A request
-taken in the reset's second pass whose mark cannot be written makes the reset
-answer `Err`. Detach runs outside writer order, which is why it sends copies
-rather than draining the map: a reset queued ahead of a copy still finds the
-request and carries it, and the copy is refused when it arrives.
+- **A read of the backfill lane**, for an engine walk and for a consumer's
+  permit alike. No attempt therefore begins over a loss, and none depends on
+  another worker having run: a standalone writer has no orchestrator, and one
+  parked at an operator block walks nothing. The orchestrator takes its loss
+  baseline before the read, so a loss standing during a walk was recorded after
+  that walk's baseline. The walk runs again whatever a permit's read retires
+  under it.
+- **The end of a walk that lost pages**, and the refusal of its completion
+  marker (`WalkNotWhole`). Both only bring the answer forward, so that a detach
+  before the next read does not leave misleading rows behind.
+- **`detach`**, and the writer's own last look at exit.
+- **A reset**. A restart or disable takes the loss after each of its fence
+  raises. A deletion takes it under the lock that raises the fence. The account
+  clear takes every scope's in the same cut as each of its raises.
+- **A committed lineage begin**, for a loss recorded before its fence. It has
+  retired the rows.
 
-**The discard is requested when the loss is recorded, and settled only by a
-delete that succeeded or a replay that committed.** `note_undelivered` records the scope in a request
-set, because every trigger that ran at walk end lived in the attachment that
-saw the loss and the orchestrator returns on shutdown from inside its
-partition loop. The writer settles only the walk's OWN scope at walk end or
-before its retry because that delete is the whole repair asked for; `detach` sends
-copies of what is left while the writer is still alive. A failed delete leaves the
-request outstanding, and so does the writer's `WalkNotWhole` discard, which is
-ceilinged at the refused marker and therefore not the whole repair; the
-rescan's reopen and its pre-retry discard are what settle that one.
+**Rows that all stop before the first lost page are kept.** Publication numbers
+order one attachment's walk: an acknowledged row vouches only for ground
+published before it. The ledger keeps the highest backfill write the writer may
+have made (`WrittenRows`), raised before each store call and lowered only
+when the store confirms the rows are gone. If that write precedes the lowest
+lost page, the rows are a valid position and the next walk continues from them.
+A row left by an earlier attachment precedes every page of this one. Two cases
+have no order, and there the rows are condemned:
 
-**The subscriber gate services discards while it waits.** The walk waits for a
-numbered subscriber, because pages published to nobody are lost; a discard
-publishes nothing and need not wait. `wait_for_subscriber_servicing_discards`
-sends the same bound copy of each outstanding request detach sends
-(`outstanding_backfill_discards`) while no subscriber exists, one awaited writer
-turn at a time, so a consumer driving only the backfill checkpoint helper is not
-answered `Superseded` until a stream subscriber returns. While the orchestrator
-is in the gate it runs no walk. One it had parked is replaced by the delete:
-when the orchestrator takes a parked walk up again it checks that no discard
-moved the walk's backfill floor (`walk_is_current`), and otherwise plans the
-scope again from its beginning, without charging an attempt. A delete that fails backs off
-per scope on the backfill retry ramp; losses recorded during the wait are seen
-on the next poll. Fusion-owned scopes are left to the fusion path. An
-enterprise user whose client keeps its own backfill going expects it to carry
-on, not to stall on bookkeeping for a stream nobody is reading.
+- the loss is imported debt, which names no page of this ledger
+- a consumer wrote a row through its checkpoint helper, which no publication
+  orders, and the store has not confirmed an ordered row that replaced or
+  compacted it since
 
-**The rescan reopens a settled incarnation whose reading moved.** The marker
-is published and the incarnation settled in one step, and the loss that voids
-both can land afterwards, so `BackfillScan::settled` records the walk's
-baseline and `select` compares it on every rescan: a moved reading unsettles
-the incarnation as `lost_pages`. That note says a loss happened; whether the
-retry restarts from scratch is the request map's answer
-(`backfill_loss_authority`). With no request standing at all the rows are
-trustworthy - a successful unbounded delete removed the rows past the hole, a
-committed replay compacted them, a row-preserving reset that took the request
-owes a purge every lane read settles first, and the account clear takes it with
-its rows or owes the mark - so the retry resumes, and progress a consumer earned
-after the gate settled the loss survives. A request of any fence still
-standing condemns the rows even for an incarnation with no note of its own: a
-lineage begin the store refused raises the fence without deleting them. One
-the store committed retired them, and settles every request recorded before
-its fence (`settle_backfill_discard_by_lineage`), so a leftover cannot later
-delete the new lineage's progress. A retry that restarts from scratch discards BEFORE it walks, since a loss landing after the marker's acknowledgement
-leaves a durable marker that nothing else removes. The writer says whether it
-deleted (`DiscardReply`). A stale reply (a reset replaced the walk the
-request was stamped for, so every page it published would be fenced) abandons
-the attempt without recording it, and the next rescan plans again under the
-current fence. A delete that failed still lets the retry walk from scratch:
-holding the walk until a delete succeeds would withhold the scope's inventory
-for as long as the store keeps refusing, and an enterprise user expects the
-mail delivered. That retry is a replay, so its committed completion marker
-settles the request (`settle_backfill_discard_by_proof`). A retry whose marker
-never commits - withheld for open debt, never acknowledged, or refused by the
-store - leaves the request outstanding after the retry settles, with consumer
-permits answering `Superseded` until the subscriber gate's service or detach's
-copy deletes, or the attachment ends. While a subscriber stays, nothing in the
-attachment owns that residue; reopening the incarnation
-for it was weighed and not built, because a reopen decided at `select` can
-race the marker's own acknowledgement and delete the completion it commits. `select` prunes the entire state record, including settled state, of any
-incarnation the cursor registry no longer carries.
+An enterprise user whose client reconnects hours into a first download expects
+it to go on from where it was.
 
-The comparison covers a FAILED attempt too, and the baseline survives the
-failure for that purpose. `note_lost_pages` runs at a walk's end, so a departure
-sweep landing after a transient partition failure is seen by nobody: the next
-attempt resumes, takes the moved reading as its own baseline, judges itself
-whole and earns a durable marker, while the discard request that loss raised
-sits outstanding until `detach` acts on it and deletes the marker that second
-walk legitimately earned - a full re-walk on the next attach, once per flaky
-partition. Reopening it at the rescan makes the retry restart from scratch, and
-that retry's pre-retry discard is what settles the request.
+**Condemned rows are owed a purge.** The writer records the durable backfill
+purge mark before it asks the store to delete, revokes the scope's consumer
+permits, and withdraws the rows from the pause snapshot. Once the mark is
+durable, a crash or detach leaves it, and the next attachment replays the
+scope. If the store refuses the ledger write, a settlement still asks for the
+delete, and the writer asks again at exit for every condemned backfill lane
+whose mark it could not write, whichever operation condemned it. The rows
+survive unmarked in two cases:
 
-The engine reads the backfill lane when each walk starts, including a restart
-from scratch. The backend returns the current generation even when the lane
-is empty. A restart ignores the stored position and keeps the generation
-from that same read. If the writer cannot read the lane, the scanner retries
-before opening a provider stream: the walk needs durable authority to record
-its pages and completion marker. A parked walk retains that authority when
-it resumes. Its acknowledgements compare the captured generation in the
+- the store refuses both the ledger write and the delete until detach
+- the process dies between the loss and the settlement that follows it, since
+  a recorded loss is held in memory only
+
+A loss that spares its rows never removes a mark an older one left.
+
+**A refused delete does not hold the mail back.** A lane read whose purge the
+store refuses still answers: the lane's current generation, and no position.
+If the condemned rows cannot be read at all, the generation comes from the
+change-lane read, which decodes no backfill row.
+The attempt it starts is a replay (`BackfillPermits::replays`). An enterprise
+user expects the mail delivered, not withheld for bookkeeping the store cannot
+do. This holds for every producer of the mark. A replay follows these rules:
+
+- Everything published before the read is fenced first, so an acknowledgement
+  that still passes belongs to a walk that read no position.
+- Its page rows are written under the mark. No read answers them while the mark
+  stands, `pause` does not report them, and a later delete may remove them,
+  which repeats a walk and skips nothing.
+- Its completion marker replaces every row of the scope and releases the mark
+  in the same transaction.
+- A permit issued during a replay joins it and does not try the delete again,
+  since a delete would move the lane generation the replay publishes under. A
+  new engine walk does try again.
+
+While the store refuses deletes, an interrupted replay therefore starts over,
+and a completion marker earned by fusion stays withheld. An owed op-ordered
+retirement is not covered by this exception: the read fails until the
+retirement is confirmed.
+
+**A producer publishes under the authority its lane read answered.** The
+settlement does not move the scope fence, and a loss that spares its rows does
+not move the lane generation, so neither can tell a replaced walk's page from
+its replacement's. `BackfillAuthority` does: see the producer fence above. A
+parked walk checks it before it resumes (`walk_is_current`) and is planned
+again, without charging an attempt, if a consumer's read started a replay
+meanwhile.
+
+**The rescan reopens a settled incarnation whose reading moved.** The marker is
+published and the incarnation settled in one step, and the loss that voids both
+can be recorded afterwards. So `BackfillScan::settled` keeps the walk's
+baseline and `select` compares it on every rescan. A failed attempt keeps its
+baseline for the same comparison. Either way the scope is walked again, and
+what it continues from is the lane read's answer, not the scan's: the scan's
+`lost_pages` note feeds only the progress projection. The note is per
+incarnation, and `begin_walk` sets it as well for a loss that still stands from
+an earlier one. `select` prunes the state record, including settled state, of
+any incarnation the cursor registry no longer has.
+
+**The engine reads the lane when each walk starts**, including a walk that
+ignores the stored position. The backend returns the current generation even
+for an empty lane. If the read fails, the scan retries the scope before opening
+a provider stream, because the walk needs durable authority to record its pages
+and its marker. If a reset replaced the walk or a page was lost during the
+read, the walk is planned again without a charged attempt. A parked walk keeps
+its authority. Its acknowledgements compare the captured generation in the
 checkpoint transaction, so a retired walk cannot restore a position.
 
-Two consumer-visible answers describe one durable outcome: an acknowledgement
-that lands after the pre-retry discard is refused as an unknown publication,
-one a moment earlier is answered `Ok` with the row withheld. In both cases
-nothing became durable and the consumer's correct response is the same
-re-read from its last durable checkpoint.
+**Two answers describe one durable outcome.** An acknowledgement that arrives
+after the loss was settled is refused as an unknown publication. One a moment
+earlier is answered `Ok` with the row withheld. In both cases nothing became
+durable, and your consumer's response is the same: read again from its last
+durable checkpoint.
+
+Other operations that delete backfill progress have their own ownership rules.
+Reattach rollback deletes only cursor rows still provisional for that exact
+attempt: an acknowledgement, a live establishment, resume adoption and a
+committed reset release or transfer ownership. Scoped restart, disable,
+establish-if-absent, schema recovery and the cleanup of vanished scopes hold
+the reopen lock through the writer's replies and the replacement's
+establishment. The schema clear at attach runs before the slot is installed. So
+none of them can queue a stale cleanup behind a replacement.
+
+### Inventory the live stream superseded
 
 `LiveSupersedes` is the ring-evicting `(VecDeque + HashSet)` set
 `BackfillRunner::run_partition` filters each inventory page through,
 via `filter_inventory_supersedes`. It filters removal ids as well as entries:
 a newer live re-add supersedes a stale inventory tombstone, which otherwise
 could erase the object after that re-add. When one id appears in both lanes of
-the same page, both observations are suppressed. Default cap
+the same page, both observations are suppressed. The runner holds the
+filtered page and checks only surviving observations for new suppressions
+after the capacity wait. Progress counts the original observations.
+`BackfillPartitionOutcome::kept` counts entries after both checks. Default cap
 `LIVE_SUPERSEDES_DEFAULT_CAP = 100_000`; overflow drops the oldest
 insertion.
 
@@ -1197,7 +1151,8 @@ is kept as published surface rather than removed, the same standing as
 carry-forward and persisted/folded watermarks), `RingCharge` (boundary entries
 and numbered readers) and `Fences`, plus `PublicationMint` for identities and
 reset bounds. Transitions spanning them still use one primary mutex.
-`LossLedger` groups the loss-watermark, discard-request and teardown state
+`LossLedger` groups the loss watermarks, standing losses, highest possible
+backfill writes and teardown state
 behind their own locks, which writers take only after the primary ledger lock;
 delivery locks come before both. Publication ids still mint under the primary
 guard, atomically with registration or fencing.
@@ -1213,7 +1168,7 @@ judged against the ledger's own live set. Walk-generation issuance stays here
 too (see "Counter ownership" ([sync.md](../sync.md))).
 
 Delivery stamping, receipt recording, receiver membership, teardown, departure
-sweeping, loss recording and discard drains are crate-private, as are the
+sweeping, loss recording and loss settlement are crate-private, as are the
 writer's stream-specific claim and settlement operations. Consumers reach them
 through `ChangeDelivery`, `PagePublisher` and `WriterHandle::ack`. Ledger
 inspection, capacity waits, walk-generation issuance and the deliberately
@@ -1221,8 +1176,7 @@ published standalone `claim`, `supersede` and `retire` operations remain.
 Those standalone operations do not replace the writer's durable acknowledgement
 path. `PublicationReceipt::walk_watermark` remains crate-private; consumers
 retain the opaque token through its codec rather than constructing receipts.
-`BackfillConfig::lane_capacity` bounds unread pages; the private writer protocol
-carries `DiscardBackfillProgress`.
+`BackfillConfig::lane_capacity` bounds unread pages.
 `engine::writer::WriterHandle` is the public opaque endpoint passed to
 `PagePublisher` and `run_repair_pass`. Standalone producers can start the same
 single writer with `WriterHandle::spawn`; engine attachments own its worker

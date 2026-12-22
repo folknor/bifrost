@@ -160,6 +160,12 @@ Graph, Google, JMAP and DAV pass their scope explicitly; net never infers it.
 failure while net translates earlier ones and keeps the ledger
 authoritative.
 
+For `RetryBudgetExhausted`, support-only text records `attempts` and
+`stop_reason` once per logical failure. The count includes earlier attempts
+and the final response, even when no response supplied a retry hint.
+JMAP's problem-details mapper uses the same `account_error::retry_stop_text`
+helper. The diagnostic leaves the recovery decision unchanged.
+
 `HttpErrorPolicy::apply_throttle` refines the typed `Throttle` payload with
 provider scope and budget, including classes refined by typed provider
 signals; non-throttle classes get neither. DAV does not restamp net errors,

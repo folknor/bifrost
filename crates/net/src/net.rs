@@ -69,7 +69,7 @@ pub(crate) struct NetInner {
     /// and then by the exact attachment token.
     // Registration owns host references and one meter attachment only. Holds
     // survive all account handles until expiry, concurrency claims own permits,
-    // and bandwidth grants can outlive retag. Releasing those registries here
+    // and bandwidth grants can outlive a transfer. Releasing those registries here
     // would erase provider throttles or invalidate outstanding admissions.
     // The account_hosts lock orders token changes with meter-count changes;
     // their nested lock order is always account_hosts then meter.
@@ -286,11 +286,6 @@ impl Net {
     /// `AccountNet` carrying the per-account token source, rate
     /// limits, and default retry policy.
     pub fn attach_account(&self, id: AccountId, spec: AccountSpec) -> AccountNet {
-        // Register the meter so the per-account counters exist before
-        // any request lands. Rate-limit registration walks the host
-        // list the caller supplied.
-        self.inner.meter.register_account(id.clone());
-        let account_meter = self.inner.meter.account(id.clone());
         let mut registered_hosts = Vec::with_capacity(spec.hosts.len());
         for limit in &spec.hosts {
             if self.inner.governor.register(limit.clone()) {
@@ -327,45 +322,92 @@ impl Net {
                 }
             }
         }
-        let registration_id = self
-            .inner
-            .next_registration_id
-            .fetch_add(1, Ordering::Relaxed);
-        {
+        let policy = Arc::new(AccountPolicy {
+            trusted_origins: spec.trusted_origins,
+            token_source: spec
+                .token_source
+                .map(|source| CoordinatedTokenSource::with_max_age(source, spec.token_max_age)),
+            rate_scopes,
+            ambiguous_scope_hosts,
+            default_retry: spec.default_retry,
+            execution_timeout: spec.execution_timeout,
+            response_headers_timeout: spec.response_headers_timeout.duration(),
+            read_timeout: spec.read_timeout,
+            max_buffered_response: spec.max_buffered_response,
+            concurrency_limit: spec.concurrency_limit,
+            user_agent: spec.user_agent,
+            follow_redirects: spec.follow_redirects,
+        });
+        AccountNet {
+            server_host: None,
+            inner: self.register(
+                id,
+                Registration::New(registered_hosts),
+                policy,
+                Priority::Normal,
+            ),
+        }
+    }
+
+    /// Both fresh opens and transfers install one owner. Serialize the
+    /// meter change and lookup with registration publication so a racing
+    /// detach cannot substitute a later registration's counters.
+    fn register(
+        &self,
+        id: AccountId,
+        registration: Registration<'_>,
+        policy: Arc<AccountPolicy>,
+        priority: Priority,
+    ) -> Arc<AccountNetInner> {
+        let (registration_id, meter) = {
             let mut map = self
                 .inner
                 .account_hosts
                 .lock()
                 .expect("net account_hosts lock poisoned");
-            map.entry(id.clone())
-                .or_default()
-                .insert(registration_id, registered_hosts);
-        }
-        AccountNet {
-            inner: Arc::new(AccountNetInner {
-                net: self.clone(),
-                bandwidth_budget: self.inner.bandwidth_registry.budget(id.clone()),
-                account: id,
-                registration_id: Some(registration_id),
-                binding: Default::default(),
-                meter: account_meter,
-                trusted_origins: spec.trusted_origins,
-                token_source: spec
-                    .token_source
-                    .map(|source| CoordinatedTokenSource::with_max_age(source, spec.token_max_age)),
-                rate_scopes,
-                ambiguous_scope_hosts,
-                default_retry: spec.default_retry,
-                execution_timeout: spec.execution_timeout,
-                response_headers_timeout: spec.response_headers_timeout.duration(),
-                read_timeout: spec.read_timeout,
-                max_buffered_response: spec.max_buffered_response,
-                concurrency_limit: spec.concurrency_limit,
-                user_agent: spec.user_agent,
-                follow_redirects: spec.follow_redirects,
-                priority: Mutex::new(Priority::Normal),
-            }),
-        }
+            let hosts = match registration {
+                Registration::New(hosts) => {
+                    self.inner.meter.register_account(id.clone());
+                    Some(hosts)
+                }
+                Registration::Transfer(old) => {
+                    let hosts = old
+                        .registration_id
+                        .and_then(|token| map.get_mut(&old.account)?.remove(&token));
+                    if map.get(&old.account).is_some_and(HashMap::is_empty) {
+                        map.remove(&old.account);
+                    }
+                    if hosts.is_some() {
+                        self.inner.meter.retag_account(&old.account, id.clone());
+                    }
+                    hosts
+                }
+            };
+            if let Some(hosts) = hosts {
+                // Never recycle a token, even on A -> B -> A. An old A
+                // handle must not be able to release the new registration.
+                let token = self
+                    .inner
+                    .next_registration_id
+                    .fetch_add(1, Ordering::Relaxed);
+                map.entry(id.clone()).or_default().insert(token, hosts);
+                (Some(token), self.inner.meter.account(id.clone()))
+            } else {
+                // A stale source has no registration to give. In particular
+                // it cannot borrow a live destination's token or counters.
+                (None, BandwidthMeter::inert_account(id.clone()))
+            }
+        };
+        Arc::new(AccountNetInner {
+            net: self.clone(),
+            bandwidth_budget: self.inner.bandwidth_registry.budget(id.clone()),
+            account: id,
+            registration_id,
+            first_open: OnceLock::new(),
+            meter,
+            policy,
+            priority: Mutex::new(priority),
+        })
     }
 
     /// Drop one registration for an account id.
@@ -404,7 +446,7 @@ impl Net {
             if registrations.is_empty() {
                 map.remove(id);
             }
-            // Keep token removal and meter release ordered against retag.
+            // Keep token removal and meter release ordered against transfers.
             self.inner.meter.forget_account(id);
             hosts
         };
@@ -441,15 +483,78 @@ impl Net {
     }
 }
 
+/// Input to a protocol factory. A parent Net creates a registration for
+/// each open. An existing attachment keeps its caller's policy and shares
+/// one registration across retries and reopens of the first account.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum AccountTransport {
+    Fresh(Net),
+    Attached(AccountNet),
+}
+
+impl From<Net> for AccountTransport {
+    fn from(net: Net) -> Self {
+        Self::Fresh(net)
+    }
+}
+
+impl From<AccountNet> for AccountTransport {
+    fn from(account: AccountNet) -> Self {
+        Self::Attached(account)
+    }
+}
+
+impl AccountTransport {
+    /// Open under the engine id. Only fresh registrations evaluate
+    /// `defaults`. Clones of an attachment agree on the first id even
+    /// across independent factories. A different id returns `None`.
+    pub fn open(
+        &self,
+        id: AccountId,
+        defaults: impl FnOnce(&AccountId) -> AccountSpec,
+    ) -> Option<AccountNet> {
+        match self {
+            Self::Fresh(net) => {
+                let spec = defaults(&id);
+                Some(net.attach_account(id, spec))
+            }
+            Self::Attached(account) => {
+                // Cache only the registration, never a leg's tracing host.
+                // Storing the original Arc in itself would leak it.
+                let first = account.inner.first_open.get_or_init(|| {
+                    if account.account() == &id {
+                        return FirstOpen::Original;
+                    }
+                    let opened = account.clone().transfer_registration(id.clone());
+                    // The caller may supply the opened handle to another factory.
+                    let _ = opened.inner.first_open.set(FirstOpen::Original);
+                    FirstOpen::Transferred(opened.inner)
+                });
+                let inner = match first {
+                    FirstOpen::Original => &account.inner,
+                    FirstOpen::Transferred(inner) => inner,
+                };
+                (inner.account == id).then(|| AccountNet {
+                    inner: Arc::clone(inner),
+                    server_host: account.server_host.clone(),
+                })
+            }
+        }
+    }
+}
+
 /// Account-scoped view onto `Net`. Carries the account identity used
 /// for metering, the token source for OAuth, and the rate-limit plus
 /// retry defaults the protocol crate supplied at registration.
 ///
-/// `Clone` is one `Arc` refcount bump. Protocol crates typically clone
-/// this once per spawned task so each stream owns its own handle.
+/// Clones share the registration and any configured telemetry host.
 #[derive(Clone)]
 pub struct AccountNet {
     pub(crate) inner: Arc<AccountNetInner>,
+    // Local to this protocol leg. A composed account can use the same
+    // registration for two DAV servers with different base URLs.
+    server_host: Option<Arc<str>>,
 }
 
 pub(crate) struct AccountNetInner {
@@ -457,39 +562,14 @@ pub(crate) struct AccountNetInner {
     pub(crate) net: Net,
     /// Account identity for metering and tracing.
     pub(crate) account: AccountId,
-    /// Exact attach registration owned by this handle, absent for an inert retag.
+    /// Exact attach registration owned by this handle, absent for a stale transfer.
     pub(crate) registration_id: Option<u64>,
-    binding: std::sync::OnceLock<AccountBinding>,
-    /// Cached meter handle. Constructed once at attach/retag time so
+    first_open: OnceLock<FirstOpen>,
+    /// Cached meter handle. Constructed once at registration time so
     /// the request hot path does not clone the account id or lock the
     /// meter map per attempt.
     pub(crate) meter: AccountMeter,
-    /// Provider of OAuth bearer tokens for this account.
-    pub(crate) token_source: Option<CoordinatedTokenSource>,
-    pub(crate) trusted_origins: Option<crate::TrustedOrigins>,
-    /// Quota discriminator selected for each registered request host.
-    pub(crate) rate_scopes: HashMap<String, crate::QuotaScope>,
-    /// Hosts this account declared more than one quota scope for. A request
-    /// to one of them without an explicit `RequestBuilder::quota_scope` is
-    /// the only ambiguous case, and is the one that warns.
-    pub(crate) ambiguous_scope_hosts: HashSet<String>,
-    /// Default retry policy applied to every request unless the
-    /// caller overrides via `RequestBuilder::retry`.
-    pub(crate) default_retry: RetryPolicy,
-    /// Default total request timeout. Individual builders may override it.
-    pub(crate) execution_timeout: Option<Duration>,
-    /// Deadline for dispatch to produce response headers.
-    pub(crate) response_headers_timeout: Option<Duration>,
-    /// Inactivity deadline between response body chunks.
-    pub(crate) read_timeout: Option<Duration>,
-    /// Buffered response ceiling for this account.
-    pub(crate) max_buffered_response: Option<usize>,
-    /// Weight-1 claim composed with every request concurrency claim.
-    pub(crate) concurrency_limit: Option<ConcurrencyLimit>,
-    /// User-Agent header inserted unless the request supplied one.
-    pub(crate) user_agent: String,
-    /// Account-scoped redirect policy and trusted-host allowlist.
-    pub(crate) follow_redirects: FollowRedirects,
+    policy: Arc<AccountPolicy>,
     /// Engine-controlled account priority, read by request admission. Starts
     /// at `Normal`, the engine's own default, so an account the engine has
     /// not ranked yet is neither raised nor lowered.
@@ -498,14 +578,50 @@ pub(crate) struct AccountNetInner {
     pub(crate) bandwidth_budget: BandwidthBudget,
 }
 
-enum AccountBinding {
-    OriginalId,
-    Retagged(AccountNet),
+enum Registration<'a> {
+    New(Vec<RateKey>),
+    Transfer(&'a AccountNetInner),
+}
+
+enum FirstOpen {
+    Original,
+    Transferred(Arc<AccountNetInner>),
+}
+
+// Every registration for this attachment shares the whole caller policy.
+// Adding a knob cannot silently reset it when the engine assigns an id.
+struct AccountPolicy {
+    /// Provider of OAuth bearer tokens for this account.
+    token_source: Option<CoordinatedTokenSource>,
+    trusted_origins: Option<crate::TrustedOrigins>,
+    /// Quota discriminator selected for each registered request host.
+    rate_scopes: HashMap<String, crate::QuotaScope>,
+    /// Hosts this account declared more than one quota scope for. A request
+    /// to one of them without an explicit `RequestBuilder::quota_scope` is
+    /// the only ambiguous case, and is the one that warns.
+    ambiguous_scope_hosts: HashSet<String>,
+    /// Default retry policy applied to every request unless the
+    /// caller overrides via `RequestBuilder::retry`.
+    default_retry: RetryPolicy,
+    /// Default total request timeout. Individual builders may override it.
+    execution_timeout: Option<Duration>,
+    /// Deadline for dispatch to produce response headers.
+    response_headers_timeout: Option<Duration>,
+    /// Inactivity deadline between response body chunks.
+    read_timeout: Option<Duration>,
+    /// Buffered response ceiling for this account.
+    max_buffered_response: Option<usize>,
+    /// Weight-1 claim composed with every request concurrency claim.
+    concurrency_limit: Option<ConcurrencyLimit>,
+    /// User-Agent header inserted unless the request supplied one.
+    user_agent: String,
+    /// Account-scoped redirect policy and trusted-host allowlist.
+    follow_redirects: FollowRedirects,
 }
 
 /// Release the registration when the last clone of the handle goes.
 ///
-/// Google and Graph call `detach()` explicitly; the JMAP HTTP
+/// Google calls `detach()` explicitly; the JMAP HTTP
 /// transport attaches and never does, so `NetInner::account_hosts` and
 /// the meter map grew by one entry per JMAP account open for the
 /// process lifetime. Making the release automatic closes the leak for
@@ -517,7 +633,7 @@ enum AccountBinding {
 /// the replacement" true rather than aspirational. `detach_registration`
 /// returns before touching the meter or the governor when that token is
 /// no longer present, so a Drop after an explicit `detach()`, or after
-/// `retag()` retired the token to another id, is a complete no-op.
+/// a transfer retired the token to another id, is a complete no-op.
 impl Drop for AccountNetInner {
     fn drop(&mut self) {
         if let Some(token) = self.registration_id {
@@ -618,7 +734,7 @@ impl AccountNet {
     /// Read the same coordinating bearer cache used by HTTP requests.
     /// Non-HTTP wire paths must use this lifecycle, including its backoff.
     pub async fn bearer(&self) -> Result<Option<crate::AccessToken>, Error> {
-        match &self.inner.token_source {
+        match &self.inner.policy.token_source {
             Some(source) => source.current().await.map(Some),
             None => Ok(None),
         }
@@ -630,27 +746,45 @@ impl AccountNet {
         self.net().shared_hold(key)
     }
 
+    pub(crate) fn trusted_origins(&self) -> Option<&crate::TrustedOrigins> {
+        self.inner.policy.trusted_origins.as_ref()
+    }
+
     pub(crate) fn rate_scope_for(&self, host: &str) -> &crate::QuotaScope {
         self.inner
+            .policy
             .rate_scopes
             .get(host)
             .unwrap_or(&crate::QuotaScope::HostOnly)
     }
 
-    /// `host` as this account declared it in a `RateLimit`, else `None`. The
-    /// one host name request telemetry records: a configured literal, never a
-    /// host expanded from a provider template that could carry an id.
+    /// Allow request tracing to name the host of a configured HTTP server
+    /// without registering a rate limit or granting credential trust.
+    /// Supply only the account's configured base URL. A provider template
+    /// can expand an account or object id into a host label.
+    #[must_use]
+    pub fn with_server_url_for_tracing(mut self, base_url: &str) -> Self {
+        self.server_host = url::Url::parse(base_url)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"))
+            .and_then(|url| url.host_str().map(Arc::from));
+        self
+    }
+
+    /// Record only configured literals matching the first hop.
     pub(crate) fn declared_host<'a>(&'a self, host: &str) -> Option<&'a str> {
         self.inner
+            .policy
             .rate_scopes
             .get_key_value(host)
             .map(|(declared, _)| declared.as_str())
+            .or_else(|| self.server_host.as_deref().filter(|&name| name == host))
     }
 
     /// Whether this account declared several quota scopes on `host`, so a
     /// request without an explicit scope falls to the first-declared one.
     pub(crate) fn has_ambiguous_rate_scope(&self, host: &str) -> bool {
-        self.inner.ambiguous_scope_hosts.contains(host)
+        self.inner.policy.ambiguous_scope_hosts.contains(host)
     }
 
     /// True when two account handles use the same process-wide client,
@@ -937,23 +1071,23 @@ impl AccountNet {
     /// Default retry policy applied to requests on this account.
     #[must_use]
     pub fn default_retry(&self) -> &RetryPolicy {
-        &self.inner.default_retry
+        &self.inner.policy.default_retry
     }
 
     pub(crate) fn execution_timeout(&self) -> Option<Duration> {
-        self.inner.execution_timeout
+        self.inner.policy.execution_timeout
     }
 
     pub(crate) fn response_headers_timeout(&self) -> Option<Duration> {
-        self.inner.response_headers_timeout
+        self.inner.policy.response_headers_timeout
     }
 
     pub(crate) fn read_timeout(&self) -> Option<Duration> {
-        self.inner.read_timeout
+        self.inner.policy.read_timeout
     }
 
     pub(crate) fn max_buffered_response(&self) -> Option<usize> {
-        self.inner.max_buffered_response
+        self.inner.policy.max_buffered_response
     }
 
     /// Return the live limit for `key` on this account's owning Net.
@@ -989,15 +1123,15 @@ impl AccountNet {
     }
 
     pub(crate) fn concurrency_limit(&self) -> Option<&ConcurrencyLimit> {
-        self.inner.concurrency_limit.as_ref()
+        self.inner.policy.concurrency_limit.as_ref()
     }
 
     pub(crate) fn user_agent(&self) -> &str {
-        &self.inner.user_agent
+        &self.inner.policy.user_agent
     }
 
     pub(crate) fn follow_redirects(&self) -> &FollowRedirects {
-        &self.inner.follow_redirects
+        &self.inner.policy.follow_redirects
     }
 
     /// Underlying token source. Exposed so the OAuth refresher in
@@ -1005,6 +1139,7 @@ impl AccountNet {
     #[must_use]
     pub fn token_source(&self) -> Option<&Arc<dyn TokenSource>> {
         self.inner
+            .policy
             .token_source
             .as_ref()
             .map(CoordinatedTokenSource::as_source)
@@ -1033,128 +1168,25 @@ impl AccountNet {
         &self.inner.net
     }
 
-    /// Bind an injected transport to its first engine id across all seed clones.
-    /// The first binding retags the registration if needed. Later calls return
-    /// the bound handle for that same id or `None` for a different id.
+    /// Hand this registration to another id outside a factory. The new
+    /// owner inherits the policy and current priority. Old clones keep
+    /// their in-flight grants but cannot detach the new owner. A detached
+    /// source gives an inert meter. The same id keeps the original owner.
+    ///
+    /// For repeatable factory opens use [`AccountTransport::open`].
     #[must_use]
-    pub fn bind_account(&self, id: AccountId) -> Option<Self> {
-        let binding = self.inner.binding.get_or_init(|| {
-            if self.account() == &id {
-                AccountBinding::OriginalId
-            } else {
-                let bound = self.retag(id.clone());
-                // The returned handle can itself be injected as a seed.
-                bound
-                    .inner
-                    .binding
-                    .get_or_init(|| AccountBinding::OriginalId);
-                AccountBinding::Retagged(bound)
-            }
-        });
-        let bound = match binding {
-            AccountBinding::OriginalId => self,
-            AccountBinding::Retagged(bound) => bound,
-        };
-        (bound.account() == &id).then(|| bound.clone())
-    }
-
-    /// Re-mint this `AccountNet` under a new engine `AccountId`.
-    ///
-    /// The returned handle shares the same parent `Net`, token
-    /// source, default retry policy and priority hint. Future admissions use
-    /// the destination id budget; outstanding source grants stay with it.
-    /// Used by protocol-crate factories that need to honor
-    /// `AccountFactory::open(account_id)` when the caller built the
-    /// `AccountNet` via `Net::attach_account` ahead of time
-    /// (`*Client::with_account_net`) and the engine-minted id arrives
-    /// only at open time. Idempotent: `retag(self.account())` is a
-    /// cheap rebuild with no registration-count change.
-    ///
-    /// Bookkeeping:
-    ///
-    /// - The bandwidth meter transfers one attachment count from the
-    ///   old id to the new id.
-    /// - The source token is retired and its host registrations move from the old id to
-    ///   the new id. Governor refcounts are unchanged by the rename.
-    /// - The old `AccountNet` clone the caller holds keeps working
-    ///   for in-flight requests but no longer owns the host
-    ///   registrations; calling `detach()` on the old handle is a
-    ///   no-op afterwards. The new handle is the
-    ///   one engine code should propagate forward.
-    #[must_use]
-    pub fn retag(&self, new_id: AccountId) -> AccountNet {
-        // Same-id retag returns THIS handle, not a second
-        // `AccountNetInner` carrying the same `registration_id` under
-        // the same account. Two inners sharing one token is ambiguous
-        // ownership: whichever dropped first would release a
-        // registration the other still depends on. Cross-id retag is
-        // unambiguous because the token moves - the old inner's Drop
-        // finds nothing under the old id and no-ops - but the same-id
-        // path moves nothing, so the only safe rebuild is no rebuild.
-        // The documented contract is unchanged: "a cheap rebuild with
-        // no registration-count change".
-        if new_id == self.inner.account {
-            return self.clone();
+    pub fn transfer_registration(self, id: AccountId) -> Self {
+        if self.account() == &id {
+            return self;
         }
-        let net_inner = &self.inner.net.inner;
-        let mut new_registration = None;
-        {
-            let mut map = net_inner
-                .account_hosts
-                .lock()
-                .expect("net account_hosts lock poisoned");
-            let hosts = self.inner.registration_id.and_then(|token| {
-                map.get_mut(&self.inner.account)
-                    .and_then(|registrations| registrations.remove(&token))
-            });
-            if map.get(&self.inner.account).is_some_and(HashMap::is_empty) {
-                map.remove(&self.inner.account);
-            }
-            if let Some(hosts) = hosts {
-                // Retag burns the old token permanently. Reusing it would let
-                // an old A handle detach the new owner after A -> B -> A.
-                let token = net_inner
-                    .next_registration_id
-                    .fetch_add(1, Ordering::Relaxed);
-                map.entry(new_id.clone()).or_default().insert(token, hosts);
-                // Transfer before publishing the unlocked registration map:
-                // a concurrent detach must not release a not-yet-moved count.
-                net_inner
-                    .meter
-                    .retag_account(&self.inner.account, new_id.clone());
-                new_registration = Some(token);
-            }
-        }
-        let account_meter = if new_registration.is_some() {
-            net_inner.meter.account(new_id.clone())
-        } else {
-            BandwidthMeter::inert_account(new_id.clone())
-        };
-        AccountNet {
-            inner: Arc::new(AccountNetInner {
-                net: self.inner.net.clone(),
-                bandwidth_budget: net_inner.bandwidth_registry.budget(new_id.clone()),
-                account: new_id,
-                // A repeated retag of a stale source must not borrow the live
-                // destination's token: dropping this inert handle would then
-                // detach the first successful retag's registration.
-                registration_id: new_registration,
-                binding: Default::default(),
-                meter: account_meter,
-                token_source: self.inner.token_source.clone(),
-                trusted_origins: self.inner.trusted_origins.clone(),
-                rate_scopes: self.inner.rate_scopes.clone(),
-                ambiguous_scope_hosts: self.inner.ambiguous_scope_hosts.clone(),
-                default_retry: self.inner.default_retry.clone(),
-                execution_timeout: self.inner.execution_timeout,
-                response_headers_timeout: self.inner.response_headers_timeout,
-                read_timeout: self.inner.read_timeout,
-                max_buffered_response: self.inner.max_buffered_response,
-                concurrency_limit: self.inner.concurrency_limit.clone(),
-                user_agent: self.inner.user_agent.clone(),
-                follow_redirects: self.inner.follow_redirects.clone(),
-                priority: Mutex::new(self.priority()),
-            }),
+        Self {
+            inner: self.net().register(
+                id,
+                Registration::Transfer(&self.inner),
+                Arc::clone(&self.inner.policy),
+                self.priority(),
+            ),
+            server_host: self.server_host,
         }
     }
 }
@@ -1488,7 +1520,9 @@ pub(crate) fn into_byte_stream(
 #[cfg(test)]
 mod tests {
     use super::content_range_matches;
-    use super::{AccountId, AccountSpec, ByteRange, FollowRedirects, Net, encode_range};
+    use super::{
+        AccountId, AccountSpec, AccountTransport, ByteRange, FollowRedirects, Net, encode_range,
+    };
     use crate::StaticTokenSource;
     use crate::config::NetConfig;
     use crate::rate::{RateKey, RateLimit};
@@ -1933,16 +1967,64 @@ mod tests {
         assert!(account_hosts_snapshot(&net, &id).is_none());
     }
 
-    /// A cross-id retag retires the token, so the old handle's Drop finds
+    #[test]
+    fn factory_transfer_shares_policy_and_registration_but_keeps_each_tracing_host() {
+        let net = build_net();
+        let seed_id = AccountId("seed".into());
+        let id = AccountId("opened".into());
+        let seed = net.attach_account(seed_id.clone(), build_spec("quota.example"));
+        let open = |host: &str| {
+            let leg = seed.clone().with_server_url_for_tracing(host);
+            AccountTransport::from(leg)
+                .open(id.clone(), |_| panic!("already attached"))
+                .unwrap()
+        };
+        let a = open("https://a.example");
+        let b = open("https://b.example");
+        assert!(Arc::ptr_eq(&a.inner, &b.inner));
+        assert!(Arc::ptr_eq(&seed.inner.policy, &a.inner.policy));
+        assert_eq!(a.declared_host("a.example"), Some("a.example"));
+        assert_eq!(b.declared_host("b.example"), Some("b.example"));
+        assert_eq!(b.declared_host("a.example"), None);
+        assert!(
+            AccountTransport::from(b)
+                .open(seed_id.clone(), |_| unreachable!())
+                .is_none()
+        );
+        assert!(account_hosts_snapshot(&net, &seed_id).is_none());
+        a.meter().record_bytes_in(17);
+        drop(a);
+        assert_eq!(net.meter().account(id.clone()).bytes_in(), 17);
+        drop(seed);
+        assert_eq!(net.meter().account(id.clone()).bytes_in(), 0);
+        assert!(account_hosts_snapshot(&net, &id).is_none());
+    }
+
+    #[test]
+    fn transfer_back_to_original_id_cannot_revive_stale_teardown_authority() {
+        let net = build_net();
+        let id = AccountId("original".into());
+        let old = net.attach_account(id.clone(), build_spec("quota.example"));
+        let other = old.clone().transfer_registration(AccountId("other".into()));
+        let current = other.transfer_registration(id.clone());
+        old.detach();
+        drop(old);
+        current.meter().record_bytes_in(13);
+        assert_eq!(net.meter().account(id.clone()).bytes_in(), 13);
+        drop(current);
+        assert_eq!(net.meter().account(id).bytes_in(), 0);
+    }
+
+    /// A cross-id transfer retires the token, so the old handle's Drop finds
     /// nothing under the old id and must leave the renamed registration
     /// alone.
     #[test]
-    fn dropping_a_retagged_handles_predecessor_does_not_release_the_new_id() {
+    fn dropping_a_transferred_handles_predecessor_does_not_release_the_new_id() {
         let net = build_net();
         let old = AccountId("before".to_string());
         let new = AccountId("after".to_string());
-        let original = net.attach_account(old.clone(), build_spec("retagdrop.example"));
-        let renamed = original.retag(new.clone());
+        let original = net.attach_account(old.clone(), build_spec("transferdrop.example"));
+        let renamed = original.clone().transfer_registration(new.clone());
 
         drop(original);
         assert!(
@@ -1954,16 +2036,16 @@ mod tests {
         assert!(account_hosts_snapshot(&net, &new).is_none());
     }
 
-    /// Same-id retag returns the same handle rather than a second inner
+    /// Same-id transfer returns the same handle rather than a second inner
     /// sharing one `registration_id`. Two inners on one token is
     /// ambiguous ownership - whichever dropped first would release a
     /// registration the other still depends on.
     #[test]
-    fn a_same_id_retag_does_not_mint_a_second_owner_of_one_token() {
+    fn a_same_id_transfer_does_not_mint_a_second_owner_of_one_token() {
         let net = build_net();
         let id = AccountId("stable".to_string());
         let original = net.attach_account(id.clone(), build_spec("same.example"));
-        let rebuilt = original.retag(id.clone());
+        let rebuilt = original.clone().transfer_registration(id.clone());
         assert_eq!(rebuilt.account(), &id);
 
         drop(original);
@@ -1977,44 +2059,42 @@ mod tests {
     }
 
     #[test]
-    fn retag_moves_host_registrations_and_registers_meter() {
+    fn transfer_moves_host_registrations_and_registers_meter() {
         let net = build_net();
         let old = AccountId("old".to_string());
         let new = AccountId("new".to_string());
-        let original = net.attach_account(old.clone(), build_spec("retag.example"));
+        let original = net.attach_account(old.clone(), build_spec("transfer.example"));
         assert_eq!(original.account(), &old);
         let hosts_before = account_hosts_snapshot(&net, &old).expect("old id has hosts");
-        assert_eq!(hosts_before, vec![RateKey::new("retag.example", "")]);
+        assert_eq!(hosts_before, vec![RateKey::new("transfer.example", "")]);
 
-        let retagged = original.retag(new.clone());
+        let transferred = original.clone().transfer_registration(new.clone());
 
-        assert_eq!(retagged.account(), &new);
+        assert_eq!(transferred.account(), &new);
         assert!(
             account_hosts_snapshot(&net, &old).is_none(),
-            "old id should no longer hold host registrations after retag",
+            "old id should no longer hold host registrations after transfer",
         );
         let hosts_after = account_hosts_snapshot(&net, &new).expect("new id has hosts");
         assert_eq!(
             hosts_after, hosts_before,
-            "retag moves the same host list under the new id",
+            "transfer moves the same host list under the new id",
         );
-        // Meter has counters under the new id: `account` builds an
-        // AccountMeter that reads the registered AccountCounters, so a
-        // never-recorded counter returns 0 bps without panicking.
-        assert_eq!(net.meter().account(new).observed_bps(), 0);
+        transferred.meter().record_bytes_in(5);
+        assert_eq!(net.meter().account(new).bytes_in(), 5);
     }
 
     #[test]
-    fn retag_with_same_id_is_idempotent() {
+    fn transfer_with_same_id_is_idempotent() {
         let net = build_net();
         let id = AccountId("stable".to_string());
-        let original = net.attach_account(id.clone(), build_spec("retag.example"));
-        let _retagged = original.retag(id.clone());
+        let original = net.attach_account(id.clone(), build_spec("transfer.example"));
+        let _transferred = original.clone().transfer_registration(id.clone());
         let hosts = account_hosts_snapshot(&net, &id).expect("id still has hosts");
         assert_eq!(
             hosts,
-            vec![RateKey::new("retag.example", "")],
-            "retag with same id must not drop the host registration",
+            vec![RateKey::new("transfer.example", "")],
+            "transfer with same id must not drop the host registration",
         );
     }
 
@@ -2052,24 +2132,24 @@ mod tests {
         net.detach_account(&id);
     }
 
-    /// `retag` on a handle whose registration has already been torn
+    /// A transfer on a handle whose registration has already been torn
     /// down has nothing to move. The replacement handle must be inert
     /// rather than silently adopting another attachment's counters.
     #[test]
-    fn retag_of_a_detached_registration_yields_an_inert_meter() {
+    fn transfer_of_a_detached_registration_yields_an_inert_meter() {
         let net = build_net();
         let id = AccountId("gone".to_string());
         let account = net.attach_account(id.clone(), build_spec("gone.example"));
         account.meter().record_bytes_in(7);
         account.detach();
 
-        let retagged = account.retag(AccountId("renamed".to_string()));
+        let transferred = account.transfer_registration(AccountId("renamed".to_string()));
 
-        retagged.meter().record_bytes_in(11);
+        transferred.meter().record_bytes_in(11);
         assert_eq!(
-            retagged.meter().bytes_in(),
+            transferred.meter().bytes_in(),
             0,
-            "a retag with no live registration must not record or report bytes"
+            "a transfer with no live registration must not record or report bytes"
         );
         assert!(
             account_hosts_snapshot(&net, &AccountId("renamed".to_string())).is_none(),
@@ -2166,7 +2246,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retag_uses_destination_budget_and_keeps_source_grants_attributed() {
+    async fn transfer_uses_destination_budget_and_keeps_source_grants_attributed() {
         let net = build_net();
         let source = net.attach_account(AccountId("source-budget".into()), AccountSpec::new(None));
         let destination = net.attach_account(
@@ -2179,9 +2259,11 @@ mod tests {
             .bandwidth_budget()
             .reserve(crate::BandwidthDirection::Inbound, 10);
         assert!(outstanding.offer());
-        let retagged = source.retag(destination.account().clone());
-        assert_eq!(retagged.bandwidth_cap(), Some(1));
-        retagged.set_bandwidth_cap(bifrost_types::BandwidthCap::new(2));
+        let transferred = source
+            .clone()
+            .transfer_registration(destination.account().clone());
+        assert_eq!(transferred.bandwidth_cap(), Some(1));
+        transferred.set_bandwidth_cap(bifrost_types::BandwidthCap::new(2));
         assert_eq!(destination.bandwidth_cap(), Some(2));
         assert_eq!(source.bandwidth_cap(), Some(10));
         outstanding.finish(10);
@@ -2194,7 +2276,7 @@ mod tests {
             now + Duration::from_secs(1)
         );
         assert_eq!(
-            retagged
+            transferred
                 .bandwidth_budget()
                 .reserve(crate::BandwidthDirection::Inbound, 2)
                 .ready_at(),
@@ -2238,11 +2320,11 @@ mod coordinating_resource_tests {
         spec.token_max_age = Duration::ZERO;
         let second = net.attach_account(AccountId("coordinated-second".into()), spec);
         assert!(Arc::ptr_eq(
-            first.inner.token_source.as_ref().unwrap(),
+            first.inner.policy.token_source.as_ref().unwrap(),
             &source
         ));
         assert!(Arc::ptr_eq(
-            second.inner.token_source.as_ref().unwrap(),
+            second.inner.policy.token_source.as_ref().unwrap(),
             &source
         ));
         assert_eq!(first.bearer().await.unwrap().unwrap().as_str(), "shared");
@@ -2267,6 +2349,7 @@ mod coordinating_resource_tests {
         );
         account
             .inner
+            .policy
             .token_source
             .as_ref()
             .unwrap()

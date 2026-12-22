@@ -370,13 +370,15 @@ impl WriterHandle {
             .await?
     }
 
-    pub(crate) async fn enqueue_discard(
+    /// Ask for `scope`'s standing backfill loss to be settled, once the queue
+    /// has accepted it. See `WriterRequest::SettleBackfillLoss`.
+    pub(crate) async fn enqueue_loss_settlement(
         &self,
-        request: crate::cursor::coverage::BackfillDiscard,
-    ) -> Result<oneshot::Receiver<Result<crate::engine::writer::DiscardReply, Error>>, Error> {
+        scope: CursorScope,
+    ) -> Result<oneshot::Receiver<Result<(), Error>>, Error> {
         let (done, recv) = oneshot::channel();
         self.tx
-            .send(WriterRequest::DiscardBackfillProgress { request, done })
+            .send(WriterRequest::SettleBackfillLoss { scope, done })
             .await
             .map_err(|_| Error::ShuttingDown)?;
         Ok(recv)
@@ -395,14 +397,11 @@ impl WriterHandle {
         .await?
     }
 
-    pub(crate) async fn discard_backfill_progress(
-        &self,
-        request: crate::cursor::coverage::BackfillDiscard,
-    ) -> Result<Result<crate::engine::writer::DiscardReply, Error>, Error> {
-        self.enqueue_discard(request)
+    pub(crate) async fn settle_backfill_loss(&self, scope: CursorScope) -> Result<(), Error> {
+        self.enqueue_loss_settlement(scope)
             .await?
             .await
-            .map_err(|_| Error::ShuttingDown)
+            .map_err(|_| Error::ShuttingDown)?
     }
 
     /// Build the published backfill checkpoint helper for one consumer
@@ -663,10 +662,20 @@ impl WriterHandle {
         Ok(self.read_backfill_lane(scope).await?.checkpoint)
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_backfill_lane(
         &self,
         scope: CursorScope,
     ) -> Result<crate::LaneRead<BackfillCheckpoint>, Error> {
+        Ok(self.begin_backfill_walk(scope).await?.lane)
+    }
+
+    /// Read the lane a backfill walk is about to start from. See
+    /// `WriterRequest::GetBackfill`.
+    pub(crate) async fn begin_backfill_walk(
+        &self,
+        scope: CursorScope,
+    ) -> Result<super::BackfillLaneRead, Error> {
         let (done, recv) = oneshot::channel();
         self.tx
             .send(WriterRequest::GetBackfill { scope, done })
@@ -762,15 +771,20 @@ impl WriterHandle {
         .await?
     }
 
-    /// Whether any listed scope's stored change row is unreadable, read for
+    /// Whether any listed scope's stored change row requires an account reset, read for
     /// the schema verdict only; see `WriterRequest::InspectChangeRows`.
     /// Attach preflight only, before any other request.
     pub(crate) async fn inspect_change_rows(
         &self,
+        account: Arc<dyn Account>,
         scopes: Vec<CursorScope>,
     ) -> Result<bool, Error> {
-        self.request(|done| WriterRequest::InspectChangeRows { scopes, done })
-            .await?
+        self.request(|done| WriterRequest::InspectChangeRows {
+            account,
+            scopes,
+            done,
+        })
+        .await?
     }
 
     /// Sort the saved receipts of a scope this attach did not establish; see

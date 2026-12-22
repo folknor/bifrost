@@ -38,8 +38,9 @@
 //! has not committed it yet erases the evidence before the departure can see
 //! it, and the engine cannot tell that history from one where the data was
 //! committed. A complete rebaseline End sets every unset certifier to its own
-//! number when it is minted: the scope lease keeps live sends out of the
-//! attempt, so all of them predate its enumeration.
+//! number when it is minted. Data sent before the attempt's walk is covered by
+//! its enumeration, and data sent beside the walk is replaced by the End and
+//! reported again by the rebased cursor the End installs.
 //!
 //! Exposure is kept across scope and account fences on purpose. A fence
 //! revokes a producer's authority; it does not relieve the obligation to the

@@ -449,6 +449,13 @@ impl Account for CalDavAccount {
         self.lifecycle.stream()
     }
 
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        Kernel::PAYLOAD.open(cursor).map(drop)
+    }
+
     fn establish_initial_cursor(
         &self,
         scope: CursorScope,

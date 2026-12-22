@@ -1718,6 +1718,11 @@ mod tests {
             MutationSuccess::Moved { replacement: None }
         );
         assert_eq!(unreadable.error.protocol(), Some(Protocol::Ews));
+        assert!(!bifrost_types::Account::can_read_back_move(
+            &account,
+            &unreadable.item,
+            &unreadable.error,
+        ));
         assert_eq!(
             unreadable.error.operation(),
             Some(AccountOperation::BulkMove)

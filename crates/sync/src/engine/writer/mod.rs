@@ -4,7 +4,9 @@ use crate::control::{SyncControl, WriterState};
 use crate::cursor::store::{CheckpointTransition, DynCheckpointStore};
 use crate::cursor::{ClaimLookup, PendingCoverage, PurgeLane};
 use crate::error::Error;
-use bifrost_types::{AccountId, BackfillCheckpoint, ChangeCursor, Checkpoint, CursorScope};
+use bifrost_types::{
+    Account, AccountId, BackfillCheckpoint, ChangeCursor, Checkpoint, CursorScope,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
@@ -31,12 +33,11 @@ pub(crate) use handle::WriterInbox;
 pub(crate) use handle::writer_stall_error;
 use ledger_ops::persist_ledger_only;
 pub(crate) use protocol::{
-    AckRequest, BeginFailure, ChangeRead, DiscardReply, EstablishedStamp, LineageAuthority,
+    AckRequest, BackfillLaneRead, BeginFailure, ChangeRead, EstablishedStamp, LineageAuthority,
     LineageStarted, OperatorDecision, ReattachClaim, ScopeReset, WriterRequest,
 };
 use provisional::{ProvisionalMap, ProvisionalRows};
 use repair::RepairPairing;
-use reset::discard_backfill;
 
 /// Reject inconsistent routing before provisional ownership or durable state changes.
 pub(crate) fn validate_ack_scope(
@@ -198,6 +199,7 @@ async fn run_ack_writer(
             .is_ok()
     );
     store.bind_snapshot(control.clone());
+    store.bind_coverage(Arc::clone(&coverage));
     // A recorded loss condemns its scope's backfill rows: out of the pause
     // snapshot under the ledger guard that records it.
     control
@@ -284,7 +286,7 @@ async fn run_ack_writer(
             return;
         }
     }
-    if !writer.settle_final_discards().await {
+    if !writer.settle_final_losses().await {
         return;
     }
     writer.drain_retirements(false).await;
@@ -359,33 +361,33 @@ impl Writer {
             "a later attachment claimed this account in the checkpoint store; the writer stops");
     }
 
-    /// The writer's own last look at the outstanding discard requests, once
-    /// its request channel has closed and the posted verdicts are served.
-    /// Answers `false` when the writer stood down.
+    /// The writer's own last look at the standing backfill losses, once its
+    /// request channel has closed and the posted verdicts are served. Answers
+    /// `false` when the writer stood down.
     ///
-    /// `detach` sends copies of the requests it sees after awaiting the
-    /// workers, but that one-shot copy misses a loss recorded after it: a
-    /// worker aborted at the worker deadline can still be inside the
-    /// synchronous send that records a refused publication, and a writer turn
-    /// queued behind the copies can import debt that records one
+    /// `detach` asks for the losses it sees after awaiting the workers, but
+    /// that misses one recorded after it: a worker aborted at the worker
+    /// deadline can still be inside the synchronous send that records a refused
+    /// publication, and a queued writer turn can import debt that records one
     /// (`reopen_backfill_for_debt`). Rows past such a hole can already be
-    /// durable - a scratch walk after a failed pre-retry delete, or a retained
-    /// completion marker - so the request must still be acted on. This point
-    /// orders both producers: every engine publisher holds a writer sender
-    /// through its synchronous send, so the channel cannot have closed while
-    /// one could still record, and every queued turn has been served. One
-    /// snapshot is enough; the copies stay as the fallback for a writer whose
-    /// channel a consumer call holds open until the deadline aborts it.
+    /// durable, so it must still be settled. This point orders both producers:
+    /// every engine publisher holds a writer sender through its synchronous
+    /// send, so the channel cannot have closed while one could still record,
+    /// and every queued turn has been served. One snapshot is enough; detach's
+    /// own requests stay as the fallback for a writer whose channel a consumer
+    /// call holds open until the deadline aborts it.
     ///
-    /// Each copy goes through ordinary dispatch, so a request a reset or
-    /// settlement already took, or one detach's copy already settled, is
-    /// refused by its currency check rather than deleting again.
-    async fn settle_final_discards(&mut self) -> bool {
-        for request in self.coverage.outstanding_backfill_discards() {
-            let scope = request.scope.clone();
+    /// A store that refuses the delete leaves the purge mark, durable already
+    /// unless the store refused that write too, in which case
+    /// [`Self::flush_owed_purges`] tries both once more.
+    async fn settle_final_losses(&mut self) -> bool {
+        for scope in self.coverage.standing_backfill_losses() {
             let (done, answer) = oneshot::channel();
-            self.dispatch(WriterRequest::DiscardBackfillProgress { request, done })
-                .await;
+            self.dispatch(WriterRequest::SettleBackfillLoss {
+                scope: scope.clone(),
+                done,
+            })
+            .await;
             if self.store.displaced() {
                 self.stand_down();
                 return false;
@@ -394,7 +396,7 @@ impl Writer {
                 tracing::warn!(target: "bifrost.sync.backfill", account = ?self.account_id,
                     scope = ?scope, error = %error,
                     "could not drop the backfill rows of a walk that lost pages before \
-                     detaching; a later attach may resume past them");
+                     detaching; the next attach replays the scope if its purge mark is durable");
             }
         }
         true
@@ -414,45 +416,96 @@ impl Writer {
     /// mark a committed clear or settle released is never written back.
     /// Rewriting an already-durable mark is harmless, and costs a write only
     /// at a detach while some purge is still owed.
+    ///
+    /// If the marks cannot be made durable they end here, whoever owed them (a
+    /// settled loss, a restart that carried one, a verdict, a provider deletion
+    /// whose retirement neither landed nor was recorded), so the condemned
+    /// backfill rows are deleted instead: deleting needs no ledger, and a row
+    /// that is gone needs no mark. A change row is left, as its own reset leaves
+    /// it when the ledger refuses.
     async fn flush_owed_purges(&mut self) {
+        let flushed = self.flush_owed_ledger_work().await;
+        if self.store.displaced() {
+            return;
+        }
+        // A retirement the last drain could not resolve is in no ledger, not
+        // even this writer's, whatever the flush answered.
+        let registry = self.control.lane_retirements();
+        let mut condemned: HashSet<CursorScope> = registry
+            .pending()
+            .iter()
+            .flat_map(|(op, retirement)| {
+                retirement.pairs().filter(|(scope, lane)| {
+                    *lane == PurgeLane::Backfill && !registry.confirmed_pair(*op, scope, *lane)
+                })
+            })
+            .map(|(scope, _)| scope.clone())
+            .collect();
+        if !flushed {
+            condemned.extend(
+                self.latched_purges
+                    .iter()
+                    .filter(|(_, lane)| *lane == PurgeLane::Backfill)
+                    .map(|(scope, _)| scope.clone()),
+            );
+            if let Some(ledger) = &self.ledger {
+                condemned.extend(ledger.purges_owed(PurgeLane::Backfill).iter().cloned());
+            }
+        }
+        for scope in condemned {
+            if let Err(error) = self
+                .store
+                .retire_current(&self.account_id, &scope, PurgeLane::Backfill)
+                .await
+            {
+                tracing::warn!(target: "bifrost.sync.backfill", account = ?self.account_id,
+                    scope = ?scope, error = %error,
+                    "detach: condemned backfill rows survive without a mark; a later attach may \
+                     resume past the pages they skipped");
+            }
+        }
+    }
+
+    /// Answers `false` when owed work is left that is not durable.
+    async fn flush_owed_ledger_work(&mut self) -> bool {
         let first_load = self.ledger.is_none();
         if first_load {
             if self.latched_purges.is_empty() {
-                return;
+                return true;
             }
             match self.store.get_ledger(&self.account_id).await {
                 Ok(ledger) => self.ledger = Some(ledger),
                 Err(error) => {
                     tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                         error = %error, "detach: the debt ledger still cannot load; owed purges are lost");
-                    return;
+                    return false;
                 }
             }
         }
         if let Err(error) = self.reconcile_checkpoint_write().await {
             tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                 error = %error, "detach: could not reconcile the last checkpoint write");
-            return;
+            return false;
         }
         if first_load {
             self.unwind_staged_demands(None).await;
             if self.reconcile_checkpoint_write().await.is_err() {
-                return;
+                return false;
             }
         }
         if let Err(error) = self.reconcile_reattach_aborts().await {
             tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                 error = %error, "detach: could not finish reattach rollback");
-            return;
+            return false;
         }
         if let Err(error) = self.retry_cutover_confirmations().await {
             tracing::warn!(target: "bifrost.sync.reopen", account = ?self.account_id,
                 error = %error, "detach: could not reconcile cutover confirmation");
-            return;
+            return false;
         }
         self.merge_deferred_ledger_intent();
         let Some(ledger) = self.ledger.as_ref() else {
-            return;
+            return false;
         };
         // An aborted reattach's demand rollback whose write was refused is
         // carried here too (`ProvisionalRows::rollback_unflushed`).
@@ -462,12 +515,14 @@ impl Writer {
                 ledger.purges_owed(*lane).is_empty() && ledger.retirements_owed(*lane).is_empty()
             })
         {
-            return;
+            return true;
         }
         if let Err(error) = persist_ledger_only(&self.account_id, &self.store, ledger).await {
             tracing::warn!(target: "bifrost.sync.changes", account = ?self.account_id,
                 error = %error, "detach: owed ledger work could not be made durable");
+            return false;
         }
+        true
     }
 }
 
@@ -530,7 +585,10 @@ pub(crate) struct BackfillPermit {
     /// validated against. A loss recorded after it condemns the rows the
     /// attempt read, so a persist under a permit whose watermark moved is
     /// refused, as a walk whose baseline moved is poisoned.
-    loss_baseline: crate::cursor::UndeliveredMark,
+    ///
+    /// With the backfill floor of the same read, this is also what the holder
+    /// publishes its own pages under.
+    authority: crate::cursor::coverage::BackfillAuthority,
 }
 
 impl BackfillPermit {
@@ -538,21 +596,22 @@ impl BackfillPermit {
         self.generation
     }
 
-    pub(crate) fn loss_baseline(&self) -> crate::cursor::UndeliveredMark {
-        self.loss_baseline
+    pub(crate) fn authority(&self) -> crate::cursor::coverage::BackfillAuthority {
+        self.authority
     }
 }
 
-/// Which consumer backfill permits are still current.
+/// Which consumer backfill permits are still current, and which scopes a
+/// replay owns.
 ///
-/// A permit is revoked by any deletion of its scope's backfill rows admitted
-/// after it was issued: a provider-deletion reset, a lost-page discard that
-/// actually deletes, or an account clear. Fence readings cannot answer this.
-/// They are publication cutoffs, and a bounded discard's two passes can leave
-/// `fenced_backfill` where it was across a real delete. A scope restart or
+/// A permit is revoked by any condemnation of its scope's backfill rows
+/// admitted after it was issued: a provider deletion, a lost page that a row
+/// may stand past, a topology verdict that proves the scope gone, or an account
+/// clear. Fence readings cannot answer this: they are publication cutoffs, and
+/// a consumer's own persist carries no publication. A scope restart or
 /// disable deletes no backfill rows, so it revokes nothing unless it carries a
 /// recorded loss into a purge mark (`carry_backfill_loss`). A loss recorded
-/// with no deletion yet is answered by the permit's watermark, not here.
+/// and not yet settled is answered by the permit's watermark, not here.
 ///
 /// Revocation is recorded when the destructive operation is ADMITTED, before
 /// its first await, whatever the store then answers: a delete that failed
@@ -562,6 +621,12 @@ struct BackfillPermits {
     issued: u64,
     deleted: HashMap<CursorScope, u64>,
     account_deleted: u64,
+    /// Scopes whose purge mark a lane read could not settle, so that read
+    /// started its attempt over with no position. Everything the attempt
+    /// writes is a replay's: its rows are written under the standing mark, and
+    /// its completion releases it. Cleared by whatever condemns the rows
+    /// anew (`revoke_scope`), and by the delete landing after all.
+    replays: HashSet<CursorScope>,
 }
 
 impl BackfillPermits {
@@ -569,7 +634,7 @@ impl BackfillPermits {
         &mut self,
         account: AccountId,
         scope: CursorScope,
-        loss_baseline: crate::cursor::UndeliveredMark,
+        authority: crate::cursor::coverage::BackfillAuthority,
         generation: crate::LaneGeneration,
     ) -> BackfillPermit {
         BackfillPermit {
@@ -577,13 +642,18 @@ impl BackfillPermits {
             scope,
             issued: self.issued,
             generation,
-            loss_baseline,
+            authority,
         }
     }
 
     fn revoke_scope(&mut self, scope: &CursorScope) {
         self.issued += 1;
         self.deleted.insert(scope.clone(), self.issued);
+        self.replays.remove(scope);
+    }
+
+    fn replaying(&self, scope: &CursorScope) -> bool {
+        self.replays.contains(scope)
     }
 
     fn revoke_account(&mut self) {
@@ -592,6 +662,7 @@ impl BackfillPermits {
         // Every scope's permit is now judged by the account stamp, which is
         // newer than any entry here, so the map can be emptied.
         self.deleted.clear();
+        self.replays.clear();
     }
 
     fn is_current(&self, permit: &BackfillPermit) -> bool {
@@ -726,6 +797,20 @@ impl Writer {
                     .insert((scope.clone(), PurgeLane::Backfill));
             }
         }
+        // Taken all the same: this can be the writer's own last look at exit,
+        // and nothing would ask again. The latch is owed at the first load.
+        if let WriterRequest::SettleBackfillLoss { scope, .. } = &request
+            && let Some(taken) = self.coverage.take_backfill_loss(scope)
+        {
+            self.control.publish_boundary_progress();
+            self.pending_debt.extend(taken.debt.reports);
+            if !taken.sound {
+                self.backfill_permits.revoke_scope(scope);
+                self.store.forget_backfill_durable(scope);
+                self.latched_purges
+                    .insert((scope.clone(), PurgeLane::Backfill));
+            }
+        }
         if let WriterRequest::ReattachAbort { attempt, .. } = &request {
             self.provisional.pending_aborts.insert(*attempt);
         }
@@ -753,22 +838,22 @@ impl Writer {
     }
 
     /// The schema verdict over the listed scopes' stored change rows (see
-    /// `WriterRequest::InspectChangeRows`). A row the store cannot decode, or
-    /// whose envelope fails classification, is unreadable; any other read
-    /// failure is the answer, as a failed preflight read is.
-    async fn inspect_change_rows(&self, scopes: &[CursorScope]) -> Result<bool, Error> {
+    /// `WriterRequest::InspectChangeRows`). Only an account reset can end
+    /// this scan early. A scope restart belongs to the classified read of
+    /// the row that survives purge settlement and receipt adoption.
+    async fn inspect_change_rows(
+        &self,
+        account: &dyn Account,
+        scopes: &[CursorScope],
+    ) -> Result<bool, Error> {
+        use super::establish::StoredCursor;
         for scope in scopes {
             match self.store.read_change_lane(&self.account_id, scope).await {
                 Ok(lane) => {
-                    if lane.checkpoint.as_ref().is_some_and(|cursor| {
-                        crate::engine_errors::classify_envelope(
-                            cursor,
-                            crate::engine_errors::CursorOrigin::Stored,
-                            bifrost_types::AccountOperation::EstablishCursor,
-                            scope,
-                        )
-                        .is_err()
-                    }) {
+                    if let Some(cursor) = &lane.checkpoint
+                        && StoredCursor::classify(account, scope, cursor)?
+                            == StoredCursor::ResetAccount
+                    {
                         return Ok(true);
                     }
                 }
@@ -782,8 +867,12 @@ impl Writer {
     async fn dispatch(&mut self, request: WriterRequest) {
         // Ahead of the ledger load, deliberately: see the request.
         let request = match request {
-            WriterRequest::InspectChangeRows { scopes, done } => {
-                let _ = done.send(self.inspect_change_rows(&scopes).await);
+            WriterRequest::InspectChangeRows {
+                account,
+                scopes,
+                done,
+            } => {
+                let _ = done.send(self.inspect_change_rows(account.as_ref(), &scopes).await);
                 return;
             }
             request => request,
@@ -1070,8 +1159,12 @@ impl Writer {
             } => {
                 let _ = done.send(self.classify_saved(&scope, receipts).await);
             }
-            WriterRequest::InspectChangeRows { scopes, done } => {
-                let _ = done.send(self.inspect_change_rows(&scopes).await);
+            WriterRequest::InspectChangeRows {
+                account,
+                scopes,
+                done,
+            } => {
+                let _ = done.send(self.inspect_change_rows(account.as_ref(), &scopes).await);
             }
             WriterRequest::IssueBackfillPermit { scope, done } => {
                 self.issue_backfill_permit(scope, done).await;
@@ -1083,8 +1176,8 @@ impl Writer {
             } => {
                 self.persist_backfill(permit, checkpoint, done).await;
             }
-            WriterRequest::DiscardBackfillProgress { request, done } => {
-                self.discard_backfill_progress(request, done).await;
+            WriterRequest::SettleBackfillLoss { scope, done } => {
+                let _ = done.send(self.settle_backfill_loss(&scope).await);
             }
             WriterRequest::ResetAccountForSchemaRecovery { done } => {
                 self.reset_account_for_schema_recovery(done).await;

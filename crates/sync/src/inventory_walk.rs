@@ -103,6 +103,10 @@ impl InventoryValidator<'_> {
                 return Ok(None);
             }
             InventoryEvent::Progress(_) => return Ok(None),
+            // A listing has no entries, so a walk of them would complete empty.
+            InventoryEvent::Listed(_) => {
+                return Err(engine_errors::listing_outside_sweep(scope).into());
+            }
             _ => return Ok(None),
         };
         let (_, _, identity) = page.fields();
@@ -118,16 +122,17 @@ impl InventoryValidator<'_> {
                 )
                 .into());
             }
-            // Data pages pass the lineage gate atomically at publication.
-            // An empty partition can conclude the walk on its own stamp.
-            Self::Partition(_) if matches!(page, InventoryPage::Done(..)) => {
+            // Barrier judgment can persist an incident or cross a waiver
+            // before publication. Check the page's generation here too.
+            // A later lineage change moves the fence the writer checks.
+            Self::Partition(_) => {
                 LineageGate::admit(
                     publisher.coverage.lineage(scope).as_ref(),
                     announced_generation(scope, identity).as_ref(),
                 )
                 .map_err(|()| Error::Superseded)?;
             }
-            Self::Establishment { .. } | Self::Partition(_) => {}
+            Self::Establishment { .. } => {}
         }
         Ok(Some(page))
     }
@@ -138,7 +143,7 @@ impl InventoryValidator<'_> {
         checkpoint: &PageCheckpoint,
         terminal: bool,
     ) -> Result<TerminalExtent, bifrost_types::AccountError> {
-        let requested = match self {
+        let scope = match self {
             Self::Establishment { scope, .. } => {
                 // Acknowledgements route by the checkpoint's own scope. Even a
                 // withheld position could make a foreign cursor durable.
@@ -150,16 +155,19 @@ impl InventoryValidator<'_> {
                         scope,
                     ));
                 }
-                // Establishment requests the whole scope. A valid checkpoint
-                // alone does not keep debt out of another scope's ledger.
-                if &coverage.domain.scope != *scope {
-                    return Err(engine_errors::inventory_coverage_scope_contract_failure(
-                        scope,
-                    ));
-                }
-                return Ok(TerminalExtent::Proves);
+                *scope
             }
-            Self::Partition(requested) => requested,
+            Self::Partition(requested) => &requested.scope,
+        };
+        // Scope governs both debt attribution and removal projection.
+        // Even a clean page could remove mail from the wrong folder.
+        if &coverage.domain.scope != scope {
+            return Err(engine_errors::inventory_coverage_scope_contract_failure(
+                scope,
+            ));
+        }
+        let Self::Partition(requested) = self else {
+            return Ok(TerminalExtent::Proves);
         };
         let extent = terminal_extent(requested, &coverage.domain);
         // Only a completion can prove coverage. A clean batch offers no
@@ -234,14 +242,6 @@ pub(crate) fn removals<'a>(
             }),
         })
         .collect())
-}
-
-/// Whether the change cursor an inventory resumed from `cursor` ends with still
-/// reports what changed behind the resume point. IMAP resumes with the original
-/// MODSEQ, so it does. Graph's nextLink alone gives no such guarantee. Require
-/// proof before trusting other providers.
-pub(crate) fn resume_covers_prefix(cursor: &bifrost_types::ChangeCursor) -> bool {
-    cursor.server_state.protocol == bifrost_types::ProtocolKind::Imap
 }
 
 pub(crate) enum WalkDecision {
@@ -770,7 +770,6 @@ mod tests {
             scope: barrier().domain.scope,
             fence: crate::cursor::ScopeFence::for_test(0),
             backfill_floor: None,
-            lane_generation: None,
         }
     }
 
@@ -922,7 +921,6 @@ mod tests {
             scope: scope.clone(),
             fence: coverage.scope_fence(&scope),
             backfill_floor: None,
-            lane_generation: None,
         };
         coverage.raise_scope_fence(&scope);
         assert!(matches!(
@@ -947,7 +945,6 @@ mod tests {
             scope: bifrost_types::CursorScope::Account,
             fence: coverage.scope_fence(&bifrost_types::CursorScope::Account),
             backfill_floor: None,
-            lane_generation: None,
         };
         assert!(matches!(
             record_barriers(Some(&writer), &report, generation, None, &foreign).await,
@@ -958,7 +955,6 @@ mod tests {
             fence: coverage.scope_fence(&scope),
             scope: scope.clone(),
             backfill_floor: None,
-            lane_generation: None,
         };
         record_barriers(Some(&writer), &report, generation, None, &live)
             .await
@@ -975,10 +971,8 @@ mod tests {
         task.await.expect("writer drained");
     }
 
-    /// A barrier from a backfill attempt a lost-page discard replaced lands
-    /// nothing, while the retry that follows the discard records its own, and
-    /// a ceilinged discard of an OLDER walk's marker does not refuse a walk
-    /// that began after that marker.
+    /// A barrier from a backfill attempt that settling a page loss replaced
+    /// lands nothing, while the retry that follows records its own.
     #[tokio::test]
     async fn barrier_requests_from_a_discarded_backfill_attempt_are_refused() {
         let account = bifrost_types::AccountId("acct".into());
@@ -1000,7 +994,7 @@ mod tests {
         let report = barrier();
         let scope = report.domain.scope.clone();
         let generation = crate::cursor::WalkGeneration::for_test(7);
-        let old_marker = control.publish_checkpoint_without_report(Checkpoint::Backfill(
+        let _ = control.publish_checkpoint_without_report(Checkpoint::Backfill(
             bifrost_types::BackfillCheckpoint {
                 scope: scope.clone(),
                 partition: bifrost_types::Partition(b"page:0:1".to_vec()),
@@ -1010,25 +1004,20 @@ mod tests {
             },
         ));
 
-        let (fence, floor) = coverage.backfill_walk_start(&scope);
+        let (fence, floor) = (coverage.scope_fence(&scope), coverage.backfill_floor());
         let walk = |backfill_floor| crate::cursor::coverage::WalkStamp {
             scope: scope.clone(),
             fence,
             backfill_floor: Some(backfill_floor),
-            lane_generation: None,
         };
-        // A ceilinged discard bounded by a marker minted before this walk
-        // began leaves the walk current.
-        let ceiling = coverage.own_publication(&old_marker).expect("minted here");
-        let _ = coverage.invalidate_scope_backfill(&scope, Some(ceiling));
         assert!(coverage.walk_is_current(&walk(floor)));
 
-        let retry_floor = writer
-            .discard_backfill_progress(coverage.backfill_discard_for_walk(&scope, fence))
+        coverage.note_undelivered(&scope, 1);
+        writer
+            .settle_backfill_loss(scope.clone())
             .await
-            .expect("writer alive")
-            .expect("discard")
-            .floor();
+            .expect("loss settled");
+        let retry_floor = coverage.backfill_floor();
         assert!(matches!(
             record_barriers(Some(&writer), &report, generation, None, &walk(floor)).await,
             Err(Error::Superseded)
@@ -1046,7 +1035,7 @@ mod tests {
         );
         record_barriers(Some(&writer), &report, generation, None, &walk(retry_floor))
             .await
-            .expect("the retry is not fenced by its own discard");
+            .expect("the retry is not fenced by the settlement before it");
         assert!(
             !writer
                 .get_ledger()

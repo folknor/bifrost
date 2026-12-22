@@ -26,7 +26,7 @@ impl Writer {
     /// breach, not staleness, and is answered as one: `Superseded` would tell
     /// the walk to stand down quietly and let it retry the same breach.
     ///
-    /// A backfill walk is also refused once a lost-page discard has replaced
+    /// A backfill walk is also refused once settling a page loss has replaced
     /// its attempt (the stamp's backfill floor; see `WalkStamp`).
     ///
     /// An incident admitted BEFORE an account schema reset stays in the ledger
@@ -366,6 +366,9 @@ impl Writer {
             // The mark condemns both lanes' rows to a later delete: out of the
             // pause snapshot before the await below, as every condemning path.
             self.control.forget_lanes_durable(scope, true, true);
+            // A consumer attempt that read the rows is condemned with them, or
+            // its completion could stand in for a folder recreated later.
+            self.backfill_permits.revoke_scope(scope);
             store.accrue(ledger).owe_deletion_purge(scope);
             store.accrue(&mut staged).owe_deletion_purge(scope);
         }

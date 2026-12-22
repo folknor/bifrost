@@ -537,6 +537,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
     assert_eq!(
         exempt,
         [
+            "can_read_back_move",
             "capabilities",
             "cursor_continuity_lost",
             "cursor_identity",
@@ -548,6 +549,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "flag_target",
             "identity_generation",
             "inventory_partitioning",
+            "inventory_resume_covers_prefix",
             "is_inventory_cursor",
             "protocol",
             "push_lanes",
@@ -559,6 +561,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "set_priority",
             "set_viewed_scopes",
             "throttle_keys",
+            "validate_cursor_payload",
         ]
     );
     let (_, gate) = gate();

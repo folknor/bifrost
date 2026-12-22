@@ -199,11 +199,9 @@ available and persists owed marks for the rest. It awaits the ledger writes.
 Writer exit or cancellation aborts tracked attempts. A stale attachment
 fence received by an attempt also wakes the writer so it stands down.
 
-Folding and replay watermarks use both publication stream and lane generation.
-A ceilinged backfill discard also limits its retirement and fence to the
-receipt's generation. A delayed marker can therefore release its old
-boundaries without displacing a replacement that already published on the
-same scope and partition.
+Folding and replay watermarks use both publication stream and lane generation,
+so a page of an old generation cannot fold into, or displace, a replacement
+that already published on the same scope and partition.
 
 `retire_lane` advances one lane and removes its rows without decoding them.
 `RetireExpect::Current` retires the current lane, including an empty lane.
@@ -292,9 +290,10 @@ registry primitive for caller-managed work, with
 writes no lane generation and no row ancestry.
 
 Custom backfill producers obtain the resume row and permit through
-`backfill_checkpoint_writer`. Stamp the permit's `lane_generation()` on the
-`PagePublisher` with `with_lane_generation` and pass its `loss_baseline()` as
-`undelivered_before` for the whole `BackfillRunner::run_partition` walk.
+`backfill_checkpoint_writer`. Give the helper to the `PagePublisher` with
+`with_backfill_attempt` and pass its `loss_baseline()` as `undelivered_before`
+for the whole `BackfillRunner::run_partition` walk. A publisher with only
+`with_lane_generation` publishes no backfill page once its scope has lost one.
 A custom producer must capture authority before starting the work that
 creates the position. A later read can belong to a replacement lane.
 
@@ -337,8 +336,8 @@ start a fresh walk even when retirement has reached the store ahead of writer
 cleanup. A completion acknowledgement supplies the generation captured by its
 walk. Writer cleanup drops the evidence when it successfully retires the lane.
 Rejected or withheld acknowledgements
-that leave those rows intact, stale discard requests, and bounded discards that
-protect a newer walk retain the evidence. A cold attachment cannot detect an unobserved
+that leave those rows intact, and a loss settlement that finds nothing to settle
+or spares the rows, retain the evidence. A cold attachment cannot detect an unobserved
 hidden row: the trait offers selection, not row enumeration.
 
 `put_change_cursor` and `put_backfill` are provided convenience methods and
@@ -360,8 +359,8 @@ becoming empty; the one exception is attach's bootstrap read, which clears the
 account and writes a ledger containing only the account rebaseline demand.
 The implementation replaces the stored ledger without decoding it.
 A scope restart retires the change lane so the next establishment starts
-fresh. Provider deletion retires both lanes. A backfill discard retires
-the backfill lane, including any completion row. Ordinary restart and disable
+fresh. Provider deletion retires both lanes. Settling a lost page that a stored
+row may stand past retires the backfill lane, including any completion row. Ordinary restart and disable
 preserve backfill state so a cursor invalidation does not rehydrate the scope. A store that no-ops
 `clear_account_checkpoints` strands the account on rows it cannot read and
 pins the consumer to ids the protocol has disowned.
@@ -443,8 +442,8 @@ end, an open window's start, 0 for an unmarked row, the mapping
 bytes. `items_done` is a per-partition count, so ordering by it first kept a
 dense earlier window over a sparse later one and re-walked the gap. Only an
 open-ended page walk reads a page row back, and a non-page row resumes it from
-0, so promoting page rows loses nothing; rows past a known hole are discarded
-with the walk that lost the page, so the furthest surviving position is the
+0, so promoting page rows loses nothing; rows that may stand past a known hole
+are deleted when the loss is settled, so the furthest surviving position is the
 consumer's furthest persisted one. `backfill::marker::BackfillKey` (re-exported by `partitioner`)
 owns versioned and legacy completion keys and their proof rules. It delegates full, time, UID
 and page key encoding and decoding to
@@ -485,7 +484,7 @@ account writer's authoritative ledger through `WriterRequest::GetLedger`.
 This includes obligations retained after a failed store write: an enterprise
 mail user inspecting incomplete synchronization must see that debt immediately.
 Detached debt inspection reads the durable store snapshot. Backfill resume reads
-use `GetBackfill` on the same writer queue as resets and progress discards.
+use `GetBackfill` on the same writer queue as resets and loss settlements.
 A ledger load failure refuses ledger reads rather than inventing empty debt.
 These snapshots order with earlier writer requests; they do not reserve state
 against subsequent requests.
@@ -499,10 +498,9 @@ after a failed store write so later requests cannot forget unresolved work.
 operator policy and repair outcomes; the writer commits it only after the
 corresponding store operation succeeds. A failed acknowledgement therefore
 retains its debt but cannot discharge debt through a later unrelated write.
-Completion eligibility reads the candidate. A refusal that discards an
-incomplete walk uses the live debt ledger, withholding the rejected walk's
-proof throughout the discard's intermediate writes. Reset and discard fences
-and their second debt collection passes remain in effect.
+Completion eligibility reads the candidate. A marker refused because its walk
+lost a page drops the candidate and writes the live debt ledger, so the
+rejected walk's proof never becomes durable.
 
 ## Writer availability and receiver membership
 
@@ -517,6 +515,5 @@ attachment shutdown, rather than an opaque persistence failure.
 Barrier eligibility fails closed when the writer disappears: a backfill walk
 cannot cross debt whose policy it could not read. Barrier recording may still
 quietly tolerate a departed writer, since there is no remaining persistence
-owner; waived-barrier crossing refuses permission and discarded-progress
-requests remain outstanding. Terminal inventory debt store refusals are logged;
+owner; waived-barrier crossing refuses permission. Terminal inventory debt store refusals are logged;
 writer departure during that diagnostic wait is ordinary teardown.

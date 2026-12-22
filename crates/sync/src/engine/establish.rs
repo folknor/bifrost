@@ -4,6 +4,46 @@ use super::recovery::pacing::RepairPacing;
 use super::*;
 use crate::delivery::PagePublisher;
 
+/// Judge the row before any lossy provider classifier. In particular, a
+/// retired IMAP payload can look like a cursor without an identity, and a
+/// retired calendar must never become visible to a backfill without a window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredCursor {
+    Resume,
+    RestartScope,
+    ResetAccount,
+}
+
+impl StoredCursor {
+    pub(super) fn classify(
+        account: &dyn Account,
+        scope: &CursorScope,
+        cursor: &ChangeCursor,
+    ) -> Result<Self, Error> {
+        if crate::engine_errors::classify_envelope(
+            cursor,
+            crate::engine_errors::CursorOrigin::Stored,
+            bifrost_types::AccountOperation::EstablishCursor,
+            scope,
+        )
+        .is_err()
+        {
+            return Ok(Self::ResetAccount);
+        }
+        if &cursor.scope != scope {
+            return Err(Error::CursorScopeMismatch {
+                expected: scope.clone(),
+                actual: cursor.scope.clone(),
+            });
+        }
+        Ok(match account.validate_cursor_payload(cursor) {
+            Ok(()) => Self::Resume,
+            Err(fault) if fault.restart_scope() == Some(scope) => Self::RestartScope,
+            Err(_) => Self::ResetAccount,
+        })
+    }
+}
+
 /// The caller owns the scope and has classified the condemnation. Move
 /// publication authority before any store work, then let the writer settle
 /// the op before the caller attempts a new walk.
@@ -173,23 +213,27 @@ pub(in crate::engine) async fn establishment(
 }
 
 /// Make a broken continuation durable before installing a Ready cursor or
-/// publishing any establishment inventory. Resume trust follows the cursor's
-/// protocol, since a composed account can serve several protocols.
+/// publishing any establishment inventory. The account routes the prefix
+/// guarantee to the provider that owns the scope.
 pub(super) fn rebaseline_reason(
+    account: &dyn Account,
     fresh: bool,
     decision: &Establishment,
 ) -> Option<crate::RebaselineReason> {
     if fresh {
         Some(crate::RebaselineReason::MissingCheckpoint)
     } else if let Establishment::Resume { cursor, .. } = decision {
-        inventory_resume_demand(cursor)
+        inventory_resume_demand(account, cursor)
     } else {
         None
     }
 }
 
-pub(super) fn inventory_resume_demand(cursor: &ChangeCursor) -> Option<crate::RebaselineReason> {
-    (!crate::inventory_walk::resume_covers_prefix(cursor))
+pub(super) fn inventory_resume_demand(
+    account: &dyn Account,
+    cursor: &ChangeCursor,
+) -> Option<crate::RebaselineReason> {
+    (!account.inventory_resume_covers_prefix(cursor))
         .then_some(crate::RebaselineReason::UntrustedInventoryResume)
 }
 
@@ -493,18 +537,23 @@ pub(in crate::engine) async fn run_establish(
         let mut stored = lane.checkpoint.clone();
         // Durable row classification is local work, not a provider attempt.
         // Diagnose an unreadable row before spending the provider wait budget.
-        if let Some(cursor) = stored.clone() {
-            let cursor = &cursor;
-            crate::engine_errors::classify_envelope(
-                cursor,
-                crate::engine_errors::CursorOrigin::Stored,
-                bifrost_types::AccountOperation::EstablishCursor,
-                &scope,
-            )
-            .map_err(|error| {
-                *purge = PurgeEvidence::Unreadable;
-                Error::Account(error)
-            })?;
+        if let Some(cursor) = stored.as_ref() {
+            let verdict = StoredCursor::classify(account, &scope, cursor)?;
+            match verdict {
+                StoredCursor::ResetAccount => {
+                    *purge = PurgeEvidence::Unreadable;
+                    return Err(Error::Account(crate::engine_errors::cursor_decode_failure(
+                        bifrost_types::AccountOperation::EstablishCursor,
+                    )));
+                }
+                // Only a live owner may retire the row. Stage a resume
+                // that will repeat the classification after cutover.
+                StoredCursor::RestartScope if reattach_attempt.is_some() => {
+                    *purge = purge.deferred();
+                    return Err(Error::LaneRetirementPending);
+                }
+                StoredCursor::Resume | StoredCursor::RestartScope => {}
+            }
             // A row written under another native selection the slot key
             // survived (attach's `establish_one` and a reattach cutover check
             // the same). Attach and reattach leave a scope whose read was
@@ -516,7 +565,9 @@ pub(in crate::engine) async fn run_establish(
             // Once the reset commits, this same call establishes the emptied
             // scope fresh: handing it back as a failed attempt could spend the
             // caller's last retry with nothing left to own the scope.
-            if reattach_attempt.is_none() && account.cursor_selection_changed(cursor) {
+            if verdict == StoredCursor::RestartScope
+                || (reattach_attempt.is_none() && account.cursor_selection_changed(cursor))
+            {
                 if ctx.cursors.lifecycle_epoch(&scope) != lifecycle {
                     return Err(Error::Superseded);
                 }
@@ -601,7 +652,8 @@ pub(in crate::engine) async fn run_establish(
             },
         };
         drop(admitted);
-        if let Some(reason) = rebaseline_reason(origin == EstablishOrigin::CreatedFresh, &decision)
+        if let Some(reason) =
+            rebaseline_reason(account, origin == EstablishOrigin::CreatedFresh, &decision)
         {
             writer
                 .ensure_rebaseline_demand(
@@ -887,8 +939,8 @@ pub(in crate::engine) enum PurgeEvidence {
     /// own restart reset committed first: the deferred row is then the
     /// emptied one, the condemnation is served, and the retry resumes.
     Deferred { reset: bool },
-    /// The scope's stored row is unreadable (it failed to decode, or its
-    /// envelope is outside the migration window); the call answers the
+    /// The stored row failed to decode or its envelope or payload requires
+    /// account recovery. The call answers the
     /// schema directive. Set only for this durable-row evidence, never for a
     /// provider's own establishment error, so a reattach can tell the two
     /// apart: it stages such a scope as a capacity wait instead of failing
@@ -1067,6 +1119,57 @@ mod ready_lineage_tests {
             )
             .await
             .expect("seed completion");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retired_payload_precedes_the_imap_lineage_judgment() {
+        use bifrost_types::{PayloadVersion, ProtocolKind, cursor::PayloadSchema};
+        let store = Arc::new(InMemoryCheckpointStore::new());
+        seed(&store, Some(b'G')).await;
+        let fence = store.claim_attachment(&account_id()).await.unwrap();
+        let mut retired = crate::test_common::cursor_for(&scope(), b"G1");
+        retired.server_state.protocol = ProtocolKind::Imap;
+        store
+            .put_change_cursor(&account_id(), fence, retired)
+            .await
+            .unwrap();
+        let mut account = crate::test_common::StubAccount::new(vec![scope()]);
+        // The retired layout names no readable generation. A lineage-only
+        // restart would leave the old backfill completion in place.
+        account.payload_schema = Some(PayloadSchema::new(
+            ProtocolKind::Imap,
+            PayloadVersion::new(2),
+        ));
+        account.establishment = |_| CursorEstablishment::EstablishViaInventory;
+        let engine = SyncEngine::builder(Arc::clone(&store) as Arc<crate::DynCheckpointStore>)
+            .build()
+            .unwrap();
+        engine
+            .attach(
+                account_id(),
+                Arc::new(crate::test_common::StubFactory::queue(vec![Arc::new(
+                    account,
+                )])),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_backfill(&account_id(), &scope())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_ledger(&account_id())
+                .await
+                .unwrap()
+                .rebaseline_demands()
+                .iter()
+                .any(|demand| demand.target == crate::RebaselineTarget::Account)
+        );
+        engine.detach(&account_id()).await.unwrap();
     }
 
     /// A head cursor of a provider with identity generations reconstructs

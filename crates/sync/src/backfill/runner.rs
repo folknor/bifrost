@@ -351,9 +351,8 @@ impl BackfillRunner {
         mut admission: Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
         walk_fence: crate::cursor::ScopeFence,
         // The mint position when this walk's backfill attempt began, so a
-        // barrier from an attempt a lost-page discard replaced is refused (see
-        // `WalkStamp`). `None` for a caller that runs no discards around its
-        // walk.
+        // barrier from an attempt that settling a page loss replaced is
+        // refused (see `WalkStamp`). `None` for a caller that tracks none.
         backfill_floor: Option<crate::cursor::ScopeFence>,
         // The scope's undelivered watermark when the WALK began, before its
         // first partition (`PendingCoverage::undelivered_watermark`). Every
@@ -413,7 +412,6 @@ impl BackfillRunner {
             scope: scope.clone(),
             fence: walk_fence,
             backfill_floor,
-            lane_generation: publisher.lane_generation,
         };
         let mint = PageMint {
             scope: scope.clone(),
@@ -536,17 +534,19 @@ impl BackfillRunner {
             if matches!(event, bifrost_types::InventoryEvent::Batch(_))
                 && let Some(page) = held.take()
             {
-                page.publish(
-                    &mint,
-                    publisher,
-                    live,
-                    &mut admission,
-                    &mut walk,
-                    PageClaim::Debt,
-                    progress,
-                    position.clone(),
-                )
-                .await?;
+                let kept = page
+                    .publish(
+                        &mint,
+                        publisher,
+                        live,
+                        &mut admission,
+                        &mut walk,
+                        PageClaim::Debt,
+                        progress,
+                        position.clone(),
+                    )
+                    .await?;
+                kept_total = kept_total.saturating_add(kept);
             }
             let page = match InventoryValidator::Partition(&requested).adapt(event, publisher) {
                 Ok(Some(page)) => page,
@@ -575,23 +575,22 @@ impl BackfillRunner {
                 }
             };
             match page {
-                InventoryPage::Batch(batch) => {
+                InventoryPage::Batch(mut batch) => {
                     let seen = u64::try_from(batch.items.len().saturating_add(batch.removed.len()))
                         .unwrap_or(u64::MAX);
                     seen_total = seen_total.saturating_add(seen);
                     publisher
                         .coverage
                         .note_backfill_progress(&scope, seen_total);
-                    let (kept, kept_removed) =
-                        filter_inventory_supersedes(&batch.items, &batch.removed, live);
-                    let kept_count = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-                    kept_total = kept_total.saturating_add(kept_count);
+                    // Keep the filtered page through lookahead. A consumed
+                    // suppression cannot be recovered from the live set.
+                    filter_inventory_supersedes(&mut batch.items, &mut batch.removed, live);
                     // Validate removal projection before persisting a barrier. An
                     // enterprise user must not be blocked on a page whose
                     // removals the engine could never deliver. Projection is
                     // scope-only, so one removal validates the entire page.
                     if let Err(error) =
-                        crate::inventory_walk::removals(&scope, kept_removed.first().copied())
+                        crate::inventory_walk::removals(&scope, batch.removed.first())
                     {
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
@@ -609,13 +608,13 @@ impl BackfillRunner {
                     if verdict == PageVerdict::Stop {
                         let reservation =
                             reserve_page(publisher, &scope, walk_fence, &mut admission).await?;
-                        arm_sighting_repair(publisher, &mint, !kept.is_empty()).await?;
+                        arm_sighting_repair(publisher, &mint, !batch.items.is_empty()).await?;
                         match publisher.publish_inventory(
                             reservation,
                             &scope,
                             &batch,
-                            kept.iter().copied(),
-                            kept_removed.iter().copied(),
+                            &batch.items,
+                            &batch.removed,
                             None,
                             generation,
                             walk_fence,
@@ -641,7 +640,9 @@ impl BackfillRunner {
                         walk.warn_coverage(delivery, &scope, &batch.coverage, verdict, false);
                         return Ok(BackfillPartitionOutcome {
                             seen: seen_total,
-                            kept: kept_total,
+                            kept: kept_total.saturating_add(
+                                u64::try_from(batch.items.len()).unwrap_or(u64::MAX),
+                            ),
                             verdict: PartitionVerdict::StoppedAtBarrier,
                         });
                     }
@@ -666,17 +667,19 @@ impl BackfillRunner {
                     if completion.coverage.has_barrier()
                         && let Some(page) = held.take()
                     {
-                        page.publish(
-                            &mint,
-                            publisher,
-                            live,
-                            &mut admission,
-                            &mut walk,
-                            PageClaim::Debt,
-                            progress,
-                            position.clone(),
-                        )
-                        .await?;
+                        let kept = page
+                            .publish(
+                                &mint,
+                                publisher,
+                                live,
+                                &mut admission,
+                                &mut walk,
+                                PageClaim::Debt,
+                                progress,
+                                position.clone(),
+                            )
+                            .await?;
+                        kept_total = kept_total.saturating_add(kept);
                     }
                     if completion.coverage.has_barrier() {
                         release(&mut admission);
@@ -734,17 +737,19 @@ impl BackfillRunner {
                             );
                             PageClaim::TerminalDebt(&completion.coverage)
                         };
-                        page.publish(
-                            &mint,
-                            publisher,
-                            live,
-                            &mut admission,
-                            &mut walk,
-                            claim,
-                            progress,
-                            position.clone(),
-                        )
-                        .await?;
+                        let kept = page
+                            .publish(
+                                &mint,
+                                publisher,
+                                live,
+                                &mut admission,
+                                &mut walk,
+                                claim,
+                                progress,
+                                position.clone(),
+                            )
+                            .await?;
+                        kept_total = kept_total.saturating_add(kept);
                     }
                     if !completion.coverage.is_complete() && !verdict.crossed() {
                         // The terminal summary has no checkpoint of its own to
@@ -776,17 +781,19 @@ impl BackfillRunner {
         }
         // A stream that ended without `Done` still owes its last page.
         if let Some(page) = held.take() {
-            page.publish(
-                &mint,
-                publisher,
-                live,
-                &mut admission,
-                &mut walk,
-                PageClaim::Debt,
-                progress,
-                position,
-            )
-            .await?;
+            let kept = page
+                .publish(
+                    &mint,
+                    publisher,
+                    live,
+                    &mut admission,
+                    &mut walk,
+                    PageClaim::Debt,
+                    progress,
+                    position,
+                )
+                .await?;
+            kept_total = kept_total.saturating_add(kept);
         }
         let degraded = walk.degraded() || progress.degraded;
         // Every completion sets `end` before its `break`, so `None` here means
@@ -845,7 +852,7 @@ impl HeldPage {
     /// runner never writes to CheckpointStore.
     #[allow(clippy::too_many_arguments)]
     async fn publish(
-        self,
+        mut self,
         mint: &PageMint,
         publisher: &crate::delivery::PagePublisher,
         live: &LiveSupersedes,
@@ -855,7 +862,7 @@ impl HeldPage {
         progress: &mut WalkProgress,
         // Where the provider can continue after this page, as last reported.
         position: Option<bifrost_types::OpaqueProgressBytes>,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         // FLOW CONTROL, and it belongs exactly here: after the page has been
         // read off the provider stream and BEFORE it is registered. Parking
         // here stops the stream being polled again, so the account is not
@@ -871,17 +878,18 @@ impl HeldPage {
         if let Some(pass) = admission.take() {
             *admission = Some(pass.wait_for_capacity().await.map_err(capacity_error)?);
         }
-        let (kept, kept_removed) =
-            filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);
+        // Only survivors can be superseded while the page waits.
+        filter_inventory_supersedes(&mut self.batch.items, &mut self.batch.removed, live);
         // Persist the repair for the provider sighting before taking any
         // delivery capacity. Outlook users expect other folders to keep
         // publishing while a local store write is blocked. A later refusal
         // can leave a conservative sweep owed: the provider did see the
         // object, and neither the demand nor the sweep asserts it was sent.
-        if publisher.backfill_sighting_repair.is_some() && !kept.is_empty() {
+        if publisher.backfill_sighting_repair.is_some() && !self.batch.items.is_empty() {
             release(admission);
         }
-        if let Err(error) = arm_sighting_repair(publisher, mint, !kept.is_empty()).await {
+        if let Err(error) = arm_sighting_repair(publisher, mint, !self.batch.items.is_empty()).await
+        {
             release(admission);
             record_refused_debt(
                 publisher,
@@ -930,8 +938,8 @@ impl HeldPage {
             reservation,
             &mint.scope,
             &self.batch,
-            kept.iter().copied(),
-            kept_removed.iter().copied(),
+            &self.batch.items,
+            &self.batch.removed,
             Some(expected),
             mint.generation,
             mint.walk_fence,
@@ -957,7 +965,7 @@ impl HeldPage {
             items_done: self.seen_total,
             degraded: progress.degraded || walk.degraded(),
         };
-        Ok(())
+        Ok(u64::try_from(self.batch.items.len()).unwrap_or(u64::MAX))
     }
 }
 
@@ -1075,13 +1083,13 @@ fn refused_mid_walk(scope: &CursorScope) -> bifrost_types::AccountError {
     .expect("valid inventory contract error")
 }
 
-fn filter_inventory_supersedes<'a>(
-    items: &'a [InventoryEntry],
-    removed: &'a [ObjectId],
+fn filter_inventory_supersedes(
+    items: &mut Vec<InventoryEntry>,
+    removed: &mut Vec<ObjectId>,
     live: &LiveSupersedes,
-) -> (Vec<&'a InventoryEntry>, Vec<&'a ObjectId>) {
+) {
     if live.is_empty() {
-        return (items.iter().collect(), removed.iter().collect());
+        return;
     }
 
     // A live re-add supersedes every stale inventory observation of its id,
@@ -1094,16 +1102,10 @@ fn filter_inventory_supersedes<'a>(
         }
     }
 
-    (
-        items
-            .iter()
-            .filter(|entry| !superseded.contains(&entry.id))
-            .collect(),
-        removed
-            .iter()
-            .filter(|id| !superseded.contains(*id))
-            .collect(),
-    )
+    if !superseded.is_empty() {
+        items.retain(|entry| !superseded.contains(&entry.id));
+        removed.retain(|id| !superseded.contains(id));
+    }
 }
 
 #[cfg(test)]
@@ -1535,6 +1537,143 @@ mod tests {
         );
     }
 
+    fn inbox() -> CursorScope {
+        CursorScope::Folder(bifrost_types::FolderId("inbox".into()))
+    }
+
+    fn folder_page(
+        coverage: bifrost_types::InventoryCoverageReport,
+    ) -> bifrost_types::InventoryBatch {
+        let mut page = bifrost_types::InventoryBatch::try_new(
+            vec![entry("stale"), entry("current")],
+            bifrost_types::PageBoundary::Page,
+            std::time::Duration::ZERO,
+            0,
+            None,
+            coverage,
+        )
+        .expect("valid page");
+        page.removed.push(ObjectId("stale".into()));
+        page
+    }
+
+    async fn run_folder_page(
+        page: bifrost_types::InventoryBatch,
+        live: &LiveSupersedes,
+    ) -> (
+        Result<BackfillPartitionOutcome, Error>,
+        crate::delivery::ChangesReceiver,
+        crate::cursor::DebtLedger,
+    ) {
+        use bifrost_types::{CoverageDomain, InventoryCompletion, InventoryEvent, PartitionEnd};
+        let control = crate::delivery::tests::lag_test_control();
+        let coverage = control.publication_ledger();
+        let (writer, task) = crate::engine::writer::WriterHandle::spawn(
+            control.account().clone(),
+            Arc::new(crate::cursor::InMemoryCheckpointStore::new()),
+            control.clone(),
+            8,
+        );
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let receiver = delivery.observe();
+        let publisher = crate::delivery::PagePublisher::new(
+            delivery,
+            control,
+            writer,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let mut account = crate::test_common::StubAccount::new(vec![inbox()]);
+        account.partition_hook = Some(Arc::new(move |scope, _| {
+            vec![
+                InventoryEvent::Batch(page.clone()),
+                InventoryEvent::Done(InventoryCompletion::complete(
+                    CoverageDomain::full(scope.clone()),
+                    None,
+                    PartitionEnd::Exhausted,
+                )),
+            ]
+        }));
+        let result = BackfillRunner::run_partition(
+            &account,
+            inbox(),
+            InventoryPartition::Full,
+            live,
+            bifrost_types::TraitEnvelopeVersion::new(1),
+            &publisher,
+            coverage.next_generation(),
+            None,
+            coverage.scope_fence(&inbox()),
+            None,
+            coverage.undelivered_watermark(&inbox()),
+            &mut WalkProgress::default(),
+        )
+        .await;
+        let ledger = publisher.writer.get_ledger().await.expect("read ledger");
+        drop(publisher);
+        task.await.expect("writer drained");
+        (result, receiver, ledger)
+    }
+
+    #[tokio::test]
+    async fn folder_page_rejects_foreign_clean_removals() {
+        let archive = CursorScope::Folder(bifrost_types::FolderId("archive".into()));
+        let page = folder_page(bifrost_types::InventoryCoverageReport::complete(
+            bifrost_types::CoverageDomain::full(archive),
+        ));
+        let (result, mut receiver, _) = run_folder_page(page, &LiveSupersedes::new()).await;
+        let Err(Error::Account(error)) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Cursor(inbox()))
+        );
+        assert!(matches!(
+            receiver.try_recv().unwrap().event.as_ref(),
+            bifrost_types::SyncEvent::Terminated(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn folder_page_keeps_suppressions_until_delivery() {
+        let live = LiveSupersedes::new();
+        live.add(ObjectId("stale".into()));
+        let page = folder_page(bifrost_types::InventoryCoverageReport::complete(
+            bifrost_types::CoverageDomain::full(inbox()),
+        ));
+        let (result, mut receiver, _) = run_folder_page(page, &live).await;
+        let outcome = result.expect("completed");
+        assert_eq!((outcome.seen, outcome.kept), (3, 1));
+        let event = receiver.try_recv().expect("held page");
+        let bifrost_types::SyncEvent::Batch(batch) = event.event.as_ref() else {
+            panic!("expected data")
+        };
+        assert!(
+            matches!(batch.items.as_slice(), [bifrost_types::Change::Inventory(item)] if item.id.0 == "current")
+        );
+    }
+
+    #[tokio::test]
+    async fn folder_page_refuses_wrong_generation_before_barrier_judgment() {
+        use bifrost_types::{
+            CoverageDomain, InventoryCoverageReport, InventoryObligation, ObligationKey,
+            RegionRecovery,
+        };
+        let mut page = folder_page(InventoryCoverageReport::degraded(
+            CoverageDomain::full(inbox()),
+            vec![InventoryObligation::Region {
+                key: ObligationKey(b"blocked".to_vec()),
+                failure_label: "blocked".into(),
+                error: crate::test_common::close_refused(),
+                recovery: RegionRecovery::barrier(),
+            }],
+        ));
+        page.identity = Some(bifrost_types::IdentityGeneration(vec![2]));
+        let (result, _, ledger) = run_folder_page(page, &LiveSupersedes::new()).await;
+        assert!(matches!(result, Err(Error::Superseded)), "{result:?}");
+        assert!(ledger.completion_permitted(&inbox()));
+    }
+
     #[test]
     fn an_unpopulated_set_forwards_every_inventory_entry() {
         // The production state: nothing calls `add`, so backfill keeps
@@ -1543,8 +1682,9 @@ mod tests {
         // re-read the `LiveSupersedes` docs on why "we broadcast it" is
         // not evidence the consumer received it.
         let live = LiveSupersedes::new();
-        let page = vec![entry("a"), entry("b"), entry("c")];
-        let (kept, removed) = filter_inventory_supersedes(&page, &[], &live);
+        let mut kept = vec![entry("a"), entry("b"), entry("c")];
+        let mut removed = Vec::new();
+        filter_inventory_supersedes(&mut kept, &mut removed, &live);
         assert_eq!(kept.len(), 3);
         assert!(removed.is_empty());
         assert!(live.is_empty());
@@ -1558,9 +1698,9 @@ mod tests {
         let removed_only_id = ObjectId("readded-through-removal".into());
         live.add(removed_only_id.clone());
 
-        let items = vec![entry("readded"), entry("still-present")];
-        let removed = vec![id, removed_only_id, ObjectId("still-removed".into())];
-        let (kept, kept_removed) = filter_inventory_supersedes(&items, &removed, &live);
+        let mut kept = vec![entry("readded"), entry("still-present")];
+        let mut kept_removed = vec![id, removed_only_id, ObjectId("still-removed".into())];
+        filter_inventory_supersedes(&mut kept, &mut kept_removed, &live);
 
         assert_eq!(
             kept.iter()

@@ -1304,7 +1304,9 @@ fn urls(client: &GraphClient) -> Vec<(String, String)> {
 #[tokio::test]
 async fn a_subscribed_handle_embeds_its_account_and_the_created_server_ids() {
     let client = GraphClient::new("token");
-    client.attach_account(AccountId("acct-a".to_string()));
+    let client = client
+        .open_transport(AccountId("acct-a".to_string()))
+        .unwrap();
     client.script_rest([created("sub-a")]);
     let account = webhook_account(&client);
     let subscription = push_subscribe(account.clone(), vec![email_scope("inbox")])
@@ -1676,7 +1678,9 @@ async fn a_forged_handle_issues_no_requests() {
 #[tokio::test]
 async fn an_orphan_bound_to_another_account_deletes_nothing() {
     let client = GraphClient::new("token");
-    client.attach_account(AccountId("acct-a".to_string()));
+    let client = client
+        .open_transport(AccountId("acct-a".to_string()))
+        .unwrap();
     client.script_rest([deleted()]);
     let instance = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
 

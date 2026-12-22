@@ -60,9 +60,8 @@ readable scope disagreement restarts the scope, and every other fault rebuilds
 durable state. An enterprise user expects that rebuild without blaming the
 provider or silently missing mail.
 
-The engine meets a payload refusal only at the `changes_stream` door, since
-attach preflight reads the outer envelope alone; meeting it there costs one
-refused poll and publishes nothing stale. `changes_stream` decodes the
+Attach preflight checks the payload version before installing any stored
+position. `changes_stream` also decodes the
 envelope before checking reachability, so a retired share's old cursor still
 reaches the schema refusal rather than `ScopeRevoked`. The engine's
 schema-clear deletes every durable checkpoint row of the account (change
@@ -166,8 +165,6 @@ and could starve inventory indefinitely.
   alone would not do, since an import can give any number of messages one
   `receivedAt`. A position of another account or mailbox is refused: the primary
   account can change between opens. Only messages the page listed set the date.
-- An id that `Email/get` leaves out of both `list` and `notFound` stops the
-  walk reporting positions, since a position certifies every id before it.
 
 Primary and shared inventory share one loop,
 `inventory::email_walk`. The `owner` tag is what sets a shared scope apart:
@@ -184,6 +181,18 @@ role, sort order, totals, unread counts, subscription). It never sends an
 unbounded `ids: null`, and it completes only on an empty query. It reports no
 positions, because a mailbox's sort keys can change and move it across one. A
 lost anchor there is `SyncState(CursorInvalid)`.
+
+Both inventory walks check each get response against the current query page.
+They ignore unrelated rows, which could put mail outside the selected folder
+in the results. Each requested id needs exactly one row or an explicit
+`notFound`. Repeated `notFound` entries state the same absence and let the
+walk continue when an object disappears between query and get.
+
+A missing or conflicting answer ends the walk with
+`Protocol(ContractViolation)` before the page's batch or Email position.
+The walk emits no `Done`. Two rows for an id can disagree about membership,
+and a row alongside `notFound` leaves even the object's existence uncertain.
+Reporting complete coverage would hide those gaps.
 
 ## Change walks
 

@@ -1,11 +1,12 @@
 //! The backfill orchestrator: scope rescan, resume planning, and the
 //! per-partition walk.
 
+use super::attach::wait_for_real_subscriber;
 use super::*;
 use crate::backfill::marker::{MarkerOutcome, emit_backfill_complete};
 use crate::backfill::plan::{ScopeResume, backfill_plan_for, needs_whole_scope_retry};
 use crate::backfill::scan::{BackfillScan, ParkedWalk};
-use crate::cursor::coverage::LossAuthority;
+use crate::cursor::coverage::BackfillAuthority;
 
 #[cfg(test)]
 #[path = "reset_loss_tests.rs"]
@@ -94,17 +95,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
     // real subscriber arrives, exactly as
     // `run_deferred_inventory_establishment` does for the fusion path,
     // so the first page is observed rather than raced away. (sync-N3)
-    if !wait_for_subscriber_servicing_discards(
-        &delivery,
-        &subscriber_notify,
-        &shutdown,
-        &coverage,
-        &writer_tx,
-        &account_id,
-        &fusion_owned_scopes,
-    )
-    .await
-    {
+    if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
         return;
     }
     // Fusion-owned scopes are excluded by identity, not by whether the
@@ -136,17 +127,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // reattaches gets no inventory and no retry, and no amount of waiting
             // helps. Parking here is the same answer the first gate gives, for
             // the same reason.
-            if !wait_for_subscriber_servicing_discards(
-                &delivery,
-                &subscriber_notify,
-                &shutdown,
-                &coverage,
-                &writer_tx,
-                &account_id,
-                &fusion_owned_scopes,
-            )
-            .await
-            {
+            if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
                 return;
             }
             // Eligibility and rank are read at every pick, AFTER the
@@ -178,11 +159,8 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             let incarnation_key = (scope.clone(), incarnation);
             // Read before validating the registry snapshot. A reset between
             // validation and this read must not lend an old scan entry its
-            // replacement's fence, especially for pre-retry deletion.
-            // The backfill floor is read under the same lock: a discard landing
-            // between two separate reads would be adopted by one and not the
-            // other.
-            let (fence_at_entry, floor_at_entry) = coverage.backfill_walk_start(&scope);
+            // replacement's fence.
+            let fence_at_entry = coverage.scope_fence(&scope);
             // The pick above is a snapshot, and the fence was read after it.
             // Re-check that the incarnation is still the live one rather than
             // walking a scope the registry has since dropped or re-established.
@@ -202,33 +180,22 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             ) = if let Some(parked) = parked {
                 if coverage.undelivered_watermark(&scope) != parked.undelivered_before {
                     scan.note_lost_pages(incarnation_key.clone());
-                    // Bound to the request this loss left, never on the walk's
-                    // fence alone: the discard service may already have settled
-                    // it while the orchestrator waited for a subscriber, and a
-                    // checkpoint-helper consumer may have earned progress since
-                    // that an unbound delete would erase.
-                    if let LossAuthority::Condemned(request) =
-                        coverage.backfill_loss_authority(&scope, parked.fence_at_walk_start)
-                    {
-                        discard_backfill_progress(&writer_tx, &account_id, request).await;
-                    }
+                    settle_backfill_loss(&writer_tx, &account_id, &scope).await;
                     scan.record_attempt(incarnation_key, false);
                     continue;
                 }
-                // A discard can replace the attempt while it is parked: the
-                // gate's service acts on a request a failed pre-retry delete
-                // left standing, which moves no watermark. Resumed anyway, the
-                // walk would publish pages under a lane generation the store
-                // refuses, and could settle on a marker that never commits.
-                // Not an attempt, so the scope plans again with no backoff. Asked
-                // under the scope fence read above, so it answers for a discard
-                // alone: a reset is refused at partition admission, by the
-                // walk's own fence.
+                // A consumer's own lane read can fence the attempt while it is
+                // parked, with no loss of its own: one that found the lane's
+                // rows condemned and could not delete them started a replay.
+                // Resumed anyway, the walk's pages would be refused. Not an
+                // attempt, so the scope plans again with no backoff. Asked
+                // under the scope fence read above, so it answers for the
+                // backfill lane alone: a reset is refused at partition
+                // admission, by the walk's own fence.
                 if !coverage.walk_is_current(&crate::cursor::coverage::WalkStamp {
                     scope: scope.clone(),
                     fence: fence_at_entry,
                     backfill_floor: Some(parked.backfill_floor),
-                    lane_generation: Some(parked.lane_generation),
                 }) {
                     scan.abandon(&incarnation_key);
                     continue;
@@ -257,6 +224,41 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // Planning and writer barrier reads do no wire work. They
                 // need no scheduler budget; partition admission below owns the
                 // start gate and rechecks this original walk fence after waits.
+                //
+                // The lane first, because reading it settles whatever loss an
+                // earlier attempt left. The stored row is a resume position
+                // only once that is done: a page a departed consumer never
+                // received can sit BEHIND the rows its replacement
+                // acknowledged, and a walk resuming from one of those would
+                // never offer it again. What the read answers is safe to resume
+                // from whichever incarnation lost the page, and no position
+                // means the walk starts over. Before the ledger, so debt the
+                // settlement kept is part of the plan. The backend returns
+                // authority even for a walk that starts over, and every
+                // publication keeps that identity through a park.
+                let selected = match writer_tx.begin_backfill_walk(scope.clone()).await {
+                    Ok(selected) => selected,
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.backfill",
+                            scope = ?scope,
+                            error = %err,
+                            "backfill resume read failed; the scope is retried"
+                        );
+                        scan.record_attempt(incarnation_key, false);
+                        continue;
+                    }
+                };
+                // A reset replaced the walk during the read, or a page was lost
+                // between the baseline and the read: every page would be
+                // refused, or the walk judged holed at its end. Not an attempt;
+                // the next rescan plans the scope again.
+                if coverage.scope_fence(&scope) != fence_at_walk_start
+                    || coverage.undelivered_watermark(&scope) != undelivered_before
+                {
+                    scan.abandon(&incarnation_key);
+                    continue;
+                }
                 let ledger = match writer_tx.get_ledger().await {
                     Ok(ledger) => ledger,
                     Err(error) => {
@@ -313,118 +315,13 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     jiff::Timestamp::now(),
                 );
                 let labels = plan.labels();
-                // A PRIOR attempt on this incarnation that lost pages disqualifies
-                // the stored checkpoint as a resume position, and only for a
-                // positional plan does that matter - but it matters a lot there. The
-                // pages the departed consumer never received sit BEHIND the windows
-                // the replacement did receive and acknowledge, so resuming after the
-                // furthest acked window walks past the hole, hits its empty end
-                // probe, and settles the incarnation having never re-offered the
-                // lost pages to anybody. The retry has to start where the walk is
-                // known whole, which is the walk's own beginning; `walk_from_scratch`
-                // is exactly that answer, already defined as the no-checkpoint case.
-                // Re-emitting acknowledged pages is idempotent, so the cost is
-                // re-work, not correctness.
-                //
-                // Whether such a loss still condemns the stored rows is the
-                // request map's answer, not the scan's note: the note says a
-                // loss happened, the map says whether its rows are still there.
-                // With no request standing at all, whatever removed it left the
-                // rows trustworthy (see `LossAuthority::Clear`), and the walk
-                // resumes, so progress a checkpoint-helper consumer earned after
-                // the discard service settled the loss survives. A request of
-                // any fence still standing condemns the rows, even for an
-                // incarnation with no note of its own: a scope rediscovered
-                // under a new incarnation, or a request a refused lineage begin
-                // outdated while the store kept its rows.
-                let authority = coverage.backfill_loss_authority(&scope, fence_at_walk_start);
-                let restart_whole = match &authority {
-                    LossAuthority::Replaced => {
-                        scan.abandon(&incarnation_key);
-                        continue;
-                    }
-                    LossAuthority::Clear => false,
-                    LossAuthority::Condemned(_) => true,
-                };
-                let mut backfill_floor = floor_at_entry;
-                if let LossAuthority::Condemned(request) = authority {
-                    // Drop the previous attempt's durable footprint BEFORE walking,
-                    // not only when the loss was noticed. The ack-time refusal
-                    // repairs memory, but it cannot always repair the store: a loss
-                    // that lands AFTER the marker's acknowledgement leaves that
-                    // marker durable, and a detach before this retry lands its own
-                    // would let the next attach read the stale marker back and answer
-                    // `Skip` - the lost pages never re-offered, for good. Idempotent,
-                    // and safe to fence here precisely because the retry has minted
-                    // no ids yet. It also SETTLES this scope's outstanding request -
-                    // in the writer after deletion succeeds. Keep the original
-                    // walk fence: a reset during planning revokes this decision.
-                    //
-                    // The retry's backfill floor comes from the discard's own
-                    // writer turn, so its own discard does not fence it and any
-                    // later one does.
-                    //
-                    // Stale, a reset replaced the walk this decision was made
-                    // for, and every page it published would be fenced: nothing
-                    // is recorded against it, and the next rescan plans again
-                    // from the registry under the current fence.
-                    //
-                    // Failed, the retry walks from scratch anyway, sampling the
-                    // floor itself. Holding the walk until the delete succeeds
-                    // was weighed and refused: a store that keeps refusing
-                    // deletes would withhold the scope's inventory for the
-                    // whole attachment, and an enterprise user expects the mail
-                    // delivered, not held for bookkeeping. The retry's own
-                    // committed completion marker settles the request instead
-                    // (`settle_backfill_discard_by_proof`): it compacts the rows
-                    // the delete was meant to remove. A retry whose marker never
-                    // commits leaves the request standing, with consumer permits
-                    // on the scope answering `Superseded`, until the subscriber
-                    // gate's discard service (once no stream subscriber is left)
-                    // or detach's copy retries the delete, which can fail too.
-                    match discard_backfill_progress(&writer_tx, &account_id, request).await {
-                        DiscardOutcome::Deleted(floor) => {
-                            backfill_floor = floor;
-                            coverage.backfill_rewound(&scope);
-                        }
-                        DiscardOutcome::Stale => {
-                            scan.abandon(&incarnation_key);
-                            continue;
-                        }
-                        DiscardOutcome::Failed => backfill_floor = coverage.backfill_floor(),
-                    }
-                }
-                // The backend returns authority even for a walk starting from
-                // scratch. Every publication keeps that identity through a park.
-                let selected = match writer_tx.read_backfill_lane(scope.clone()).await {
-                    Ok(selected) => selected,
-                    Err(err) => {
-                        tracing::warn!(
-                            target: "bifrost.sync.backfill",
-                            scope = ?scope,
-                            error = %err,
-                            "{}", labels.resume_read_failed
-                        );
-                        scan.record_attempt(incarnation_key, false);
-                        continue;
-                    }
-                };
-                if restart_whole {
-                    tracing::debug!(
-                        target: "bifrost.sync.backfill",
-                        account = ?account_id,
-                        scope = ?scope,
-                        "a previous attempt on this incarnation lost pages; restarting the \
-                         walk from its beginning rather than resuming past them"
-                    );
-                }
-                let (progress, resume) = if restart_whole || whole_scope_retry {
+                let (progress, resume) = if whole_scope_retry {
                     (
                         crate::backfill::WalkProgress::default(),
                         plan.walk_from_scratch(),
                     )
                 } else {
-                    let stored = selected.checkpoint.as_ref();
+                    let stored = selected.lane.checkpoint.as_ref();
                     (
                         plan.resume_position(stored, &ledger, &scope),
                         plan.resume(stored),
@@ -451,12 +348,12 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // behind it, and a window whose ids all vanished between listing
                 // and hydration is empty with more behind it.
                 (
-                    selected.generation,
+                    selected.lane.generation,
                     driver,
                     None,
                     undelivered_before,
                     fence_at_walk_start,
-                    backfill_floor,
+                    selected.authority.floor,
                     labels,
                     progress,
                 )
@@ -601,7 +498,13 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 match emit_backfill_complete(
                     &scope,
                     driver.total_seen(),
-                    &publisher.clone().with_lane_generation(lane_generation),
+                    &publisher.clone().under_backfill_authority(
+                        lane_generation,
+                        BackfillAuthority {
+                            baseline: undelivered_before,
+                            floor: backfill_floor,
+                        },
+                    ),
                     &backfill_bound,
                     undelivered_before,
                     fence_at_walk_start,
@@ -637,25 +540,15 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // positional plan would otherwise resume after the windows the
                 // replacement consumer acknowledged, which sit past the hole.
                 scan.note_lost_pages(incarnation_key.clone());
-                // And remember it DURABLY. The note above dies with the
-                // attachment, while the misleading rows do not: a detach before
-                // the retry leaves a fresh attach resuming past the hole, taking
-                // one empty end probe and completing without ever replaying the
-                // missing windows. Dropping the rows is the durable form of the
-                // same decision - they are resume hints, so the cost is re-work.
-                //
-                // The writer settles only a current request after deletion.
-                // Carry this walk's fence even if a reset has already landed;
-                // adopting the replacement fence would delete its progress.
-                // Bound to the request the loss recorded. None stands under
-                // this walk's fence only when a reset took it (owing a purge):
-                // a committed replay cannot settle a loss that moved the
-                // watermark after its walk began.
-                if let LossAuthority::Condemned(request) =
-                    coverage.backfill_loss_authority(&scope, fence_at_walk_start)
-                {
-                    discard_backfill_progress(&writer_tx, &account_id, request).await;
-                }
+                // And answer it DURABLY now rather than at the retry's lane
+                // read. The note above dies with the attachment, while the
+                // misleading rows do not: a detach before the retry leaves a
+                // fresh attach resuming past the hole, taking one empty end
+                // probe and completing without ever replaying the missing
+                // windows. Rows that all stop before the first lost page are
+                // kept. A reset that already took the loss leaves the writer
+                // nothing to do.
+                settle_backfill_loss(&writer_tx, &account_id, &scope).await;
             }
             let concluded = settle && walk_reached_someone;
             // The settle baseline is NOT passed in: `BackfillScan` holds the
@@ -675,97 +568,6 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep_until(wake) => {}
-        }
-    }
-}
-
-/// How often the discard service looks for a loss recorded while it waits.
-const DISCARD_SERVICE_POLL: std::time::Duration = crate::backfill::scan::BACKFILL_RETRY_INITIAL;
-
-/// The orchestrator's subscriber gate, which settles outstanding discard
-/// requests while it waits.
-///
-/// The walk waits for a stream subscriber, because pages published to nobody
-/// are lost. A discard does not: it publishes nothing. Without this the only
-/// deletes sat behind the gate, so when the stream subscriber left (its
-/// departure sweep recording the loss) and a consumer driving only the
-/// backfill checkpoint helper remained, that consumer's permits answered
-/// `Superseded` until a subscriber came back or the account detached. An
-/// enterprise user whose client keeps its own backfill going expects it to
-/// carry on, not to stall on bookkeeping for a stream nobody is reading.
-///
-/// Each delete is a copy bound to the exact request, whatever fence it was
-/// recorded under, so the writer refuses it if the request was settled, taken
-/// by a reset, or replaced by a newer loss. While the orchestrator is here it
-/// runs no walk; one it parked is replaced by the delete, and replans when it
-/// is taken up again. The turn is awaited before any walk starts.
-/// Fusion-owned scopes are left to the fusion path. A delete that fails backs
-/// off per scope on the backfill retry ramp. Losses recorded during the wait
-/// are seen on the next poll.
-async fn wait_for_subscriber_servicing_discards(
-    delivery: &crate::delivery::ChangeDelivery,
-    subscriber_notify: &tokio::sync::Notify,
-    shutdown: &CancellationToken,
-    coverage: &PendingCoverage,
-    writer: &WriterHandle,
-    account_id: &AccountId,
-    fusion_owned: &HashSet<CursorScope>,
-) -> bool {
-    let mut retry: HashMap<CursorScope, (tokio::time::Instant, crate::backoff::ReconnectBackoff)> =
-        HashMap::new();
-    loop {
-        // Register interest before checking, as `wait_for_real_subscriber`
-        // does: `notify_waiters` stores no permit.
-        let notified = subscriber_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if delivery.has_numbered_subscriber() {
-            return true;
-        }
-        let now = tokio::time::Instant::now();
-        let due = coverage
-            .outstanding_backfill_discards()
-            .into_iter()
-            .find(|request| {
-                !fusion_owned.contains(&request.scope)
-                    && retry
-                        .get(&request.scope)
-                        .is_none_or(|(until, _)| *until <= now)
-            });
-        if let Some(request) = due {
-            let scope = request.scope.clone();
-            if discard_backfill_progress(writer, account_id, request).await
-                == DiscardOutcome::Failed
-            {
-                let (until, backoff) = retry.entry(scope).or_insert_with(|| {
-                    (
-                        now,
-                        crate::backoff::ReconnectBackoff::new(bifrost_types::BackoffPolicy::new(
-                            crate::backfill::scan::BACKFILL_RETRY_INITIAL,
-                            crate::backfill::scan::BACKFILL_RETRY_CAP,
-                            false,
-                        )),
-                    )
-                });
-                *until = tokio::time::Instant::now()
-                    + backoff.record_failure(crate::backoff::jitter_seed());
-            } else {
-                retry.remove(&scope);
-            }
-            if shutdown.is_cancelled() {
-                return false;
-            }
-            continue;
-        }
-        let wake = retry
-            .values()
-            .map(|(until, _)| *until)
-            .filter(|until| *until > now)
-            .fold(now + DISCARD_SERVICE_POLL, std::cmp::min);
-        tokio::select! {
-            () = shutdown.cancelled() => return false,
-            () = &mut notified => {}
             () = tokio::time::sleep_until(wake) => {}
         }
     }
@@ -812,65 +614,25 @@ pub(super) fn next_backfill_scope(
         .map(|(candidate, _)| candidate)
 }
 
-/// Ask the account's single writer to drop a scope's durable backfill rows.
+/// Ask the account's writer to settle a page loss of `scope` now.
 ///
-/// Best effort by design: if the writer is gone the attachment is tearing down,
-/// and if the delete fails the in-memory note still forces the restart for the
-/// life of this attachment, so within it the failure direction is a resume that
-/// is too EARLY. Not across attachments: if the consumer leaves before
-/// committing the replay and the teardown delete fails too, the stored row past
-/// the hole survives while the in-memory note does not, and the next attachment
-/// can resume past it.
-/// The writer alone settles a request after a successful delete. A stale
-/// no-op reply must never remove a replacement walk's outstanding loss request.
-///
-/// Not "the writer accepted the send": a store error leaves the rows exactly
-/// where they were, and a request consumed by a delete that did not happen is a
-/// repair nobody will attempt again - detach's copies would find nothing to
-/// retry. Not anything earlier either: taking the request before the reply means
-/// an abort at `detach_timeout` in between loses it outright, while a request
-/// still outstanding is simply retried by whoever gets there next.  Both
-/// failures leave the rows in place, so the answer to both is to keep the
-/// request.
-pub(super) async fn discard_backfill_progress(
-    writer: &WriterHandle,
-    account_id: &AccountId,
-    request: crate::cursor::coverage::BackfillDiscard,
-) -> DiscardOutcome {
-    let scope = request.scope.clone();
-    match writer.discard_backfill_progress(request).await {
-        Ok(Ok(crate::engine::writer::DiscardReply::Deleted(floor))) => {
-            DiscardOutcome::Deleted(floor)
-        }
-        Ok(Ok(crate::engine::writer::DiscardReply::Stale(_))) => DiscardOutcome::Stale,
-        Ok(Err(error)) => {
-            tracing::warn!(
-                target: "bifrost.sync.backfill",
-                account = ?account_id,
-                scope = ?scope,
-                error = %error,
-                "could not drop the backfill rows of a walk that lost pages; the request \
-                 stays outstanding"
-            );
-            DiscardOutcome::Failed
-        }
-        // The writer went away before answering. The request stays outstanding;
-        // there is nothing left in this attachment to act on it, and the next one
-        // starts from rows that are still there.
-        Err(_) => DiscardOutcome::Failed,
+/// Best effort: nothing in this attachment depends on the answer, because every
+/// read of the lane settles a standing loss first. What an early answer buys is
+/// durability before that read comes. A store that refuses the delete leaves
+/// the rows under their purge mark, and a writer that is gone leaves the loss
+/// to its own last look at exit.
+async fn settle_backfill_loss(writer: &WriterHandle, account_id: &AccountId, scope: &CursorScope) {
+    match writer.settle_backfill_loss(scope.clone()).await {
+        Ok(()) | Err(Error::ShuttingDown) => {}
+        Err(error) => tracing::warn!(
+            target: "bifrost.sync.backfill",
+            account = ?account_id,
+            scope = ?scope,
+            error = %error,
+            "could not drop the backfill rows of a walk that lost pages; no walk resumes \
+             from them"
+        ),
     }
-}
-
-/// What an orchestrator discard achieved, as far as its walk is concerned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum DiscardOutcome {
-    /// The rows are gone and the request settled; the floor is the writer's
-    /// reading at the end of that turn.
-    Deleted(crate::cursor::ScopeFence),
-    /// A reset replaced the walk the request spoke for. Nothing changed.
-    Stale,
-    /// The delete did not happen. The request stays outstanding.
-    Failed,
 }
 
 async fn scope_barrier_blocked(writer: &WriterHandle, scope: CursorScope) -> Result<bool, Error> {
@@ -983,7 +745,13 @@ async fn run_backfill_partition_at_boundary(
             writer_tx.clone(),
             shutdown.clone(),
         )
-        .with_lane_generation(lane_generation);
+        .under_backfill_authority(
+            lane_generation,
+            BackfillAuthority {
+                baseline: undelivered_before,
+                floor: backfill_floor,
+            },
+        );
         // Providers with an authoritative repair can reconcile sightings
         // that the installed live cursor never knew about.
         if let Some(cursor) = cursors.snapshot(&scope)

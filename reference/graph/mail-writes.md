@@ -306,6 +306,10 @@ acknowledgment and its release. A missing or unusable id leaves
 move `ErrorItemNotFound` alone fails the item, since it does not establish
 source absence. A mailbox source moved over EWS drops its REST validator.
 
+Graph declines source-id read-back for uncertain EWS moves through
+`Account::can_read_back_move`. The old id cannot identify the destination
+item, even when the source was a mailbox. REST moves retain read-back.
+
 A move with a caller version and a public folder on either side is refused
 unsent: `MoveItem` has no `If-Match` equivalent, and the guard must not be
 dropped silently.

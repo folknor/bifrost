@@ -382,6 +382,21 @@ pub trait Account: Send + Sync {
     #[admission(SyncInventory)]
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent>;
 
+    /// Check a stored payload before any selection, inventory or identity
+    /// classifier can lose the reason it cannot resume. Pure, including
+    /// after close. Composed accounts route by scope to the owning provider.
+    ///
+    /// Providers with versioned payloads call [`crate::cursor::PayloadSchema::open`]
+    /// on the same schema they decode with. The default accepts every layout
+    /// for providers without a payload version policy.
+    #[admission(exempt)]
+    fn validate_cursor_payload(
+        &self,
+        _cursor: &ChangeCursor,
+    ) -> Result<(), crate::CursorDecodeFault> {
+        Ok(())
+    }
+
     /// Whether this cursor still addresses the native selection behind its
     /// scope key. This is a pure classifier. Return true only on a proven
     /// selection change. Cursor decoding faults keep their usual recovery.
@@ -433,8 +448,15 @@ pub trait Account: Send + Sync {
     /// If neither form of sighting closure can be proven, report degraded
     /// coverage or omit the checkpoint so the demand stays owed.
     ///
-    /// The engine holds the scope's live drive lease for the whole walk.
-    /// See "Rebaseline sweeps" in `reference/sync/rebaseline.md`.
+    /// A provider that can list what changes about an object without reading
+    /// its content yields [`InventoryEvent::Listed`] pages, which cost the
+    /// consumer no read of what it already holds.
+    ///
+    /// Live drives of the scope run beside this walk, from the installed
+    /// cursor. They must not use up evidence the continuation from R needs:
+    /// R has to report every change since the walk on its own, whatever
+    /// another drive already reported. See "Rebaseline sweeps" in
+    /// `reference/sync/rebaseline.md`.
     #[admission(SyncInventory)]
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
         unsupported_inventory_stream(
@@ -473,6 +495,18 @@ pub trait Account: Send + Sync {
     #[admission(exempt)]
     fn is_inventory_cursor(&self, cursor: &ChangeCursor) -> bool {
         self.inventory_resume_stream(cursor.clone()).is_some()
+    }
+
+    /// Whether, after a successful resume from this inventory position,
+    /// changes from the resulting live cursor cover changes to the prefix
+    /// the consumer already acknowledged. A page position alone proves
+    /// nothing about items that changed or disappeared behind it.
+    ///
+    /// Pure, including after close. Composed accounts ask the scope's owner.
+    /// Return false without proof so the engine records a rebaseline demand.
+    #[admission(exempt)]
+    fn inventory_resume_covers_prefix(&self, _cursor: &ChangeCursor) -> bool {
+        false
     }
 
     /// The membership and identity generation `id` was minted under, for a
@@ -639,6 +673,16 @@ pub trait Account: Send + Sync {
         projection: Projection,
     ) -> AccountStream<SyncEvent<ItemOutcome<HydratedObject>>>;
 
+    /// Whether reading the submitted id can verify destination membership
+    /// after an uncertain move. The default allows read-back. Return false
+    /// when the move breaks that identity and only a destination observation
+    /// could settle it. Use the item's error to distinguish write routes.
+    /// This is a pure decision with no provider I/O.
+    #[admission(exempt)]
+    fn can_read_back_move(&self, _target: &ObjectId, _error: &AccountError) -> bool {
+        true
+    }
+
     /// Judge one flag observation of `target`, already validated by the caller
     /// as a complete `Projection::FlagsOnly` hydration of that id, against
     /// `op`. `Satisfied` means the observed state, read in this provider's
@@ -688,7 +732,8 @@ pub trait Account: Send + Sync {
     /// How many inventory establishments this account can usefully run at
     /// once, as a ceiling on what cold start adds to provider contention.
     /// The engine runs at most this many deferred establishment walks of the
-    /// account concurrently, and never more than its own budget allows.
+    /// account concurrently, and never more than its own budget allows. It
+    /// holds rebaseline sweeps to the same ceiling, counted apart.
     ///
     /// `None` leaves the decision to the engine. A provider whose walk pins a
     /// scarce local resource for its whole duration (an IMAP session) answers

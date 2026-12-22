@@ -50,6 +50,48 @@ fn finish_capture() -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn request_telemetry_limits_server_host_and_reports_retry_stop() {
+    start_capture();
+    let script = ScriptedDispatch::new([
+        canned(StatusCode::SERVICE_UNAVAILABLE, b""),
+        canned(StatusCode::SERVICE_UNAVAILABLE, b""),
+        canned(StatusCode::OK, b""),
+        canned(StatusCode::OK, b""),
+    ]);
+    let seed = scripted_account(&script, NetConfig::default(), vec![], two_attempts());
+    let account = seed
+        .clone()
+        .with_server_url_for_tracing("https://MAIL.test:8443/private-base");
+    assert!(
+        account
+            .get("https://mail.test:8443/private-api")
+            .send()
+            .await
+            .is_err()
+    );
+    account
+        .get("https://private-id.mail.test/")
+        .send()
+        .await
+        .unwrap();
+    seed.get("https://mail.test/").send().await.unwrap();
+    let log = finish_capture();
+    assert!(!log.contains("private-"), "{log}");
+    assert!(
+        log.lines().any(|line| line.contains("request failed")
+            && line.contains("host=\"mail.test\"")
+            && line.contains("attempts=2")
+            && line.contains("stop_reason=AttemptBudget")),
+        "{log}"
+    );
+    assert!(
+        !log.lines()
+            .any(|line| line.contains("request ended") && line.contains("host=")),
+        "{log}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn request_telemetry_tracks_wire_attempts_and_handoff() {
     start_capture();
     // A current-thread runtime also keeps the recorder in scope across polls.

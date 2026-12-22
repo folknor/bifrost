@@ -14,6 +14,7 @@ mod flags;
 mod inventory;
 #[cfg(test)]
 mod label_query_tests;
+mod listing;
 mod mailbox;
 mod mutation;
 pub(crate) mod page_cursor;
@@ -542,6 +543,13 @@ impl Account for GoogleAccount {
         )
     }
 
+    fn validate_cursor_payload(
+        &self,
+        cursor: &ChangeCursor,
+    ) -> Result<(), bifrost_types::CursorDecodeFault> {
+        cursor::PAYLOAD.open(cursor).map(drop)
+    }
+
     fn establish_initial_cursor(
         &self,
         scope: CursorScope,
@@ -598,9 +606,8 @@ impl Account for GoogleAccount {
 
     fn rebaseline_stream(&self, cursor: &ChangeCursor) -> AccountStream<InventoryEvent> {
         match self.rebaseline_state(cursor) {
-            Ok(installed) => inventory::rebaseline_stream(
+            Ok(installed) => listing::rebaseline_stream(
                 Arc::clone(&self.client),
-                Arc::clone(&self.scope_cache),
                 self.shutdown.clone(),
                 installed,
             ),
@@ -1873,7 +1880,13 @@ mod tests {
                 StatusCode::OK,
                 br#"{"emailAddress":"USER@gmail.test","historyId":"2"}"#,
             ),
-            canned(StatusCode::OK, br#"{"labels":[]}"#),
+            canned(
+                StatusCode::OK,
+                br#"{"labels":[{"id":"INBOX","name":"INBOX"},{"id":"STARRED","name":"STARRED"},{"id":"UNREAD","name":"UNREAD"}]}"#,
+            ),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
             canned(StatusCode::OK, br#"{"messages":[]}"#),
             canned(
                 StatusCode::OK,
@@ -1891,11 +1904,9 @@ mod tests {
         );
 
         let events = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
-        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
-            panic!("empty mailbox should produce a final page and completion: {events:?}");
+        let [InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("an empty mailbox lists nothing and completes: {events:?}");
         };
-        assert!(page.items.is_empty());
-        assert!(matches!(page.checkpoint, PageCheckpoint::None));
         assert_eq!(
             done.checkpoint,
             PageCheckpoint::Advance(bifrost_types::Checkpoint::Change(
@@ -1909,7 +1920,7 @@ mod tests {
             CoverageDomain::full(cursor.scope.clone())
         );
         assert_eq!(done.identity, account.cursor_identity(&cursor));
-        assert_eq!(script.requests().len(), 4);
+        assert_eq!(script.requests().len(), 7);
     }
 
     #[tokio::test]
@@ -1919,17 +1930,31 @@ mod tests {
         use http::StatusCode;
 
         // The installed history id is 1. The message arrives at 2, is
-        // enumerated and hydrated, then is deleted before the live poll.
+        // listed under its label, then is deleted before the live poll.
         let script = ScriptedDispatch::new([
             canned(
                 StatusCode::OK,
                 br#"{"emailAddress":"user@gmail.test","historyId":"2"}"#,
             ),
-            canned(StatusCode::OK, br#"{"labels":[]}"#),
-            canned(StatusCode::OK, br#"{"messages":[{"id":"new"}]}"#),
             canned(
                 StatusCode::OK,
-                br#"{"id":"new","threadId":"t","historyId":"2","labelIds":["INBOX"]}"#,
+                br#"{"labels":[{"id":"INBOX","name":"INBOX"},{"id":"STARRED","name":"STARRED"},{"id":"UNREAD","name":"UNREAD"}]}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"messages":[{"id":"new","threadId":"t"}]}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"messages":[{"id":"new","threadId":"t"}]}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"messages":[{"id":"new","threadId":"t"}]}"#,
+            ),
+            canned(
+                StatusCode::OK,
+                br#"{"messages":[{"id":"new","threadId":"t"}]}"#,
             ),
             canned(
                 StatusCode::OK,
@@ -1950,12 +1975,11 @@ mod tests {
             .rebaseline_stream(&installed)
             .collect::<Vec<_>>()
             .await;
-        let [InventoryEvent::Batch(page), InventoryEvent::Done(done)] = events.as_slice() else {
-            panic!("expected a final inventory page and completion: {events:?}");
+        let [InventoryEvent::Listed(page), InventoryEvent::Done(done)] = events.as_slice() else {
+            panic!("expected one listed page and completion: {events:?}");
         };
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].id, ObjectId("new".into()));
-        assert!(page.checkpoint.offered().is_none());
         assert!(done.coverage.is_complete());
         let Some(Checkpoint::Change(rebased)) = done.checkpoint.accepted(false) else {
             panic!("complete rebaseline must offer a change cursor");
@@ -1978,10 +2002,10 @@ mod tests {
                 if id.0 == "new"
         ));
         let requests = script.requests();
-        assert_eq!(requests.len(), 7);
-        assert_eq!(requests[6].url.path(), "/history");
+        assert_eq!(requests.len(), 9);
+        assert_eq!(requests[8].url.path(), "/history");
         assert!(
-            requests[6]
+            requests[8]
                 .url
                 .query_pairs()
                 .any(|(key, value)| key == "startHistoryId" && value == "2")
@@ -1998,7 +2022,13 @@ mod tests {
                 StatusCode::OK,
                 br#"{"emailAddress":"user@gmail.test","historyId":"2"}"#,
             ),
-            canned(StatusCode::OK, br#"{"labels":[]}"#),
+            canned(
+                StatusCode::OK,
+                br#"{"labels":[{"id":"INBOX","name":"INBOX"},{"id":"STARRED","name":"STARRED"},{"id":"UNREAD","name":"UNREAD"}]}"#,
+            ),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
+            canned(StatusCode::OK, br#"{"messages":[]}"#),
             canned(StatusCode::OK, br#"{"messages":[]}"#),
             canned(
                 StatusCode::OK,
@@ -2009,7 +2039,7 @@ mod tests {
         let cursor = cursor_from_state(account.seed_state.clone());
         let events = account.rebaseline_stream(&cursor).collect::<Vec<_>>().await;
         assert!(matches!(events.as_slice(), [InventoryEvent::Terminated(_)]));
-        assert_eq!(script.requests().len(), 4);
+        assert_eq!(script.requests().len(), 7);
     }
 
     #[tokio::test]

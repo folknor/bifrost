@@ -42,6 +42,10 @@ pub(crate) struct FencedStore {
     /// back at this store, and the concrete cycle overflowed the compiler's
     /// `Send` evaluation of the futures that hold both.
     snapshot: std::sync::OnceLock<SnapshotForget>,
+    /// The publication ledger that orders this writer's backfill rows against
+    /// a lost page, bound when the writer starts. Every backfill write and
+    /// every confirmed removal passes this type, so none can go untold.
+    coverage: std::sync::OnceLock<Arc<crate::cursor::PendingCoverage>>,
 }
 
 type SnapshotForget = Box<dyn for<'a> Fn(Overwrites<'a>) + Send + Sync>;
@@ -211,7 +215,21 @@ impl FencedStore {
             row_sequence: AtomicU64::new(0),
             retirements: Default::default(),
             snapshot: Default::default(),
+            coverage: Default::default(),
             ledger_writes: Mutex::default(),
+        }
+    }
+
+    /// Bind the ledger told of backfill rows written and removed. Once, when
+    /// the writer starts.
+    pub(crate) fn bind_coverage(&self, coverage: Arc<crate::cursor::PendingCoverage>) {
+        assert!(self.coverage.set(coverage).is_ok(), "coverage bound once");
+    }
+
+    /// The store confirmed that no backfill row of `scope` is left.
+    pub(super) fn backfill_rows_gone(&self, scope: &CursorScope) {
+        if let Some(coverage) = self.coverage.get() {
+            coverage.backfill_rows_gone(scope);
         }
     }
 
@@ -551,7 +569,32 @@ impl FencedStore {
         account: &AccountId,
         transition: CheckpointTransition,
     ) -> Result<(), Error> {
+        self.apply_transition_ordered(
+            account,
+            transition,
+            crate::cursor::coverage::BackfillWrite::Unordered,
+        )
+        .await
+    }
+
+    /// [`Self::apply_transition`] for a backfill row whose place among this
+    /// attachment's publications is `order`; a change row ignores it. A row
+    /// written without stating one counts as unordered, so any later page loss
+    /// condemns it.
+    pub(crate) async fn apply_transition_ordered(
+        &self,
+        account: &AccountId,
+        transition: CheckpointTransition,
+        order: crate::cursor::coverage::BackfillWrite,
+    ) -> Result<(), Error> {
         self.admit_ledger_write()?;
+        let noted = match (&transition.checkpoint, self.coverage.get()) {
+            (bifrost_types::Checkpoint::Backfill(row), Some(coverage)) => {
+                coverage.note_backfill_write(row, order);
+                Some((coverage, row.clone()))
+            }
+            _ => None,
+        };
         let submitted = transition.ledger.clone();
         let effect = match &transition.checkpoint {
             bifrost_types::Checkpoint::Change(cursor) => LedgerEffect::Change(cursor.scope.clone()),
@@ -560,6 +603,9 @@ impl FencedStore {
         self.forget_durable(Overwrites::Checkpoint(&transition.checkpoint));
         let result =
             store_call(|| self.store.apply_transition(account, self.fence, transition)).await;
+        if let (Ok(()), Some((coverage, row))) = (&result, &noted) {
+            coverage.confirm_backfill_write(row, order);
+        }
         self.observe_ledger(result, submitted, effect)
     }
 
@@ -576,6 +622,9 @@ impl FencedStore {
                 .clear_account_checkpoints(account, self.fence, ledger)
         })
         .await;
+        if let (Ok(()), Some(coverage)) = (&result, self.coverage.get()) {
+            coverage.account_backfill_rows_gone();
+        }
         self.observe_ledger(result, submitted, LedgerEffect::Clear)
     }
 
@@ -617,13 +666,17 @@ impl FencedStore {
         // Whatever `expect`: a mismatch deletes nothing and leaves an
         // under-report, the safe direction.
         self.forget_durable(Overwrites::Lanes(std::slice::from_ref(scope), &[lane]));
-        self.observe(
+        let retired = self.observe(
             store_call(|| {
                 self.store
                     .retire_lane(account, self.fence, scope, lane, expect)
             })
             .await,
-        )
+        );
+        if lane == PurgeLane::Backfill && matches!(retired, Ok(true)) {
+            self.backfill_rows_gone(scope);
+        }
+        retired
     }
 
     pub(crate) async fn retire_current(
@@ -645,7 +698,8 @@ impl FencedStore {
     ) -> Result<crate::ScopeGenerations, Error> {
         self.admit_ledger_write()?;
         let submitted = ledger.clone();
-        let effect = LedgerEffect::Lineage(begin.scope.clone(), begin.lineage.id);
+        let scope = begin.scope.clone();
+        let effect = LedgerEffect::Lineage(scope.clone(), begin.lineage.id);
         self.forget_durable(Overwrites::Lineage(
             &begin.scope,
             begin.delete_change_cursor,
@@ -655,6 +709,9 @@ impl FencedStore {
                 .begin_scope_lineage(account, self.fence, begin, ledger)
         })
         .await;
+        if result.is_ok() {
+            self.backfill_rows_gone(&scope);
+        }
         self.observe_ledger(result, submitted, effect)
     }
 
@@ -681,6 +738,24 @@ impl FencedStore {
         scope: &CursorScope,
     ) -> Result<crate::LaneRead<BackfillCheckpoint>, Error> {
         store_call(|| self.store.read_backfill_lane(account, scope)).await
+    }
+
+    /// The backfill lane's generation alone. A row that does not decode fails
+    /// the lane read, and the change-lane read answers the generation without
+    /// decoding one.
+    pub(crate) async fn read_backfill_generation(
+        &self,
+        account: &AccountId,
+        scope: &CursorScope,
+    ) -> Result<crate::LaneGeneration, Error> {
+        match self.read_backfill_lane(account, scope).await {
+            Ok(lane) => Ok(lane.generation),
+            Err(error) => self
+                .read_change_lane(account, scope)
+                .await
+                .map(|lane| lane.backfill_generation)
+                .map_err(|_| error),
+        }
     }
 
     pub(crate) async fn get_scope_lineage(

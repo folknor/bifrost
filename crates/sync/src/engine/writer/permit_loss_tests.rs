@@ -87,43 +87,32 @@ async fn harness(seed: Option<BackfillCheckpoint>) -> Harness {
 }
 
 /// A loss recorded before the permit is issued condemns the stored row past
-/// the hole: issue is refused, retryable, rather than handing out a position
-/// past the lost page. Once the engine's discard settles the loss, issue
-/// answers from what remains.
+/// the hole. Issuing the permit settles it: this writer runs with no
+/// orchestrator, so nothing else ever would, and refusing meanwhile would
+/// stall the consumer's backfill for the life of the writer.
 ///
-/// Ablation: removing the outstanding-loss refusal from
-/// `issue_backfill_permit` answers the seeded row.
+/// Ablation: removing `take_backfill_loss` from the lane read answers the
+/// seeded row.
 #[tokio::test]
 async fn a_permit_issued_after_a_loss_does_not_resume_past_it() {
     let scope = folder("inbox");
     let h = harness(Some(backfill_row(&scope, b"past-the-hole"))).await;
     h.coverage.note_undelivered(&scope, 1);
 
-    let refused = h.writer.issue_backfill_permit(scope.clone()).await;
-    assert!(matches!(refused, Err(Error::Superseded)), "{refused:?}");
-
-    // The orchestrator's unbounded discard settles the loss.
-    h.writer
-        .discard_backfill_progress(
-            h.coverage
-                .backfill_discard_for_walk(&scope, h.coverage.scope_fence(&scope)),
-        )
-        .await
-        .expect("writer answered")
-        .expect("discard");
     let (permit, resume) = h
         .writer
         .issue_backfill_permit(scope.clone())
         .await
         .expect("permit issued");
     assert_eq!(resume, None, "the rows past the lost page are gone");
+    assert!(!h.coverage.backfill_loss_outstanding(&scope));
 
     // The attempt is current: its own progress is accepted.
     assert_eq!(
         h.writer
             .persist_backfill(permit, backfill_row(&scope, b"fresh"))
             .await
-            .expect("persist after the discard"),
+            .expect("persist after the settlement"),
         crate::AckOutcome::Durable
     );
 }

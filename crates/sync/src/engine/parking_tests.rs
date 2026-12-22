@@ -15,10 +15,11 @@ struct Harness {
     walked: Arc<Mutex<Vec<(CursorScope, InventoryPartition)>>>,
     task: tokio::task::JoinHandle<()>,
     receiver: Option<crate::delivery::ChangesReceiver>,
-    /// The writer double answers every discard stale while set.
-    discard_stale: Arc<std::sync::atomic::AtomicBool>,
-    /// How many discards the writer double was asked for.
-    discards: Arc<std::sync::atomic::AtomicUsize>,
+    /// The writer double raises the scope fence during every lane read while
+    /// set, as a reset landing there does.
+    reset_in_read: Arc<std::sync::atomic::AtomicBool>,
+    /// How many lane reads the writer double was asked for.
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn scope() -> CursorScope {
@@ -109,9 +110,10 @@ impl Harness {
         gate.register(account_id.clone());
         let scheduler = Scheduler::new(crate::SchedulerConfig::default(), gate);
         let (writer_tx, mut writer_rx) = mpsc::channel(16);
-        let discard_stale = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let discards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (stale_handle, discards_handle) = (Arc::clone(&discard_stale), Arc::clone(&discards));
+        let reset_in_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (reset_handle, reads_handle) = (Arc::clone(&reset_in_read), Arc::clone(&reads));
+        let ledger = Arc::clone(&coverage);
         tokio::spawn(async move {
             while let Some(request) = writer_rx.recv().await {
                 match request {
@@ -119,24 +121,29 @@ impl Harness {
                         let _ = done.send(Ok(crate::cursor::DebtLedger::new()));
                     }
                     WriterRequest::GetBackfill { done, .. } => {
-                        let _ = done.send(Ok(crate::LaneRead {
-                            checkpoint: None,
-                            generation: crate::LaneGeneration::default(),
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        // The writer's own order: settle, then sample.
+                        let _ = ledger.take_backfill_loss(&scope());
+                        if reset_in_read.load(std::sync::atomic::Ordering::SeqCst) {
+                            ledger.raise_scope_fence(&scope());
+                        }
+                        let _ = done.send(Ok(crate::engine::writer::BackfillLaneRead {
+                            lane: crate::LaneRead {
+                                checkpoint: None,
+                                generation: crate::LaneGeneration::default(),
+                            },
+                            authority: crate::cursor::coverage::BackfillAuthority {
+                                baseline: ledger.undelivered_watermark(&scope()),
+                                floor: ledger.backfill_floor(),
+                            },
                         }));
                     }
                     WriterRequest::ScopeBarrierBlocked { done, .. } => {
                         let _ = done.send(Ok(false));
                     }
-                    WriterRequest::DiscardBackfillProgress { done, .. } => {
-                        discards.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let floor = crate::cursor::ScopeFence::for_test(0);
-                        let _ = done.send(Ok(
-                            if discard_stale.load(std::sync::atomic::Ordering::SeqCst) {
-                                crate::engine::writer::DiscardReply::Stale(floor)
-                            } else {
-                                crate::engine::writer::DiscardReply::Deleted(floor)
-                            },
-                        ));
+                    WriterRequest::SettleBackfillLoss { done, scope } => {
+                        let _ = ledger.take_backfill_loss(&scope);
+                        let _ = done.send(Ok(()));
                     }
                     _ => panic!("unexpected writer request"),
                 }
@@ -216,8 +223,8 @@ impl Harness {
             walked,
             task,
             receiver,
-            discard_stale: stale_handle,
-            discards: discards_handle,
+            reset_in_read: reset_handle,
+            reads: reads_handle,
         }
     }
 
@@ -322,37 +329,40 @@ async fn parking_page_loss_restarts_without_completion() {
     h.stop().await;
 }
 
-/// A retry whose pre-retry discard comes back stale does not walk: a reset
-/// replaced the walk the request was stamped for, so every page it published
-/// would be fenced. Nor is it an attempt - no backoff - and the next rescan
-/// plans it again under the current fence and walks.
+/// A retry whose lane read a reset overtook does not walk: the reset replaced
+/// the walk the read was for, so every page it published would be fenced. Nor
+/// is it an attempt - no backoff - and the next rescan plans it again under the
+/// current fence and walks.
+///
+/// Ablation: dropping the fence comparison after the read walks the partition
+/// into a refusal and records a failed attempt.
 #[tokio::test(start_paused = true)]
-async fn a_retry_whose_discard_was_stale_replans_without_walking() {
+async fn a_retry_a_reset_overtook_replans_without_walking() {
     let mut h = Harness::new().await;
     drop(h.receiver.take());
     h.receiver = Some(h.ctx.delivery.subscribe(h.ctx.control.clone()));
-    h.discard_stale
+    h.reset_in_read
         .store(true, std::sync::atomic::Ordering::SeqCst);
     h.advance(60).await;
     assert_eq!(h.partitions().len(), 1, "the holed walk is abandoned");
-    let asked = h.discards.load(std::sync::atomic::Ordering::SeqCst);
+    let asked = h.reads.load(std::sync::atomic::Ordering::SeqCst);
     h.advance(5).await;
     assert!(
-        h.discards.load(std::sync::atomic::Ordering::SeqCst) > asked,
-        "the retry asked for its pre-retry discard"
+        h.reads.load(std::sync::atomic::Ordering::SeqCst) > asked,
+        "the retry read its lane"
     );
     assert_eq!(
         h.partitions().len(),
         1,
-        "a retry whose discard was stale must not walk under the replaced fence"
+        "a retry must not walk under a replaced fence"
     );
     assert_ne!(
         h.state(),
         Some(BackfillState::Retrying),
-        "a stale discard is not a failed attempt"
+        "an overtaken read is not a failed attempt"
     );
 
-    h.discard_stale
+    h.reset_in_read
         .store(false, std::sync::atomic::Ordering::SeqCst);
     h.advance(2).await;
     assert_eq!(
@@ -399,17 +409,16 @@ async fn parking_resume_preserves_the_original_fence() {
     h.stop().await;
 }
 
-/// A discard that lands while a walk is parked (the subscriber gate acting on
-/// a request an earlier failed delete left) replaces the attempt without
-/// moving the loss watermark or the scope fence. The walk must start over, not
-/// go on publishing under the lane generation the discard retired.
+/// A consumer's lane read that starts a replay while a walk is parked fences
+/// the attempt without moving the loss watermark or the scope fence. The walk
+/// must start over, not go on publishing pages that are refused.
 ///
 /// Ablation: dropping the `walk_is_current` check resumes at the second page.
 #[tokio::test(start_paused = true)]
-async fn parking_resume_replans_a_walk_a_discard_replaced() {
+async fn parking_resume_replans_a_walk_a_replay_replaced() {
     let h = Harness::new().await;
     assert_eq!(h.state(), Some(BackfillState::Throttled));
-    let _ = h.ctx.coverage.finish_backfill_discard(&scope(), None, true);
+    let _ = h.ctx.coverage.invalidate_scope_backfill(&scope());
     h.advance(60).await;
     h.advance(1).await;
     assert_eq!(

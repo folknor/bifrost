@@ -78,7 +78,7 @@ pub fn into_account_error(
     ctx: NetErrorContext,
     policy: impl Into<HttpErrorPolicy>,
 ) -> AccountError {
-    translate(error, ctx, &policy.into())
+    into_account_error_with_terminal(error, ctx, policy, |_| None)
 }
 
 /// Translate a request failure with an optional provider classification of
@@ -92,7 +92,41 @@ pub fn into_account_error_with_terminal(
     policy: impl Into<HttpErrorPolicy>,
     classify_terminal: impl Fn(&Error) -> Option<AccountError>,
 ) -> AccountError {
-    translate_with_terminal(error, ctx, &policy.into(), classify_terminal)
+    // Decorate once, even if the provider supplies the terminal class or
+    // the ledger requires reconciliation.
+    let stop = retry_stop_text(&error);
+    let translated = translate_with_terminal(error, ctx, &policy.into(), classify_terminal);
+    match stop {
+        Some(detail) => translated
+            .into_builder()
+            .text(detail)
+            .try_build()
+            .expect("diagnostics preserve the account error classification"),
+        None => translated,
+    }
+}
+
+/// Support diagnostic for protocols mapping the final response themselves.
+/// Distinguish a first refusal from a repeated outage. Hints are sparse and
+/// the wire ledger can already include the final response.
+#[must_use]
+pub fn retry_stop_text(error: &Error) -> Option<DiagnosticText> {
+    let Error::RetryBudgetExhausted {
+        stop_reason,
+        final_response,
+        ..
+    } = error.terminal()
+    else {
+        return None;
+    };
+    let prior = match error {
+        Error::AttemptHistory { evidence, .. } => evidence.attempts().len(),
+        _ => 0,
+    };
+    let attempts = prior + usize::from(final_response.is_some());
+    Some(DiagnosticText::support_only(format!(
+        "attempts={attempts} stop_reason={stop_reason:?}"
+    )))
 }
 
 fn translate(error: Error, ctx: NetErrorContext, policy: &HttpErrorPolicy) -> AccountError {
@@ -949,6 +983,72 @@ fn server_cause_from_status(code: u16, retry_hint: Option<RetryHint>) -> Option<
 mod retry_hint_tests {
     use super::*;
     use bifrost_types::RecoveryClass;
+
+    #[test]
+    fn retry_stop_telemetry_survives_history_and_provider_classification() {
+        let ctx = NetErrorContext {
+            provider: None,
+            protocol: Protocol::Jmap,
+            operation: AccountOperation::SyncChanges,
+            scope: None,
+        };
+        let response = FinalResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+            retry_after: None,
+        };
+        let stopped = |stop_reason| Error::RetryBudgetExhausted {
+            retry_after_history: Vec::new(),
+            final_response: Some(response.clone()),
+            stop_reason,
+        };
+        let first = into_account_error(
+            stopped(crate::RetryStopReason::ReplayForbidden),
+            ctx.clone(),
+            None,
+        );
+        let third = into_account_error_with_terminal(
+            Error::AttemptHistory {
+                source: Box::new(stopped(crate::RetryStopReason::AttemptBudget)),
+                evidence: crate::RequestEvidence::new(
+                    (0..2)
+                        .map(|_| Error::Timeout {
+                            transmission_state: TransmissionState::Unsent,
+                        })
+                        .collect(),
+                    crate::CommitEvidence::Unsent,
+                ),
+            },
+            ctx.clone(),
+            None,
+            |_| {
+                Some(into_account_error(
+                    Error::Status {
+                        code: StatusCode::BAD_GATEWAY,
+                        headers: HeaderMap::new(),
+                        body: Bytes::new(),
+                        retry_after: None,
+                    },
+                    ctx.clone(),
+                    None,
+                ))
+            },
+        );
+        assert_eq!(third.telemetry_fields().status, Some(502));
+        for (error, expected) in [
+            (first, "attempts=1 stop_reason=ReplayForbidden"),
+            (third, "attempts=3 stop_reason=AttemptBudget"),
+        ] {
+            assert!(matches!(error.recovery(), RecoveryClass::Retry(_)));
+            assert!(error.support_consented().support_text.contains(&expected));
+            assert!(
+                !error
+                    .user_safe_text()
+                    .any(|line| line.contains("stop_reason"))
+            );
+        }
+    }
 
     #[test]
     fn unexpected_response_is_an_acknowledged_contract_violation() {

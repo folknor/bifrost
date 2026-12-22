@@ -123,13 +123,11 @@ async fn a_lineage_begin_settles_only_the_backfill_mark_of_its_scope() {
 }
 
 /// A begin the store refuses raises the scope's fence and deletes nothing, so
-/// a loss recorded before it still condemns the rows: no consumer permit reads
-/// past the lost page, no door announces the row, and the outstanding copy
-/// (what the subscriber gate, detach and the writer's exit send) deletes it.
+/// a loss recorded before it still condemns the rows: no door announces the
+/// row, and the next lane read deletes it instead of handing it out.
 ///
-/// Ablation: comparing the request's fence in `backfill_loss_outstanding`
-/// issues the permit over the row; stamping the copies with the recorded fence
-/// answers the discard `Stale` and leaves the row.
+/// Ablation: dropping `take_backfill_loss` from the lane read hands the
+/// consumer the row past the lost page.
 #[tokio::test]
 async fn a_refused_begin_leaves_a_recorded_loss_condemning_the_rows() {
     let account = bifrost_types::AccountId("lineage-refused".into());
@@ -182,23 +180,16 @@ async fn a_refused_begin_leaves_a_recorded_loss_condemning_the_rows() {
             .is_some(),
         "a refused begin deletes nothing"
     );
-    assert!(matches!(
-        h.writer.issue_backfill_permit(inbox.clone()).await,
-        Err(crate::Error::Superseded)
-    ));
     assert!(!h.control.announce_durable(row));
 
-    let copy = h.coverage.outstanding_backfill_discards().remove(0);
-    assert!(matches!(
-        h.writer.discard_backfill_progress(copy).await,
-        Ok(Ok(super::DiscardReply::Deleted(_)))
-    ));
     let (_, resume) = h
         .writer
-        .issue_backfill_permit(inbox)
+        .issue_backfill_permit(inbox.clone())
         .await
-        .expect("the loss is settled");
+        .expect("the read settles the loss");
     assert_eq!(resume, None);
+    assert!(!h.coverage.backfill_loss_outstanding(&inbox));
+    assert_eq!(store.get_backfill(&account, &inbox).await.unwrap(), None);
 }
 
 fn lanes(control: &SyncControl) -> Vec<Checkpoint> {

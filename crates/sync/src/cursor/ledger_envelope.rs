@@ -935,7 +935,7 @@ fn encode_entry(out: &mut Vec<u8>, entry: &LedgerEntry) {
     encode_policy(out, &entry.policy);
     encode_parent(out, entry.parent.as_ref());
     out.extend_from_slice(&entry.first_seen_unix_seconds.to_le_bytes());
-    encode_sightings(out, &entry.repaired);
+    encode_sightings(out, &entry.settled);
 }
 
 /// v34: a count, then each sighting identity as its 16-byte report origin and
@@ -1058,7 +1058,7 @@ fn decode_entry(
                     revision: fresh(),
                     sightings: Vec::new(),
                 }],
-                repaired: Vec::new(),
+                settled: Vec::new(),
             },
             legacy_attempts,
         ));
@@ -1119,7 +1119,7 @@ fn decode_entry(
     let (policy, legacy_attempts) = decode_policy(reader)?;
     let parent = decode_parent(reader)?;
     let first_seen_unix_seconds = reader.i64()?;
-    let repaired = decode_sightings(reader, version)?;
+    let settled = decode_sightings(reader, version)?;
     Ok((
         LedgerEntry {
             key,
@@ -1129,7 +1129,7 @@ fn decode_entry(
             parent,
             first_seen_unix_seconds,
             observations,
-            repaired,
+            settled,
         },
         legacy_attempts,
     ))

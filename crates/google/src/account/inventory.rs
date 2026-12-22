@@ -22,14 +22,12 @@ use crate::types::GmailLabel;
 use crate::types::{GmailHeader, GmailMessage, GmailProfile};
 
 use super::blobs;
-use super::cursor::{
-    GmailChangeState, absence_proven_by_cursor_bridge, cursor_for_history, validate_gmail_profile,
-};
+use super::cursor::{absence_proven_by_cursor_bridge, cursor_for_history};
 use super::error;
 use super::flags;
 use super::scopes::{ScopeCache, labels_for_flags};
 
-const LIST_PAGE_SIZE: u32 = 500;
+pub(super) const LIST_PAGE_SIZE: u32 = 500;
 const HYDRATE_BATCH_SIZE: usize = 32;
 /// Messages per inventory batch. Hydration is nearly all of a walk's quota, so
 /// this is what an interruption can cost: about 20 seconds at the quota rate.
@@ -234,29 +232,12 @@ fn unsupported_scope() -> AccountStream<bifrost_types::InventoryEvent> {
     )]))
 }
 
-pub(super) fn rebaseline_stream(
-    client: Arc<GmailClient>,
-    cache: ScopeCache,
-    shutdown: CancellationToken,
-    installed: GmailChangeState,
-) -> AccountStream<bifrost_types::InventoryEvent> {
-    walk_inventory(
-        client,
-        cache,
-        CursorScope::Account,
-        shutdown,
-        WalkMode::Rebaseline(installed),
-    )
-}
-
 /// What a walk of the mailbox is for.
 enum WalkMode {
     /// Everything, showing some mail before the listing is complete.
     Whole,
     /// Everything the earlier walk had not accounted for.
     Resume(InventoryPosition),
-    /// Everything, for the mailbox this installed cursor belongs to.
-    Rebaseline(GmailChangeState),
 }
 
 const POSITION_VERSION: u8 = 1;
@@ -410,10 +391,6 @@ fn walk_inventory(
         if shutdown.is_cancelled() {
             return;
         }
-        let installed = match &mode {
-            WalkMode::Rebaseline(installed) => Some(installed),
-            _ => None,
-        };
         // Every request this walk makes - prelude, each list page, and
         // the concurrent hydration fan-out - reports into one
         // accumulator, and each emitted batch takes and clears it. The
@@ -432,11 +409,6 @@ fn walk_inventory(
         // idempotent for the engine.
         let prelude = async {
             let profile = client.get_profile().await?;
-            if let Some(installed) = installed {
-                // A token rotated to another mailbox must not authorize a
-                // consumer sweep of the mailbox the user already synced.
-                validate_gmail_profile(installed, &profile.email_address)?;
-            }
             let checkpoint = inventory_checkpoint(&profile)?;
             let labels = labels_for_flags(&client, &cache).await?;
             Ok::<_, crate::Error>((profile, checkpoint, Arc::new(labels)))
@@ -581,30 +553,11 @@ fn walk_inventory(
             };
             let declares = !chunk.obligations.is_empty();
             obligations.extend(chunk.obligations);
-            let position = (installed.is_none())
-                .then(|| ids.last())
-                .flatten()
+            let position = ids
+                .last()
                 .map(|last| InventoryPosition::encode(&mailbox, Some(last)));
 
             if index + 1 == chunks {
-                if let Some(installed) = installed {
-                    // Check the owning mailbox again before authorizing
-                    // completion, in case credentials changed mid-walk.
-                    let profile = tokio::select! {
-                        () = shutdown.cancelled() => return,
-                        result = client.get_profile() => result,
-                    };
-                    let verified = profile.and_then(|profile| {
-                        validate_gmail_profile(installed, &profile.email_address)
-                    });
-                    if let Err(error) = verified {
-                        yield bifrost_types::InventoryEvent::Terminated(error::into_account_error(
-                            error,
-                            error::GmailErrorContext::inventory(),
-                        ));
-                        return;
-                    }
-                }
                 let coverage = coverage_of(&scope, &obligations);
                 yield bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
                     removed: Vec::new(),
@@ -613,7 +566,7 @@ fn walk_inventory(
                     server_latency: started.elapsed(),
                     bytes_in: tally.take(),
                     checkpoint: bifrost_types::PageCheckpoint::new(
-                        if installed.is_none() { checkpoint.clone() } else { None },
+                        checkpoint.clone(),
                         &coverage,
                     ),
                     coverage: coverage.clone(),
@@ -622,14 +575,6 @@ fn walk_inventory(
                 if let Some(position) = position {
                     yield bifrost_types::InventoryEvent::Position(position);
                 }
-                // Offer the rebaseline cursor only at completion. Replaying
-                // from the pre-list history id lets users see a deletion of
-                // mail the sweep saw, even if it vanished before the next poll.
-                let checkpoint = if installed.is_none() || coverage.is_complete() {
-                    checkpoint.clone()
-                } else {
-                    None
-                };
                 yield bifrost_types::InventoryEvent::Done(bifrost_types::InventoryCompletion::new(
                     checkpoint,
                     coverage,
@@ -926,7 +871,7 @@ struct HydrateState {
 
 /// Translate shared pagination admission into this API's diagnostics.
 /// Repeat precedence and page-budget policy live in bifrost-net.
-fn inventory_walk_refusal(
+pub(super) fn inventory_walk_refusal(
     seen_page_tokens: &mut HashSet<String>,
     pages_walked: usize,
     next_page_token: Option<&str>,
@@ -960,7 +905,7 @@ impl MessageObligationKey<'_> {
     }
 }
 
-fn inventory_checkpoint(profile: &GmailProfile) -> crate::Result<Option<Checkpoint>> {
+pub(super) fn inventory_checkpoint(profile: &GmailProfile) -> crate::Result<Option<Checkpoint>> {
     Ok(Some(Checkpoint::Change(cursor_for_history(
         profile.history_id.0,
         &profile.email_address,

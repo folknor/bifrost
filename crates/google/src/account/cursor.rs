@@ -49,7 +49,7 @@ pub(crate) const GMAIL_ENVELOPE_VERSION: u32 = 1;
 /// the only version whose retired values [`PAYLOAD`] can give a meaning to.
 const GMAIL_SCHEMA_VERSION: u8 = 1;
 /// The first layout: no retired version exists to describe.
-const PAYLOAD: PayloadSchema = PayloadSchema::new(
+pub(super) const PAYLOAD: PayloadSchema = PayloadSchema::new(
     GMAIL_PROTOCOL,
     bifrost_types::PayloadVersion::new(GMAIL_ENVELOPE_VERSION),
 );

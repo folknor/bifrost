@@ -571,6 +571,7 @@ impl SyncEngine {
                                 bifrost_types::BulkMutationOutcome::Outcome(item) => campaign
                                     .record_item(
                                         item,
+                                        account.as_ref().as_ref(),
                                         &mut submission,
                                         &slot.throttles,
                                         account_id,

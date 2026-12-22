@@ -121,7 +121,7 @@ pub(crate) fn inventory_completion_extent_contract_failure(scope: &CursorScope) 
     )
 }
 
-/// Fused inventory reported coverage outside the requested scope.
+/// Inventory reported coverage outside the requested scope.
 #[must_use]
 pub(crate) fn inventory_coverage_scope_contract_failure(scope: &CursorScope) -> AccountError {
     inventory_extent_contract_failure(scope, "inventory coverage names a different cursor scope")
@@ -282,6 +282,17 @@ pub(crate) fn fresh_cursor_contract_error(
         operation,
         scope,
         "account emitted an unsupported cursor envelope",
+    )
+}
+
+/// The account yielded `InventoryEvent::Listed` on an inventory walk that is
+/// not a rebaseline sweep.
+pub(crate) fn listing_outside_sweep(scope: &CursorScope) -> AccountError {
+    contract_violation(
+        None,
+        AccountOperation::SyncInventory,
+        scope,
+        "account listed objects without entries outside a rebaseline sweep",
     )
 }
 

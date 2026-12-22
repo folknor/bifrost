@@ -134,15 +134,16 @@ that cannot read its input is `Malformed`.
 To bump a payload version, add the entry for the version being left, a byte
 fixture of its layout when it migrates, and a test of the outcome.
 
-The engine learns the meaning only when it calls a cursor-reading door of the
-account, normally the first changes poll. Before that poll, a retired cursor
-is installed like a current one, with these effects:
+`Account::validate_cursor_payload` checks compatibility without I/O, including
+after close. Versioned providers call the same `PayloadSchema::open` as their
+decoders and discard the view. Composed accounts route by scope. The default
+accepts every layout for providers without a version policy. The check runs
+migrations but leaves current-layout parsing to the decoder.
 
-- An IMAP folder cursor names no identity generation, so a folder that has a
-  lineage restarts alone even under `ResetAccount`.
-- `rebaseline_domain` fails, so backfill of the scope runs without sighting
-  repair, and for a Graph calendar outside the installed window. A scope reset
-  leaves sibling scopes in that state while the first one is rebuilt.
+`CursorDecodeFault::restart_scope` identifies a scope-local refusal. All
+other faults require account recovery. The engine checks compatibility
+before selection, inventory and lineage classification
+(see [Unreadable rows](../sync/formats.md#unreadable-rows)).
 
 The engine calls `Account::establish_initial_cursor` when a scope needs a
 cursor before streaming changes. Providers must support repeated calls for
@@ -279,6 +280,13 @@ account's own and must name the selection they belong to.
 the default refuses every position. A position covers only what the walk
 listed, so report one only for a scope whose change cursor is stored before
 its backfill starts.
+
+`InventoryEvent::Listed` has objects without entries: id, thread id, the
+whole membership set and the whole flag set, as `ListedObject`. It is legal
+only on `Account::rebaseline_stream`. The establishment and backfill walks
+refuse it as a contract violation, since a walk of listings would complete
+having delivered nothing. Consumers receive one as `Rebaseline::Listed`; the
+contract is in [sync/rebaseline.md](../sync/rebaseline.md#rebaseline-sweeps).
 
 `Fingerprint::flags_hash` is produced by `canonical_flags_hash` and nothing
 else. Producers with no flag set pass an empty iterator (the empty set has a

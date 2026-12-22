@@ -11,11 +11,19 @@ needed. The format otherwise follows
 
 #### Added
 
+- `Account::can_read_back_move` lets a provider decline source-id read-back
+  when an uncertain move can change the item's identity.
+- `Account::inventory_resume_covers_prefix` tells the engine whether live
+  changes cover the acknowledged part of a resumed inventory.
 - `Container::selectable` and `with_selectable` expose whether a container can
   be opened for reading. The constructor defaults to selectable.
+- `InventoryEvent::Listed` and `Rebaseline::Listed` let a rebaseline sweep
+  state an object's memberships and flags without reading its content. The
+  consumer creates the ones it lacks and reads only those.
 - `cursor::PayloadSchema` lets a provider declare what each cursor payload
   version bump means: migrate the payload, reset the scope, or reset the
-  account.
+  account. `Account::validate_cursor_payload` checks the same policy before
+  the engine resumes a stored cursor.
 - `InventoryEvent::Position`, `InventoryEvent::PositionRefused` and
   `Account::inventory_partition_resume` let an account continue an interrupted
   partition walk. JMAP and Gmail mail backfills do.
@@ -40,6 +48,8 @@ needed. The format otherwise follows
 
 #### Added
 
+- Account error support diagnostics include the attempt count and stop
+  reason when HTTP retries stop with `RetryBudgetExhausted`.
 - `tls`: the TLS connector, root certificate, client identity and error types
   every crate now takes, in place of native-tls types. Trust is the operating
   system's store plus caller-supplied roots.
@@ -54,8 +64,17 @@ needed. The format otherwise follows
 
 ### bifrost-net
 
+#### Added
+
+- Request spans report the retry stop reason. JMAP and DAV use
+  `AccountNet::with_server_url_for_tracing` to identify requests to the
+  configured server without registering a rate limit.
+
 #### Changed
 
+- `AccountTransport::open` replaces `AccountNet::bind_account` for factories.
+  Use `account.transfer_registration(id)` for a direct handoff in place of
+  `retag`. Clone the handle first to retain the original for in-flight work.
 - HTTP, proxying and tunnels run on straumr-http and straumr-proxy instead of
   reqwest and hyper.
 - `NetConfig::root_certs` and `with_root_cert` take `tls::RootCertificate`, and
@@ -114,6 +133,11 @@ needed. The format otherwise follows
 
 #### Changed
 
+- Pass an attached `AccountNet` to `GraphClient::with_net` or
+  `with_cloud_net` in place of `with_account_net` or `with_cloud_account_net`.
+  Both keep the caller's policy and share the first engine id across clones.
+- Cursor versions 2 through 5 restart only the affected scope. Version 1
+  still requires an account reset to rebuild shared thread ids.
 - Reads and writes `References` through the shared contract.
 
 #### Fixed
@@ -128,6 +152,11 @@ needed. The format otherwise follows
 
 #### Changed
 
+- IMAP enables SMTP submission tracing for account sends.
+- A folder whose server stops keeping mod-sequences reports every message as
+  updated once, so flag changes missed in the switch are read.
+- A changes pass gives its session back before its pages go out, except in a
+  retained selection.
 - Reads and writes `References` through the shared contract.
 - `with_tls_connector` on the IMAP, ManageSieve and submission configs takes
   `bifrost_imap::tls::TlsConnector`.
@@ -173,6 +202,37 @@ needed. The format otherwise follows
 
 - Bracketed IPv6 server addresses connect.
 - Malformed custom envelope parameters are rejected.
+
+### bifrost-sync
+
+#### Changed
+
+- Live changes keep arriving while a rebaseline sweep runs. A consumer can
+  receive them between a `Rebaseline::Begin` and its `End`, on batches without
+  `Rebaseline::Entries`, and must drop an object's flags when an `End` deletes
+  its membership. `stream_conformance` checks the first with the new
+  `interleaved` script.
+
+#### Added
+
+- `PagePublisher::with_backfill_attempt` publishes a custom backfill's pages
+  under the attempt its `BackfillCheckpointWriter` was issued for. A publisher
+  given only `with_lane_generation` publishes no backfill page once its scope
+  has lost one.
+- The `metrics` feature counts delivered items, inbound bytes, warnings and
+  worker retries. Histograms report page size in items and server latency.
+
+#### Fixed
+
+- Checks stored payload versions before a purge, selection check or lineage
+  restart can discard evidence of an account reset.
+- Backfill rejects pages for another scope and checks the folder generation
+  before recording or waiving a barrier.
+- Held backfill pages preserve `LiveSupersedes` exclusions through delivery.
+- A backfill whose stream reader went away continues from the last
+  acknowledged page instead of starting over.
+- A checkpoint store that refuses deletes no longer stops a backfill or its
+  checkpoint helper after a lost page.
 
 ## 0.1.0
 

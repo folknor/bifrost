@@ -191,6 +191,19 @@ pub enum CursorDecodeFault {
 }
 
 impl CursorDecodeFault {
+    /// The only scope that needs restarting, or `None` for an account reset.
+    #[must_use]
+    pub fn restart_scope(&self) -> Option<&CursorScope> {
+        match self {
+            Self::ScopeMismatch { scope } | Self::RetiredScope { scope } => Some(scope),
+            Self::ProtocolMismatch
+            | Self::FutureVersion
+            | Self::RetiredVersion
+            | Self::Malformed
+            | Self::IdentityMismatch => None,
+        }
+    }
+
     /// Build the shared classification. The scoped faults carry their own
     /// cursor; callers decorate other faults with diagnostic scope and detail.
     pub fn builder(
@@ -204,17 +217,11 @@ impl CursorDecodeFault {
         // reset, and so does a layout its provider declared scope-local: a user
         // should not wait for a whole account because one folder's saved
         // position changed shape.
-        let cause = match self {
-            Self::ScopeMismatch { scope } | Self::RetiredScope { scope } => {
-                crate::StateCause::CursorInvalid {
-                    scope: scope.clone(),
-                }
-            }
-            Self::ProtocolMismatch
-            | Self::FutureVersion
-            | Self::RetiredVersion
-            | Self::Malformed
-            | Self::IdentityMismatch => crate::StateCause::SchemaIncompatible,
+        let cause = match self.restart_scope() {
+            Some(scope) => crate::StateCause::CursorInvalid {
+                scope: scope.clone(),
+            },
+            None => crate::StateCause::SchemaIncompatible,
         };
         crate::AccountErrorBuilder::new(crate::PrimaryCause::State(cause))
             .protocol(protocol)

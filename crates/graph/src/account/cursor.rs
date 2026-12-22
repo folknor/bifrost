@@ -113,19 +113,21 @@ pub(crate) fn routing_error(error: crate::error::GraphError) -> CursorError {
 /// live changes cursor so bifrost-sync can restart the right stream.
 /// v5: public-folder baselines contain admitted mail only.
 /// v6: explicit delta, inventory-page and public-folder states replace sentinel
-/// fields. Older rows reseed through SchemaIncompatible before deserialization.
+/// fields. Older rows reseed before deserialization.
 pub(crate) const GRAPH_CURSOR_ENVELOPE_VERSION: u32 = 6;
 
-/// Only v2 changed ids, but every retired version still resets the account
-/// (the default history). A scope-by-scope reset would leave the other
-/// folders' retired cursors installed while each one is rebuilt. Backfill of a
-/// calendar still holding one cannot read its window, so it can deliver events
-/// the calendar's later repair has no authority to remove. The account reset
-/// drops every cursor first.
-const PAYLOAD: bifrost_types::cursor::PayloadSchema = bifrost_types::cursor::PayloadSchema::new(
-    ProtocolKind::Graph,
-    bifrost_types::PayloadVersion::new(GRAPH_CURSOR_ENVELOPE_VERSION),
-);
+/// Only the bump from v1 changed ids. From v2 through v5 a user can keep
+/// every other folder while inventory rebuilds this position. The engine
+/// checks every layout before backfill can use a retired calendar window.
+pub(super) const PAYLOAD: bifrost_types::cursor::PayloadSchema =
+    bifrost_types::cursor::PayloadSchema::new(
+        ProtocolKind::Graph,
+        bifrost_types::PayloadVersion::new(GRAPH_CURSOR_ENVELOPE_VERSION),
+    )
+    .with_history(|from, _| match from.get() {
+        2..=5 => bifrost_types::cursor::PayloadBump::ResetScope,
+        _ => bifrost_types::cursor::PayloadBump::ResetAccount,
+    });
 pub(crate) const CHANGE_CURSOR_ENVELOPE_VERSION: u32 =
     bifrost_types::CHANGE_CURSOR_ENVELOPE_VERSION;
 
@@ -884,17 +886,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_v5_cursor_requires_reseed() {
+    fn retired_payloads_reset_only_the_scope_after_the_id_change() {
         let mut cursor = encode_cursor(
             CursorScope::Folder(FolderId("pf".to_string())),
             GraphCursorPayload::public_folder(public_folder_cursor()),
         )
         .expect("encode");
-        cursor.server_state.envelope_version = bifrost_types::PayloadVersion::new(5);
-        assert!(matches!(
-            decode_cursor(&cursor),
-            Err(CursorError::SchemaIncompatible)
-        ));
+        for version in 2..=5 {
+            cursor.server_state.envelope_version = bifrost_types::PayloadVersion::new(version);
+            assert!(matches!(
+                decode_cursor(&cursor),
+                Err(CursorError::RetiredScope)
+            ));
+        }
     }
 
     /// A scope-local retirement keeps its own fault through the Graph error
