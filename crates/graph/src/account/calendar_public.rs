@@ -931,10 +931,18 @@ fn project(
         Ok(EventTime::from_observed(value, timezone))
     };
     let mut attendees = Vec::new();
-    for (field, role) in [
-        ("RequiredAttendees", AttendeeRole::Required),
-        ("OptionalAttendees", AttendeeRole::Optional),
-        ("Resources", AttendeeRole::Resource),
+    for (field, kind, role) in [
+        (
+            "RequiredAttendees",
+            AttendeeKind::Unknown,
+            AttendeeRole::Required,
+        ),
+        (
+            "OptionalAttendees",
+            AttendeeKind::Unknown,
+            AttendeeRole::Optional,
+        ),
+        ("Resources", AttendeeKind::Resource, AttendeeRole::Required),
     ] {
         if let Some(group) = node.child(field) {
             for row in &group.children {
@@ -944,6 +952,7 @@ fn project(
                     attendees.push(EventAttendee {
                         address,
                         name: mailbox.value("Name"),
+                        kind,
                         role,
                         status: response(row.value("ResponseType")),
                     });
@@ -1231,19 +1240,22 @@ mod tests {
                 EventAttendee {
                     address: CalendarAddress::Email("grace@example.test".into()),
                     name: Some("Grace".into()),
+                    kind: AttendeeKind::Unknown,
                     role: AttendeeRole::Required,
                     status: RsvpStatus::Tentative,
                 },
                 EventAttendee {
                     address: CalendarAddress::Uri("sip:lin@example.test".into()),
                     name: Some("Lin".into()),
+                    kind: AttendeeKind::Unknown,
                     role: AttendeeRole::Optional,
                     status: RsvpStatus::Accepted,
                 },
                 EventAttendee {
                     address: CalendarAddress::Uri("x500:%2Fo%3DOrg%2Fcn%3DMeeting%20Room".into()),
                     name: Some("Room".into()),
-                    role: AttendeeRole::Resource,
+                    kind: AttendeeKind::Resource,
+                    role: AttendeeRole::Required,
                     status: RsvpStatus::Declined,
                 },
             ]

@@ -548,7 +548,10 @@ ignored stored pointers and refuses edits at ignored pointers.
   calendar move, a visibility change (RFC 8984 has the server ignore
   `privacy` in an override). It drops echoes of the calendar, visibility,
   location and unrequested `showWithoutTime`. An edit with nothing left
-  writes nothing.
+  writes nothing. For [scheduling](#event-updates), the writer compares
+  meeting fields with the effective occurrence before composing the
+  override. Guests need the new time or place even when the list stays
+  the same. An existing override alone never triggers a notification.
 - **Attendee edits** use the [attendee matching rules](#attendees) on the
   effective occurrence. The writer changes only the fields that differ on
   retained participants. Renaming a guest leaves their answer following
@@ -583,6 +586,24 @@ before the write. With `isOrigin` false or absent, draft-26 sections 5.4 and
 field returns event-scoped `Unsupported`. Outlook attendees adjust their own
 availability and answer through RSVP. Create payloads stamp `@type: Event` and the nested
 `@type`s (Participant, Location, RecurrenceRule, NDay).
+
+An Outlook organizer expects saving a meeting to invite the guests.
+Create sets `sendSchedulingMessages` when guests remain after merging the
+organizer's own attendee entry and the server chooses the organizer. With
+guests and an explicit organizer, create first reads `ParticipantIdentity/get`
+on the destination account. Only an address matching an identity under the
+[RSVP comparison](#rsvp) enables scheduling. An unlisted address, including
+an unlisted event-specific alias, keeps the copy silent. Copying someone
+else's invitation with an existing answer could otherwise send them an RSVP
+(draft-26 section 5.9.2.3).
+
+For ordinary event and series updates, a non-draft origin requests
+scheduling for changes to the meeting, including the first guest added and
+the last guest removed. The server determines recipients from the old and
+new participants, including guests of individual occurrences. Calendar
+moves, sharing privacy and per-user changes alone stay silent because
+they affect the calendar copy. The client compares the encoded properties
+with the guarded read so unchanged values alone request no update.
 
 On delete, the organizer expects guests to receive a cancellation.
 Series destruction and occurrence exclusion set `sendSchedulingMessages`
@@ -648,13 +669,21 @@ stored field absent. A matched attendee can keep an unknown role or a
 malformed non-string status that reads as unknown. Create, new attendees
 and role or status changes require known values.
 
+JSCalendarbis-10 section 4.4.5 separates participant `kind` from `roles`.
+Rooms use `location` and equipment uses `resource` even when optional.
+The client also maps `individual` and `group`. A missing or unrecognized
+kind projects as `Unknown` and a copy omits it. A legacy `resource` role
+implies resource kind unless the row specifies a recognized kind, and
+implies Required without another attendance role. A copy or an edit to
+that participant writes its kind and attendance role separately.
+
 New attendees write
 `expectReply: true`, except Informational ones, which write `false`; a role
 edit into or out of Informational rewrites `expectReply` to match, and any
-other edit keeps the stored value. `ROLE` / `CUTYPE` map through JSCalendar
-roles. The standard `required` role maps to Required, as does legacy
-`attendee`. The projection follows JSCalendarbis-10 section 4.4.5 precedence
-for `chair`, `required`, `optional` and `informational`. A participant whose
+other edit keeps the stored value. Required writes `required`. Reads also
+accept legacy `attendee`. The projection follows JSCalendarbis-10 section
+4.4.5 precedence for `chair`, `required`, `optional` and `informational`.
+A participant whose
 strongest role is `informational` projects as `AttendeeRole::Informational`,
 so a copy of the event keeps them an information-only recipient.
 Ownership and attendance are independent. An explicit attendance role

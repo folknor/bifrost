@@ -21,7 +21,7 @@ use crate::calendar_event::{
 use crate::core::SetCreate;
 use bifrost_types::calendar::recurrence_dates;
 use bifrost_types::calendar::{
-    OccurrenceKey, RecurrenceDate, RecurrenceEndKind, RecurrenceUntil, SeriesClock,
+    AttendeeKind, OccurrenceKey, RecurrenceDate, RecurrenceEndKind, RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
     AccountError, AccountOperation, AttendeeRole, Calendar, CalendarAddress, CalendarEvent,
@@ -1434,7 +1434,20 @@ fn reconcile_with_reserved_ids(
                     json!(rsvp_value(attendee.status)),
                 );
             }
-            if role_changed && let Some(mut roles) = roles_from_attendee(attendee.role) {
+            // Normalize a legacy booking on an actual edit, never on an
+            // echo. A role-only edit must keep the room booked.
+            let kind_changed = attendee_kind(stored_entry) != attendee.kind;
+            let migrate = legacy_resource(stored_entry)
+                && (kind_changed || role_changed || &entry != stored_entry);
+            if kind_changed || migrate {
+                write_attendee_kind(&mut entry, attendee.kind);
+                if entry.contains_key("kind") && !entry.contains_key("calendarAddress") {
+                    entry.insert("calendarAddress".into(), json!(calendar_address));
+                }
+            }
+            if (role_changed || migrate)
+                && let Some(mut roles) = roles_from_attendee(attendee.role)
+            {
                 if let Some(stored_roles) = entry.get("roles").and_then(Value::as_object) {
                     roles.extend(
                         stored_roles
@@ -1801,6 +1814,22 @@ pub(super) fn patch_disturbs_occurrences(
         "locations",
         "participants",
     ];
+    holds_patched_occurrences(current)
+        && GUARDED.iter().any(|name| {
+            patch
+                .properties
+                .get(*name)
+                .is_some_and(|written| event_property_changes(current, name, written))
+        })
+}
+
+/// Compare a top-level replacement with the stored value, accounting for
+/// removal by null and the defaults the event projection can echo.
+pub(super) fn event_property_changes(
+    current: &JmapCalendarEvent,
+    name: &str,
+    written: &Value,
+) -> bool {
     fn effective<'a>(name: &str, value: Option<&'a Value>) -> Option<&'a Value> {
         static FALSE: Value = Value::Bool(false);
         match value {
@@ -1809,12 +1838,11 @@ pub(super) fn patch_disturbs_occurrences(
             Some(value) => Some(value),
         }
     }
-    holds_patched_occurrences(current)
-        && GUARDED.iter().any(|name| {
-            patch.properties.get(*name).is_some_and(|written| {
-                effective(name, Some(written)) != effective(name, current.property(name))
-            })
-        })
+    let stored = effective(name, current.property(name));
+    if name == "status" && stored.is_none() && written == "confirmed" {
+        return false;
+    }
+    effective(name, Some(written)) != stored
 }
 
 /// The clock JSCalendar override keys are written on for a series whose
@@ -2442,6 +2470,7 @@ fn new_participant(attendee: &EventAttendee) -> Result<Value, &'static str> {
     let mut value = Map::new();
     value.insert("@type".into(), json!("Participant"));
     write_participant_address(&mut value, &attendee.address)?;
+    write_attendee_kind(&mut value, attendee.kind);
     if let Some(name) = &attendee.name {
         value.insert("name".into(), json!(name));
     }
@@ -2494,11 +2523,45 @@ fn participants_from_event_create(event: &EventCreate) -> Result<Map<String, Val
     Ok(participants)
 }
 
+// JSCalendarbis-10 section 4.4.5 separates the entity being booked
+// from its role. Accept older bookings tagged only by a resource role
+// so an Outlook user can still recognize and copy them.
+fn attendee_kind(entry: &Map<String, Value>) -> AttendeeKind {
+    match entry.get("kind").and_then(Value::as_str) {
+        Some("individual") => AttendeeKind::Individual,
+        Some("group") => AttendeeKind::Group,
+        Some("location") => AttendeeKind::Location,
+        Some("resource") => AttendeeKind::Resource,
+        _ if legacy_resource(entry) => AttendeeKind::Resource,
+        _ => AttendeeKind::Unknown,
+    }
+}
+
+fn legacy_resource(entry: &Map<String, Value>) -> bool {
+    entry
+        .get("roles")
+        .and_then(Value::as_object)
+        .is_some_and(|roles| role_enabled(roles, "resource"))
+}
+
+fn write_attendee_kind(entry: &mut Map<String, Value>, kind: AttendeeKind) {
+    let value = match kind {
+        AttendeeKind::Individual => "individual",
+        AttendeeKind::Group => "group",
+        AttendeeKind::Location => "location",
+        AttendeeKind::Resource => "resource",
+        _ => {
+            entry.remove("kind");
+            return;
+        }
+    };
+    entry.insert("kind".into(), json!(value));
+}
+
 pub(super) fn roles_from_attendee(role: AttendeeRole) -> Option<Map<String, Value>> {
     let role = match role {
-        AttendeeRole::Required => "attendee",
+        AttendeeRole::Required => "required",
         AttendeeRole::Optional => "optional",
-        AttendeeRole::Resource => "resource",
         AttendeeRole::Chair => "chair",
         AttendeeRole::Informational => "informational",
         _ => return None,
@@ -2624,6 +2687,7 @@ fn attendee_calendar_address(address: &CalendarAddress) -> Result<String, &'stat
 
 pub(super) fn same_attendee_echo(a: &EventAttendee, b: &EventAttendee) -> bool {
     a.name == b.name
+        && a.kind == b.kind
         && a.role == b.role
         && a.status == b.status
         && (a.address == b.address
@@ -2686,6 +2750,7 @@ fn projected_attendee(object: &Map<String, Value>) -> Result<Option<EventAttende
             .get("name")
             .and_then(Value::as_str)
             .map(ToString::to_string),
+        kind: attendee_kind(object),
         role,
         status,
     }))
@@ -2732,12 +2797,12 @@ pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'sta
         AttendeeRole::Required
     } else if role_enabled(roles, "optional") {
         AttendeeRole::Optional
-    } else if role_enabled(roles, "resource") {
-        AttendeeRole::Resource
     } else if role_enabled(roles, "attendee") {
         AttendeeRole::Required
     } else if role_enabled(roles, "informational") {
         AttendeeRole::Informational
+    } else if role_enabled(roles, "resource") {
+        AttendeeRole::Required
     } else if role_enabled(roles, "owner") {
         // Ownership grants editing rights independently of attendance.
         // Keep the legacy Chair projection only without a meeting role.

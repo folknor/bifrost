@@ -35,7 +35,7 @@ use crate::client::GmailClient;
 use super::error::{self, GmailErrorContext};
 use super::page_cursor::PageOwner;
 use bifrost_types::calendar::recurrence_dates::DateProperty;
-use bifrost_types::calendar::{OccurrenceKey, RangeWindow, RecurrenceDate};
+use bifrost_types::calendar::{AttendeeKind, OccurrenceKey, RangeWindow, RecurrenceDate};
 
 mod recurrence;
 use bifrost_types::{AccountError, AccountFuture, AccountOperation};
@@ -1808,26 +1808,16 @@ fn attendee_from_google(attendee: GoogleAttendee) -> Option<EventAttendee> {
     Some(EventAttendee {
         address: CalendarAddress::Email(attendee.email?),
         name: attendee.display_name,
-        role: attendee.resource.map_or_else(
-            || {
-                attendee
-                    .optional
-                    .map_or(AttendeeRole::Required, |optional| {
-                        if optional {
-                            AttendeeRole::Optional
-                        } else {
-                            AttendeeRole::Required
-                        }
-                    })
-            },
-            |resource| {
-                if resource {
-                    AttendeeRole::Resource
-                } else {
-                    AttendeeRole::Required
-                }
-            },
-        ),
+        kind: if attendee.resource == Some(true) {
+            AttendeeKind::Resource
+        } else {
+            AttendeeKind::Unknown
+        },
+        role: if attendee.optional == Some(true) {
+            AttendeeRole::Optional
+        } else {
+            AttendeeRole::Required
+        },
         status: rsvp_status(attendee.response_status.as_deref()),
     })
 }
@@ -1892,7 +1882,7 @@ fn google_attendee(
             attendee.role,
             AttendeeRole::Optional | AttendeeRole::Informational
         )),
-        resource: matches!(attendee.role, AttendeeRole::Resource).then_some(true),
+        resource: attendee.kind.is_resource().then_some(true),
         extra: Map::new(),
     })
 }
@@ -5082,7 +5072,26 @@ mod tests {
     }
 
     #[test]
-    fn google_attendee_maps_resource_role() {
+    fn attendee_kind_is_independent_of_optional() {
+        for resource in [true, false] {
+            let attendee = attendee_from_google(GoogleAttendee {
+                email: Some("guest@example.test".into()),
+                display_name: None,
+                response_status: Some("accepted".into()),
+                optional: Some(true),
+                resource: Some(resource),
+                extra: Map::new(),
+            })
+            .unwrap();
+            assert_eq!(attendee.role, AttendeeRole::Optional);
+            let copy = google_attendee(&attendee, AccountOperation::EventCreate).unwrap();
+            assert_eq!(copy.optional, Some(true));
+            assert_eq!(copy.resource, resource.then_some(true));
+        }
+    }
+
+    #[test]
+    fn google_attendee_maps_resource_kind() {
         let attendee = attendee_from_google(GoogleAttendee {
             email: Some("room@example.test".to_string()),
             display_name: None,
@@ -5093,14 +5102,16 @@ mod tests {
         })
         .expect("attendee");
 
-        assert_eq!(attendee.role, AttendeeRole::Resource);
+        assert_eq!(attendee.kind, AttendeeKind::Resource);
+        assert_eq!(attendee.role, AttendeeRole::Required);
         assert_eq!(attendee.status, RsvpStatus::Accepted);
 
         let google = google_attendee(
             &EventAttendee {
                 address: CalendarAddress::Email("room@example.test".to_string()),
                 name: None,
-                role: AttendeeRole::Resource,
+                kind: AttendeeKind::Resource,
+                role: AttendeeRole::Required,
                 status: RsvpStatus::Accepted,
             },
             AccountOperation::EventCreate,
@@ -5115,6 +5126,7 @@ mod tests {
         let fyi = EventAttendee {
             address: CalendarAddress::Email("fyi@example.test".to_string()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Informational,
             status: RsvpStatus::NeedsAction,
         };
@@ -5197,6 +5209,7 @@ mod tests {
             event.attendees.push(EventAttendee {
                 address: CalendarAddress::Email("person@example.test".to_string()),
                 name: None,
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Required,
                 status,
             });
@@ -5215,6 +5228,7 @@ mod tests {
                 attendees: Some(vec![EventAttendee {
                     address: CalendarAddress::Email("person@example.test".to_string()),
                     name: None,
+                    kind: AttendeeKind::Unknown,
                     role: AttendeeRole::Required,
                     status,
                 }]),
@@ -5239,6 +5253,7 @@ mod tests {
         let attendee = EventAttendee {
             address: CalendarAddress::Uri("urn:uuid:room-1".to_string()),
             name: Some("Room 1".to_string()),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         };

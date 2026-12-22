@@ -7,7 +7,7 @@ use bifrost_dav_core::content_line::{
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
 use bifrost_types::calendar::{
-    OccurrenceKey, RecurrenceDate, RecurrenceRule, RecurrenceUntil, SeriesClock,
+    AttendeeKind, OccurrenceKey, RecurrenceDate, RecurrenceRule, RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
     AttendeeRole, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
@@ -3326,10 +3326,12 @@ fn push_cal_address(
 }
 
 fn attendee_from_property(prop: &Prop) -> Option<EventAttendee> {
+    let role = attendee_role(prop.param("ROLE"));
     Some(EventAttendee {
         address: cal_address(&prop.value)?,
         name: prop.text_param("CN"),
-        role: attendee_role(prop.param("ROLE"), prop.param("CUTYPE")),
+        kind: attendee_kind(prop.param("CUTYPE"), role),
+        role,
         status: rsvp_status(prop.param("PARTSTAT")),
     })
 }
@@ -3340,11 +3342,7 @@ fn attendee_to_line(attendee: &EventAttendee) -> Result<String, WriteError> {
         line.push_str(";CN=");
         line.push_str(&param_value("attendee name", name)?);
     }
-    match attendee.role {
-        AttendeeRole::Resource => line.push_str(";CUTYPE=RESOURCE"),
-        AttendeeRole::Informational => line.push_str(";CUTYPE=INDIVIDUAL"),
-        _ => {}
-    }
+    line.push_str(ical_attendee_kind(attendee));
     line.push_str(";ROLE=");
     line.push_str(ical_attendee_role(attendee.role));
     if attendee.role == AttendeeRole::Informational {
@@ -3356,25 +3354,42 @@ fn attendee_to_line(attendee: &EventAttendee) -> Result<String, WriteError> {
     Ok(line)
 }
 
-/// `ROLE=NON-PARTICIPANT` is both RFC 5545's information-only recipient and
-/// how Outlook, Exchange and earlier bifrost writes mark a room or resource,
-/// often with no `CUTYPE`. A bare one keeps reading as a resource, so no line
-/// already on a server changes meaning; it is an information-only recipient
-/// only when `CUTYPE` says it is a person or group. Writes always say which:
-/// a resource carries `CUTYPE=RESOURCE`, an information-only recipient
-/// `CUTYPE=INDIVIDUAL` (or its stored `GROUP`) with `RSVP=FALSE`.
-fn ical_attendee_role(role: AttendeeRole) -> &'static str {
-    match role {
-        AttendeeRole::Optional => "OPT-PARTICIPANT",
-        AttendeeRole::Resource | AttendeeRole::Informational => "NON-PARTICIPANT",
-        AttendeeRole::Chair => "CHAIR",
-        _ => "REQ-PARTICIPANT",
+// Outlook and Exchange also use a bare NON-PARTICIPANT for a
+// resource. Preserve its booking when copying or changing attendance.
+fn attendee_kind(cutype: Option<&str>, role: AttendeeRole) -> AttendeeKind {
+    match cutype
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "INDIVIDUAL" => AttendeeKind::Individual,
+        "GROUP" => AttendeeKind::Group,
+        "ROOM" => AttendeeKind::Location,
+        "RESOURCE" => AttendeeKind::Resource,
+        _ if role == AttendeeRole::Informational => AttendeeKind::Resource,
+        _ => AttendeeKind::Unknown,
     }
 }
 
-fn is_person_cutype(value: &str) -> bool {
-    let value = value.trim_matches('"');
-    value.eq_ignore_ascii_case("INDIVIDUAL") || value.eq_ignore_ascii_case("GROUP")
+fn ical_attendee_kind(attendee: &EventAttendee) -> &'static str {
+    match attendee.kind {
+        AttendeeKind::Location => ";CUTYPE=ROOM",
+        AttendeeKind::Resource => ";CUTYPE=RESOURCE",
+        AttendeeKind::Group => ";CUTYPE=GROUP",
+        AttendeeKind::Individual => ";CUTYPE=INDIVIDUAL",
+        _ if attendee.role == AttendeeRole::Informational => ";CUTYPE=INDIVIDUAL",
+        _ => "",
+    }
+}
+
+fn ical_attendee_role(role: AttendeeRole) -> &'static str {
+    match role {
+        AttendeeRole::Optional => "OPT-PARTICIPANT",
+        AttendeeRole::Informational => "NON-PARTICIPANT",
+        AttendeeRole::Chair => "CHAIR",
+        _ => "REQ-PARTICIPANT",
+    }
 }
 
 fn ical_rsvp_status(status: RsvpStatus) -> &'static str {
@@ -3400,7 +3415,18 @@ fn attendee_edit(
     let (name, mut rest) = header.split_once(';').unwrap_or((header, ""));
     let mut out = name.to_owned();
     let role_changed = stored.role != edited.role;
-    let mut kept_person_cutype = false;
+    let kind_changed = stored.kind != edited.kind;
+    // A legacy resource converted to a person may still request a
+    // reply. An information-only copy must never ask them to attend.
+    let set_reply = if edited.role == AttendeeRole::Informational && (role_changed || kind_changed)
+    {
+        Some(";RSVP=FALSE")
+    } else if role_changed && stored.role == AttendeeRole::Informational {
+        Some(";RSVP=TRUE")
+    } else {
+        None
+    };
+    let mut kept_kind = false;
 
     // Preserve every unedited parameter's wire spelling. In particular, an
     // Outlook user editing a guest expects SCHEDULE-AGENT=NONE to keep server
@@ -3425,27 +3451,14 @@ fn attendee_edit(
                 delimiter
             })
             .unwrap_or(tail.len());
-        // A role change into or out of NON-PARTICIPANT also decides CUTYPE
-        // and RSVP, which say whether that role is a resource or an
-        // information-only recipient and whether a reply is asked for. A
-        // stored person or group CUTYPE survives a change to an
-        // information-only copy; any other kind it contradicts is replaced.
-        let stored_value = &tail[..end];
-        let drop_kind = role_changed
-            && key.eq_ignore_ascii_case("CUTYPE")
-            && match edited.role {
-                AttendeeRole::Informational => {
-                    let person = is_person_cutype(stored_value);
-                    kept_person_cutype |= person;
-                    !person
-                }
-                AttendeeRole::Resource => true,
-                _ => false,
-            };
-        let drop_rsvp = role_changed
-            && key.eq_ignore_ascii_case("RSVP")
-            && (edited.role == AttendeeRole::Informational
-                || stored.role == AttendeeRole::Informational);
+        // Keep an explicit room or group when only attendance changes.
+        // Materialize an inferred booking before losing the legacy hint.
+        let is_kind = key.eq_ignore_ascii_case("CUTYPE");
+        let drop_kind = is_kind
+            && (kind_changed
+                || role_changed && attendee_kind(Some(&tail[..end]), edited.role) != edited.kind);
+        kept_kind |= is_kind && !drop_kind;
+        let drop_rsvp = set_reply.is_some() && key.eq_ignore_ascii_case("RSVP");
         if !(key.eq_ignore_ascii_case("CN") && stored.name != edited.name
             || key.eq_ignore_ascii_case("ROLE") && stored.role != edited.role
             || key.eq_ignore_ascii_case("PARTSTAT") && stored.status != edited.status
@@ -3464,21 +3477,15 @@ fn attendee_edit(
         out.push_str(";CN=");
         out.push_str(&param_value("attendee name", name)?);
     }
+    if (kind_changed || role_changed) && !kept_kind {
+        out.push_str(ical_attendee_kind(edited));
+    }
     if role_changed {
-        match edited.role {
-            AttendeeRole::Resource => out.push_str(";CUTYPE=RESOURCE"),
-            AttendeeRole::Informational if !kept_person_cutype => {
-                out.push_str(";CUTYPE=INDIVIDUAL");
-            }
-            _ => {}
-        }
         out.push_str(";ROLE=");
         out.push_str(ical_attendee_role(edited.role));
-        if edited.role == AttendeeRole::Informational {
-            out.push_str(";RSVP=FALSE");
-        } else if stored.role == AttendeeRole::Informational {
-            out.push_str(";RSVP=TRUE");
-        }
+    }
+    if let Some(reply) = set_reply {
+        out.push_str(reply);
     }
     if stored.status != edited.status {
         out.push_str(";PARTSTAT=");
@@ -3489,12 +3496,11 @@ fn attendee_edit(
     Ok(out)
 }
 
-fn attendee_role(value: Option<&str>, cutype: Option<&str>) -> AttendeeRole {
+fn attendee_role(value: Option<&str>) -> AttendeeRole {
     match value.unwrap_or_default().to_ascii_uppercase().as_str() {
         "REQ-PARTICIPANT" => AttendeeRole::Required,
         "OPT-PARTICIPANT" => AttendeeRole::Optional,
-        "NON-PARTICIPANT" if cutype.is_some_and(is_person_cutype) => AttendeeRole::Informational,
-        "NON-PARTICIPANT" => AttendeeRole::Resource,
+        "NON-PARTICIPANT" => AttendeeRole::Informational,
         "CHAIR" => AttendeeRole::Chair,
         _ => AttendeeRole::Unknown,
     }
@@ -7515,6 +7521,39 @@ mod tests {
     }
 
     #[test]
+    fn attendee_kind_survives_copy_and_role_edit() {
+        let current = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+             ATTENDEE;CUTYPE=ROOM;ROLE=OPT-PARTICIPANT:mailto:room@example.test\r\n\
+             ATTENDEE;ROLE=NON-PARTICIPANT:mailto:kit@example.test\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        let mut guests = current.attendees.clone();
+        let copy = attendee_to_line(&guests[0]).unwrap();
+        assert!(
+            copy.contains(";CUTYPE=ROOM;ROLE=OPT-PARTICIPANT;"),
+            "{copy}"
+        );
+        guests[1].role = AttendeeRole::Optional;
+        let body = patch_to_ical(
+            &current,
+            &EventPatch {
+                attendees: Some(guests),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replace("\r\n ", "");
+        assert!(
+            body.contains(";CUTYPE=RESOURCE;ROLE=OPT-PARTICIPANT"),
+            "{body}"
+        );
+    }
+
+    #[test]
     fn non_participant_reads_as_resource_unless_a_person() {
         let current = parse_event(
             "/cal/one.ics".to_string(),
@@ -7527,32 +7566,39 @@ mod tests {
              ATTENDEE;CUTYPE=individual;ROLE=NON-PARTICIPANT:mailto:fyi@example.test\r\n\
              END:VEVENT\r\nEND:VCALENDAR\r\n",
         );
-        let roles: Vec<_> = current.attendees.iter().map(|a| a.role).collect();
+        assert!(
+            current
+                .attendees
+                .iter()
+                .all(|a| a.role == AttendeeRole::Informational)
+        );
+        let kinds: Vec<_> = current.attendees.iter().map(|a| a.kind).collect();
         assert_eq!(
-            roles,
+            kinds,
             [
-                AttendeeRole::Resource,
-                AttendeeRole::Resource,
-                AttendeeRole::Informational,
-                AttendeeRole::Informational,
+                AttendeeKind::Resource,
+                AttendeeKind::Resource,
+                AttendeeKind::Group,
+                AttendeeKind::Individual
             ]
         );
     }
 
     #[test]
     fn informational_and_resource_writes_name_their_kind() {
-        let attendee = |role| EventAttendee {
+        let attendee = |kind| EventAttendee {
             address: CalendarAddress::Email("a@example.test".into()),
             name: None,
-            role,
+            kind,
+            role: AttendeeRole::Informational,
             status: RsvpStatus::NeedsAction,
         };
-        let fyi = attendee_to_line(&attendee(AttendeeRole::Informational)).unwrap();
+        let fyi = attendee_to_line(&attendee(AttendeeKind::Individual)).unwrap();
         assert!(
             fyi.contains(";CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;RSVP=FALSE;"),
             "{fyi}"
         );
-        let room = attendee_to_line(&attendee(AttendeeRole::Resource)).unwrap();
+        let room = attendee_to_line(&attendee(AttendeeKind::Resource)).unwrap();
         assert!(
             room.contains(";CUTYPE=RESOURCE;ROLE=NON-PARTICIPANT;"),
             "{room}"
@@ -7574,7 +7620,7 @@ mod tests {
         let mut attendees = current.attendees.clone();
         attendees[0].role = AttendeeRole::Informational;
         attendees[1].role = AttendeeRole::Optional;
-        attendees[2].role = AttendeeRole::Informational;
+        attendees[2].kind = AttendeeKind::Individual;
         let body = patch_to_ical(
             &current,
             &EventPatch {
@@ -7598,7 +7644,7 @@ mod tests {
         );
         assert!(
             unfolded.contains(
-                "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;RSVP=FALSE:mailto:room@example.test"
+                "ATTENDEE;ROLE=NON-PARTICIPANT;CUTYPE=INDIVIDUAL;RSVP=FALSE:mailto:room@example.test"
             ),
             "{unfolded}"
         );
@@ -8540,6 +8586,7 @@ mod tests {
         let attendee = attendee_to_line(&EventAttendee {
             address: CalendarAddress::Email("ada@example.test".to_string()),
             name: Some(name.to_string()),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         })
@@ -8589,6 +8636,7 @@ mod tests {
         let line = attendee_to_line(&EventAttendee {
             address: CalendarAddress::Email("doe@example.test".to_string()),
             name: Some(name.to_string()),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         })
@@ -8727,6 +8775,7 @@ mod tests {
         EventAttendee {
             address: CalendarAddress::Email(email.to_string()),
             name: name.map(ToString::to_string),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         }

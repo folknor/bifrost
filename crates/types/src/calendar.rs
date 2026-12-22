@@ -116,23 +116,43 @@ pub enum RsvpStatus {
     Unknown,
 }
 
+/// What the scheduling address represents. A meeting room can be optional
+/// just like a person, so its kind is independent of its attendance role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttendeeKind {
+    Individual,
+    Group,
+    /// A bookable place, such as a meeting room.
+    Location,
+    /// Equipment, or a booking whose provider does not distinguish rooms.
+    Resource,
+    /// No recognized kind on the source row.
+    Unknown,
+}
+
+impl AttendeeKind {
+    /// Whether a provider with a single resource flag should book this guest.
+    pub fn is_resource(self) -> bool {
+        matches!(self, Self::Location | Self::Resource)
+    }
+}
+
 /// Attendee role.
 ///
 /// [`Self::Informational`] is a recipient copied for information only
-/// (JSCalendar `informational`, iCalendar `ROLE=NON-PARTICIPANT` on a person
-/// or group): they receive the meeting but are not asked to attend or reply.
+/// (JSCalendar `informational`, iCalendar `ROLE=NON-PARTICIPANT`).
+/// They receive the meeting without a request to attend or reply.
 /// An Outlook user copying a meeting expects such a recipient to stay a copy
 /// rather than start being asked to RSVP, so the role is carried through a
-/// copy. Providers with no such role (Graph, Google) write it as optional on
-/// create, which keeps the recipient on the invitation, and refuse it in an
-/// attendee edit, where reporting success while the attendee stays optional
-/// would misstate what the organizer changed.
+/// copy. Graph and Google refuse that role in attendee edits. On create
+/// they keep the recipient as optional, except that Graph uses its only
+/// attendee type slot for the booking when the recipient is a resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AttendeeRole {
     Required,
     Optional,
-    Resource,
     Chair,
     Informational,
     Unknown,
@@ -719,6 +739,7 @@ pub fn is_scheduling_uri(value: &str) -> bool {
 pub struct EventAttendee {
     pub address: CalendarAddress,
     pub name: Option<String>,
+    pub kind: AttendeeKind,
     pub role: AttendeeRole,
     pub status: RsvpStatus,
 }

@@ -1,7 +1,9 @@
 use crate::calendar::recurrence::*;
 use crate::calendar::time_zone::*;
 use crate::calendar::wire::*;
-use bifrost_types::calendar::{OccurrenceKey, RangeWindow, RecurrenceEndKind, SeriesClock};
+use bifrost_types::calendar::{
+    AttendeeKind, OccurrenceKey, RangeWindow, RecurrenceEndKind, SeriesClock,
+};
 
 #[path = "calendar_public.rs"]
 mod public;
@@ -315,15 +317,22 @@ fn reject_uri_attendees(
     Ok(())
 }
 
-/// Graph has no information-only attendee, and Graph never reads one, so an
-/// edit carrying [`AttendeeRole::Informational`] is an organizer asking to
-/// stop requesting someone's attendance. Writing optional would report that
-/// change as saved while the attendee is still asked, so it is refused before
-/// any I/O. A create writes the role as optional instead (see `graph_attendee`).
-fn reject_informational_attendees(
+/// Reject edits Graph cannot store before any I/O. An organizer changing
+/// a guest to information-only expects the requests for attendance to stop.
+fn reject_unwritable_attendee_roles(
     attendees: &[EventAttendee],
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
+    // Graph has a single type slot. On copies, keep the room booked.
+    // On edits, never report a role change that Graph cannot store.
+    if attendees.iter().any(|a| {
+        a.kind.is_resource() && matches!(a.role, AttendeeRole::Optional | AttendeeRole::Chair)
+    }) {
+        return Err(unsupported_error(
+            operation,
+            "Graph cannot set a separate attendance role for a resource".to_string(),
+        ));
+    }
     if attendees
         .iter()
         .any(|attendee| attendee.role == AttendeeRole::Informational)
@@ -600,7 +609,7 @@ pub(crate) async fn update(
     }
     if let Some(attendees) = &patch.attendees {
         reject_uri_attendees(attendees, operation)?;
-        reject_informational_attendees(attendees, operation)?;
+        reject_unwritable_attendee_roles(attendees, operation)?;
     }
     // Prevalidate whole-schedule writes before the fetch. Resolve the range
     // anchor and any Set echo against the fetched event below.
@@ -3029,10 +3038,13 @@ fn attendee_from_graph(attendee: GraphAttendee) -> Option<EventAttendee> {
     Some(EventAttendee {
         address: CalendarAddress::Email(email.address?),
         name: email.name,
+        kind: if attendee.kind.as_deref() == Some("resource") {
+            AttendeeKind::Resource
+        } else {
+            AttendeeKind::Unknown
+        },
         role: if attendee.kind.as_deref() == Some("optional") {
             AttendeeRole::Optional
-        } else if attendee.kind.as_deref() == Some("resource") {
-            AttendeeRole::Resource
         } else {
             AttendeeRole::Required
         },
@@ -3054,11 +3066,11 @@ fn graph_attendee(attendee: &EventAttendee) -> GraphAttendee {
         }),
         kind: Some(
             match attendee.role {
+                _ if attendee.kind.is_resource() => "resource",
                 // Graph has no information-only recipient. A create (a copied
                 // meeting) keeps them on the invitation as optional; an edit
                 // carrying the role is refused before this encoder runs.
                 AttendeeRole::Optional | AttendeeRole::Informational => "optional",
-                AttendeeRole::Resource => "resource",
                 AttendeeRole::Required | AttendeeRole::Chair | AttendeeRole::Unknown => "required",
                 _ => "required",
             }
@@ -3617,7 +3629,8 @@ mod tests {
         assert_eq!(event.description.as_deref(), Some("Full description"));
         assert_eq!(event.status, EventStatus::Cancelled);
         assert_eq!(event.self_response, RsvpStatus::Tentative);
-        assert_eq!(event.attendees[0].role, AttendeeRole::Resource);
+        assert_eq!(event.attendees[0].kind, AttendeeKind::Resource);
+        assert_eq!(event.attendees[0].role, AttendeeRole::Required);
         assert_eq!(event.attendees[0].status, RsvpStatus::Accepted);
     }
 
@@ -3859,7 +3872,8 @@ mod tests {
             attendees: vec![EventAttendee {
                 address: CalendarAddress::Email("room@example.test".to_string()),
                 name: None,
-                role: AttendeeRole::Resource,
+                kind: AttendeeKind::Resource,
+                role: AttendeeRole::Required,
                 status: RsvpStatus::Accepted,
             }],
             recurrence: EventRecurrence::default(),
@@ -3928,6 +3942,7 @@ mod tests {
         let attendee = EventAttendee {
             address: CalendarAddress::Uri("urn:uuid:room".into()),
             name: Some("Room".into()),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         };
@@ -3962,16 +3977,30 @@ mod tests {
     }
 
     #[test]
+    fn attendee_kind_preserves_room_booking_on_copy_and_rejects_optional_edit() {
+        let room = EventAttendee {
+            address: CalendarAddress::Email("room@example.test".into()),
+            name: None,
+            kind: AttendeeKind::Location,
+            role: AttendeeRole::Optional,
+            status: RsvpStatus::NeedsAction,
+        };
+        assert_eq!(graph_attendee(&room).kind.as_deref(), Some("resource"));
+        assert!(reject_unwritable_attendee_roles(&[room], AccountOperation::EventUpdate).is_err());
+    }
+
+    #[test]
     fn informational_attendee_is_optional_on_create_and_refused_on_edit() {
         let fyi = EventAttendee {
             address: CalendarAddress::Email("fyi@example.test".into()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Informational,
             status: RsvpStatus::NeedsAction,
         };
         assert_eq!(graph_attendee(&fyi).kind.as_deref(), Some("optional"));
         assert_eq!(
-            reject_informational_attendees(&[fyi], AccountOperation::EventUpdate)
+            reject_unwritable_attendee_roles(&[fyi], AccountOperation::EventUpdate)
                 .expect_err("edit must refuse an information-only attendee")
                 .kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventUpdate)

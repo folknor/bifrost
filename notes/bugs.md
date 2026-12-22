@@ -344,17 +344,6 @@ reliable dialect signal for these writes so a legacy server cannot reject
 or ignore the intended recurrence. A write must not probe by submitting
 both properties or by retrying an ambiguously acknowledged create.
 
-## BUG-1146 - JMAP reads and writes resource as a role, not a participant kind
-
-**Reported by:** informational attendee role work (spar finding).
-
-`attendee_role` and `roles_from_attendee` treat `resource` as a JSCalendar
-role, which JSCalendar does not define; rooms and equipment are
-`kind: "resource"` or `kind: "location"`, which the projection ignores. A
-standard resource participant from another client therefore projects by
-its roles only. The shared model also folds kind and role into one
-`AttendeeRole`, so an optional room cannot be expressed on any provider.
-
 ## BUG-1148 - Exchange import may read an information-only CalDAV line as a resource
 
 **Reported by:** informational attendee role work (spar finding, unverified live).

@@ -250,11 +250,34 @@ pub(crate) fn create(
             ));
         }
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
-        let mut set = CalendarEventSet::new();
-        let create_id = set.create_item(jmap_create_from_event(
-            &event,
-            AccountOperation::EventCreate,
-        )?);
+        let payload = jmap_create_from_event(&event, AccountOperation::EventCreate)?;
+        // An Outlook organizer expects invitations when saving a meeting.
+        // Count guests after merging the organizer's own attendee entry.
+        // With no explicit organizer the server picks its own address.
+        // Copying another organizer's invitation must not send an RSVP
+        // (draft-26 section 5.9.2.3), so check explicit addresses against
+        // the destination account before requesting scheduling.
+        let organizer = payload
+            .properties
+            .get("organizerCalendarAddress")
+            .and_then(serde_json::Value::as_str);
+        let has_guests = payload
+            .properties
+            .get("participants")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|participants| participants.len() > usize::from(organizer.is_some()));
+        let send = has_guests
+            && match organizer {
+                None => true,
+                Some(address) => {
+                    participant_identity_addresses(&calendars, AccountOperation::EventCreate)
+                        .await?
+                        .iter()
+                        .any(|identity| same_calendar_address(identity, address))
+                }
+            };
+        let mut set = CalendarEventSet::new().send_scheduling_messages(send);
+        let create_id = set.create_item(payload);
         let mut response = calendars
             .call(set)
             .await
@@ -364,7 +387,9 @@ pub(crate) fn update(
                 "this JMAP series holds edited occurrences that changing its start, time zone, all-day mode, recurrence, locations or attendees would undo",
             ));
         }
-        let mut set = CalendarEventSet::new().if_in_state(read_state);
+        let mut set = CalendarEventSet::new()
+            .if_in_state(read_state)
+            .send_scheduling_messages(schedule_update(&current, &jmap_patch));
         set.update_item(id.clone(), jmap_patch);
         let mut response = calendars
             .call(set)
@@ -431,6 +456,38 @@ fn organizer_scheduling(event: &JmapCalendarEvent) -> bool {
     event.is_origin() && !event.is_draft().unwrap_or(false)
 }
 
+// Outlook guests need changes to the meeting, including cancellation
+// when the organizer removes the last guest. Calendar filing, sharing
+// privacy and per-user edits concern only the calendar copy. Judge the
+// encoded values against the guarded read so an echo stays silent.
+fn schedule_update(
+    event: &JmapCalendarEvent,
+    patch: &crate::calendar_event::CalendarEventPatch,
+) -> bool {
+    // A guest may be on the old list, the new list or just one occurrence.
+    let has_participants =
+        |value: &serde_json::Value| value.as_object().is_some_and(|map| !map.is_empty());
+    organizer_scheduling(event)
+        && (event.property("participants").is_some_and(has_participants)
+            || patch
+                .properties
+                .get("participants")
+                .is_some_and(has_participants)
+            || holds_patched_occurrences(event))
+        && meeting_changed(event, &patch.properties)
+}
+
+fn meeting_changed(
+    event: &JmapCalendarEvent,
+    edits: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    edits.iter().any(|(name, value)| {
+        !per_user_property(name)
+            && !matches!(name.as_str(), "calendarIds" | "privacy")
+            && event_property_changes(event, name, value)
+    })
+}
+
 // Writes to one patched occurrence (`{native}#{key}`, minted by the listing
 // lanes). The id names no JMAP object, so every write reads the master,
 // requires `key` to still be a patched occurrence (otherwise a locally
@@ -492,6 +549,14 @@ fn occurrence_absent(
     )
 }
 
+// Draft-26 section 5.4.
+fn per_user_property(name: &str) -> bool {
+    matches!(
+        name,
+        "freeBusyStatus" | "keywords" | "color" | "useDefaultAlerts" | "alerts"
+    )
+}
+
 // Draft-26 sections 5.4 and 5.9. Outlook attendees can change how their
 // invitation appears in their own availability and answer via RSVP. Refuse
 // mixed edits as a whole so the caller cannot mistake partial application
@@ -502,14 +567,7 @@ fn check_invitation_edit(
     event: &JmapCalendarEvent,
     edits: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), AccountError> {
-    if !event.is_origin()
-        && edits.keys().any(|property| {
-            !matches!(
-                property.as_str(),
-                "freeBusyStatus" | "keywords" | "color" | "useDefaultAlerts" | "alerts"
-            )
-        })
-    {
+    if !event.is_origin() && edits.keys().any(|property| !per_user_property(property)) {
         return Err(event_edit_refused(
             calendars,
             consumer,
@@ -543,7 +601,7 @@ async fn write_occurrence_entry(
     (native, key, consumer): (&str, &str, &str),
     read_state: String,
     entry: serde_json::Value,
-    scheduling: Option<bool>,
+    scheduling: bool,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
     let id = CalendarEventId::new(native);
@@ -555,10 +613,9 @@ async fn write_occurrence_entry(
         ),
         entry,
     );
-    let mut set = CalendarEventSet::new().if_in_state(read_state);
-    if let Some(send) = scheduling {
-        set = set.send_scheduling_messages(send);
-    }
+    let mut set = CalendarEventSet::new()
+        .if_in_state(read_state)
+        .send_scheduling_messages(scheduling);
     set.update_item(id.clone(), patch);
     let mut response = calendars.call(set).await.map_err(to_acct_err(operation))?;
     response.updated(&id).map_err(event_answer_error(
@@ -636,17 +693,6 @@ async fn update_occurrence(
     let attendees = patch.attendees.take();
     let context = event_context_from_patch(&patch, Some(&occurrence.effective));
     let mut edits = jmap_patch_from_event_patch(&patch, &context, operation)?.properties;
-    let mut scheduling = None;
-    if let Some(attendees) = attendees {
-        let changes = occurrence_participant_edits(&master, &occurrence.effective, &attendees)
-            .map_err(refuse)?;
-        // Guests added to or removed from one meeting expect invitations
-        // or cancellations for that meeting. An echo owes no notification.
-        if !changes.is_empty() {
-            scheduling = Some(organizer_scheduling(&master));
-            edits.extend(changes);
-        }
-    }
     // The encoder writes the all-day flag beside any time bounds, even an
     // echo of them. Unrequested and equal, it would only pin the flag on this
     // occurrence and stop it following the series.
@@ -656,6 +702,21 @@ async fn update_occurrence(
     {
         edits.remove("showWithoutTime");
     }
+    // Guests need a new time even if the guest list stays the same.
+    // Compare top-level edits against this occurrence before folding in
+    // participant paths (already a diff) or the stored override.
+    let mut notify = occurrence
+        .effective
+        .participants()
+        .is_some_and(|map| !map.is_empty())
+        && meeting_changed(&occurrence.effective, &edits);
+    if let Some(attendees) = attendees {
+        let changes = occurrence_participant_edits(&master, &occurrence.effective, &attendees)
+            .map_err(refuse)?;
+        notify |= !changes.is_empty();
+        edits.extend(changes);
+    }
+    let scheduling = organizer_scheduling(&master) && notify;
     if edits.is_empty() {
         return Ok(());
     }
@@ -700,7 +761,7 @@ async fn delete_occurrence(
         (native, key, consumer),
         read_state,
         serde_json::json!({"excluded": true}),
-        Some(organizer_scheduling(&master)),
+        organizer_scheduling(&master),
         operation,
     )
     .await
@@ -746,7 +807,7 @@ async fn rsvp_occurrence(
         (native, key, consumer),
         read_state,
         serde_json::Value::Object(entry),
-        Some(reply),
+        reply,
         operation,
     )
     .await

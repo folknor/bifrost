@@ -386,6 +386,11 @@ before an update's move. So is an attendee whose `CalendarAddress` is a
 non-mailbox `Uri`: Google invites mailboxes only, and dropping the row or
 inventing a mailbox would change the guest list.
 
+Google maps `optional` independently of `resource`. Both Location and
+Resource set the resource flag, which reads back as Resource. Google
+[only accepts that flag when adding the guest](https://developers.google.com/workspace/calendar/api/v3/reference/events).
+An update to an existing guest cannot change their booking kind.
+
 ### Moving an event between calendars
 
 `event_update` uses `events.move` when `EventPatch.calendar_id` names another

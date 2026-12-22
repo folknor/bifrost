@@ -450,21 +450,20 @@ ordinary mailbox attendee. Neither loss is worth a shared field.
 
 ## Attendee roles
 
-`AttendeeRole::Informational` is a recipient copied for information only
-(JSCalendar `informational`, iCalendar `ROLE=NON-PARTICIPANT` on a person or
-group): they receive the meeting but are not asked to attend or reply. An
-Outlook user copying a meeting expects such a recipient to stay a copy rather
-than start being asked to RSVP, so the role is shared rather than projected
-as Optional. JMAP writes it as `informational` with `expectReply: false`;
-CalDAV as `CUTYPE=INDIVIDUAL;ROLE=NON-PARTICIPANT;RSVP=FALSE` (keeping a
-stored `GROUP`). A bare `NON-PARTICIPANT`, which Outlook, Exchange and
-earlier bifrost writes use for rooms, still reads as `Resource`, and
-`Resource` now writes `CUTYPE=RESOURCE` beside it. Graph and Google have no
-such role and never read one: a create writes it as optional, keeping the
-recipient on a copied invitation, and an attendee edit carrying it is refused
-as `Unsupported` before any request, since writing optional would report a
-change the organizer asked for as saved while the attendee is still asked to
-attend.
+`EventAttendee.kind` describes who or what receives the invitation.
+`calendar::AttendeeKind` distinguishes individuals, groups, locations,
+resources and unknown kinds. Use `Location` for a room and `Resource` for
+equipment or a booking whose provider makes no distinction. Both satisfy
+`is_resource()`. Set `role` independently so copying an optional room keeps
+the booking.
+
+`AttendeeRole::Informational` means the recipient receives a copy without
+a request to attend or reply. Graph and Google refuse this role in an edit
+before any request. An organizer expects a saved change to stop asking
+the recipient to attend. On create, both providers keep the recipient on
+the invitation as optional, except that Graph gives a booking precedence.
+See [JMAP participants](../jmap/calendar-contacts.md#attendees) and
+[CalDAV attendees](../caldav/icalendar.md) for their reply rules.
 
 ## Calendar rights
 

@@ -5,7 +5,7 @@ use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
 use crate::sync::page_cursor::PageKind;
-use bifrost_types::calendar::{OccurrenceKey, ViewerZone};
+use bifrost_types::calendar::{AttendeeKind, OccurrenceKey, ViewerZone};
 use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarAddress, CalendarEvent,
     CalendarId, CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId,
@@ -2218,6 +2218,7 @@ fn create_payload_stamps_jscalendar_types() {
         attendees: vec![EventAttendee {
             address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         }],
@@ -3461,6 +3462,225 @@ async fn scheduling_identity_occurrence_echo() {
     assert!(sent_set(&transport).is_none());
 }
 
+fn meeting_guest() -> EventAttendee {
+    EventAttendee {
+        address: CalendarAddress::Email("guest@example.test".into()),
+        name: None,
+        kind: AttendeeKind::Unknown,
+        role: AttendeeRole::Required,
+        status: RsvpStatus::NeedsAction,
+    }
+}
+
+#[tokio::test]
+async fn meeting_scheduling_create_invites_guests_only_for_this_accounts_organizer() {
+    for (organizer, guest, send) in [
+        (None, true, true),
+        (None, false, false),
+        (Some("owner@example.test"), true, true),
+        (Some("owner@example.test"), false, false),
+        (Some("elsewhere@example.test"), true, false),
+    ] {
+        let transport = ScriptedQueryTransport::new(Vec::new())
+            .with_identity("MAILTO:owner@EXAMPLE.test")
+            .with_created(json!({"c0": {"id": "e1"}}));
+        let mut event = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
+        event.organizer = organizer.map(|address| EventOrganizer {
+            address: CalendarAddress::Email(address.into()),
+            name: None,
+        });
+        if guest {
+            let mut attendee = meeting_guest();
+            if organizer == Some("elsewhere@example.test") {
+                // A copy with an existing answer would send a REPLY.
+                attendee.address = CalendarAddress::Email("owner@example.test".into());
+                attendee.status = RsvpStatus::Accepted;
+            }
+            event.attendees.push(attendee);
+        }
+        let created = create(transport.account(), event).await.unwrap();
+        assert_eq!(created.id(), Some(&EventId(pq("e1"))));
+        let set = sent_set(&transport).unwrap();
+        assert_eq!(
+            set["sendSchedulingMessages"], send,
+            "{organizer:?}, guest={guest}"
+        );
+        assert_eq!(
+            transport.calls().len(),
+            1 + usize::from(guest && organizer.is_some())
+        );
+    }
+}
+
+#[tokio::test]
+async fn meeting_scheduling_update_includes_first_invite_and_last_cancellation() {
+    for (stored_guest, attendees) in [(true, vec![]), (false, vec![meeting_guest()])] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_origin();
+        if !stored_guest {
+            transport
+                .event_properties
+                .insert("participants".into(), Value::Null);
+        }
+        update(
+            transport.account(),
+            EventId("e1".into()),
+            EventPatch {
+                attendees: Some(attendees),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let set = sent_set(&transport).unwrap();
+        assert_eq!(set["ifInState"], "s1");
+        assert_eq!(set["sendSchedulingMessages"], true);
+        assert_eq!(
+            set["update"]["e1"]["participants"]
+                .as_object()
+                .unwrap()
+                .is_empty(),
+            stored_guest
+        );
+    }
+}
+
+#[tokio::test]
+async fn meeting_scheduling_update_distinguishes_reschedules_from_personal_edits() {
+    for (origin, draft, reschedule, send) in [
+        (true, false, true, true),
+        (true, true, true, false),
+        (true, false, false, false),
+        (false, false, false, false),
+    ] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new());
+        transport.is_origin = origin;
+        transport
+            .event_properties
+            .insert("isDraft".into(), json!(draft));
+        let mut patch = EventPatch {
+            availability: Some(EventAvailability::Free),
+            ..Default::default()
+        };
+        if reschedule {
+            patch.start = Some(time("2026-06-01T10:00:00"));
+            patch.end = Some(time("2026-06-01T11:00:00"));
+        } else if origin {
+            patch.calendar_id = Some(CalendarId("other".into()));
+            patch.visibility = Some(EventVisibility::Private);
+            patch.start = Some(time("2026-06-01T09:00:00"));
+            patch.end = Some(time("2026-06-01T10:00:00"));
+            patch.status = Some(EventStatus::Confirmed);
+        }
+        update(transport.account(), EventId("e1".into()), patch)
+            .await
+            .unwrap();
+        let set = sent_set(&transport).unwrap();
+        assert_eq!(set["ifInState"], "s1");
+        assert_eq!(
+            set["sendSchedulingMessages"], send,
+            "origin={origin}, draft={draft}, reschedule={reschedule}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attendee_kind_only_edit_on_an_occurrence_keeps_the_inherited_role() {
+    let key = "2026-06-08T09:00:00";
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
+        .with_overrides(json!({key: {"title": "Extra"}}));
+    let id = EventId(format!("e1#{key}"));
+    let mut guests = get(transport.account(), id.clone())
+        .await
+        .unwrap()
+        .attendees;
+    guests[0].kind = AttendeeKind::Location;
+    update(
+        transport.account(),
+        id,
+        EventPatch {
+            attendees: Some(guests),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let set = sent_set(&transport).unwrap();
+    assert_eq!(set["sendSchedulingMessages"], true);
+    assert_eq!(
+        set["update"]["e1"][format!("recurrenceOverrides/{key}")],
+        json!({"title": "Extra", "participants/p1/kind": "location"})
+    );
+}
+
+#[tokio::test]
+async fn meeting_scheduling_occurrence_uses_effective_changes() {
+    let key = "2026-06-08T09:00:00";
+    for (draft, start, end, send) in [
+        (false, "2026-06-08T09:00:00", "2026-06-08T10:00:00", true),
+        (false, "2026-06-08T11:00:00", "2026-06-08T12:00:00", false),
+        (true, "2026-06-08T09:00:00", "2026-06-08T10:00:00", false),
+    ] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new())
+            .with_origin()
+            .with_overrides(json!({key: {"start": "2026-06-08T11:00:00", "title": "Moved"}}));
+        transport
+            .event_properties
+            .insert("isDraft".into(), json!(draft));
+        update(
+            transport.account(),
+            EventId(format!("e1#{key}")),
+            EventPatch {
+                start: Some(time(start)),
+                end: Some(time(end)),
+                title: Some(Some("Moved".into())),
+                availability: Some(EventAvailability::Free),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let set = sent_set(&transport).unwrap();
+        let entry = &set["update"]["e1"][format!("recurrenceOverrides/{key}")];
+        assert_eq!(entry["start"], start);
+        assert_eq!(entry["freeBusyStatus"], "free");
+        assert_eq!(
+            set["sendSchedulingMessages"].as_bool().unwrap_or(false),
+            send,
+            "{set}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn meeting_scheduling_series_change_reaches_occurrence_only_guests() {
+    for has_guest in [true, false] {
+        let mut transport = ScriptedQueryTransport::new(Vec::new()).with_origin();
+        transport
+            .event_properties
+            .insert("participants".into(), Value::Null);
+        if has_guest {
+            transport = transport.with_overrides(json!({"2026-06-08T09:00:00": {
+                "participants": {"p1": {"calendarAddress": "mailto:guest@example.test"}}
+            }}));
+        }
+        update(
+            transport.account(),
+            EventId("e1".into()),
+            EventPatch {
+                title: Some(Some("Retitled".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent_set(&transport).unwrap()["sendSchedulingMessages"],
+            has_guest
+        );
+    }
+}
+
 #[tokio::test]
 async fn calendar_edit_deletes_request_cancellation_only_on_the_origin() {
     let key = "2026-06-08T09:00:00";
@@ -3533,6 +3753,7 @@ async fn calendar_edit_occurrence_attendees_keep_inheriting_series_answers() {
     list.push(EventAttendee {
         address: CalendarAddress::Email("new@example.test".into()),
         name: None,
+        kind: AttendeeKind::Unknown,
         role: AttendeeRole::Required,
         status: RsvpStatus::NeedsAction,
     });
@@ -3601,6 +3822,7 @@ async fn calendar_edit_first_occurrence_attendee_creates_the_missing_parent() {
             attendees: Some(vec![EventAttendee {
                 address: CalendarAddress::Email("first@example.test".into()),
                 name: None,
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Optional,
                 status: RsvpStatus::NeedsAction,
             }]),
@@ -4115,6 +4337,7 @@ fn an_attendee_patch_preserves_the_owner_participant() {
         attendees: Some(vec![EventAttendee {
             address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         }]),
@@ -4166,6 +4389,7 @@ fn an_attendee_matching_the_owner_updates_it_in_place() {
         &[EventAttendee {
             address: CalendarAddress::Email("Owner@Example.Test".to_string()),
             name: Some("The Owner".to_string()),
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Chair,
             status: RsvpStatus::Accepted,
         }],
@@ -4200,6 +4424,7 @@ fn fresh_attendee_keys_skip_a_colliding_owner_key() {
         &[EventAttendee {
             address: CalendarAddress::Email("a@example.test".to_string()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         }],
@@ -4237,6 +4462,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
             EventAttendee {
                 address: CalendarAddress::Email("new@example.test".into()),
                 name: None,
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Required,
                 status: RsvpStatus::NeedsAction,
             },
@@ -4245,6 +4471,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
             EventAttendee {
                 address: CalendarAddress::Email("scheduler@example.test".into()),
                 name: Some("A".into()),
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Optional,
                 status: RsvpStatus::Tentative,
             },
@@ -4252,6 +4479,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
             EventAttendee {
                 address: CalendarAddress::Uri("urn:example:delegate".into()),
                 name: None,
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Unknown,
                 status: RsvpStatus::NeedsAction,
             },
@@ -4497,6 +4725,7 @@ fn uri_attendees_project_by_scheduling_address_and_are_editable() {
     projected.push(EventAttendee {
         address: CalendarAddress::Uri("sip:desk@example.test".into()),
         name: None,
+        kind: AttendeeKind::Unknown,
         role: AttendeeRole::Required,
         status: RsvpStatus::NeedsAction,
     });
@@ -4525,6 +4754,7 @@ fn unprojectable_uri_and_malformed_address_participants_are_kept_aside() {
     let added = EventAttendee {
         address: CalendarAddress::Email("bad@example.test".into()),
         name: None,
+        kind: AttendeeKind::Unknown,
         role: AttendeeRole::Required,
         status: RsvpStatus::NeedsAction,
     };
@@ -4709,6 +4939,27 @@ fn alerts_project_offset_and_absolute_reminders() {
 }
 
 #[test]
+fn attendee_kind_survives_copy_and_role_edit() {
+    let stored = serde_json::from_value(json!({
+        "room": {"calendarAddress": "mailto:room@example.test", "kind": "location",
+                 "roles": {"optional": true}},
+        "kit": {"calendarAddress": "mailto:kit@example.test", "kind": "resource",
+                "roles": {"required": true}}
+    }))
+    .unwrap();
+    let mut guests = attendees(Some(&stored)).unwrap();
+    let copy = participants_from_attendees(&guests).unwrap();
+    assert_eq!(copy["p0"]["kind"], "resource");
+    assert_eq!(copy["p0"]["roles"], json!({"required":true}));
+    assert_eq!(copy["p1"]["kind"], "location");
+    assert_eq!(copy["p1"]["roles"], json!({"optional":true}));
+    guests[1].role = AttendeeRole::Required;
+    let edited = reconcile_participants(Some(&stored), &guests).unwrap();
+    assert_eq!(edited["room"]["kind"], "location");
+    assert_eq!(edited["room"]["roles"], json!({"required":true}));
+}
+
+#[test]
 fn attendees_read_roles_from_jscalendar_roles() {
     let participants = serde_json::from_value(json!({
         "p1": {
@@ -4735,7 +4986,13 @@ fn attendees_read_roles_from_jscalendar_roles() {
 
     assert_eq!(attendees[0].role, AttendeeRole::Required);
     assert_eq!(attendees[1].role, AttendeeRole::Optional);
-    assert_eq!(attendees[2].role, AttendeeRole::Resource);
+    assert_eq!(attendees[2].kind, AttendeeKind::Resource);
+    assert_eq!(attendees[2].role, AttendeeRole::Required);
+    let mut edited = attendees.clone();
+    edited[2].role = AttendeeRole::Optional;
+    let participants = reconcile_participants(Some(&participants), &edited).unwrap();
+    assert_eq!(participants["p3"]["kind"], "resource");
+    assert_eq!(participants["p3"]["roles"], json!({"optional":true}));
     assert_eq!(attendees[3].role, AttendeeRole::Chair);
     assert_eq!(attendees[0].status, RsvpStatus::Accepted);
 }
@@ -4746,13 +5003,15 @@ fn participants_write_roles_to_jscalendar_roles() {
         EventAttendee {
             address: CalendarAddress::Email("required?tag+info@example.test".to_string()),
             name: None,
+            kind: AttendeeKind::Unknown,
             role: AttendeeRole::Required,
             status: RsvpStatus::NeedsAction,
         },
         EventAttendee {
             address: CalendarAddress::Email("room@example.test".to_string()),
             name: None,
-            role: AttendeeRole::Resource,
+            kind: AttendeeKind::Resource,
+            role: AttendeeRole::Required,
             status: RsvpStatus::Accepted,
         },
     ])
@@ -4763,13 +5022,11 @@ fn participants_write_roles_to_jscalendar_roles() {
         "mailto:required%3Ftag+info@example.test"
     );
     assert_eq!(
-        participants["p0"]["roles"]["attendee"].as_bool(),
+        participants["p0"]["roles"]["required"].as_bool(),
         Some(true)
     );
-    assert_eq!(
-        participants["p1"]["roles"]["resource"].as_bool(),
-        Some(true)
-    );
+    assert_eq!(participants["p1"]["kind"], "resource");
+    assert_eq!(participants["p1"]["roles"], json!({"required": true}));
     assert_eq!(participants["p0"]["expectReply"].as_bool(), Some(true));
     assert_eq!(participants["p1"]["expectReply"].as_bool(), Some(true));
 }
@@ -5005,12 +5262,14 @@ fn scheduling_regression_create_merges_equivalent_uri_organizer() {
             EventAttendee {
                 address: CalendarAddress::Uri("HTTPS://cal.example.test/users/ada".into()),
                 name: Some("Chair".into()),
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Chair,
                 status: RsvpStatus::Accepted,
             },
             EventAttendee {
                 address: CalendarAddress::Email("guest@example.test".into()),
                 name: None,
+                kind: AttendeeKind::Unknown,
                 role: AttendeeRole::Required,
                 status: RsvpStatus::NeedsAction,
             },

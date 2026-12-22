@@ -406,6 +406,13 @@ an RSVP value Graph has no action for are `Unsupported`; RSVP uses `accept`, `de
 Updates send sparse PATCH, scalar clears as null; an empty attendee list is
 sent as `[]` and clears attendees.
 
+Graph `resource` attendees and public calendar EWS `Resources` read as
+Resource with a Required role. Graph has one attendee type field. When
+copying a room or equipment, create writes `resource` so the booking
+survives. An edit requesting Optional or Chair for a booking returns
+`Unsupported` before I/O because Graph cannot store both. The shared
+[attendee rules](../types/calendar.md#attendee-roles) cover Informational.
+
 Contact and calendar patches accept `expected_version`. A read-minted Graph
 ETag of the matching object type goes out verbatim as `If-Match`, and a 412
 is `ConcurrencyConflict`; wrong-protocol and wrong-type versions are
