@@ -164,11 +164,8 @@ Lane resolution follows these rules:
   batch-level `Err` that would let the engine resend a refused,
   non-idempotent send.
 - **End of data refused**: recorded through `set_final_reply`, tagged
-  `DataFinal` (`BdatBody` over BDAT). An SMTP 5xx is RFC 5321's permanent
-  negative completion, and `derive_server` reads the error's `protocol`
-  field, which the translator stamps SMTP or LMTP, so a 554 at the
-  terminator derives `ProviderRefused` (see [error-model.md "Central
-  derivation"](../error-model.md#central-derivation)).
+  `DataFinal` (`BdatBody` over BDAT). A bare 554 at the terminator
+  derives `ProviderRefused` under the [reply class rules](#reply-classes).
 - **LMTP `Accepted` with no `Final` after the body started**: a programming
   bug, caught by `debug_assert!` in debug builds, falling back to an
   `Uncertain` lane in release.
@@ -180,14 +177,16 @@ correlation when several lanes share one reply text.
 ### Absence evidence
 
 Every SMTP `NotFound(Mailbox)` reads to the user as an unreachable
-recipient, but only `X.1.1` (the mailbox does not exist) has `Unqualified`
-absence evidence. These are `AbsenceEvidence::Ambiguous`:
+recipient, but only `5.1.1` (the mailbox does not exist) has `Unqualified`
+absence evidence. The translator leaves `RequestCause::NotFound.id` empty
+because the reply supplies prose, which belongs in support-only text.
+These refusals have `AbsenceEvidence::Ambiguous`:
 
 - a bare recipient 550 (RFC 5321: not found, no access, or policy)
 - 551 (user not local)
-- `X.1.2` (bad destination system)
-- `X.1.6` (mailbox moved)
-- a permanent recipient `X.4.4` (routing)
+- `5.1.2` (bad destination system)
+- `5.1.6` (mailbox moved)
+- a recipient `5.4.4` (routing)
 
 ## Account error translation
 
@@ -213,6 +212,20 @@ IMAP layer a stable `Unsupported(Send)` when a relay lacks FUTURERELEASE.
 `message_error_to_account_error(MessageError, Protocol)` is the boundary for
 builder-side validation failures; every variant maps to `Request(Malformed)`
 with `MessageError::Display` for both diagnostic copies.
+
+### Reply classes
+
+SMTP and LMTP use the three-digit reply class for recovery (RFC 5321
+section 4.2.1). `Response` accepts only matching enhanced codes.
+A 4xx asks the queue to retry, even for address or policy details.
+A 5xx ends the attempt permanently. A negative final reply settles
+acceptance even when the detail reports a conversion issue (`5.6.4`).
+
+An Outlook sender expects to learn that a full mailbox blocked delivery
+without delaying unrelated messages. For `5.2.2`, `5.3.1` and a 552 with
+a quota hint, `ServerCause::QuotaRefused` keeps the quota message and
+[ends automatic retries](../error-model.md#central-derivation).
+Transient quota and rate limits use `ThrottleScope::Account`.
 
 On the AUTH lane (`is_auth_lane`) reply codes change meaning:
 
@@ -247,8 +260,7 @@ transaction on one connection, and the id-bearing variants take typed
 account-surface ids, none of which is an SMTP envelope address. Batch lanes
 correlate through their `BatchItemId` and support-only recipient text.
 
-SMTP reply classifications of `RateLimited` or `QuotaExhausted` have
-`ThrottleScope::Account`. Enhanced status components are kept as
+Enhanced status components are kept as
 `EnhancedStatusCode::components: Option<(u8, u16, u16)>` (class, subject,
 detail), so machine consumers need no text parsing; the constructor derives
 the dotted diagnostic spelling from them. Fallback prose hints live in

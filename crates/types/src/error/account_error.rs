@@ -2,6 +2,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::sync::Arc;
 
+use super::builder::Classification;
 use super::cause::{AbsenceEvidence, CauseChain, PrimaryCause, RequestCause};
 use super::diagnostic::{
     DetailVisibility, DiagnosticInfo, SupportExportConsented, SupportExportInternal,
@@ -54,7 +55,7 @@ struct AccountErrorInner {
     protocol: Option<Protocol>,
     diagnostics: DiagnosticInfo,
     chain: CauseChain,
-    classification_cause_count: usize,
+    classification: Classification,
     message_key: &'static str,
     idempotency_override: Option<bool>,
     unsupported_reason: Option<UnsupportedReason>,
@@ -168,7 +169,10 @@ impl AccountError {
                     scope: scope.clone(),
                 }),
                 chain_extras: self.chain().iter().cloned().collect(),
-                classification_cause_count: self.inner.classification_cause_count + 1,
+                classification: Classification {
+                    cause_count: self.inner.classification.cause_count + 1,
+                    ..self.inner.classification
+                },
                 scope: Some(ErrorScope::Cursor(scope)),
                 operation: self.inner.operation,
                 provider: self.inner.provider,
@@ -206,7 +210,7 @@ impl AccountError {
                 protocol: parts.protocol,
                 diagnostics: parts.diagnostics,
                 chain: parts.chain,
-                classification_cause_count: parts.classification_cause_count,
+                classification: parts.classification,
                 message_key: parts.message_key,
                 idempotency_override: parts.idempotency_override,
                 unsupported_reason: parts.unsupported_reason,
@@ -293,7 +297,7 @@ impl AccountError {
             self.inner
                 .chain
                 .iter()
-                .take(self.inner.classification_cause_count),
+                .take(self.inner.classification.cause_count),
         )
     }
     /// Each failure with its own recovery, scope and budgets, including cleanup.
@@ -529,8 +533,9 @@ impl AccountError {
     ///
     /// Derived fields (`recovery`, `remediation`, `message_key`) are
     /// recomputed on `try_build()` using only the original classification
-    /// causes. Appended evidence does not participate. Builder overrides
-    /// (`idempotency_override`) and all primary throttle data and retry hints
+    /// causes, operation and protocol. An outer operation or protocol changes
+    /// the reported context only. Appended evidence does not participate.
+    /// The idempotency override, primary throttle data and retry hints
     /// survive the round-trip.
     #[must_use]
     pub fn into_builder(self) -> super::builder::AccountErrorBuilder {
@@ -547,7 +552,7 @@ impl AccountError {
             partial_commit: inner.partial_commit,
             primary_cause,
             chain_extras: causes,
-            classification_cause_count: inner.classification_cause_count,
+            classification: inner.classification,
             scope: inner.scope,
             operation: inner.operation,
             provider: inner.provider,
@@ -590,7 +595,7 @@ pub(crate) struct AccountErrorParts {
     pub protocol: Option<Protocol>,
     pub diagnostics: DiagnosticInfo,
     pub chain: CauseChain,
-    pub classification_cause_count: usize,
+    pub classification: Classification,
     pub message_key: &'static str,
     pub idempotency_override: Option<bool>,
     pub unsupported_reason: Option<UnsupportedReason>,

@@ -120,12 +120,21 @@ impl fmt::Display for AccountErrorBuildError {
 
 impl std::error::Error for AccountErrorBuildError {}
 
+/// Inputs fixed by the first build. Outer layers can name their own operation
+/// and protocol without changing replay safety or the meaning of a status.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Classification {
+    pub cause_count: usize,
+    pub operation: Option<AccountOperation>,
+    pub protocol: Option<Protocol>,
+}
+
 pub(crate) struct RebuildParts {
     pub original_error: Option<AccountError>,
     pub partial_commit: Option<Arc<PartialCommit>>,
     pub primary_cause: PrimaryCause,
     pub chain_extras: Vec<Cause>,
-    pub classification_cause_count: usize,
+    pub classification: Classification,
     pub scope: Option<ErrorScope>,
     pub operation: Option<AccountOperation>,
     pub provider: Option<Provider>,
@@ -145,7 +154,7 @@ pub struct AccountErrorBuilder {
     throttle_not_applicable: bool,
     primary_cause: PrimaryCause,
     chain_extras: Vec<Cause>,
-    classification_cause_count: Option<usize>,
+    classification: Option<Classification>,
     scope: Option<ErrorScope>,
     operation: Option<AccountOperation>,
     provider: Option<Provider>,
@@ -185,7 +194,7 @@ impl AccountErrorBuilder {
             throttle_not_applicable: false,
             primary_cause,
             chain_extras: Vec::new(),
-            classification_cause_count: None,
+            classification: None,
             scope: None,
             operation: None,
             provider: None,
@@ -218,7 +227,7 @@ impl AccountErrorBuilder {
             throttle_not_applicable: false,
             primary_cause: parts.primary_cause,
             chain_extras: parts.chain_extras,
-            classification_cause_count: Some(parts.classification_cause_count),
+            classification: Some(parts.classification),
             scope: parts.scope,
             operation: parts.operation,
             provider: parts.provider,
@@ -370,7 +379,8 @@ impl AccountErrorBuilder {
     }
 
     /// Decorate provider throttle evidence when the primary cause is rate-limit
-    /// or quota exhaustion. Other causes have no throttle payload to refine.
+    /// or transient quota exhaustion. A permanent quota refusal has no
+    /// throttle payload to refine.
     /// `try_build` rejects refinements on other primary causes. This cannot
     /// change the primary classification or redirect cursor recovery.
     #[must_use]
@@ -475,13 +485,15 @@ impl AccountErrorBuilder {
         // A fresh producer owns all supplied evidence. Decoration retains that
         // prefix across every rebuild: sibling failures and historical attempts
         // must stay visible without becoming evidence about this failure.
-        let classification_cause_count = self
-            .classification_cause_count
-            .unwrap_or_else(|| chain.iter().count());
+        let classification = self.classification.unwrap_or_else(|| Classification {
+            cause_count: chain.iter().count(),
+            operation: self.operation,
+            protocol: self.protocol,
+        });
         let classification_chain = CauseChain::try_new(
             chain
                 .iter()
-                .take(classification_cause_count)
+                .take(classification.cause_count)
                 .cloned()
                 .collect(),
         )
@@ -506,11 +518,11 @@ impl AccountErrorBuilder {
         let recovery = recovery::derive(
             &kind,
             self.scope.as_ref(),
-            self.operation,
+            classification.operation,
             &classification_chain,
             throttle_scope,
             self.idempotency_override,
-            self.protocol,
+            classification.protocol,
         );
         let leg_recovery = recovery.clone();
         let (partial_commit, recovery, headline) = if let Some(record) = self.partial_commit {
@@ -547,7 +559,7 @@ impl AccountErrorBuilder {
             protocol: self.protocol,
             diagnostics: self.diagnostics,
             chain,
-            classification_cause_count,
+            classification,
             message_key,
             idempotency_override: self.idempotency_override,
             unsupported_reason: self.unsupported_reason,
@@ -651,6 +663,73 @@ mod tests {
                 .try_build()
                 .unwrap();
             assert_eq!(error.recovery(), narrowed.recovery());
+        }
+    }
+
+    #[test]
+    fn decoration_preserves_recovery_when_protocol_changes() {
+        use crate::error::ServerCause;
+        for (from, to) in [
+            (Protocol::Smtp, Protocol::Graph),
+            (Protocol::Graph, Protocol::Lmtp),
+        ] {
+            let original =
+                AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::error(Some(554))))
+                    .protocol(from)
+                    .try_build()
+                    .unwrap();
+            for builder in [
+                original.clone().into_builder().protocol(to),
+                original
+                    .clone()
+                    .into_builder()
+                    .context(AccountErrorContext::new(None, to)),
+            ] {
+                let decorated = builder
+                    .try_build()
+                    .unwrap()
+                    .into_builder()
+                    .try_build()
+                    .unwrap();
+                assert_eq!(decorated.protocol(), Some(to));
+                assert_eq!(decorated.recovery(), original.recovery());
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_preserves_recovery_when_operation_changes() {
+        for op in [
+            Some(AccountOperation::Send),
+            Some(AccountOperation::Hydrate),
+            None,
+        ] {
+            let mut builder = AccountErrorBuilder::new(PrimaryCause::Transport(
+                TransportCause::new(TransportErrorKind::Network, None),
+            ))
+            .push_cause(Cause::Attempt(AttemptCause::new(
+                TransmissionState::InFlight,
+            )));
+            if let Some(op) = op {
+                builder = builder.operation(op);
+            }
+            let original = builder.try_build().unwrap();
+            let outer = if op == Some(AccountOperation::Send) {
+                AccountOperation::Hydrate
+            } else {
+                AccountOperation::Send
+            };
+            let decorated = original
+                .clone()
+                .into_builder()
+                .operation(outer)
+                .try_build()
+                .unwrap()
+                .into_builder()
+                .try_build()
+                .unwrap();
+            assert_eq!(decorated.operation(), Some(outer));
+            assert_eq!(decorated.recovery(), original.recovery());
         }
     }
 

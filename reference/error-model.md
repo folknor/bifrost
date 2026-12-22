@@ -36,9 +36,12 @@ It unwraps the Arc (clone-on-share), splits the chain into primary +
 extras, and returns a builder pre-loaded with the original
 primary `PrimaryCause`, top-level fields, and diagnostics. The builder exposes
 no kind-changing method. On this rebuilt builder, `push_cause` only appends
-secondary diagnostic evidence. The error retains the length of its original
-classification prefix across repeated rebuilds; derivation and transmission
-validation read only that prefix. On a fresh builder, all supplied causes
+secondary diagnostic evidence. The first build fixes the classification
+prefix, operation and protocol, including a missing operation or protocol.
+On rebuild, `operation`, `protocol` and `context` update the reported fields
+only. Relabeling an in-flight send as a read cannot make it safe to replay.
+Derivation and transmission validation read only the original prefix.
+On a fresh builder, all supplied causes
 participate in classification, including transmission and wire evidence.
 Multi-step writes attach a partial-commit record to the unchanged leaf.
 Rebuilt builders allow one attachment and preserve an existing record;
@@ -75,9 +78,8 @@ contexts choose the actual failing API once: Gmail, Calendar, People and Drive;
 Graph REST or EWS; SMTP or LMTP; IMAP, JMAP and DAV keep their own identities.
 Provider-neutral rendering errors acquire identity only at the account boundary.
 `ProtocolKind` cursor provenance converts exhaustively to `Protocol` inside
-`bifrost-types`. Server recovery reads the error's protocol field: SMTP and LMTP
-5xx replies are permanent refusals, while HTTP 5xx replies are transient.
-Optional wire diagnostics never supply a competing protocol identity. Contexts
+`bifrost-types`. [Server recovery](#central-derivation) uses the original
+protocol. Optional wire diagnostics never supply a competing identity. Contexts
 must preserve the failing leg when decorating errors from composed accounts.
 
 Local unsupported refusals may attach `UnsupportedReason` through
@@ -130,7 +132,7 @@ secondary wire layers; readers do not need to repeat that distinction.
 Setters are `#[must_use]` consuming-self decorators: operation, scope, provider,
 protocol, secondary evidence, diagnostics, idempotency, unsupported reason,
 partial commitment and `with_throttle`. A throttle refinement receives a
-`&mut Throttle` only for rate-limit and quota causes; `try_build` rejects a
+`&mut Throttle` only for rate limits and transient quota failures. `try_build` rejects a
 refinement on other causes with `ThrottleNotApplicable`. Local-hold provenance
 cannot be cleared by decoration.
 
@@ -424,11 +426,10 @@ account replacement carries it forward.
 ### Central derivation
 
 `recovery::derive(kind, scope, operation, chain, throttle_scope,
-idempotency_override)` is the single mapping. Two inputs come from
-outside the kind: `tx_state` = the first `Attempt` cause's
-`TransmissionState` (default `Unsent`), and `idempotent` =
-`idempotency_override` else `operation.is_idempotent()` (a `None`
-operation is treated idempotent). The rules at altitude (read
+idempotency_override, protocol)` is the single mapping. The first `Attempt`
+cause supplies `TransmissionState` (default `Unsent`). The idempotency
+override takes precedence over `operation.is_idempotent()`. A missing
+operation defaults to idempotent. The rules at altitude (read
 `derive_*` for exact rows):
 
 - **Transport(ProxyAuthentication)** -> terminal `ProxyCredentialsRejected`,
@@ -476,7 +477,9 @@ operation is treated idempotent). The rules at altitude (read
   `NoPermission { resource }`; `AccountDisabled` and
   `MailboxUnavailable(Permanent)` -> `ProviderRefused`;
   `MailboxUnavailable(Transient)` -> `Retry(SameRequest)`.
-- **Server** -> `Unavailable`/`RateLimited`/`QuotaExhausted` route
+- **Server** -> Primary cause `QuotaRefused` derives `ProviderRefused`
+  with the `QuotaExhausted` kind and message key. It has no throttle.
+  The `Unavailable`, `RateLimited` and `QuotaExhausted` causes route
   through `transient_retry_or_reconcile` (rate/quota propagate
   `throttle_scope` and the retry hint). A rate/quota response on an
   in-flight non-idempotent operation reconciles as `ThrottledMidFlight`
@@ -484,14 +487,10 @@ operation is treated idempotent). The rules at altitude (read
   delay still honor the provider signal. `Error { status }`: 5xx (or no
   numeric status while `InFlight`) is transient; everything else (4xx,
   IMAP `NO`/`BAD` not in-flight) -> `ProviderRefused`. The 5xx rule is
-  HTTP's, and it does not apply to an SMTP reply: RFC 5321 4.2.1 defines
-  the 5yz class as PERMANENT negative completion, so `derive_server` reads
-  the error's own `protocol` field (stamped by the failing leg's
-  `AccountErrorContext`) and derives an SMTP or LMTP 5xx as
-  `ProviderRefused`. Before that row a 554 at the end-of-data terminator
-  was `Retry(SameRequest)`: advice to resend a whole message body to a
-  server that had just permanently refused it. Pinned by
-  `an_smtp_5xx_is_a_permanent_refusal_not_a_retry`.
+  HTTP's. For an original protocol of SMTP or LMTP, `derive_server`
+  treats a 5xx `Error` as `ProviderRefused` (RFC 5321 section 4.2.1).
+  The [SMTP translator](smtp/errors.md#reply-classes) classifies specific
+  replies before the generic status fallback.
 - **SyncState** -> all `Engine(_)`: `CursorInvalid` -> `RestartScope`
   (scope required by the cause); `StrategyFailure` ->
   `DowngradeStrategy`; `ScopeCapabilityLost` ->
@@ -674,9 +673,8 @@ every constructor must state; there is no default. `Unqualified` means the
 producer adds nothing beyond the kind (every provider's ordinary not-found).
 `Ambiguous` means a server answered but the answer is documented to mean
 something other than absence as well: Exchange's EWS `ErrorItemNotFound`, which
-also covers denied access, and SMTP's bare 550 and 551 and the X.1.2, X.1.6 and
-recipient X.4.4 enhanced codes, which are routing or policy refusals (SMTP's
-X.1.1 says the mailbox does not exist and stays `Unqualified`). `Local` means no
+also covers denied access, and [SMTP routing or policy
+refusals](smtp/errors.md#absence-evidence). `Local` means no
 server reported the resource absent and the classification is the client's: a
 client-side refusal, absence rebuilt from a cursor, a ManageSieve update refused
 because the listing omitted the script, a JMAP scheduled send whose submission
@@ -700,9 +698,7 @@ elsewhere into an error on every move and delete, where an Outlook user expects
 it simply gone. The cause summary does not export it.
 
 `WireCause` preserves native diagnostic evidence. Its raw code does not
-classify the error or choose its protocol. The failing leg's protocol field
-chooses the meaning of numeric statuses: SMTP and LMTP 5xx replies are permanent
-refusals, unlike HTTP 5xx retries. Wire causes do not affect this decision. The native
+classify the error or choose its protocol. The native
 vocabulary preserved for support exports includes:
 `Graph(GraphSignal)`, `Jmap(JmapMethod)`, `Imap(ImapResponseCode)`,
 `Smtp(EnhancedStatusCode)`, `Gmail(GmailSignal)`, and

@@ -379,8 +379,6 @@ pub(crate) fn response_to_account_error(
     if let Some(text) = text_first {
         builder = builder.text(DiagnosticText::support_only(text));
     }
-    // Wire 4xx rate-limit text gets a throttle-scope hint so recovery can
-    // surface throttle scope. Default to ThrottleScope::Account.
     finish(builder)
 }
 
@@ -414,168 +412,98 @@ fn classify_enhanced(
     phase: Option<SmtpCommandPhase>,
     protocol: Protocol,
 ) -> Option<PrimaryCause> {
-    let class = code.class;
     let is_recipient_lane = matches!(phase, Some(SmtpCommandPhase::RcptTo));
     let is_auth_lane = matches!(phase, Some(SmtpCommandPhase::Auth { .. }));
     let status = u16::from(response.code());
-    // Class 2 inside an error path is a contract violation: a positive code
-    // appeared on a path that already classified as an error. Handle first so
-    // it does not fall through to the X.* arms.
-    if class == 2 {
-        return Some(contract_violation(response, protocol));
+    // Response accepts only enhanced codes matching the reply class. RFC
+    // 5321 section 4.2.1 makes that class decisive even when the detail
+    // normally means a permanent address, syntax or policy problem.
+    let detail = (code.subject, code.detail);
+    match code.class {
+        4 => {
+            return match detail {
+                (2, 1) => Some(PrimaryCause::Access(AccessCause::MailboxUnavailable {
+                    kind: MailboxUnavailableKind::Transient,
+                })),
+                (2, 2) | (3, 1) => Some(quota_exhausted()),
+                (4, 5) | (5, 3) | (7, 28) => Some(rate_limited()),
+                // RFC 4954 section 6. Only AUTH gives 4.7.0 the meaning
+                // "temporary authentication failure".
+                (7, 0) if is_auth_lane => Some(auth_refresh_transient()),
+                (7, 8) => Some(auth_refresh_transient()),
+                (7, 31..) if reply_mentions(response, RATE_HINTS) => Some(rate_limited()),
+                // Keep a named outage ahead of status fallbacks such as
+                // 452 (storage) and 454 (AUTH).
+                (3, 2) | (4, 0..=7) | (7, _) => Some(unavailable()),
+                _ => None,
+            };
+        }
+        5 => {}
+        _ => return Some(contract_violation(response, protocol)),
     }
-    match (class, code.subject, code.detail) {
-        // X.1 address status
-        (_, 1, 0) => None,
-        // The kind is a coarse "this recipient cannot be reached at that
-        // address" for all three, which is what an Outlook NDR shows and what
-        // the user acts on. Only X.1.1 (RFC 3463: the mailbox does not exist)
-        // says the mailbox is absent; X.1.2 (bad destination system) and
-        // X.1.6 (mailbox moved) are about routing, so their evidence is
-        // `Ambiguous`.
-        (_, 1, detail @ (1 | 2 | 6)) => Some(PrimaryCause::Request(RequestCause::NotFound {
-            what: ResourceKind::Mailbox,
-            id: response.message().next().map(str::to_owned),
-            evidence: if detail == 1 {
-                AbsenceEvidence::Unqualified
-            } else {
-                AbsenceEvidence::Ambiguous
-            },
+
+    match detail {
+        // An Outlook sender sees an unreachable recipient for all three.
+        // Only 5.1.1 says the mailbox is absent. A bad destination system
+        // or a moved mailbox is ambiguous.
+        (1, 1) => Some(unreachable_recipient(AbsenceEvidence::Unqualified)),
+        (1, 2 | 6) => Some(unreachable_recipient(AbsenceEvidence::Ambiguous)),
+        (1, 3 | 4 | 7 | 8) => Some(malformed(response)),
+        (2, 1) => Some(PrimaryCause::Access(AccessCause::MailboxUnavailable {
+            kind: MailboxUnavailableKind::Permanent,
         })),
-        (_, 1, 3 | 4 | 7 | 8) => Some(malformed(response)),
-        (_, 1, 5) => None,
-        // X.2 mailbox status
-        (_, 2, 0) => None,
-        (_, 2, 1) => Some(PrimaryCause::Access(AccessCause::MailboxUnavailable {
-            kind: if class == 5 {
-                MailboxUnavailableKind::Permanent
-            } else {
-                MailboxUnavailableKind::Transient
-            },
-        })),
-        (_, 2, 2) => Some(PrimaryCause::Server(ServerCause::QuotaExhausted {
-            throttle: Default::default(),
-            retry_hint: None,
-        })),
-        (_, 2, 3) => Some(malformed(response)),
-        (_, 2, 4) => None,
-        // X.3 mail system status
-        (_, 3, 0) => None,
-        (_, 3, 1) => Some(PrimaryCause::Server(ServerCause::QuotaExhausted {
-            throttle: Default::default(),
-            retry_hint: None,
-        })),
-        (_, 3, 2) => Some(PrimaryCause::Server(ServerCause::Unavailable {
-            retry_hint: None,
-        })),
-        (_, 3, 3) => Some(unsupported_send()),
-        (_, 3, 4) => Some(malformed(response)),
-        (_, 3, 5) => Some(server_error(u16::from(response.code()))),
-        // X.4 network and routing
-        (_, 4, 0) => Some(if class == 4 {
-            PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
-        } else {
-            server_error(u16::from(response.code()))
-        }),
-        (_, 4, 1..=3) => Some(PrimaryCause::Server(ServerCause::Unavailable {
-            retry_hint: None,
-        })),
-        // A permanent routing failure for a recipient reads to the user as
-        // an unreachable address, but it can name a directory fault for a
-        // valid mailbox (RFC 3463 X.4.4), so it is not evidence of absence.
-        (_, 4, 4) if class == 5 && is_recipient_lane => {
-            Some(PrimaryCause::Request(RequestCause::NotFound {
-                what: ResourceKind::Mailbox,
-                id: response.message().next().map(str::to_owned),
-                evidence: AbsenceEvidence::Ambiguous,
-            }))
-        }
-        (_, 4, 4) => Some(PrimaryCause::Server(ServerCause::Unavailable {
-            retry_hint: None,
-        })),
-        (_, 4, 5) => Some(PrimaryCause::Server(ServerCause::RateLimited {
-            throttle: Default::default(),
-            retry_hint: None,
-        })),
-        (_, 4, 6) => Some(server_error(u16::from(response.code()))),
-        (_, 4, 7) => Some(if class == 4 {
-            PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
-        } else {
-            server_error(u16::from(response.code()))
-        }),
-        // X.5 delivery protocol status
-        (_, 5, 0 | 1) => Some(contract_violation(response, protocol)),
-        (_, 5, 2) => Some(malformed(response)),
-        (_, 5, 3) => Some(PrimaryCause::Server(ServerCause::RateLimited {
-            throttle: Default::default(),
-            retry_hint: None,
-        })),
-        // RFC 4954 Section 6: `504 5.5.4` on the AUTH lane is "unrecognized
-        // authentication type" - the server refused the MECHANISM, and
-        // nothing about the request was malformed. The same X.5.4 subcode
-        // reached by `501` really is an invalid-argument syntax fault, so the
-        // reply code, not the phase alone, picks the arm.
-        (_, 5, 4) if is_auth_lane && status == 504 => Some(auth_mechanism_refused()),
-        (_, 5, 4) => Some(malformed(response)),
-        (_, 5, 5) => Some(unsupported_send()),
-        // X.6 content
-        (_, 6, 0 | 1 | 2 | 3 | 5) => Some(malformed(response)),
-        (_, 6, 4) => Some(PrimaryCause::Protocol {
-            kind: ProtocolErrorKind::PartialResponse,
-            wire: WireCause::MalformedResponse {
-                protocol,
-                detail: Some(diag_detail(response)),
-            },
-        }),
-        // X.7 security/policy
-        //
-        // RFC 4954 Section 6: `454 4.7.0` is "temporary authentication
-        // failure" - the server could not complete the exchange right now and
-        // invites a retry. `Server(Unavailable)` loses that it was AUTH that
-        // failed, and `PolicyBlocked` is terminal, which is the opposite
-        // answer. Only the transient class carries this meaning; `5.7.0`
-        // ("authentication required") stays a policy block.
-        (4, 7, 0) if is_auth_lane => Some(auth_refresh_transient()),
-        (_, 7, 0) => Some(policy_blocked()),
-        (_, 7, 1 | 2) => Some(permission_denied()),
-        (_, 7, 3..=6) => Some(policy_blocked()),
-        (_, 7, 7) => Some(malformed(response)),
-        (4, 7, 8) => Some(auth_refresh_transient()),
-        (5, 7, 8) => Some(auth_reauth()),
-        (_, 7, 9) => Some(policy_blocked()),
-        (_, 7, 10 | 11) => Some(policy_blocked()),
-        (_, 7, 12) => Some(auth_reauth()),
-        (_, 7, 13) => Some(PrimaryCause::Access(AccessCause::AccountDisabled)),
-        (_, 7, 14 | 15) => Some(policy_blocked()),
-        (_, 7, 16) => Some(malformed(response)),
-        (_, 7, 17 | 18) => Some(permission_denied()),
-        (_, 7, 19) => Some(PrimaryCause::Server(ServerCause::Unavailable {
-            retry_hint: None,
-        })),
-        (_, 7, 20..=22) => Some(malformed(response)),
-        (_, 7, 23..=26) => Some(policy_blocked()),
-        (_, 7, 27) => Some(malformed(response)),
-        (_, 7, 28) => Some(PrimaryCause::Server(ServerCause::RateLimited {
-            throttle: Default::default(),
-            retry_hint: None,
-        })),
-        (_, 7, 29) => Some(malformed(response)),
-        (_, 7, 30) => Some(policy_blocked()),
-        // X.7 fallback by class
-        (4, 7, _) => {
-            let throttled = reply_mentions(response, RATE_HINTS);
-            Some(if throttled {
-                PrimaryCause::Server(ServerCause::RateLimited {
-                    throttle: Default::default(),
-                    retry_hint: None,
-                })
-            } else {
-                PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
-            })
-        }
-        (5, 7, _) => Some(policy_blocked()),
+        // A sender expects a delivery failure naming the full mailbox,
+        // without resending the message or stalling mail to other people.
+        (2, 2) | (3, 1) => Some(PrimaryCause::Server(ServerCause::QuotaRefused)),
+        (2, 3) | (3, 4) => Some(malformed(response)),
+        (3, 3) => Some(unsupported_send()),
+        // A directory fault can prevent routing to a valid mailbox.
+        (4, 4) if is_recipient_lane => Some(unreachable_recipient(AbsenceEvidence::Ambiguous)),
+        // Even 5.6.4 is a definitive negative completion. A conversion
+        // detail does not put message acceptance in doubt.
+        (3, 2 | 5) | (4, 0..=7) | (5, 3) | (6, 4) | (7, 19 | 28) => Some(server_error(status)),
+        (5, 0 | 1) => Some(contract_violation(response, protocol)),
+        // RFC 4954 section 6. AUTH 504 rejects the mechanism, while
+        // 501 with the same enhanced detail rejects the argument.
+        (5, 4) if is_auth_lane && status == 504 => Some(auth_mechanism_refused()),
+        (5, 2 | 4) => Some(malformed(response)),
+        (5, 5) => Some(unsupported_send()),
+        (6, 0..=3 | 5) => Some(malformed(response)),
+        (7, 1 | 2 | 17 | 18) => Some(permission_denied()),
+        (7, 7 | 16 | 20..=22 | 27 | 29) => Some(malformed(response)),
+        (7, 8 | 12) => Some(auth_reauth()),
+        (7, 13) => Some(PrimaryCause::Access(AccessCause::AccountDisabled)),
+        (7, _) => Some(policy_blocked()),
         _ => None,
     }
+}
+
+fn unreachable_recipient(evidence: AbsenceEvidence) -> PrimaryCause {
+    // The reply is support-only prose. The batch lane identifies the
+    // recipient and this boundary has no resource id to supply.
+    PrimaryCause::Request(RequestCause::NotFound {
+        what: ResourceKind::Mailbox,
+        id: None,
+        evidence,
+    })
+}
+
+fn rate_limited() -> PrimaryCause {
+    PrimaryCause::Server(ServerCause::RateLimited {
+        throttle: Default::default(),
+        retry_hint: None,
+    })
+}
+
+fn quota_exhausted() -> PrimaryCause {
+    PrimaryCause::Server(ServerCause::QuotaExhausted {
+        throttle: Default::default(),
+        retry_hint: None,
+    })
+}
+
+fn unavailable() -> PrimaryCause {
+    PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
 }
 
 // These are fallback hints only: a recognized enhanced code wins first.
@@ -604,16 +532,9 @@ fn classify_status(
         // 454 is "TLS not available", 502/504 are command-not-implemented.
         454 if is_auth_lane => auth_refresh_transient(),
         502 | 504 if is_auth_lane => auth_mechanism_refused(),
-        421 | 450 | 451 | 455 => {
-            PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None })
-        }
         432 => auth_refresh_transient(),
-        452 => PrimaryCause::Server(ServerCause::QuotaExhausted {
-            throttle: Default::default(),
-            retry_hint: None,
-        }),
-        454 => PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None }),
-        400..=499 => PrimaryCause::Server(ServerCause::Unavailable { retry_hint: None }),
+        452 => quota_exhausted(),
+        400..=499 => unavailable(),
         500 | 501 => malformed(response),
         502 | 504 => unsupported_send(),
         503 => contract_violation(response, protocol),
@@ -623,33 +544,13 @@ fn classify_status(
         // found, no access, or command rejected for policy reasons)" and 551
         // is "user not local". The user still sees an unreachable recipient,
         // but neither reply is evidence the mailbox is absent.
-        550 => {
-            if is_recipient_lane {
-                PrimaryCause::Request(RequestCause::NotFound {
-                    what: ResourceKind::Mailbox,
-                    id: response.message().next().map(str::to_owned),
-                    evidence: AbsenceEvidence::Ambiguous,
-                })
-            } else {
-                permission_denied()
-            }
+        550 if is_recipient_lane => unreachable_recipient(AbsenceEvidence::Ambiguous),
+        550 => permission_denied(),
+        551 => unreachable_recipient(AbsenceEvidence::Ambiguous),
+        552 if reply_mentions(response, QUOTA_HINTS) => {
+            PrimaryCause::Server(ServerCause::QuotaRefused)
         }
-        551 => PrimaryCause::Request(RequestCause::NotFound {
-            what: ResourceKind::Mailbox,
-            id: response.message().next().map(str::to_owned),
-            evidence: AbsenceEvidence::Ambiguous,
-        }),
-        552 => {
-            if reply_mentions(response, QUOTA_HINTS) {
-                PrimaryCause::Server(ServerCause::QuotaExhausted {
-                    throttle: Default::default(),
-                    retry_hint: None,
-                })
-            } else {
-                malformed(response)
-            }
-        }
-        553 => malformed(response),
+        552 | 553 => malformed(response),
         554 => {
             if reply_mentions(response, POLICY_HINTS) {
                 policy_blocked()
@@ -777,6 +678,103 @@ mod tests {
 
     fn ctx_smtp_send() -> SmtpErrorContext {
         SmtpErrorContext::send(Dialect::Smtp)
+    }
+
+    #[test]
+    fn reply_class_transient_failures_keep_the_send_queued() {
+        for detail in [
+            "1.1", "1.2", "1.6", "1.3", "3.3", "3.5", "4.6", "5.0", "6.4", "7.0", "7.1", "7.2",
+            "7.12", "7.13",
+        ] {
+            let resp = response(
+                Severity::TransientNegativeCompletion,
+                Category::MailSystem,
+                Detail::Zero,
+                &[&format!("4.{detail} temporary failure")],
+            );
+            let error = response_to_account_error(
+                &resp,
+                &ctx_smtp_send(),
+                Some(SmtpCommandPhase::RcptTo),
+                None,
+            );
+            assert!(
+                matches!(
+                    error.recovery(),
+                    RecoveryClass::Retry(advice)
+                        if advice.disposition == bifrost_types::error::RetryDisposition::SameRequest
+                ),
+                "4.{detail}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_class_permanent_failures_never_resend_or_reconcile() {
+        for dialect in [Dialect::Smtp, Dialect::Lmtp] {
+            for text in [
+                "5.2.2 mailbox full",
+                "quota exceeded",
+                "5.3.1",
+                "5.3.2",
+                "5.4.1",
+                "5.4.2",
+                "5.4.3",
+                "5.4.4",
+                "5.4.5",
+                "5.5.3",
+                "5.6.4",
+                "5.7.19",
+                "5.7.28",
+            ] {
+                let resp = response(
+                    Severity::PermanentNegativeCompletion,
+                    Category::MailSystem,
+                    Detail::Two,
+                    &[text],
+                );
+                let error = response_to_account_error(
+                    &resp,
+                    &SmtpErrorContext::send(dialect),
+                    Some(SmtpCommandPhase::DataFinal),
+                    None,
+                );
+                assert_eq!(error.recovery(), &RecoveryClass::ProviderRefused, "{text}");
+                assert!(error.throttle_holds().is_empty());
+                assert!(error.telemetry_fields().throttle_scope.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn reply_class_recipient_prose_stays_in_support_text() {
+        for (digit, text) in [
+            (Detail::Zero, "5.1.1 missing user"),
+            (Detail::Zero, "5.4.4 no route"),
+            (Detail::Zero, "access denied"),
+            (Detail::One, "try elsewhere"),
+        ] {
+            let resp = response(
+                Severity::PermanentNegativeCompletion,
+                Category::MailSystem,
+                digit,
+                &[text],
+            );
+            let error = response_to_account_error(
+                &resp,
+                &ctx_smtp_send(),
+                Some(SmtpCommandPhase::RcptTo),
+                None,
+            );
+            assert!(
+                matches!(
+                    error.chain().outermost(),
+                    Cause::Request(RequestCause::NotFound { id: None, .. })
+                ),
+                "{text}"
+            );
+            assert!(support_text(&error).iter().any(|line| line == text));
+        }
     }
 
     #[test]
@@ -957,8 +955,7 @@ mod tests {
             account.telemetry_fields().throttle_scope,
             Some(ThrottleScope::Account)
         );
-        // Acknowledged + non-idempotent Send falls through to retry by table.
-        assert!(account.recovery().is_retryable() || account.recovery().requires_reconciliation());
+        assert!(account.recovery().is_retryable());
     }
 
     #[test]
@@ -1590,7 +1587,7 @@ mod tests {
             Severity::PermanentNegativeCompletion,
             Category::MailSystem,
             Detail::Four,
-            &["5.6.4 conversion required"],
+            &["5.5.1 invalid command"],
         );
         let enhanced_cause = classify_response(&enhanced_response, None, Protocol::Lmtp);
         assert!(matches!(

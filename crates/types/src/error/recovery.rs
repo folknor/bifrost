@@ -1,5 +1,5 @@
 #[cfg(test)]
-use crate::error::{ServerCause, WireCause};
+use crate::error::WireCause;
 use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
@@ -8,7 +8,7 @@ use crate::cursor::CursorScope;
 use crate::ids::{AccountId, FolderId, PrincipalId};
 
 use super::account_error::AccountError;
-use super::cause::{AccessCause, Cause, CauseChain, StateCause, TransmissionState};
+use super::cause::{AccessCause, Cause, CauseChain, ServerCause, StateCause, TransmissionState};
 use super::kind::{
     AccessErrorKind, AccountErrorKind, AuthErrorKind, MailboxUnavailableKind, ProtocolErrorKind,
     RequestErrorKind, ResourceKind, ServerErrorKind, SyncStateErrorKind, TransportErrorKind,
@@ -926,6 +926,11 @@ fn derive_server(
             retry_hint,
             throttle_scope,
         ),
+        ServerErrorKind::QuotaExhausted
+            if matches!(chain.outermost(), Cause::Server(ServerCause::QuotaRefused)) =>
+        {
+            RecoveryClass::ProviderRefused
+        }
         ServerErrorKind::QuotaExhausted => transient_retry_or_reconcile(
             tx_state,
             idempotent,
@@ -946,7 +951,7 @@ fn derive_server(
                 // permanent refusal at `DataFinal` derived `Retry(SameRequest)`
                 // and told the consumer to resend a whole message body to a
                 // server that had just permanently refused it. The protocol is
-                // supplied by the failing leg's error context. An enterprise
+                // fixed by the failing leg's first build. An enterprise
                 // user expects a permanent mail refusal to stay refused.
                 Some(500..=599) if !matches!(protocol, Some(Protocol::Smtp | Protocol::Lmtp)) => {
                     transient_retry_or_reconcile(

@@ -99,7 +99,9 @@ impl PrimaryCause {
             Self::Server(c) => AccountErrorKind::Server(match c {
                 ServerCause::Unavailable { .. } => ServerErrorKind::Unavailable,
                 ServerCause::RateLimited { .. } => ServerErrorKind::RateLimited,
-                ServerCause::QuotaExhausted { .. } => ServerErrorKind::QuotaExhausted,
+                ServerCause::QuotaExhausted { .. } | ServerCause::QuotaRefused => {
+                    ServerErrorKind::QuotaExhausted
+                }
                 ServerCause::Error { status, .. } => ServerErrorKind::Error { status: *status },
             }),
             Self::State(c) => match c {
@@ -680,6 +682,9 @@ pub enum ServerCause {
         retry_hint: Option<RetryHint>,
         throttle: Throttle,
     },
+    /// A definitive storage refusal. Keep the quota message for the sender
+    /// without delaying unrelated mail or retrying a rejected delivery.
+    QuotaRefused,
     /// A server failure the other variants do not name. `retry_hint` carries
     /// a `Retry-After` the response sent with it (an HTTP 500 can carry one):
     /// bifrost-net hands a long server wait up rather than sleeping it, so
@@ -708,6 +713,7 @@ impl ServerCause {
             | Self::RateLimited { retry_hint, .. }
             | Self::QuotaExhausted { retry_hint, .. }
             | Self::Error { retry_hint, .. } => *retry_hint,
+            Self::QuotaRefused => None,
         }
     }
 
@@ -715,9 +721,10 @@ impl ServerCause {
     pub(crate) fn status(&self) -> Option<u16> {
         match self {
             Self::Error { status, .. } => *status,
-            Self::Unavailable { .. } | Self::RateLimited { .. } | Self::QuotaExhausted { .. } => {
-                None
-            }
+            Self::Unavailable { .. }
+            | Self::RateLimited { .. }
+            | Self::QuotaExhausted { .. }
+            | Self::QuotaRefused => None,
         }
     }
 }
