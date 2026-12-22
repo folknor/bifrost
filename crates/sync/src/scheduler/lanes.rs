@@ -37,8 +37,10 @@ impl std::fmt::Debug for WorkItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WorkKind {
-    /// Live polling and push reconciliation, at the account priority.
+    /// Live polling at the account priority.
     Sync,
+    /// Push-triggered changes at Normal priority or higher.
+    PushReconcile,
     Mutation,
     /// Historical partitions and deferred inventory, below live work.
     Backfill,
@@ -50,6 +52,7 @@ impl WorkKind {
     pub(crate) fn class(self) -> bifrost_types::WorkClass {
         match self {
             Self::Backfill => bifrost_types::WorkClass::Backfill,
+            Self::PushReconcile => bifrost_types::WorkClass::PushReconcile,
             Self::Sync | Self::Mutation => bifrost_types::WorkClass::Live,
         }
     }
@@ -58,11 +61,11 @@ impl WorkKind {
         self.class().priority(account_priority)
     }
 
-    // Live and historical work share one budget class so a permit is always
+    // Polls, push and history share one budget class so a permit is always
     // handed to the best lane, regardless of which kind queued first.
     pub(crate) fn budget_kind(self) -> Self {
         match self {
-            Self::Backfill => Self::Sync,
+            Self::Backfill | Self::PushReconcile => Self::Sync,
             other => other,
         }
     }
@@ -182,6 +185,7 @@ mod tests {
 
     #[test]
     fn work_kind_lanes_keep_live_priority_and_lower_inventory() {
+        assert_eq!(WorkKind::PushReconcile.budget_kind(), WorkKind::Sync);
         for (account, backfill) in [
             (Priority::Foreground, Priority::Background),
             (Priority::Normal, Priority::Background),

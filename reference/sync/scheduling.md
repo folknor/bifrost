@@ -27,23 +27,28 @@ never spend a grant. This keeps starvation relief tied to actual service, as a
 user waiting for background work expects.
 
 Lane selection combines account priority and work kind for both admission
-and submitted work items. Live polls, push reconciliation and mutations retain
-the account lane. Backfill partitions, backfill barrier walks and deferred
-inventory use `WorkKind::Backfill`: Foreground and Normal accounts run this
-work in Background; Background and Bulk accounts run it in Bulk. Live sync
-and backfill share the sync budget class, so an older backfill waiter cannot
-reserve its own acquisition ahead of a later live poll. The starvation guard
-still applies, and running work is not interrupted. A stream that releases
-its permit under queue pressure readmits as the kind it was first admitted
-as (`StreamAdmission::kind`), so a deferred inventory walk does not come back
-in the live lane.
+and submitted work items. Live polls and mutations retain the account lane.
+Push reconciliation has a [`Normal` priority floor](../types/account.md#work-class)
+so new mail can pass queued history even on a Bulk account.
+
+Backfill partitions, backfill barrier walks and deferred inventory use
+`WorkKind::Backfill`. Foreground and Normal accounts run this work in
+Background. Background and Bulk accounts run it in Bulk. Polls,
+push reconciliation and backfill share the sync budget class. An older
+backfill waiter cannot reserve a permit ahead of a higher-priority drive.
+The starvation guard still applies, and running work is not interrupted.
+A stream that releases its permit under queue pressure keeps its original
+kind on readmission (`StreamAdmission::kind`). A deferred inventory walk
+therefore stays in the backfill lane.
 
 The mapping is `bifrost_types::WorkClass::priority` (`WorkKind::class`), the
 same rule `bifrost-net` ranks HTTP requests by, so the engine's lane and the
 transport's queue position agree. The engine opens every account through
 `ClassedAccount`, whose operations run as the class installed when the engine
-constructs them, else `Live`. Backfill partitions and deferred inventory walks
-install `Backfill` around the walk; the passthrough doors (`message_hydrate`,
+constructs them, else `Live`. The reconciler uses `WorkKind::PushReconcile`
+for admission and readmission and scopes the change drive to its class.
+Backfill partitions and deferred inventory walks install `Backfill` around
+the walk. The passthrough doors (`message_hydrate`,
 `open_blob`, the direct mutations and the rest) construct their operation as
 `Interactive`, which ranks ahead of all engine work in net admission and may
 use its reserved unit. Mutations submitted through the bulk pipeline run as

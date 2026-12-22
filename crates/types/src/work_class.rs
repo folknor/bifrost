@@ -41,9 +41,11 @@ pub enum WorkClass {
     /// Always [`Priority::Foreground`], whatever the account's priority, and
     /// the only class that may use the capacity `bifrost-net` reserves.
     Interactive,
-    /// Keeping the account current: live change polling, push reconciliation,
-    /// queued mutations. Runs at the account's priority.
+    /// Live change polling and queued mutations run at the account's priority.
     Live,
+    /// Changes after a push hint. Users expect new mail ahead of queued
+    /// history even on a low-priority account. Keep Foreground when set.
+    PushReconcile,
     /// Historical partitions and cold-start inventory. Runs below the
     /// account's live work.
     Backfill,
@@ -61,6 +63,10 @@ impl WorkClass {
         match self {
             Self::Interactive => Priority::Foreground,
             Self::Live => account,
+            Self::PushReconcile => match account {
+                Priority::Foreground => Priority::Foreground,
+                _ => Priority::Normal,
+            },
             Self::Backfill => match account {
                 Priority::Background | Priority::Bulk => Priority::Bulk,
                 _ => Priority::Background,
@@ -242,17 +248,17 @@ mod tests {
 
     #[test]
     fn class_priority_is_the_one_lane_rule() {
-        for (account, backfill) in [
-            (Priority::Foreground, Priority::Background),
-            (Priority::Normal, Priority::Background),
-            (Priority::Background, Priority::Bulk),
-            (Priority::Bulk, Priority::Bulk),
+        use Priority::{Background, Bulk, Foreground, Normal};
+
+        for (account, push, backfill) in [
+            (Foreground, Foreground, Background),
+            (Normal, Normal, Background),
+            (Background, Normal, Bulk),
+            (Bulk, Normal, Bulk),
         ] {
-            assert_eq!(
-                WorkClass::Interactive.priority(account),
-                Priority::Foreground
-            );
+            assert_eq!(WorkClass::Interactive.priority(account), Foreground);
             assert_eq!(WorkClass::Live.priority(account), account);
+            assert_eq!(WorkClass::PushReconcile.priority(account), push);
             assert_eq!(WorkClass::Backfill.priority(account), backfill);
         }
     }

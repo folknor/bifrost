@@ -187,17 +187,18 @@ claim; uploads and downloads are scoped separately per RFC 8620.
 ## Request priority
 
 A backfill must not starve the message a user opens, and both are requests
-on one account, so every request has a `bifrost_types::WorkClass`
-(`Interactive`, `Live`, `Backfill`). Its standing is the class applied to the
+on one account, so every request has a
+[`bifrost_types::WorkClass`](../types/account.md#work-class).
+Its standing is the class applied to the
 account priority (`WorkClass::priority`, the rule the sync lanes use),
 resolved when the request enters admission and kept across retries and
 hops. The class is `RequestBuilder::work_class` if set, else the class
 installed around the first poll, else `Interactive`. `WorkClass::scope`
 installs it per poll, so it reaches inline provider requests but not a
-`tokio::spawn`; provider push maintenance scopes itself `Live`. The engine
-runs its calls through `ClassedAccount`: `Live`, `Backfill` for a walk
-admitted as backfill, `Interactive` in a passthrough door. `AccountNet::priority` starts at
-`Normal`.
+`tokio::spawn`. Provider push maintenance scopes itself `Live`. The engine
+runs its calls through `ClassedAccount` and selects `PushReconcile` for
+push-triggered changes. See [sync scheduling](../sync/scheduling.md)
+for the other classes. `AccountNet::priority` starts at `Normal`.
 
 Both queues order by net-core's `precedence` module, which IMAP's session
 pool also uses:

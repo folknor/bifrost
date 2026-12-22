@@ -109,10 +109,14 @@ recovery again when capacity returns.
 
 ## Work class
 
-`WorkClass` (`work_class.rs`: `Interactive`, `Live`, `Backfill`) says what a
-provider call serves. `WorkClass::priority(account)` is the one rule turning
-it and the account priority into an admission priority, used by the sync
-engine's lanes and `bifrost-net`'s HTTP queues.
+`WorkClass` (`work_class.rs`) identifies the purpose of a provider call.
+The sync engine and `bifrost-net` both use `WorkClass::priority(account)`
+to choose an admission priority from the class and account priority.
+
+`PushReconcile` gives changes after a push hint at least `Normal` priority
+and preserves `Foreground`. Users expect new mail ahead of historical
+downloads even on a low-priority account. Only `Interactive` requests can
+use reserved capacity.
 
 The class is ambient: a thread-local installed for each poll by
 `WorkClass::scope` and `scope_stream` (for a synchronous call, by

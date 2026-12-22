@@ -249,7 +249,8 @@ impl Scheduler {
     ///
     /// `priority` is the account priority. Backfill runs in Background for
     /// Foreground/Normal accounts and Bulk for Background/Bulk accounts.
-    /// Live sync and mutations retain the account lane.
+    /// Polls and mutations retain the account lane. Push reconciliation
+    /// runs at Normal or the account's Foreground priority.
     ///
     /// The request waits in a scheduler-owned lane, so it counts against
     /// `lane_capacity` for its whole wait and a later higher-priority

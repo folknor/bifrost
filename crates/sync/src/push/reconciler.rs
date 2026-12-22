@@ -317,9 +317,12 @@ impl Reconciler {
                             current: &account_swap, control: &control, scheduler: &scheduler,
                             throttles: &throttles, account_id: &account_id, shutdown: &shutdown,
                         };
+                        // Keep the same priority floor on admission, readmission
+                        // after queue pressure and every inline provider request.
+                        let kind = crate::scheduler::WorkKind::PushReconcile;
                         let admitted = match gate.admit_drive(
                             bifrost_types::ThrottleWork::Scope(&scope),
-                            crate::scheduler::WorkKind::Sync,
+                            kind,
                         ).await {
                             Ok(admitted) => admitted,
                             Err(refusal) => return Err(refusal),
@@ -342,7 +345,7 @@ impl Reconciler {
                         );
                         let pace_cursors = Arc::clone(&cursors);
                         let pace_scope = scope.clone();
-                        let outcome = crate::multiplexer::changes::drive_changes_stream_admitted(
+                        let drive = crate::multiplexer::changes::drive_changes_stream_admitted(
                             account,
                             scope,
                             cursor,
@@ -356,11 +359,11 @@ impl Reconciler {
                                 account_id: &account_id,
                                 control: &control,
                                 permit: Some(admitted.permit),
-                                kind: crate::scheduler::WorkKind::Sync,
+                                kind,
                             }),
                             Some(leased),
-                        )
-                        .await;
+                        );
+                        let outcome = kind.class().scope(drive).await;
                         // Publish a hinted server wait while the lease is
                         // still held, so the poller queued on it cannot slip
                         // a drive in before the server asked.
@@ -616,12 +619,15 @@ pub fn scopes_for_hint(registry: &CursorRegistry, hint: &HintPayload) -> Vec<Cur
 mod tests {
     use super::*;
     use crate::push::{PendingPush, PushIngress};
-    use bifrost_types::{FolderId, MembershipScope};
+    use bifrost_net_core::precedence::Precedence;
+    use bifrost_types::{FolderId, MembershipScope, Priority, WorkClass};
     use tracing::instrument::WithSubscriber as _;
     fn scope(name: &str) -> CursorScope {
         CursorScope::Folder(FolderId(name.into()))
     }
     struct Harness {
+        scheduler: crate::scheduler::Scheduler,
+        calls: Arc<std::sync::Mutex<Vec<WorkClass>>>,
         ingress: Arc<PushIngress>,
         boundary: crate::cancel::Boundary,
         shutdown: CancellationToken,
@@ -631,20 +637,31 @@ mod tests {
     impl Harness {
         fn new(parked: bool, missing: bool, refused: bool, worker: tracing::Span) -> Self {
             let account_id = AccountId("retained-work".into());
-            let account: Arc<dyn Account> =
-                Arc::new(crate::test_common::StubAccount::new(vec![scope("one")]));
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = Arc::clone(&calls);
+            let mut stub = crate::test_common::StubAccount::new(vec![scope("one")]);
+            stub.lanes.changes.changes_stream = Some(Arc::new(move |_| {
+                let seen = Arc::clone(&seen);
+                Box::pin(futures::stream::poll_fn(move |_| {
+                    seen.lock().unwrap().push(WorkClass::current());
+                    std::task::Poll::Ready(None)
+                }))
+            }));
+            let account = bifrost_types::ClassedAccount::wrap(Arc::new(stub));
             let cursors = Arc::new(CursorRegistry::new());
             if !missing {
                 cursors.put(crate::test_common::cursor_for(&scope("one"), b"live"));
             }
             let (boundary, view) = crate::cancel::Boundary::new();
-            let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+            let (priority, _) = tokio::sync::watch::channel(Priority::Bulk);
             let (bandwidth, _) = tokio::sync::watch::channel(None);
             let control =
                 SyncControl::new(account_id.clone(), boundary.clone(), priority, bandwidth);
             let (reopen_tx, _) = tokio::sync::mpsc::channel::<ReopenRequest>(8);
-            let gate =
-                crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget::default());
+            let gate = crate::scheduler::BudgetGate::new(crate::scheduler::ConcurrencyBudget {
+                global: 1,
+                ..Default::default()
+            });
             gate.register(account_id.clone());
             let scheduler =
                 crate::scheduler::Scheduler::new(crate::types::SchedulerConfig::default(), gate);
@@ -671,7 +688,7 @@ mod tests {
                 control,
                 reopen_tx: reopen_tx.into(),
                 throttles: Arc::new(crate::throttle::ThrottleBucket::new()),
-                scheduler,
+                scheduler: scheduler.clone(),
                 account_generation: tokio::sync::watch::channel(
                     crate::types::Incarnation::initial_generation(),
                 )
@@ -685,6 +702,8 @@ mod tests {
                     .with_current_subscriber(),
             );
             Self {
+                scheduler,
+                calls,
                 ingress,
                 boundary,
                 shutdown,
@@ -704,6 +723,35 @@ mod tests {
             self.shutdown.cancel();
             self.task.await.expect("reconciler joins");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bulk_push_reconciliation_gets_normal_priority_in_both_queues() {
+        let harness = Harness::new(false, false, false, tracing::Span::none());
+        let held = harness
+            .scheduler
+            .budget()
+            .acquire(&AccountId("busy".into()), crate::scheduler::WorkKind::Sync)
+            .await
+            .expect("hold the only global permit");
+        harness.ingress.request_full();
+        harness.settle().await;
+        let queued = harness.scheduler.admission_snapshot();
+        drop(held);
+        harness.settle().await;
+        let calls = harness.calls.lock().unwrap().clone();
+        harness.close().await;
+
+        let lane = queued
+            .iter()
+            .find(|lane| lane.depth == 1)
+            .expect("queued drive");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(lane.priority, Priority::Normal);
+        assert_eq!(
+            Precedence::new(calls[0], Priority::Bulk),
+            Precedence::new(WorkClass::Live, Priority::Normal)
+        );
     }
 
     #[tokio::test(start_paused = true)]
