@@ -25,6 +25,7 @@
 
 use std::collections::HashSet;
 
+use crate::TransferEncoding;
 use crate::entity::{MediaTypeEncodings, OutboundEncoding};
 use crate::header::HeaderMap;
 use crate::media_type::MediaType;
@@ -70,7 +71,7 @@ impl std::error::Error for Unclassifiable {}
 ///
 /// [`Unclassifiable`] when the exposed structure exceeds the scan bounds.
 pub fn scan_wire_requirements(raw: &[u8]) -> Result<WireRequirements, Unclassifiable> {
-    Ok(Scan::read(raw, false)?.requirements)
+    Scan::requirements_at(raw, 0)
 }
 
 /// A serialized message that cannot be submitted as provided.
@@ -82,6 +83,8 @@ pub enum InvalidWireMessage {
     Nul,
     LineEnding,
     LineTooLong,
+    NonAsciiSevenBit,
+    WiderChildEncoding,
 }
 
 impl std::fmt::Display for InvalidWireMessage {
@@ -92,6 +95,10 @@ impl std::fmt::Display for InvalidWireMessage {
             Self::Nul => f.write_str("message contains a NUL octet in text framing"),
             Self::LineEnding => f.write_str("message contains a bare CR or LF"),
             Self::LineTooLong => f.write_str("message contains a line longer than 998 octets"),
+            Self::NonAsciiSevenBit => f.write_str("non-ASCII octet in a 7bit MIME body"),
+            Self::WiderChildEncoding => {
+                f.write_str("MIME part declares a wider transfer encoding than its enclosing body")
+            }
         }
     }
 }
@@ -100,8 +107,9 @@ impl std::error::Error for InvalidWireMessage {}
 
 /// Classify a serialized message and check its physical SMTP representation.
 ///
-/// A MIME binary declaration or explicit BINARYMIME transport permits arbitrary
-/// body octets. Exposed headers still require valid UTF-8 and text framing.
+/// BINARYMIME relaxes transaction framing only. Each exposed MIME body
+/// must still fit its transfer domain and every enclosing domain.
+/// Exposed headers require valid UTF-8 and text framing.
 /// A final unterminated line is allowed so the transport can supply its CRLF.
 ///
 /// # Errors
@@ -112,11 +120,16 @@ pub fn validate_wire_message(
     raw: &[u8],
     explicit_binary: bool,
 ) -> Result<WireRequirements, InvalidWireMessage> {
-    let scan = Scan::read(raw, true).map_err(|_| InvalidWireMessage::Unclassifiable)?;
-    if let Some(error) = scan.header_error {
+    let mut scan = Scan::new(true);
+    let domain = scan
+        .entity(raw, Implicit::Text, 0, Domain::Binary)
+        .map_err(|_| InvalidWireMessage::Unclassifiable)?;
+    if let Some(error) = scan.header_error.or(scan.body_error) {
         return Err(error);
     }
-    if !explicit_binary && !scan.requirements.binary {
+    // A text domain already checked the entire root body. Only an
+    // unrestricted root can still need the transport's line checks.
+    if domain == Domain::Binary && !explicit_binary && !scan.requirements.binary {
         validate_text_lines(raw)?;
     }
     Ok(scan.requirements)
@@ -145,34 +158,43 @@ enum Implicit {
     Rfc822,
 }
 
+/// RFC 2045 section 6.2, ordered by the octets each domain permits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Domain {
+    SevenBit,
+    EightBit,
+    Binary,
+}
+
 struct Scan {
     requirements: WireRequirements,
     entities: usize,
-    validate_headers: bool,
+    validate: bool,
     header_error: Option<InvalidWireMessage>,
+    body_error: Option<InvalidWireMessage>,
 }
 
 impl Scan {
-    fn read(raw: &[u8], validate_headers: bool) -> Result<Self, Unclassifiable> {
-        Self::read_at(raw, validate_headers, 0)
-    }
-
-    /// Scan `raw` as an entity that sits `depth` levels down in the
-    /// message, so the depth bound counts the levels above it.
-    fn read_at(raw: &[u8], validate_headers: bool, depth: usize) -> Result<Self, Unclassifiable> {
-        let mut scan = Self {
+    fn new(validate: bool) -> Self {
+        Self {
             requirements: WireRequirements::default(),
             entities: 0,
-            validate_headers,
+            validate,
             header_error: None,
-        };
-        scan.entity(raw, Implicit::Text, depth)?;
-        Ok(scan)
+            body_error: None,
+        }
+    }
+
+    /// Count the enclosing levels against the message's depth bound.
+    fn requirements_at(raw: &[u8], depth: usize) -> Result<WireRequirements, Unclassifiable> {
+        let mut scan = Self::new(false);
+        scan.entity(raw, Implicit::Text, depth, Domain::Binary)?;
+        Ok(scan.requirements)
     }
 
     fn header(&mut self, raw: &[u8]) {
         self.requirements.utf8_headers |= !raw.is_ascii();
-        if self.validate_headers && self.header_error.is_none() {
+        if self.validate && self.header_error.is_none() {
             self.header_error = if std::str::from_utf8(raw).is_err() {
                 Some(InvalidWireMessage::HeaderUtf8)
             } else {
@@ -186,7 +208,8 @@ impl Scan {
         raw: &[u8],
         default: Implicit,
         depth: usize,
-    ) -> Result<(), Unclassifiable> {
+        enclosing: Domain,
+    ) -> Result<Domain, Unclassifiable> {
         self.entities += 1;
         if depth > MAX_DEPTH || self.entities > MAX_ENTITIES {
             return Err(Unclassifiable);
@@ -195,23 +218,9 @@ impl Scan {
         self.header(&raw[..split.header.len() + split.separator.len()]);
         let headers = HeaderMap::parse(split.header);
         let body = split.body;
-        // Every Content-Transfer-Encoding field, comments read as comments.
-        // A duplicate field is resolved by no rule a receiver shares, so the
-        // scan honours each: any `binary` needs BINARYMIME, and any identity
-        // reading exposes the body.
-        let mut encodings = headers
-            .get_all("content-transfer-encoding")
-            .map(|value| tokenize(value).0.to_ascii_lowercase())
-            .peekable();
-        let mut identity = encodings.peek().is_none();
-        for encoding in encodings {
-            if encoding == "binary" {
-                self.requirements.binary = true;
-            }
-            identity |= matches!(encoding.as_str(), "7bit" | "8bit" | "binary");
-        }
+        let (domain, identity) = self.transfer_domain(&headers, body, depth, enclosing);
         if !identity {
-            return Ok(());
+            return Ok(domain);
         }
         let framing = Framing::read(&headers, default);
         // Each reading rescans the body, which the entity count does not
@@ -231,18 +240,73 @@ impl Scan {
             };
             for boundary in &framing.boundaries {
                 for part in multipart_parts(body, boundary.as_bytes()) {
-                    self.entity(part, child_default, depth + 1)?;
+                    self.entity(part, child_default, depth + 1, domain)?;
                 }
             }
         }
         if framing.encapsulated {
-            self.entity(body, Implicit::Text, depth + 1)?;
+            self.entity(body, Implicit::Text, depth + 1, domain)?;
         }
         // The whole body is a header section (RFC 6533 section 4.3).
         if framing.global_headers {
             self.header(body);
         }
-        Ok(())
+        Ok(domain)
+    }
+
+    fn transfer_domain(
+        &mut self,
+        headers: &HeaderMap,
+        body: &[u8],
+        depth: usize,
+        enclosing: Domain,
+    ) -> (Domain, bool) {
+        // Every reading counts. A binary declaration selects transport,
+        // but the bytes must satisfy even the narrowest duplicate field.
+        let mut encodings = headers
+            .get_all("content-transfer-encoding")
+            .map(|value| TransferEncoding::from_token(&tokenize(value).0))
+            .peekable();
+        let mut identity = encodings.peek().is_none();
+        // MIME defaults to 7bit (RFC 2045 section 6.1). A raw message
+        // without MIME-Version or a transfer label can use local conventions
+        // (section 4), including an explicit BINARYMIME send.
+        let mut domain = if identity && (depth > 0 || headers.get("mime-version").is_some()) {
+            Domain::SevenBit
+        } else {
+            enclosing
+        };
+        for encoding in encodings {
+            let (declared, exposed) = match encoding {
+                TransferEncoding::SevenBit => (Domain::SevenBit, true),
+                TransferEncoding::EightBit => (Domain::EightBit, true),
+                TransferEncoding::Binary => (Domain::Binary, true),
+                TransferEncoding::Base64 | TransferEncoding::QuotedPrintable => {
+                    (Domain::SevenBit, false)
+                }
+                TransferEncoding::Unknown => continue,
+            };
+            self.requirements.binary |= declared == Domain::Binary;
+            identity |= exposed;
+            if self.validate && declared > enclosing {
+                self.body_error
+                    .get_or_insert(InvalidWireMessage::WiderChildEncoding);
+            }
+            domain = domain.min(declared);
+        }
+        // Only a narrower domain adds work. The enclosing body already
+        // includes the child's headers, preamble, delimiters and epilogue.
+        // Check encoded bytes even when their decoded structure is opaque.
+        if self.validate && self.body_error.is_none() && domain < enclosing {
+            self.body_error = if domain == Domain::SevenBit && !body.is_ascii() {
+                Some(InvalidWireMessage::NonAsciiSevenBit)
+            } else if enclosing == Domain::Binary {
+                validate_text_lines(body).err()
+            } else {
+                None
+            };
+        }
+        (domain, identity)
     }
 }
 
@@ -389,8 +453,7 @@ impl Framing {
 pub(crate) fn opaque_entity_sendable(raw: &[u8], depth: usize) -> bool {
     let mut entities = 0;
     conforming_entity(raw, Implicit::Text, depth, &mut entities)
-        && Scan::read_at(raw, false, depth)
-            .is_ok_and(|scan| !scan.requirements.binary && !scan.requirements.utf8_headers)
+        && Scan::requirements_at(raw, depth).is_ok_and(|wire| !wire.binary && !wire.utf8_headers)
 }
 
 /// One entity under the conforming reading, inside a 7bit container:
@@ -641,6 +704,58 @@ mod tests {
 
     fn scan(raw: &str) -> WireRequirements {
         scan_wire_requirements(raw.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn transfer_domains_cover_child_declarations_even_for_ascii_payloads() {
+        for (parent, child) in [("7bit", "8bit"), ("8bit", "binary")] {
+            let raw = format!(
+                "Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: {parent}\r\n\r\n\
+                 --b\r\nContent-Transfer-Encoding: {child}\r\n\r\nascii\r\n--b--\r\n"
+            );
+            assert_eq!(scan(&raw).binary, child == "binary");
+            assert_eq!(
+                validate_wire_message(raw.as_bytes(), false),
+                Err(InvalidWireMessage::WiderChildEncoding)
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_domains_count_headers_in_the_parent_body_only() {
+        let raw = "Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: 8bit\r\n\r\n\
+                   --b\r\nContent-Description: caf\u{e9}\r\nContent-Transfer-Encoding: 7bit\r\n\r\n\
+                   ascii\r\n--b--\r\n";
+        assert!(
+            validate_wire_message(raw.as_bytes(), false)
+                .unwrap()
+                .utf8_headers
+        );
+        let narrow = raw.replace("8bit", "7bit");
+        assert_eq!(
+            validate_wire_message(narrow.as_bytes(), false),
+            Err(InvalidWireMessage::NonAsciiSevenBit)
+        );
+    }
+
+    #[test]
+    fn transfer_domains_apply_with_binary_transport() {
+        for raw in [
+            b"Content-Transfer-Encoding: binary\r\nContent-Transfer-Encoding: 7BIT (x)\r\n\r\n\xff".as_slice(),
+            b"Content-Transfer-Encoding: base64\r\n\r\n\xff",
+            b"Content-Transfer-Encoding: quoted-printable\r\n\r\n\xff",
+            b"MIME-Version: 1.0\r\n\r\n\xff",
+            b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: binary\r\n\r\n\
+              --b\r\n\r\n\0\r\n--b--\r\n",
+            b"Content-Type: message/global\r\nContent-Transfer-Encoding: binary\r\n\r\n\
+              Content-Transfer-Encoding: 8bit\r\n\r\n\0",
+        ] {
+            assert!(validate_wire_message(raw, true).is_err(), "{raw:?}");
+        }
+        let mixed = b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: binary\r\n\r\n\
+                      --b\r\nContent-Transfer-Encoding: 8bit\r\n\r\ncaf\xe9\r\n\
+                      --b\r\nContent-Transfer-Encoding: binary\r\n\r\n\0\r\n--b--\r\n";
+        assert!(validate_wire_message(mixed, false).unwrap().binary);
     }
 
     #[test]

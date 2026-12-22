@@ -921,10 +921,8 @@ mod connector_tests {
             true,
             true,
         );
-        let transcripts = std::sync::Mutex::new(VecDeque::from([
-            setup_only.clone(),
-            probe.clone(),
-        ]));
+        let transcripts =
+            std::sync::Mutex::new(VecDeque::from([setup_only.clone(), probe.clone()]));
         let transport = AsyncSmtpTransport::builder_dangerous("invalid")
             .hello_name(ClientId::Domain("client".into()))
             .password("user", "pass")

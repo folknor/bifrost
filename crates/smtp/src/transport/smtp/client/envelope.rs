@@ -561,6 +561,34 @@ mod tests {
     }
 
     #[test]
+    fn transfer_domains_are_checked_before_mail_from() {
+        let info = server(
+            "250-smtp.example\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",
+        );
+        let options = SendOptions::new();
+        rejects(
+            &info,
+            &options,
+            b"Content-Transfer-Encoding: 7bit\r\n\r\ncaf\xe9",
+            "7bit",
+        );
+        rejects(
+            &info,
+            &options,
+            b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: binary\r\n\r\n\
+              --b\r\nContent-Transfer-Encoding: binary\r\n\r\n\0\r\n\
+              --b\r\nContent-Transfer-Encoding: 7bit\r\n\r\na\0b\r\n--b--\r\n",
+            "NUL octet",
+        );
+        rejects(
+            &info,
+            &options.mail_parameter(MailParameter::Body(MailBodyParameter::BinaryMime)),
+            b"Content-Transfer-Encoding: 8bit\r\n\r\na\nb",
+            "bare CR or LF",
+        );
+    }
+
+    #[test]
     fn malformed_wire_octets_are_refused_on_every_send_path() {
         let info = server(
             "250-smtp.example\r\n250-CHUNKING\r\n250-BINARYMIME\r\n250-8BITMIME\r\n250 SMTPUTF8\r\n",

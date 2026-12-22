@@ -447,11 +447,24 @@ and returns `Unclassifiable` past the bound rather than a partial answer, since
 an unread part could hide an all-ASCII binary declaration.
 
 On every send path bifrost-smtp uses `validate_wire_message`, which shares
-that scan and also checks exposed header sections for UTF-8 and valid text
-framing. It checks the entire serialized message for NUL, bare CR or LF
-and lines over 998 octets when neither its MIME requirements nor the
-explicit transport option select BINARYMIME. See "Requirements read off the
-message bytes" in reference/smtp/protocol.md.
+that scan and checks exposed headers for UTF-8 and text framing. Text
+framing excludes NUL, bare CR or LF and lines over 998 octets. It applies
+to the whole message unless a declaration or transport option selects
+BINARYMIME. See [SMTP message requirements](smtp/protocol.md#requirements-read-off-the-message-bytes).
+
+Even on BINARYMIME, each exposed body must fit its transfer domain (RFC
+2045 sections 6.1, 6.2 and 6.4). The `8bit` domain requires text framing.
+The `7bit` domain also requires ASCII, including the encoded bytes of
+base64 and quoted-printable bodies. The scan checks the wire domain
+without decoding those bodies. A container's body includes its children's
+headers. Each child declaration must fit the container's domain even
+when the current payload is ASCII.
+
+Nested entities and messages with MIME-Version default to `7bit`. A raw
+root with neither MIME-Version nor a transfer label keeps the transport's
+octet rules (RFC 2045 section 4). This lets callers send legacy messages
+without rewriting them. When labels repeat, the bytes must satisfy every
+recognized label, so a binary declaration can't excuse malformed text.
 
 The scan classifies the union of every structure a receiver could read an
 entity as, since a reading it skipped could hide a `binary` declaration and

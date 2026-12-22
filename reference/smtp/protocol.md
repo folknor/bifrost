@@ -426,8 +426,10 @@ which forwards only `send_raw`, correct. The scan drives these decisions:
 
 The same preflight validates the physical bytes. For 7BIT and 8BITMIME it
 refuses NUL, bare CR or LF, and lines over 998 octets (before DATA dot
-transparency). Every exposed header section must be valid UTF-8 and use
-text framing, BINARYMIME included. DATA and batch text BDAT may still
+transparency). Even with BINARYMIME, every exposed header section must use
+UTF-8 and text framing. Each MIME body must fit its own transfer encoding
+and the enclosing body's encoding. A binary attachment therefore can't
+excuse a NUL in a text sibling. DATA and batch text BDAT may still
 supply a missing final CRLF. A malformed message is `invalid_input` before
 `MAIL FROM`: a send queue user expects to repair the message rather than
 retry it or have it silently changed in transit.

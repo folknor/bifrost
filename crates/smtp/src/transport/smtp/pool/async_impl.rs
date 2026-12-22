@@ -242,10 +242,12 @@ impl Pool {
         {
             return Err(error::transport_shutdown());
         }
-        self.client.connection(
-            #[cfg(feature = "tracing")]
-            &self.span,
-        ).await
+        self.client
+            .connection(
+                #[cfg(feature = "tracing")]
+                &self.span,
+            )
+            .await
     }
 
     pub(crate) async fn connection(self: &Arc<Self>) -> Result<PooledConnection, Error> {
