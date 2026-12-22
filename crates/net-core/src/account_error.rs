@@ -53,7 +53,7 @@ pub fn token_source_account_error(
     protocol: Protocol,
     operation: AccountOperation,
 ) -> AccountError {
-    into_account_error_with_throttle_scope(
+    into_account_error(
         error,
         NetErrorContext {
             provider: None,
@@ -73,7 +73,7 @@ pub fn token_source_account_error(
 /// Pass `HttpErrorPolicy` for provider status overrides and a throttle budget;
 /// an `Option<ThrottleScope>` selects the common HTTP table without a budget.
 #[must_use]
-pub fn into_account_error_with_throttle_scope(
+pub fn into_account_error(
     error: Error,
     ctx: NetErrorContext,
     policy: impl Into<HttpErrorPolicy>,
@@ -952,7 +952,7 @@ mod retry_hint_tests {
 
     #[test]
     fn unexpected_response_is_an_acknowledged_contract_violation() {
-        let error = into_account_error_with_throttle_scope(
+        let error = into_account_error(
             Error::UnexpectedResponse {
                 response: FinalResponse {
                     status: StatusCode::NOT_MODIFIED,
@@ -1012,7 +1012,7 @@ mod retry_hint_tests {
             },
         ];
         for error in errors {
-            let error = into_account_error_with_throttle_scope(
+            let error = into_account_error(
                 error,
                 NetErrorContext {
                     provider: None,
@@ -1037,7 +1037,7 @@ mod refresh_deadline_tests {
     #[test]
     fn refresh_transport_failure_preserves_outer_quiet_deadline() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1234);
-        let error = into_account_error_with_throttle_scope(
+        let error = into_account_error(
             Error::RefreshFailed {
                 retry_after: Some(RetryHint::At(at)),
                 source: std::sync::Arc::new(Error::Timeout {
@@ -1078,14 +1078,14 @@ mod explicit_throttle_scope_tests {
             retry_after: None,
         };
 
-        let unscoped = into_account_error_with_throttle_scope(error, ctx.clone(), None);
+        let unscoped = into_account_error(error, ctx.clone(), None);
         assert_eq!(
             unscoped.telemetry_fields().throttle_scope,
             None,
             "an explicit lack of caller policy must not infer a throttle scope"
         );
 
-        let scoped = into_account_error_with_throttle_scope(
+        let scoped = into_account_error(
             Error::Status {
                 code: StatusCode::TOO_MANY_REQUESTS,
                 body: Bytes::new(),
@@ -1128,7 +1128,7 @@ mod safe_constructor_tests {
                 source: Some(Box::new(std::io::Error::other(marker))),
             },
         ] {
-            let error = into_account_error_with_throttle_scope(
+            let error = into_account_error(
                 error,
                 NetErrorContext {
                     provider: None,

@@ -284,16 +284,17 @@ exhaustively pinned by
 ## RecoveryClass
 
 `recovery.rs`. `RecoveryClass` (`#[non_exhaustive]`) is the consumer's
-dispatch surface. Four mutually-exclusive, exhaustive helpers partition
-it (proven by `recovery_helpers_are_mutually_exclusive_and_exhaustive`):
+dispatch surface. Five mutually exclusive helpers cover all recovery classes
+(`recovery_helpers_are_mutually_exclusive_and_exhaustive`).
 
-- `is_retryable()` -> `Retry(RetryAdvice)`.
-- `requires_reconciliation()` -> `Reconcile(ReconcileAdvice)`.
-- `requires_engine_action()` -> `Engine(EngineDirective)`.
-- `is_terminal()` - an explicit match over the terminal variants (`AuthLost`,
-  `ProxyCredentialsRejected`, `NeedsAdminConsent`, `NeedsPolicyChange`, `NoPermission`,
-  `Unsupported`, `ClientBug`, `ProviderContractViolation`,
-  `ProviderRefused`, `UnknownPermanent`, `InternalFailure`).
+- `is_retryable()` matches `Retry(RetryAdvice)`.
+- `requires_reconciliation()` matches `Reconcile(ReconcileAdvice)`.
+- `requires_engine_action()` matches `Engine(EngineDirective)`.
+- `is_cancelled()` matches `Cancelled` for a closed account or ended control wait.
+- `is_fatal()` matches permanent failures, including those requiring user action.
+
+`is_terminal()` combines cancellation and fatal failure. Both stop automatic
+work. A user closing an account expects no permanent failure alert.
 
 `EngineDirective`: `RestartScope(CursorScope)`, `RestartAccount`,
 `DowngradeStrategy(StrategyDowngrade)`,
@@ -373,14 +374,9 @@ contacts limits per app per mailbox, so a tenant hold paused mailboxes the
 provider never throttled; Graph emits `Account` and stamps the mailbox budget
 where it can attribute the request.
 
-`Fatal(AccountError)` is the terminal-only newtype. `TryFrom` accepts
-iff `recovery().is_terminal()`, returning the error back on the `Err`
-arm otherwise. `Fatal` is the type-system collapse point that enforces
-"the engine has nothing left to try": every terminal `RecoveryClass`
-variant funnels into one carrier. The engine does not ship a built-in
-operator-notification queue or permanent-failure dashboard - both
-terminal arms emit a structured `TelemetryView` `warn!`; any operator
-queue is the consumer's to build off the broadcast
+`Fatal::try_from` accepts an `AccountError` only when
+`recovery().is_fatal()` holds. It returns the original error otherwise.
+Use this conversion to select failures for operator reporting from
 `SyncEvent::Terminated`.
 
 `RemediationAction` (operator-facing suggestion, derived by `suggest`):
@@ -425,7 +421,7 @@ account replacement carries it forward.
 
 ### Central derivation
 
-`recovery::derive(kind, scope, operation, chain, throttle_scope,
+`recovery::derive(kind, operation, chain, throttle_scope,
 idempotency_override, protocol)` is the single mapping. The first `Attempt`
 cause supplies `TransmissionState` (default `Unsent`). The idempotency
 override takes precedence over `operation.is_idempotent()`. A missing
@@ -701,11 +697,11 @@ it simply gone. The cause summary does not export it.
 classify the error or choose its protocol. The native
 vocabulary preserved for support exports includes:
 `Graph(GraphSignal)`, `Jmap(JmapMethod)`, `Imap(ImapResponseCode)`,
-`Smtp(EnhancedStatusCode)`, `Gmail(GmailSignal)`, and
+`Smtp(EnhancedStatusCode)`, `Gmail(GoogleSignal)`, and
 `MalformedResponse { protocol, detail }`. These provider vocabularies live in
 `bifrost-types` on purpose, as the typed vocabulary a consumer branches on
 without depending on each provider crate; a new provider code is a change
-there. `GraphSignal`, `JmapMethod` and `GmailSignal` are each declared once
+there. `GraphSignal`, `JmapMethod` and `GoogleSignal` are each declared once
 (variant, canonical spelling, known aliases), which generates their public
 `code()`, `from_code()` and `KNOWN`, so the two directions cannot drift; the
 Graph and Google crates decode through `from_code()` and keep only their own
@@ -968,12 +964,12 @@ conversion. Engine keys keep principals separate from containers.
 count and the fields written, so the count cannot drift from the body
 across the variable-width cursor shapes - a drift that self-describing
 JSON hides but length-prefixed formats turn into corrupt output.
-`AccountOperation` is the large
-`#[non_exhaustive]` operation enum; its exhaustive `is_idempotent()` table
-requires an explicit replay classification for each new operation. It is the
-default idempotency source `derive` consults when no explicit
-`idempotency_override` is supplied. This is a logical-operation recovery
-policy, not proof that every HTTP leg of that operation is replayable.
+The `account_operations!` declaration defines `AccountOperation` and assigns
+each operation a stable ledger tag, replay policy and absent-target policy.
+Replay policy determines `is_idempotent()` and
+`reconcile_dedupes_by_client_id()`. The former supplies the default to
+`derive` when the producer omits `idempotency_override`. It covers the
+logical operation. Individual HTTP legs have their own replay policies.
 An event/contact update can contain a MOVE or conditional create-PUT; its
 request failures narrow through net evidence, and multi-step writes derive
 operation recovery through their partial-commit record.
@@ -994,8 +990,9 @@ mapper, whose acknowledged retry rule remains unchanged.
 ## Warning is outside the error model
 
 `warning.rs`. `Warning` is advisory: it never aborts a stream or instructs
-replay of its successful parent operation. Alongside diagnostic text it carries
-optional `scope`, originating `error: AccountError`, and `strategy_downgrade`.
+replay of its successful parent operation. Each warning has a `WarningKind`
+and diagnostic text. It can include a `scope` and an originating
+`error: AccountError`.
 The error retains its recovery class, remediation and consent-controlled
 cause chain; consumers may inspect it without reclassifying the warning as an
 operation failure. Explicit warning scope takes precedence over the error's
@@ -1005,8 +1002,15 @@ Discovery's skip lane is `WarningKind::ScopeSkipped` with this classified
 evidence, using the same scope/error vocabulary as `SkippedScope` in pages and
 factory results. A delegate outage must leave primary mail usable while still
 letting an enterprise user distinguish retryable downtime from a revoked grant.
-`StrategyDowngraded` carries `StrategyDowngrade` for IMAP transitions, including
-a direct QRESYNC-to-Basic fallback. `UidCountMismatch` carries both counts;
+
+`StrategyDowngraded(StrategyDowngrade)` names the sync fallback, including
+a direct QRESYNC-to-Basic transition. `UnsupportedFlags { flags }` lists the
+requested flag tokens the provider cannot express. Read the per-item
+outcomes to learn which writes succeeded. Graph reports
+[public-folder limits and incomplete repairs](graph/public-folders.md#baseline-cap-and-encoding)
+separately so a consumer can tell when deletions stop propagating.
+
+`UidCountMismatch` includes both counts.
 `NotifyRefused` retains the classified refusal. Engine advisories use
 `WarningKind::Engine(EngineNotice)`, with bounded cases and counts for recovery
 budgets, scope disable/downgrade, operator override, barriers, incomplete coverage,
@@ -1236,7 +1240,7 @@ not clear durable sync state.
 
 Non-mail Google errors use Provider::Google and Protocol::{GoogleCalendar,
 GooglePeople, GoogleDrive}, with matching WireCause variants retaining the
-structured Google reason vocabulary currently represented by GmailSignal. Gmail
+shared `GoogleSignal` vocabulary. Gmail
 retains its existing provider, protocol and wire identities.
 
 ManageSieve failures on an IMAP account use `Protocol::ManageSieve`, so a server
@@ -1271,9 +1275,10 @@ An injected watch has no incarnation identity and retains unstamped routing.
 
 `cursor::CursorDecodeFault::builder` is the shared classification owner for
 protocol-tag mismatch, future/retired payload layout, malformed payload, scope
-mismatch and account identity mismatch. All but a readable scope mismatch use
-`SyncState(SchemaIncompatible)`; a scope mismatch carries its required `CursorScope` in
-`CursorDecodeFault::ScopeMismatch { scope }` and builds `CursorInvalid`. Rebuilding unreadable durable state, including dependent
+mismatch and account identity mismatch. A readable scope mismatch, and a
+retired layout its provider declared scope-local, carry their `CursorScope` in
+`ScopeMismatch { scope }` and `RetiredScope { scope }` and build
+`CursorInvalid`; every other fault uses `SyncState(SchemaIncompatible)`. Rebuilding unreadable durable state, including dependent
 backfill state, is preferable to silent gaps for an enterprise user. Account
 identity mismatch clears account state because none of its retained scopes can
 safely consume another account's token. These are local durable-state faults,

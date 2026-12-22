@@ -13,9 +13,18 @@ needed. The format otherwise follows
 
 - `Container::selectable` and `with_selectable` expose whether a container can
   be opened for reading. The constructor defaults to selectable.
+- `cursor::PayloadSchema` lets a provider declare what each cursor payload
+  version bump means: migrate the payload, reset the scope, or reset the
+  account.
+- `InventoryEvent::Position`, `InventoryEvent::PositionRefused` and
+  `Account::inventory_partition_resume` let an account continue an interrupted
+  partition walk. JMAP and Gmail mail backfills do.
 
 #### Changed
 
+- `OpaqueChangeState::open` is replaced by `PayloadSchema::open`.
+  `PayloadSchema::new` alone keeps its behavior of resetting the account for
+  every older version.
 - Defines the shared `References` header contract every account crate now
   reads and writes through.
 - Validates the grammar of a caller-chosen Message-ID.

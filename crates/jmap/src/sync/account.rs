@@ -669,6 +669,29 @@ fn describe_cursor_support(cursor: &ChangeCursor) -> CursorDescriptor {
     }
 }
 
+impl JmapAccount {
+    /// One partition walk, from its start or from a position it reported.
+    fn partition_walk(
+        &self,
+        scope: CursorScope,
+        partition: InventoryPartition,
+        from: Option<&bifrost_types::OpaqueProgressBytes>,
+    ) -> AccountStream<InventoryEvent> {
+        if self.is_unregistered_foreign_scope(&scope) {
+            let domain = bifrost_types::CoverageDomain::full(scope.clone());
+            let err =
+                super::error::unregistered_foreign_scope(scope, AccountOperation::SyncInventory);
+            return Box::pin(
+                async_stream::stream! { yield super::error::terminated(err); }
+                    .map(bifrost_types::lift_complete_walk(domain)),
+            );
+        }
+        let mail = self.slot_for_scope(&scope).clone();
+        let owner = self.owner_of_scope(&scope);
+        inventory::partition_events(mail.mail, mail.limits, scope, partition, owner, from)
+    }
+}
+
 impl Account for JmapAccount {
     fn protocol(&self) -> bifrost_types::Protocol {
         bifrost_types::Protocol::Jmap
@@ -815,29 +838,16 @@ impl Account for JmapAccount {
         scope: CursorScope,
         partition: InventoryPartition,
     ) -> AccountStream<InventoryEvent> {
-        if self.is_unregistered_foreign_scope(&scope) {
-            let domain = bifrost_types::CoverageDomain::full(scope.clone());
-            let err =
-                super::error::unregistered_foreign_scope(scope, AccountOperation::SyncInventory);
-            return Box::pin(
-                async_stream::stream! { yield super::error::terminated(err); }
-                    .map(bifrost_types::lift_complete_walk(domain)),
-            );
-        }
-        let mail = self.slot_for_scope(&scope).clone();
-        let owner = self.owner_of_scope(&scope);
-        // The domain is the PARTITION's extent, not the scope's. A partition
-        // that finished cleanly proves nothing about its neighbours, and a
-        // full-scope claim here would discharge their debt for free.
-        //
-        // `uid_validity` is unused: JMAP advertises `Time` / `PageCount`
-        // partitioning, never `Uid`, so the UID arm is unreachable from this
-        // account.
-        let domain = bifrost_types::CoverageDomain::for_partition(scope.clone(), &partition);
-        Box::pin(
-            inventory::stream_partition(mail.mail, mail.limits, scope, partition, owner)
-                .map(bifrost_types::lift_complete_walk(domain)),
-        )
+        self.partition_walk(scope, partition, None)
+    }
+
+    fn inventory_partition_resume(
+        &self,
+        scope: CursorScope,
+        partition: InventoryPartition,
+        position: bifrost_types::OpaqueProgressBytes,
+    ) -> AccountStream<InventoryEvent> {
+        self.partition_walk(scope, partition, Some(&position))
     }
 
     fn get_stream(

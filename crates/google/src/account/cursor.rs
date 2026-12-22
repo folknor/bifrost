@@ -11,6 +11,7 @@ use bifrost_types::{ChangeCursor, CursorScope, OpaqueChangeState, ProtocolKind};
 use serde::{Deserialize, Serialize};
 
 use bifrost_types::CursorDecodeFault;
+use bifrost_types::cursor::PayloadSchema;
 
 use crate::error::{Error, GmailLocalError};
 
@@ -44,7 +45,14 @@ pub(super) fn absence_proven_by_cursor_bridge(
 
 pub(crate) const GMAIL_PROTOCOL: ProtocolKind = ProtocolKind::Gmail;
 pub(crate) const GMAIL_ENVELOPE_VERSION: u32 = 1;
+/// Part of layout 1, frozen. A layout change bumps `GMAIL_ENVELOPE_VERSION`,
+/// the only version whose retired values [`PAYLOAD`] can give a meaning to.
 const GMAIL_SCHEMA_VERSION: u8 = 1;
+/// The first layout: no retired version exists to describe.
+const PAYLOAD: PayloadSchema = PayloadSchema::new(
+    GMAIL_PROTOCOL,
+    bifrost_types::PayloadVersion::new(GMAIL_ENVELOPE_VERSION),
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GmailChangeState {
@@ -73,15 +81,14 @@ pub(crate) fn encode_gmail_state(state: &GmailChangeState) -> OpaqueChangeState 
 }
 
 pub(crate) fn decode_gmail_state(state: &OpaqueChangeState) -> Result<GmailChangeState, Error> {
-    let bytes = state
-        .open(
-            GMAIL_PROTOCOL,
-            bifrost_types::PayloadVersion::new(GMAIL_ENVELOPE_VERSION),
-        )
+    // Gmail has one cursor, for the whole account.
+    let view = PAYLOAD
+        .open_state(&CursorScope::Account, state, None)
         .map_err(|fault| {
             let detail = format!("Gmail cursor header: {fault:?}");
             cursor_error(fault, detail)
         })?;
+    let bytes = &*view.bytes;
     // Read the payload's schema discriminator before the layout it selects:
     // a newer schema may reshape the other fields, and must still report as
     // a future version rather than as malformed bytes.
@@ -188,6 +195,16 @@ mod tests {
         let cursor = cursor_from_state(opaque);
         assert_eq!(cursor.scope, CursorScope::Account);
         assert!(cursor.advanced_through.is_none());
+    }
+
+    /// The stored bytes of layout 1. The inner discriminator is written out:
+    /// moving it would retire rows without going through the envelope version.
+    #[test]
+    fn layout_one_is_frozen() {
+        let opaque = encode_gmail_state(&GmailChangeState::new(12345, "a@example.test"));
+        assert_eq!(opaque.envelope_version.get(), 1);
+        let bytes = br#"{"history_id":12345,"profile_email":"a@example.test","schema_version":1}"#;
+        assert_eq!(opaque.bytes, bytes);
     }
 
     #[test]

@@ -133,16 +133,61 @@ impl BackfillPlan {
         }
     }
 
+    /// Where the first partition of this plan's walk continues, from the
+    /// durably-persisted (consumer-acked) row. The default is its beginning.
+    ///
+    /// Only a plan of ONE partition continues inside it, when the row names
+    /// that partition and carries a position the provider reported. The row
+    /// was acknowledged, so the consumer holds everything before the position
+    /// and the ledger holds the debt of that prefix. A plan of several
+    /// partitions has one selected row and cannot tell which earlier windows
+    /// it vouches for.
+    ///
+    /// A continued walk proves nothing about its prefix, so ground only a
+    /// covering walk can settle needs the whole walk: an unwaived barrier, or,
+    /// once the earlier walk had reached its end, debt no repair can close.
+    /// Repairable debt does not force it. The walk then lists its end again
+    /// and offers the completion marker again, which lands once the repair
+    /// lane has closed the debt. An enterprise user whose mailbox holds one
+    /// unreadable message does not expect hours of history to be read again
+    /// each time the client starts.
+    pub(crate) fn resume_position(
+        &self,
+        stored: Option<&BackfillCheckpoint>,
+        ledger: &crate::cursor::DebtLedger,
+        scope: &CursorScope,
+    ) -> super::WalkProgress {
+        use crate::backfill::partitioner::WindowMark;
+        let (BackfillPlan::Fixed(partitions), Some(stored)) = (self, stored) else {
+            return super::WalkProgress::default();
+        };
+        let ([partition], (mark, Some(position))) = (
+            partitions.as_slice(),
+            WindowMark::split(stored.progress_marker.as_ref()),
+        ) else {
+            return super::WalkProgress::default();
+        };
+        if stored.partition != partition.durable_key()
+            || ledger
+                .barriers()
+                .any(|barrier| barrier.domain.scope == *scope && !barrier.policy.is_waived())
+            || (mark == WindowMark::Closed && needs_covering_proof(ledger, scope))
+        {
+            return super::WalkProgress::default();
+        }
+        super::WalkProgress::resuming(position, stored.progress.items_done)
+    }
+
     /// Turn the durably-persisted (consumer-acked) checkpoint into a
     /// resume decision.
     ///
-    /// A fixed plan's partitions are a known finite set with no positional
-    /// "resume from here", so its durable signal is binary: the completion
-    /// marker is present (skip the whole plan) or it is not (walk every
-    /// partition; re-emitting acked pages is idempotent, so a crash
-    /// mid-plan simply re-walks). An open-ended page walk resumes after the
-    /// furthest durably-checkpointed window instead of re-paginating from
-    /// page 0 on every re-attach.
+    /// A fixed plan's partitions are a known finite set, so its durable signal
+    /// is binary: the completion marker is present (skip the whole plan) or it
+    /// is not (walk every partition; re-emitting acked pages is idempotent).
+    /// Where the walk of a single partition continues is
+    /// [`Self::resume_position`]'s answer. An open-ended page walk resumes
+    /// after the furthest durably-checkpointed window instead of re-paginating
+    /// from page 0 on every re-attach.
     pub(crate) fn resume(self, stored: Option<&BackfillCheckpoint>) -> ScopeResume {
         match self {
             BackfillPlan::Fixed(partitions) => {
@@ -169,6 +214,19 @@ impl BackfillPlan {
     pub(crate) fn walk_from_scratch(self) -> ScopeResume {
         self.resume(None)
     }
+}
+
+/// Whether `scope` owes debt no automatic repair will be asked to close: the
+/// entry is no longer retried, or one of its sightings names no repair route.
+fn needs_covering_proof(ledger: &crate::cursor::DebtLedger, scope: &CursorScope) -> bool {
+    ledger.entries().any(|entry| {
+        entry.blocks_completion()
+            && entry.observations().iter().any(|seen| {
+                seen.domain.scope == *scope
+                    && (seen.target.is_none()
+                        || !matches!(entry.policy, crate::cursor::EntryPolicy::Automatic))
+            })
+    })
 }
 
 /// A reminted region has no meaningful numeric overlap with its successor.
@@ -397,6 +455,81 @@ mod tests {
             crate::backfill::partitioner::partition_key(&bifrost_types::InventoryPartition::Full);
         let ck = checkpoint_on(key, 7);
         assert_eq!(open_pages_resume(Some(&ck)), OpenPagesResume::ResumeFrom(0));
+    }
+
+    /// When a stored position is used, and when only the whole walk can settle
+    /// what the scope owes.
+    #[test]
+    fn a_single_partition_resumes_unless_its_debt_needs_the_whole_walk() {
+        use crate::backfill::WalkProgress;
+        use crate::backfill::partitioner::{WindowMark, partition_key};
+        use bifrost_types::{
+            CoverageDomain, InventoryCoverageReport, InventoryObligation, ObligationKey,
+        };
+        let scope = CursorScope::Type(ObjectType::Email);
+        let position = bifrost_types::OpaqueProgressBytes(b"p".to_vec());
+        let row = |closed| {
+            let mut row = checkpoint_on(partition_key(&InventoryPartition::Full), 7);
+            row.progress_marker = Some(WindowMark::marker_at(closed, Some(&position)));
+            row
+        };
+        let full = BackfillPlan::Fixed(vec![InventoryPartition::Full]);
+        let resumed = WalkProgress::resuming(position.clone(), 7);
+        let whole = WalkProgress::default();
+        let mut ledger = crate::cursor::DebtLedger::new();
+        let at = |plan: &BackfillPlan, row: &BackfillCheckpoint, ledger: &_| {
+            plan.resume_position(Some(row), ledger, &scope)
+        };
+        assert_eq!(at(&full, &row(false), &ledger), resumed);
+        assert_eq!(at(&full, &row(true), &ledger), resumed);
+        assert_eq!(full.resume_position(None, &ledger, &scope), whole);
+
+        // A row vouches for no other partition, nor for a plan of several.
+        let page = InventoryPartition::Page(bifrost_types::PageWindow::new(0, 5).unwrap());
+        let other = BackfillPlan::Fixed(vec![page.clone()]);
+        let several = BackfillPlan::Fixed(vec![InventoryPartition::Full, page]);
+        assert_eq!(at(&other, &row(false), &ledger), whole);
+        assert_eq!(at(&several, &row(false), &ledger), whole);
+
+        let key = ObligationKey(b"gone".to_vec());
+        ledger.ingest(
+            &InventoryCoverageReport::degraded(
+                CoverageDomain::full(scope.clone()),
+                vec![InventoryObligation::Object {
+                    key: key.clone(),
+                    id: bifrost_types::ObjectId("gone".into()),
+                    error: crate::test_common::close_refused(),
+                    repair: Vec::new(),
+                }],
+            ),
+            crate::cursor::WalkGeneration::for_test(1),
+            1_000,
+        );
+        assert_eq!(
+            at(&full, &row(true), &ledger),
+            resumed,
+            "the repair lane closes it"
+        );
+        assert!(ledger.block(&key));
+        assert_eq!(at(&full, &row(false), &ledger), resumed, "still under way");
+        assert_eq!(
+            at(&full, &row(true), &ledger),
+            whole,
+            "only a covering walk closes it now"
+        );
+        assert!(ledger.waive(&key, "operator".into(), 2_000));
+        assert_eq!(at(&full, &row(true), &ledger), resumed);
+
+        ledger.record_barrier(crate::cursor::BarrierIncident {
+            key: ObligationKey(b"wall".to_vec()),
+            domain: CoverageDomain::full(scope.clone()),
+            generation: crate::cursor::WalkGeneration::for_test(1),
+            failure_label: "wall".into(),
+            evidence: crate::test_common::close_refused().into(),
+            policy: crate::cursor::BarrierPolicy::Undecided,
+            resume_from: None,
+        });
+        assert_eq!(at(&full, &row(false), &ledger), whole);
     }
 
     /// The orchestrator drives both plan shapes through one shared walk, so

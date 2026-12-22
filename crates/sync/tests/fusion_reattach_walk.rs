@@ -156,6 +156,101 @@ async fn a_fused_scope_not_proved_exhausted_is_still_walked_on_the_next_attach()
     assert_eq!(announced, 1);
 }
 
+/// A fusion walk interrupted after an acknowledged page position continues from
+/// it at the next attach, and once the continued walk's end is acknowledged the
+/// scope is complete: the attach after that lists nothing.
+///
+/// Ablations: keeping the restart intent of the acknowledged page retires its
+/// row, and the second attach starts over; withholding the completion marker
+/// from a continued walk has the third attach list the scope again.
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_fusion_walk_continues_at_the_next_attach_and_completes() {
+    const PAGE: &[u8] = b"page-1";
+    let scope = CursorScope::Folder(bifrost_types::FolderId("inbox".into()));
+    let id = AccountId("fused-resume".into());
+    let store = Arc::new(InMemoryCheckpointStore::default());
+    let engine = SyncEngine::builder(Arc::clone(&store) as Arc<dyn CheckpointStore>)
+        .build()
+        .expect("engine");
+    let account = |hook: common::InventoryHook| {
+        let mut account = fused_account(&scope, PartitionEnd::Exhausted);
+        account.resume_inventory = true;
+        account.resume_inventory_state = Some(PAGE);
+        account.inventory_hook = Some(hook);
+        // The rebaseline demand a resume of this protocol leaves owed is what
+        // answers for changes behind the resume point.
+        account.rebaseline_hook = Some(Arc::new(|cursor| {
+            vec![InventoryEvent::Done(InventoryCompletion::complete(
+                CoverageDomain::full(cursor.scope.clone()),
+                Some(Checkpoint::Change(cursor_for(&cursor.scope, b"rebased"))),
+                PartitionEnd::Exhausted,
+            ))]
+        }));
+        Arc::new(account)
+    };
+    let page = |id: &'static str, checkpoint: Option<&'static [u8]>| {
+        move |scope: &CursorScope| {
+            InventoryEvent::Batch(
+                InventoryBatch::try_new(
+                    vec![entry(id)],
+                    PageBoundary::Page,
+                    Duration::ZERO,
+                    0,
+                    checkpoint.map(|state| Checkpoint::Change(cursor_for(scope, state))),
+                    InventoryCoverageReport::complete(CoverageDomain::full(scope.clone())),
+                )
+                .expect("a page boundary"),
+            )
+        }
+    };
+    // The first walk ends without an end after its first page.
+    let first = account(Arc::new(move |scope| vec![page("m-1", Some(PAGE))(scope)]));
+    let rest: common::InventoryHook = Arc::new(move |scope| {
+        vec![
+            page("m-2", None)(scope),
+            InventoryEvent::Done(InventoryCompletion::complete(
+                CoverageDomain::full(scope.clone()),
+                Some(Checkpoint::Change(cursor_for(scope, b"fused"))),
+                PartitionEnd::Exhausted,
+            )),
+        ]
+    });
+    let second = account(Arc::clone(&rest));
+    let third = account(rest);
+    for account in [&first, &second, &third] {
+        let factory: Arc<dyn AccountFactory> =
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(account)]));
+        engine.attach(id.clone(), factory).await.expect("attach");
+        let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+        while let Ok(event) = tokio::time::timeout(Duration::from_secs(20), receiver.recv()).await {
+            let event = event.expect("stream stays open");
+            let page_reached = matches!(
+                &event.checkpoint,
+                Some(Checkpoint::Change(cursor)) if cursor.server_state.bytes == PAGE
+            );
+            if let Some(token) = event.ack_token().cloned() {
+                let _ = engine.ack(&id, token).await.expect("ack");
+            }
+            if page_reached {
+                // The client closes here, before the walk is retried.
+                break;
+            }
+        }
+        engine.detach(&id).await.expect("detach");
+        drop(receiver);
+    }
+    let resumes = |account: &common::StubAccount| {
+        account
+            .inventory_resume_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    assert_eq!(resumes(&second), 1, "the walk continues from its position");
+    assert!(second.inventory_opened.lock().expect("lock").is_empty());
+    assert_eq!(resumes(&third), 0);
+    assert!(third.inventory_opened.lock().expect("lock").is_empty());
+    assert_eq!(third.walked_partitions(), Vec::new());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_fused_scope_is_not_walked_again_on_the_next_attach() {
     let scope = CursorScope::Type(bifrost_types::ObjectType::Email);

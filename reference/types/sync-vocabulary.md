@@ -98,10 +98,51 @@ and when to re-establish the scope.
 change cursor and backfill checkpoint use `TraitEnvelopeVersion`. Their
 private representations prevent substituting one version axis for another.
 Change and backfill share their outer storage layout and version axis.
-`OpaqueChangeState::open` validates the expected protocol and exact payload
-version before a protocol decoder reads bytes. `CursorDecodeFault::builder`
-owns the recovery policy described in `reference/error-model.md`; providers
-supply only fault identity, operation, scope and diagnostic decoration.
+`CursorDecodeFault::builder` owns the recovery policy described in
+`reference/error-model.md`; providers supply only fault identity, operation,
+scope and diagnostic decoration.
+
+### Retired payload versions
+
+Each provider opens stored cursors through one `cursor::PayloadSchema`: its
+protocol, the version it writes, and a history that says what each earlier
+version bump did. `PayloadSchema::open` checks the protocol, refuses a newer
+version, and returns a `PayloadView` at the current version before any
+protocol decoder reads bytes. The view covers `advanced_through` too, which
+has no version of its own.
+
+A bump from one version to the next is one of:
+
+| `PayloadBump` | Use when | Effect |
+|---|---|---|
+| `Migrate(fn)` | only the layout changed and the old bytes hold all the new layout needs | the cursor resumes |
+| `ResetScope` | the position is lost, but object ids and other scopes' state stay valid | `RetiredScope`: `CursorInvalid`, `RestartScope`; backfill rows survive |
+| `ResetAccount` | ids, or other state beyond the scope, changed meaning | `RetiredVersion`: `SchemaIncompatible` |
+
+`ResetAccount` is the default for a schema without a history, and the answer a
+history gives for a version it does not list. The history sees the cursor's
+scope, so a version number shared by several collection types can reset only
+the type a bump concerned.
+
+A cursor several versions old takes the strongest meaning of all the bumps it
+crossed, decided before any migration runs, so an id change is never hidden by
+a layout change around it. Histories and migrations are deterministic and free
+of I/O. The view never replaces the stored cursor, so a migration repeats on
+every read until a checkpoint is written at the current version. A migration
+that cannot read its input is `Malformed`.
+
+To bump a payload version, add the entry for the version being left, a byte
+fixture of its layout when it migrates, and a test of the outcome.
+
+The engine learns the meaning only when it calls a cursor-reading door of the
+account, normally the first changes poll. Before that poll, a retired cursor
+is installed like a current one, with these effects:
+
+- An IMAP folder cursor names no identity generation, so a folder that has a
+  lineage restarts alone even under `ResetAccount`.
+- `rebaseline_domain` fails, so backfill of the scope runs without sighting
+  repair, and for a Graph calendar outside the installed window. A scope reset
+  leaves sibling scopes in that state while the first one is rebuilt.
 
 The engine calls `Account::establish_initial_cursor` when a scope needs a
 cursor before streaming changes. Providers must support repeated calls for
@@ -227,6 +268,17 @@ definition. `lift_complete_walk`, for producers whose `SyncEvent` stream
 cannot declare, is the one place that infers it: `Exhausted` for a
 whole-scope domain, and for a partition domain exactly when the stream
 yielded no entry.
+
+`InventoryEvent::Position` says where a partition walk can continue. It
+certifies that everything before it was delivered on an earlier batch, proved
+absent, or declared as an obligation, so a walk that raised obligations sends
+a batch declaring them first, an empty one if need be. The bytes are the
+account's own and must name the selection they belong to.
+`Account::inventory_partition_resume` takes them back and answers
+`InventoryEvent::PositionRefused` as its first event when it can't use them;
+the default refuses every position. A position covers only what the walk
+listed, so report one only for a scope whose change cursor is stored before
+its backfill starts.
 
 `Fingerprint::flags_hash` is produced by `canonical_flags_hash` and nothing
 else. Producers with no flag set pass an empty iterator (the empty set has a

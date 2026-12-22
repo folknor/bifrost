@@ -1247,7 +1247,9 @@ pub struct PendingCoverage {
     /// writer to make it durable at once. A wake only; the gap set is the
     /// authority. See [`PendingCoverage::delivery_gap_raised`].
     gap_raised: tokio::sync::Notify,
-    active_backfill: Mutex<Option<(CursorScope, tokio::time::Instant)>>,
+    /// Whose turn each scope's enumeration is, backfill's or a rebaseline
+    /// sweep's. See [`BackfillTurn`].
+    backfill_turns: Mutex<HashMap<CursorScope, BackfillTurn>>,
 }
 
 /// A publication proven minted by one specific ledger
@@ -1449,16 +1451,40 @@ impl LossLedger {
 
 static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
 
-const BACKFILL_SIGHTING_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long an unfinished backfill keeps a rebaseline sweep of its scope
+/// waiting without getting further. Long enough for several of Gmail's
+/// quota-paced pages and for the capped retry delay of a failed walk.
+const BACKFILL_TURN: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// The orchestrator runs one scope walk at a time. Release its own
-/// sighting demand when the walk finishes, parks, or is cancelled.
-pub(crate) struct ActiveBackfill<'a>(&'a PendingCoverage);
+/// One scope's backfill, as a rebaseline sweep of the scope sees it.
+///
+/// A sweep enumerates the whole scope, cannot be continued once interrupted,
+/// and refuses every backfill page while it runs. Started beside a cold start,
+/// which leaves a sweep owed on every first attach, it would keep a large
+/// mailbox from ever finishing its download. So a sweep waits while the
+/// backfill gets further, whatever it is owed for: an enterprise user expects
+/// the first download to finish before the client reads the mailbox a second
+/// time. Only new ground counts as getting further, so a walk that keeps
+/// failing in one place, or lists old ground again, gives up its turn after
+/// [`BACKFILL_TURN`] and the repair runs.
+#[derive(Debug, Clone, Copy)]
+struct BackfillTurn {
+    /// The most items a walk of the scope has listed in this attachment.
+    furthest: u64,
+    /// What the current walk listed in the partitions it is done with.
+    walked: u64,
+    since: tokio::time::Instant,
+    finished: bool,
+}
 
-impl Drop for ActiveBackfill<'_> {
-    fn drop(&mut self) {
-        *self.0.active_backfill.lock().expect("poisoned") = None;
-        self.0.gap_raised.notify_one();
+impl BackfillTurn {
+    fn new() -> Self {
+        Self {
+            furthest: 0,
+            walked: 0,
+            since: tokio::time::Instant::now(),
+            finished: false,
+        }
     }
 }
 
@@ -1501,7 +1527,7 @@ impl Default for PendingCoverage {
             owners: Mutex::new(HashMap::new()),
             disturbances: tokio::sync::watch::Sender::new(0),
             gap_raised: tokio::sync::Notify::new(),
-            active_backfill: Mutex::new(None),
+            backfill_turns: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -1545,24 +1571,78 @@ impl PendingCoverage {
         Self::default()
     }
 
-    pub(crate) fn active_backfill(&self, scope: &CursorScope) -> ActiveBackfill<'_> {
-        self.note_backfill_sighting(scope);
-        ActiveBackfill(self)
-    }
-
-    pub(crate) fn note_backfill_sighting(&self, scope: &CursorScope) {
-        let mut active = self.active_backfill.lock().expect("poisoned");
-        *active = Some((scope.clone(), tokio::time::Instant::now()));
-    }
-
-    pub(crate) fn backfill_has_recent_progress(&self, scope: &CursorScope) -> bool {
-        self.active_backfill
+    fn backfill_turns(&self) -> std::sync::MutexGuard<'_, HashMap<CursorScope, BackfillTurn>> {
+        self.backfill_turns
             .lock()
-            .expect("poisoned")
-            .as_ref()
-            .is_some_and(|(walking, last)| {
-                walking == scope && last.elapsed() < BACKFILL_SIGHTING_IDLE
-            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a rebaseline sweep of `scope` must wait for its backfill. The
+    /// first question starts the clock of a scope no walk has reached yet.
+    pub(crate) fn backfill_holds_turn(&self, scope: &CursorScope) -> bool {
+        let mut turns = self.backfill_turns();
+        let turn = turns.entry(scope.clone()).or_insert_with(BackfillTurn::new);
+        !turn.finished && turn.since.elapsed() < BACKFILL_TURN
+    }
+
+    /// A walk of `scope` begins. A scope whose earlier walk finished starts a
+    /// new turn; a retry does not.
+    pub(crate) fn backfill_began(&self, scope: &CursorScope) {
+        let mut turns = self.backfill_turns();
+        let turn = turns.entry(scope.clone()).or_insert_with(BackfillTurn::new);
+        if turn.finished {
+            *turn = BackfillTurn::new();
+        }
+        turn.walked = 0;
+    }
+
+    /// The walk is done with a partition in which it listed `items`.
+    pub(crate) fn backfill_partition_done(&self, scope: &CursorScope, items: u64) {
+        if let Some(turn) = self.backfill_turns().get_mut(scope) {
+            turn.walked = turn.walked.saturating_add(items);
+        }
+    }
+
+    /// A walk of `scope` has listed `items_done` items of its current
+    /// partition, a resumed prefix included.
+    pub(crate) fn note_backfill_progress(&self, scope: &CursorScope, items_done: u64) {
+        let mut turns = self.backfill_turns();
+        let turn = turns.entry(scope.clone()).or_insert_with(BackfillTurn::new);
+        let total = turn.walked.saturating_add(items_done);
+        if total > turn.furthest {
+            turn.furthest = total;
+            turn.since = tokio::time::Instant::now();
+        }
+    }
+
+    /// The scope's rows were discarded: the next walk's ground is new again.
+    pub(crate) fn backfill_rewound(&self, scope: &CursorScope) {
+        if let Some(turn) = self.backfill_turns().get_mut(scope) {
+            turn.furthest = 0;
+        }
+    }
+
+    /// A sweep of `scope` ended without completing, so the backfill it shut out
+    /// gets a full turn before the next one.
+    pub(crate) fn yield_to_backfill(&self, scope: &CursorScope) {
+        if let Some(turn) = self.backfill_turns().get_mut(scope) {
+            turn.since = tokio::time::Instant::now();
+        }
+    }
+
+    /// `scope` owes no backfill walk. Wakes the sweep worker.
+    pub(crate) fn backfill_finished(&self, scope: &CursorScope) {
+        self.backfill_turns()
+            .entry(scope.clone())
+            .or_insert_with(BackfillTurn::new)
+            .finished = true;
+        self.gap_raised.notify_one();
+    }
+
+    /// Whether a sweep of `scope` holds its observation gate, refusing every
+    /// backfill page meanwhile.
+    pub(crate) fn sweep_running(&self, scope: &CursorScope) -> bool {
+        self.guard().fences.observation(scope).closed.is_some()
     }
 
     // Membership numbers are local to one delivery gate. Keep its weak identity
@@ -3743,8 +3823,32 @@ impl PendingCoverage {
     /// Close `scope`'s observation gate for rebaseline `attempt` and move its
     /// epoch, in the cut that publishes the attempt's Begin. Refused (false)
     /// when another attempt holds it.
+    ///
+    /// The production door is [`Self::close_observation_in_turn`].
+    #[cfg(test)]
     pub(crate) fn close_observation(&self, scope: &CursorScope, attempt: [u8; 16]) -> bool {
+        self.close_observation_if(scope, attempt, || true)
+    }
+
+    /// [`Self::close_observation`], refused too while the scope's backfill
+    /// holds its turn. The worker asked before it spawned the attempt, but the
+    /// attempt then waited for its owner, lease and admission, and a walk can
+    /// have started or got further meanwhile. Decided under the ledger guard,
+    /// so no page is published between the answer and the closed gate.
+    pub(crate) fn close_observation_in_turn(&self, scope: &CursorScope, attempt: [u8; 16]) -> bool {
+        self.close_observation_if(scope, attempt, || !self.backfill_holds_turn(scope))
+    }
+
+    fn close_observation_if(
+        &self,
+        scope: &CursorScope,
+        attempt: [u8; 16],
+        may_close: impl FnOnce() -> bool,
+    ) -> bool {
         let mut ledger = self.guard();
+        if !may_close() {
+            return false;
+        }
         let gate = ledger.fences.observations.entry(scope.clone()).or_default();
         if gate.closed.is_some_and(|held| held != attempt) {
             return false;
@@ -4710,8 +4814,9 @@ impl PendingCoverage {
     /// `AlreadyPersisted`, which would make the engine announce a durable
     /// boundary that does not exist.
     ///
-    /// Reports whether the row confirmed the window and the backfill lane
-    /// generation under which the scope's completion
+    /// Reports whether the row is a clean prefix of an inventory fusion's
+    /// establishment window (see `Establishments::committed`) and the backfill
+    /// lane generation under which the scope's completion
     /// marker may now be written, when this landing confirmed an inventory
     /// fusion's establishment window whose walk authorized completion (see
     /// [`Self::authorize_establishment_completion`]).
@@ -4928,7 +5033,7 @@ mod tests {
         assert!(!ledger.bind_delivery(&second));
     }
 
-    use super::{ClaimLookup, CoverageClaim, PendingCoverage, PublicationStream};
+    use super::{BACKFILL_TURN, ClaimLookup, CoverageClaim, PendingCoverage, PublicationStream};
     use bifrost_types::{
         AccountErrorBuilder, ChangeCursor, Checkpoint, CoverageDomain, CursorScope, DiagnosticText,
         InventoryCoverageReport, InventoryObligation, ObjectId, ObjectType, ObligationKey,
@@ -4937,6 +5042,60 @@ mod tests {
 
     pub(super) fn scope() -> CursorScope {
         CursorScope::Type(ObjectType::Email)
+    }
+
+    /// A backfill holds its turn while it reaches new ground, not while it
+    /// merely runs, and gets another after a sweep that did not complete.
+    #[tokio::test(start_paused = true)]
+    async fn a_backfill_holds_its_turn_only_while_it_gets_further() {
+        let scope = CursorScope::Account;
+        let pending = PendingCoverage::new();
+        let almost = BACKFILL_TURN - std::time::Duration::from_secs(1);
+        let rest = std::time::Duration::from_secs(1);
+        assert!(
+            pending.backfill_holds_turn(&scope),
+            "no walk reached it yet"
+        );
+        assert!(!pending.close_observation_in_turn(&scope, [1; 16]));
+        tokio::time::advance(almost).await;
+        pending.backfill_began(&scope);
+        pending.note_backfill_progress(&scope, 5);
+        tokio::time::advance(almost).await;
+        assert!(pending.backfill_holds_turn(&scope));
+        // Retries that list the same ground again.
+        pending.backfill_began(&scope);
+        pending.note_backfill_progress(&scope, 5);
+        tokio::time::advance(rest).await;
+        assert!(!pending.backfill_holds_turn(&scope));
+        assert!(pending.close_observation_in_turn(&scope, [1; 16]));
+        assert!(pending.sweep_running(&scope));
+        pending.reopen_observation(&scope, [1; 16]);
+        pending.yield_to_backfill(&scope);
+        assert!(pending.backfill_holds_turn(&scope));
+        // Another partition of one walk is new ground, however small. The
+        // same partitions again are not.
+        for repeated in [false, true] {
+            tokio::time::advance(almost).await;
+            pending.backfill_began(&scope);
+            pending.note_backfill_progress(&scope, 4);
+            pending.backfill_partition_done(&scope, 4);
+            pending.note_backfill_progress(&scope, 4);
+            tokio::time::advance(rest).await;
+            assert_eq!(pending.backfill_holds_turn(&scope), !repeated);
+        }
+        pending.yield_to_backfill(&scope);
+        // Discarded rows make the same ground new.
+        tokio::time::advance(almost).await;
+        pending.backfill_rewound(&scope);
+        pending.note_backfill_progress(&scope, 1);
+        tokio::time::advance(almost).await;
+        assert!(pending.backfill_holds_turn(&scope));
+        pending.backfill_finished(&scope);
+        assert!(!pending.backfill_holds_turn(&scope));
+        pending.yield_to_backfill(&scope);
+        assert!(!pending.backfill_holds_turn(&scope));
+        pending.backfill_began(&scope);
+        assert!(pending.backfill_holds_turn(&scope));
     }
 
     /// The rebaseline observation gate: a non-live observation stamped

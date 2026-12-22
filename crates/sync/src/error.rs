@@ -19,6 +19,9 @@ use bifrost_types::{AccountError, AccountId, CursorScope, ObjectId, Priority};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Engine construction rejected a configuration value.
+    #[error("invalid engine configuration: {0}")]
+    InvalidConfig(&'static str),
     /// Caller addressed an account that was never attached or has
     /// already been detached.
     #[error("account {0:?} is not attached to this engine")]

@@ -69,9 +69,9 @@ impl MaintenanceGate<'_> {
                 () = self.shutdown.cancelled() => return Err(Error::ShuttingDown),
                 _ = boundary.changed() => continue,
                 admitted = gate.admit_keys(crate::scheduler::WorkKind::Sync, |account| {
-                    scopes.iter().flat_map(|scope| crate::throttle::declared_keys(
-                        account, self.account_id, bifrost_types::ThrottleWork::Scope(scope),
-                    )).collect()
+                    scopes.iter().flat_map(|scope| {
+                        account.throttle_keys(self.account_id, bifrost_types::ThrottleWork::Scope(scope))
+                    }).collect()
                 }) => admitted,
             };
             match admitted {

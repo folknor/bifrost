@@ -13,6 +13,12 @@ use crate::types::MailboxName;
 use super::UidSet;
 
 pub(crate) const ENVELOPE_VERSION: u32 = 1;
+/// Shared by change cursors and inventory positions. The first version: later
+/// layouts were added as tagged bodies within it, so nothing is retired.
+const PAYLOAD: bifrost_types::cursor::PayloadSchema = bifrost_types::cursor::PayloadSchema::new(
+    ProtocolKind::Imap,
+    bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
+);
 const MAGIC: &[u8; 8] = b"IMAPCUR1";
 
 // protocol-specific: this is the IMAP payload carried inside OpaqueChangeState.
@@ -236,13 +242,10 @@ pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<FolderCursor, Accou
 pub(crate) fn decode_viewed_cursor(
     cursor: &ChangeCursor,
 ) -> Result<(Option<WireView>, FolderCursor), AccountError> {
-    let bytes = cursor
-        .server_state
-        .open(
-            ProtocolKind::Imap,
-            bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
-        )
+    let payload = PAYLOAD
+        .open(cursor)
         .map_err(|fault| super::error::cursor_decode_fault(fault, &cursor.scope))?;
+    let bytes = &*payload.bytes;
     // A mid-inventory position is no change cursor: only resume reads it.
     // Handed anywhere else, the folder alone is relisted.
     if bytes.starts_with(MAGIC) && bytes.get(MAGIC.len()) == Some(&PROGRESS_TAG) {
@@ -350,14 +353,8 @@ pub(crate) fn encode_inventory_progress(
 /// build can resume (another payload, a Basic or Held base, a malformed one).
 /// Pure: classification and resume both read it.
 pub(crate) fn decode_inventory_progress(cursor: &ChangeCursor) -> Option<InventoryProgress> {
-    let bytes = cursor
-        .server_state
-        .open(
-            ProtocolKind::Imap,
-            bifrost_types::PayloadVersion::new(ENVELOPE_VERSION),
-        )
-        .ok()?;
-    let mut input = CursorBytes::new(bytes);
+    let payload = PAYLOAD.open(cursor).ok()?;
+    let mut input = CursorBytes::new(&payload.bytes);
     input.expect_magic().ok()?;
     if input.take_u8().ok()? != PROGRESS_TAG {
         return None;

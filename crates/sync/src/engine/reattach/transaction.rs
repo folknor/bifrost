@@ -477,7 +477,7 @@ async fn reattach_phased(
         // already holds would wait on itself under the reopen lock.
         let mut visited = HashSet::new();
         // How the cutover admits each staged cursor, checked under the live
-        // registry's write lock (`replace_topology_admitting`), since a
+        // registry's write lock (`replace_topology_committing`), since a
         // provider deletion or a quarantine retires a scope without the reopen
         // lock this attempt holds. A CARRIED scope copied a live cursor, and
         // keeps the live registry's cursor only while there still is one: the
@@ -2265,8 +2265,7 @@ async fn ask_replacement(
     // this account's polling or a late refusal is read here, and the ask is
     // not sent into it. Computed before admission so only the synchronous
     // bucket lookup runs under the admission lock.
-    let declared = crate::throttle::declared_keys(
-        next.as_ref(),
+    let declared = next.as_ref().throttle_keys(
         &ctx.account_id,
         bifrost_types::ThrottleWork::PushRegistration(scopes),
     );

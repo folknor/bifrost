@@ -9,10 +9,12 @@
 use std::time::Duration;
 
 use crate::coverage::{CoverageDomain, CoverageOutcome, InventoryCoverageReport};
-use crate::cursor::{ChangeCursor, CursorScope, MembershipScope};
+use crate::cursor::{ChangeCursor, CursorScope, MembershipScope, OpaqueProgressBytes};
 use crate::error::{AccountError, Warning};
 use crate::ids::ObjectId;
 use crate::mutation::Fingerprint;
+
+mod checkpoint;
 
 /// Cursor and backfill progress checkpoint persisted by the consumer.
 ///
@@ -643,6 +645,24 @@ pub enum InventoryEvent {
     /// coverage: this is a whole-response failure, not an item or region one.
     Terminated(AccountError),
     Done(InventoryCompletion),
+    /// Where the enumeration can continue from. It certifies that everything
+    /// the enumeration covered before this event was delivered on an earlier
+    /// batch, was proved absent, or is an obligation an earlier batch
+    /// declared. A walk that raised an obligation must therefore send a batch
+    /// that declares it, an empty one if need be, before the next position.
+    ///
+    /// Report one only where the walk can prove its prefix does not move under
+    /// it. The engine stores the bytes with an acknowledged page of a partition
+    /// walk and hands them to [`crate::Account::inventory_partition_resume`]
+    /// unread, possibly in a later process and after changes to the mailbox,
+    /// so they must name the selection they belong to. Every other inventory
+    /// lane ignores the event.
+    Position(OpaqueProgressBytes),
+    /// The account cannot continue from the position it was given: unreadable,
+    /// or of another selection. Legal only as the first event of an
+    /// `inventory_partition_resume` stream; the engine then walks the
+    /// partition from its start.
+    PositionRefused,
 }
 
 /// Lift a generic stream event into the inventory envelope, asserting COMPLETE

@@ -99,8 +99,9 @@ Every account on a Net shares its TLS connector. HTTP offers HTTP/2 with
 HTTP/1.1 fallback over TLS and uses HTTP/1.1 for cleartext. The HTTPS proxy
 and origin each authenticate with the Net's policy. The direct pool and
 each proxy pool allow 1024 origins, 1024 live connections, 256 connections
-per host and 128 streams per HTTP/2 connection. A zero idle timeout or idle
-count disables reuse. A zero ping interval disables keepalives at HTTP/2.
+per host and 128 streams per HTTP/2 connection. The default idle timeout
+of 60s allows reuse across a burst of mail opens and frees sockets between
+infrequent polls. A zero idle timeout or idle count disables reuse. A zero ping interval disables keepalives at HTTP/2.
 
 `Net::shared_default()` is a process-wide `OnceLock<Net>` from
 `NetConfig::default()`, the registration target for protocol constructors

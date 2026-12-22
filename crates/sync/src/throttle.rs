@@ -1,8 +1,8 @@
 //! Engine-wide monotonic throttle deadlines and declaration-based lookup.
 
-use bifrost_types::{AccountError, AccountId, ThrottleKey};
 #[cfg(test)]
-use bifrost_types::{ReconcileAdvice, RetryAdvice, ThrottleScope};
+use bifrost_types::ThrottleScope;
+use bifrost_types::{AccountError, AccountId, ThrottleKey};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime};
 /// engine. A monotonic instant is therefore safe - it never has to survive a
 /// process. [`ThrottleBucket::observe`] resolves a provider `RetryHint` to a
 /// remaining duration and immediately anchors it to `Instant::now()`.
-/// Recovery repairs also retain a local deadline: [`record_repair_throttle`]
-/// uses the same observation deadline for its local wait and shared holds.
+/// Recovery repairs use the returned deadline for local pacing so their
+/// wait and the shared holds start at the same instant.
 use tokio::time::Instant;
 
 /// Engine-scope throttle bucket. Records "do not drive work for this
@@ -147,12 +147,6 @@ impl ThrottleBucket {
             .or_insert(wait_until);
     }
 
-    /// Record an observed deadline. The key supplies its account identity
-    /// or names a shared budget; no observing-account enrollment is needed.
-    pub fn record_for(&self, key: ThrottleKey, wait_until: Instant) {
-        self.record(key, wait_until);
-    }
-
     /// Return the remaining wait for `key` at `now`. `None` means no
     /// throttle applies (or the recorded deadline has expired).
     #[must_use]
@@ -243,47 +237,9 @@ fn hold_key(target: bifrost_types::HoldTarget, account: &AccountId) -> Option<Th
     }
 }
 
-/// Record a `RetryAdvice`'s throttle deadline on the shared bucket,
-/// resolving the key from the error's own identities. No-ops when the
-/// advice carries no throttle scope or no retry hint, and when the
-/// bucket mutex is poisoned (a throttle wait is advisory; panicking a
-/// worker over it would trade a pause for an outage).
-#[cfg(test)]
-pub(crate) fn record_throttle(
-    bucket: &ThrottleBucket,
-    account: &AccountId,
-    _advice: &RetryAdvice,
-    error: &AccountError,
-) {
-    bucket.observe(account, error);
-}
-
-#[cfg(test)]
-pub(crate) fn record_reconcile_throttle(
-    bucket: &ThrottleBucket,
-    account: &AccountId,
-    _advice: &ReconcileAdvice,
-    error: &AccountError,
-) {
-    bucket.observe(account, error);
-}
-
-/// Record every leg and capture the same monotonic deadline for repair pacing.
-pub(crate) fn record_repair_throttle(
-    bucket: &ThrottleBucket,
-    account: &AccountId,
-    error: &AccountError,
-) -> Option<Instant> {
-    bucket.observe(account, error)
-}
-
-#[cfg(test)]
-const STAMPED_BUDGET_FALLBACK: Duration = bifrost_types::HINTLESS_HOLD_WAIT;
-
 /// Longest account-wide throttle wait currently pending for `account`,
 /// pruning expired deadlines on the way. `None` when the account may
-/// drive work now (including when the mutex is poisoned - see
-/// `record_throttle`).
+/// drive work now, including when the mutex is poisoned.
 ///
 /// Deliberately takes no `now`: there is exactly one correct answer for an
 /// engine wait site - the timer clock's notion of now - and letting each
@@ -312,25 +268,13 @@ pub(crate) fn throttle_wait(
     declared: &[ThrottleKey],
 ) -> Option<Duration> {
     let now = Instant::now();
-    let guard = bucket;
-    guard.cleanup_expired(now);
-    let declared_wait = declared.iter().filter_map(|key| guard.wait_for(key, now));
-    guard
+    bucket.cleanup_expired(now);
+    let declared_wait = declared.iter().filter_map(|key| bucket.wait_for(key, now));
+    bucket
         .wait_for_account(account, now)
         .into_iter()
         .chain(declared_wait)
         .max()
-}
-
-/// Keys the work consumes, as the account declares them. A thin seam so
-/// every wait site asks the same question the same way.
-#[must_use]
-pub(crate) fn declared_keys(
-    account: &dyn bifrost_types::Account,
-    account_id: &AccountId,
-    work: bifrost_types::ThrottleWork<'_>,
-) -> Vec<ThrottleKey> {
-    account.throttle_keys(account_id, work)
 }
 
 #[cfg(test)]

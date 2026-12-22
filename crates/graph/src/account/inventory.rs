@@ -63,34 +63,36 @@ pub(crate) fn inventory_stream_admitted(
 ///
 /// `Account::is_inventory_cursor` delegates to `resume_inventory_stream`, so
 /// this is the single acceptance condition for both classification and resume.
+///
+/// The payload comes with whether it has an acknowledged position. A row
+/// without one is still recognized as inventory, so resume can report a scoped
+/// restart without consuming its inner marker.
 fn resumable_inventory(
     cursor: &ChangeCursor,
-) -> Option<(GraphCursorPayload, super::scope::GraphScope)> {
+) -> Option<(GraphCursorPayload, super::scope::GraphScope, bool)> {
     let parsed = super::scope::GraphScope::parse(&cursor.scope).ok()?;
-    let payload = match super::cursor::decode_cursor(cursor) {
-        Ok(payload) => payload,
-        // Keep recognizing an inventory row with no acknowledged position.
-        // Resume reports a scoped restart without consuming its inner marker.
-        Err(super::cursor::CursorError::InventoryInProgress) => {
-            serde_json::from_slice(&cursor.server_state.bytes).ok()?
-        }
-        Err(_) => return None,
-    };
-    (payload.inventory_in_progress() && parsed.matches_payload(&payload))
-        .then_some((payload, parsed))
+    let (mut payload, marker) = super::cursor::decode_parts(cursor).ok()?;
+    if !payload.inventory_in_progress() || !parsed.matches_payload(&payload) {
+        return None;
+    }
+    let acknowledged = marker.is_some();
+    if acknowledged {
+        payload.set_marker(marker).ok()?;
+    }
+    Some((payload, parsed, acknowledged))
 }
 
 #[cfg(test)]
 fn resumable_inventory_payload(cursor: &ChangeCursor) -> Option<GraphCursorPayload> {
-    resumable_inventory(cursor).map(|(payload, _)| payload)
+    resumable_inventory(cursor).map(|(payload, _, _)| payload)
 }
 
 pub(crate) fn resume_inventory_stream(
     account: GraphAccount,
     cursor: ChangeCursor,
 ) -> Option<AccountStream<bifrost_types::InventoryEvent>> {
-    let (payload, parsed) = resumable_inventory(&cursor)?;
-    if cursor.advanced_through.is_none() {
+    let (payload, parsed, acknowledged) = resumable_inventory(&cursor)?;
+    if !acknowledged {
         return Some(Box::pin(async_stream::stream! {
             let ctx = CursorErrorContext::new(AccountOperation::SyncInventory, cursor.scope);
             yield bifrost_types::InventoryEvent::Terminated(cursor_error_to_account_error(

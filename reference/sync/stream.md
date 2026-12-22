@@ -309,7 +309,7 @@ Deleting a scope does not remove its drive lease, so a re-established
 incarnation waits for the previous incarnation's drive to finish; the
 generation fence stops a stale publication but not concurrent wire work.
 Lease entries no drive holds are pruned on the same call, which is safe
-because a held lease keeps a second `Arc` alive and `claim_drive` clones it
+because a held lease keeps a second `Arc` alive and `lock_drive` clones it
 under the same write lock.
 
 The consumer-ack steps:

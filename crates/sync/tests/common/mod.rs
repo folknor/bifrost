@@ -242,6 +242,11 @@ pub fn establishing_inventory() -> InventoryHook {
 pub type PartitionHook =
     Arc<dyn Fn(&CursorScope, &InventoryPartition) -> Vec<InventoryEvent> + Send + Sync>;
 
+/// Produces the `InventoryEvent`s a partition walk continued from a position
+/// yields.
+pub type PartitionResumeHook =
+    Arc<dyn Fn(&bifrost_types::OpaqueProgressBytes) -> Vec<InventoryEvent> + Send + Sync>;
+
 /// Produces the `InventoryEvent`s a whole-scope inventory walk yields.
 pub type InventoryHook = Arc<dyn Fn(&CursorScope) -> Vec<InventoryEvent> + Send + Sync>;
 
@@ -495,10 +500,17 @@ pub struct StubAccount {
     pub partitioning: InventoryPartitioning,
     /// Hook for `inventory_partition_stream`. Default: empty stream.
     pub partition_hook: Option<PartitionHook>,
+    /// Hook for `inventory_partition_resume`. Default: refuse the position.
+    pub partition_resume_hook: Option<PartitionResumeHook>,
+    /// Every position a partition walk was continued from, in order.
+    pub resumed_from: Arc<Mutex<Vec<bifrost_types::OpaqueProgressBytes>>>,
     /// Hook for `inventory_stream`. Default: empty stream.
     pub inventory_hook: Option<InventoryHook>,
     /// Treat stored cursors as resumable inventory positions.
     pub resume_inventory: bool,
+    /// With `resume_inventory`, only stored cursors of this state are
+    /// inventory positions. `None` means all of them are.
+    pub resume_inventory_state: Option<&'static [u8]>,
     /// Optional classifier override for testing disagreement with the resume
     /// stream hook. `None` keeps both answers aligned through `resume_inventory`.
     pub resume_inventory_classifier: Option<bool>,
@@ -579,9 +591,8 @@ pub struct StubAccount {
     /// taken by the call it stalls. That call yields `memberships` and then
     /// parks on the `Notify`; the optional probe observes the parked stream.
     ///
-    /// Arm after attach to stall a refresh. Deferred inventory drops the
-    /// stream on shutdown. A scoped establishment in the reopen listener
-    /// can hold it until the worker deadline.
+    /// Arm after attach to stall a refresh. Both deferred inventory and
+    /// scoped recovery drop the stream on shutdown or timeout.
     pub memberships_stall: Mutex<Option<(Arc<tokio::sync::Notify>, Option<StallProbe>)>>,
     /// Number of resume streams that were polled.
     pub inventory_resume_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -754,7 +765,7 @@ impl StallProbe {
 /// The probe's drop stamp is captured at CONSTRUCTION so it lives in the tail
 /// future from the moment the stream exists, and therefore fires when the
 /// stream is destroyed whether or not the tail was ever polled.
-fn stalled<T: Send + 'static>(
+pub(crate) fn stalled<T: Send + 'static>(
     items: Vec<T>,
     gate: Arc<tokio::sync::Notify>,
     probe: Option<&StallProbe>,
@@ -829,8 +840,11 @@ impl StubAccount {
             priorities_set: Mutex::new(Vec::new()),
             caps_set: Mutex::new(Vec::new()),
             partition_hook: None,
+            partition_resume_hook: None,
+            resumed_from: Arc::new(Mutex::new(Vec::new())),
             inventory_hook: None,
             resume_inventory: false,
+            resume_inventory_state: None,
             resume_inventory_classifier: None,
             changes_hook: None,
             defer_establishment_hook: None,
@@ -883,6 +897,13 @@ impl StubAccount {
             rebaseline_tail_hold: None,
             rebaseline_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    fn resumes_inventory(&self, cursor: &ChangeCursor) -> bool {
+        self.resume_inventory
+            && self
+                .resume_inventory_state
+                .is_none_or(|state| cursor.server_state.bytes == state)
     }
 
     /// Partitions walked so far, in call order.
@@ -1132,9 +1153,9 @@ impl Account for StubAccount {
         }
     }
 
-    fn is_inventory_cursor(&self, _: &ChangeCursor) -> bool {
+    fn is_inventory_cursor(&self, cursor: &ChangeCursor) -> bool {
         self.resume_inventory_classifier
-            .unwrap_or(self.resume_inventory)
+            .unwrap_or_else(|| self.resumes_inventory(cursor))
     }
 
     fn cursor_identity(&self, cursor: &ChangeCursor) -> Option<bifrost_types::IdentityGeneration> {
@@ -1145,7 +1166,7 @@ impl Account for StubAccount {
         &self,
         cursor: ChangeCursor,
     ) -> Option<AccountStream<InventoryEvent>> {
-        self.resume_inventory.then(|| {
+        self.resumes_inventory(&cursor).then(|| {
             // Construction is also the classifier path, so defer inventory
             // work and its instrumentation until the first poll.
             let calls = Arc::clone(&self.inventory_calls);
@@ -1206,6 +1227,23 @@ impl Account for StubAccount {
             Arc::clone(&self.inventory_stall_probe),
             scope,
         )
+    }
+
+    fn inventory_partition_resume(
+        &self,
+        _scope: CursorScope,
+        _partition: InventoryPartition,
+        position: bifrost_types::OpaqueProgressBytes,
+    ) -> AccountStream<InventoryEvent> {
+        let items = match &self.partition_resume_hook {
+            Some(hook) => hook(&position),
+            None => vec![InventoryEvent::PositionRefused],
+        };
+        self.resumed_from
+            .lock()
+            .expect("resumed lock")
+            .push(position);
+        Box::pin(stream::iter(items))
     }
 
     fn inventory_partition_stream(

@@ -3457,7 +3457,7 @@ mod tests {
             assert_eq!(started.elapsed(), Duration::from_secs(5));
             assert_eq!(script.requests().len(), 1);
 
-            let classified = crate::into_account_error_with_throttle_scope(
+            let classified = crate::into_account_error(
                 error,
                 crate::NetErrorContext {
                     provider: None,
@@ -4619,7 +4619,7 @@ mod tests {
             burst: 1,
         });
         let generation = governor
-            .acquire_generation("cancel.test", 1)
+            .acquire_generation_scoped("cancel.test", crate::QuotaScope::HostOnly, 1)
             .await
             .expect("initial debit");
         drop(RateDebit::new(
@@ -4631,7 +4631,7 @@ mod tests {
         ));
 
         governor
-            .acquire("cancel.test", 1)
+            .acquire_generation_scoped("cancel.test", crate::QuotaScope::HostOnly, 1)
             .await
             .expect("guard drop restored the slot");
     }
@@ -4676,7 +4676,7 @@ mod tests {
         account
             .net()
             .governor()
-            .acquire("cancel.test", 1)
+            .acquire_generation_scoped("cancel.test", crate::QuotaScope::HostOnly, 1)
             .await
             .expect("cancelling before a response restores the only token");
     }
@@ -5081,7 +5081,7 @@ mod tests {
         assert_eq!(final_response.status, StatusCode::UNAUTHORIZED);
         assert_eq!(final_response.body, Bytes::from_static(b"no credential"));
 
-        let classified = crate::account_error::into_account_error_with_throttle_scope(
+        let classified = crate::account_error::into_account_error(
             error,
             crate::account_error::NetErrorContext {
                 provider: None,
@@ -5949,7 +5949,7 @@ mod tests {
         error: Error,
         operation: bifrost_types::AccountOperation,
     ) -> bifrost_types::AccountError {
-        crate::into_account_error_with_throttle_scope(
+        crate::into_account_error(
             error,
             crate::NetErrorContext {
                 provider: None,

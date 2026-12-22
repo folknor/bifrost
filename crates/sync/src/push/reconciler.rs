@@ -203,11 +203,11 @@ impl Reconciler {
 
     /// Declared throttle keys for one scope's drive.
     fn scope_keys(&self, scope: &CursorScope) -> Vec<bifrost_types::ThrottleKey> {
-        crate::throttle::declared_keys(
-            self.account.load_full().as_ref().as_ref(),
-            &self.account_id,
-            bifrost_types::ThrottleWork::Scope(scope),
-        )
+        self.account
+            .load_full()
+            .as_ref()
+            .as_ref()
+            .throttle_keys(&self.account_id, bifrost_types::ThrottleWork::Scope(scope))
     }
 
     /// The shortest remaining hold across the deferred scopes, `None` when
@@ -281,7 +281,7 @@ impl Reconciler {
             // `CursorRegistry::delete` cancels as it drops the cursor. Without
             // that, a scope deleted while one of our drives was parked on a
             // wedged provider stream kept the scope's drive lease, and the
-            // replacement incarnation waited on `claim_drive` forever.
+            // replacement incarnation waited for the lease forever.
             // Claim the scope lease before scheduler admission. Poll and push are
             // interchangeable producers for this cursor: queueing both for budget
             // would spend scarce permits waiting for the same lease and delay
@@ -340,8 +340,8 @@ impl Reconciler {
                         }
                         let account_swap = &admitted.incarnation;
                         let account: &dyn Account = account_swap.as_ref().as_ref();
-                        let final_keys = crate::throttle::declared_keys(
-                            account, &account_id, bifrost_types::ThrottleWork::Scope(&scope),
+                        let final_keys = account.throttle_keys(
+                            &account_id, bifrost_types::ThrottleWork::Scope(&scope),
                         );
                         let pace_cursors = Arc::clone(&cursors);
                         let pace_scope = scope.clone();

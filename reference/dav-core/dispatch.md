@@ -120,7 +120,7 @@ A token source that cannot mint a credential is not treated as reaching the
 server. `transport_error` stamps `Attempt(Unsent)` and derives
 `Retry(SameRequest)`, which is right for a transient failure and wrong for a
 dead credential, so `auth_headers` routes `bifrost_net::Error::AuthLost` and
-`RefreshFailed` through `bifrost_net::into_account_error_with_throttle_scope`,
+`RefreshFailed` through `bifrost_net::into_account_error`,
 giving `Authentication(ReauthorizationRequired)` or
 `Authentication(RefreshTransient)`. Only the remainder keeps the `Unsent`
 transport classification. Without the split a revoked bearer token is an
@@ -183,7 +183,7 @@ Redirect failures classify by who decided:
 | Hop to an unadmitted origin, or a `Destination` that cannot be rebased onto an admitted origin | `Request(Malformed)` | `Acknowledged` |
 | First-hop origin refusal, or unadmitted or non-absolute `Destination` before sending | `Request(Malformed)` | none |
 
-The first row goes through `into_account_error_with_throttle_scope` with
+The first row goes through `into_account_error` with
 DAV's account throttle policy, matching net's own redirect classification and
 deriving `ProviderContractViolation`: the server answered a hop and the
 failure is about what it answered. The second row is this client's own gate

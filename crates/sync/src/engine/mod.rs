@@ -254,8 +254,8 @@ impl SyncEngineBuilder {
     }
 
     /// Wire a `bifrost-net-core` `BandwidthMeter` so the engine can feed
-    /// `Control::bandwidth_observed`. When this is unset,
-    /// `bandwidth_observed` returns 0 for every account.
+    /// `Control::bandwidth_observed`. Without a meter the reading stays
+    /// `None` for every account.
     #[must_use]
     pub fn with_bandwidth_meter(mut self, meter: Arc<bifrost_net_core::BandwidthMeter>) -> Self {
         self.bandwidth_meter = Some(meter);
@@ -744,7 +744,7 @@ impl DetachingAccount {
         match close_within(current.as_ref().as_ref(), self.timeout).await {
             CloseOutcome::Closed => {}
             CloseOutcome::Refused(e) => {
-                crate::recovery::observe_failure_throttles(&slot.throttles, account_id, &e);
+                slot.throttles.observe(account_id, &e);
                 tracing::warn!(target: "bifrost.sync.changes", error=?e, "account close failed");
             }
             CloseOutcome::TimedOut => {
@@ -1132,16 +1132,6 @@ fn call_span(slot: &AccountSlot, operation: &'static str) -> tracing::Span {
 }
 
 impl SyncEngine {
-    /// Share account payload budgets with every Net and protocol factory.
-    #[must_use]
-    pub fn with_bandwidth_registry(
-        mut self,
-        registry: Arc<bifrost_net_core::BandwidthRegistry>,
-    ) -> Self {
-        self.bandwidth_registry = Some(registry);
-        self
-    }
-
     /// Select the store that will hold sync progress. Users expect that
     /// progress to survive restarts, so in-memory storage is an explicit choice.
     #[must_use]
@@ -1443,11 +1433,7 @@ impl SyncEngine {
                 scopes
                     .iter()
                     .flat_map(|scope| {
-                        crate::throttle::declared_keys(
-                            account,
-                            account_id,
-                            bifrost_types::ThrottleWork::Scope(scope),
-                        )
+                        account.throttle_keys(account_id, bifrost_types::ThrottleWork::Scope(scope))
                     })
                     .collect()
             });
@@ -1470,7 +1456,7 @@ impl SyncEngine {
             }
         };
         let observe = |error: &AccountError| {
-            crate::recovery::observe_failure_throttles(&slot.throttles, account_id, error);
+            slot.throttles.observe(account_id, error);
         };
         let writer = writer_tx.clone();
         tokio::select! {
@@ -2315,8 +2301,7 @@ impl SyncEngine {
         // account (or this account's polling) exhausted refuses the ask only
         // when the registration itself would spend it.
         let ask_ctx = reattach::ask::AskContext::of_slot(slot);
-        let declared = crate::throttle::declared_keys(
-            account.account().as_ref(),
+        let declared = account.account().as_ref().throttle_keys(
             account_id,
             bifrost_types::ThrottleWork::PushRegistration(scopes),
         );

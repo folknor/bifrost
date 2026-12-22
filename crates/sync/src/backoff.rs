@@ -13,10 +13,7 @@ impl ReconnectBackoff {
     }
 
     pub(crate) fn with_failures(policy: BackoffPolicy, failures: u32) -> Self {
-        Self {
-            policy: BackoffPolicy::new(policy.initial(), policy.max(), policy.jitter()),
-            failures,
-        }
+        Self { policy, failures }
     }
 
     pub(crate) fn carried_delay(&self) -> Duration {

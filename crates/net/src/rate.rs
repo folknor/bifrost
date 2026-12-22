@@ -1,10 +1,10 @@
 //! Per-host token-bucket rate limiter.
 //!
-//! Each protocol declares a `RateLimit` per host at client
-//! construction. The governor enforces it on every request. `Notify`
-//! is used rather than fixed sleeps so a 429 with a long
-//! `Retry-After` can refund the unused cost and wake other waiters
-//! immediately. Each `acquire` takes a ticket in its bucket's queue and
+//! Each protocol declares a `RateLimit` per host and quota scope.
+//! The governor enforces it on every request. A refund wakes the head
+//! immediately via `Notify`. A 429 keeps its debit, so sibling requests
+//! cannot spend the same quota again.
+//! Each acquisition takes a ticket in its bucket's queue and
 //! only the head may debit. The queue is ordered by work class: a request a
 //! user is waiting for queues ahead of live and backfill work, and a waiter
 //! can be passed by later non-Interactive arrivals only a bounded number of
@@ -110,12 +110,11 @@ impl RateKey {
     }
 }
 
-/// Per-host token-bucket governor. Holds one `HostBucket` per
-/// registered host and looks them up by `&str` on every call.
+/// Token-bucket governor keyed by host and quota scope.
 #[derive(Clone)]
 pub struct RateLimitGovernor {
     /// Per-host bucket state. Behind `Arc<Mutex<_>>` rather than
-    /// plain `Mutex<_>` because `acquire(...)` returns a
+    /// plain `Mutex<_>` because `acquire_generation_scoped` returns a
     /// `Pin<Box<dyn Future + Send + 'static>>` that must capture
     /// the bucket map by ownership (it cannot borrow from `&self`,
     /// which would require a non-`'static` lifetime). The wait/notify
@@ -165,7 +164,7 @@ pub(crate) struct HostBucket {
     /// `next_waiter_id` restarts at zero for every new instance.
     generation: u64,
     /// Per-host attach count. Each `register` increments; each
-    /// `unregister` decrements; the bucket is dropped when the count
+    /// `unregister_scoped` decrements; the bucket is dropped when the count
     /// reaches zero. Lets `Net::detach_account` shed unused host
     /// buckets symmetrically without yanking the bucket out from
     /// under accounts that still depend on it.
@@ -194,7 +193,7 @@ impl RateLimitGovernor {
     /// the rule deterministic.
     ///
     /// Returns true when this registration joined a bucket and must
-    /// later be balanced by `unregister`. Returns false when a new
+    /// later be balanced by `unregister_scoped`. Returns false when a new
     /// host declaration was rejected as invalid.
     pub fn register(&self, limit: RateLimit) -> bool {
         let mut map = self.buckets.lock().expect("rate-governor lock poisoned");
@@ -257,14 +256,6 @@ impl RateLimitGovernor {
         }
     }
 
-    /// Decrement the attach count for a host; drop the bucket when
-    /// the count reaches zero. Called from `Net::detach_account` to
-    /// keep the governor's map from growing without bound across
-    /// account attach/detach cycles.
-    pub fn unregister(&self, host: &str) {
-        self.unregister_scoped(host, "");
-    }
-
     /// Decrement the attach count for one `(host, quota_scope)` bucket.
     pub fn unregister_scoped(&self, host: &str, quota_scope: impl Into<crate::QuotaScope>) {
         let mut map = self.buckets.lock().expect("rate-governor lock poisoned");
@@ -286,15 +277,6 @@ impl RateLimitGovernor {
         }
     }
 
-    /// Look up the host's registered `cost_default`. Returns `None`
-    /// if the host has no registration. Used by
-    /// `RequestBuilder::send_streaming_inner` when the builder did
-    /// not set a per-request cost via `.cost(n)`.
-    #[must_use]
-    pub fn cost_default_for(&self, host: &str) -> Option<u32> {
-        self.cost_default_for_scoped(host, "")
-    }
-
     /// Look up the default cost for one `(host, quota_scope)` bucket.
     #[must_use]
     pub fn cost_default_for_scoped(
@@ -307,49 +289,14 @@ impl RateLimitGovernor {
             .map(|b| b.cost_default)
     }
 
-    /// Await enough tokens to debit `cost` from the host's bucket.
-    /// Returns once the debit succeeds.
-    ///
-    /// The returned future is `Send + 'static` so it composes with
-    /// the protocol crates' own erased futures. If the host is not
-    /// registered the future returns immediately - hosts with no
-    /// declared quota are unmetered.
-    ///
-    /// # Errors
-    /// Returns `Error::CostExceedsBurst` if `cost` is larger than the
-    /// host's burst capacity. The bucket can never accumulate that
-    /// many tokens (the refill clamp caps at `burst`), so the future
-    /// would otherwise spin forever. This is a caller configuration
-    /// bug rather than a transient condition; we surface it instead
-    /// of hanging.
-    pub fn acquire(
-        &self,
-        host: &str,
-        cost: u32,
-    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'static>> {
-        let future = self.acquire_generation(host, cost);
-        Box::pin(async move { future.await.map(|_| ()) })
-    }
-
-    /// Acquire a debit and return the admitting bucket generation.
-    /// Unregistered hosts return `None` because no debit occurred.
-    pub fn acquire_generation(
-        &self,
-        host: &str,
-        cost: u32,
-    ) -> Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Option<RateGeneration>, Error>>
-                + Send
-                + 'static,
-        >,
-    > {
-        self.acquire_generation_scoped(host, "", cost)
-    }
-
     /// Acquire from one `(host, quota_scope)` bucket and return its generation.
     /// The waiter queues as the work class current when this is called, at
     /// `Normal` account priority.
+    /// Unregistered buckets return `None` without a debit. Pass
+    /// `QuotaScope::HostOnly` for a host without a narrower quota.
+    ///
+    /// # Errors
+    /// Returns `Error::CostExceedsBurst` if the bucket can never hold `cost`.
     pub fn acquire_generation_scoped(
         &self,
         host: &str,
@@ -500,9 +447,8 @@ impl RateLimitGovernor {
         })
     }
 
-    /// Refund `cost` tokens to the host's bucket, e.g. when the
-    /// server returned 429 with a `Retry-After` and the request did
-    /// not actually consume the slot.
+    /// Refund `cost` tokens only if the same bucket generation is still
+    /// installed, for example after following a redirect.
     ///
     /// **No thundering herd:** the wake goes to the head of the
     /// admission queue and nobody else. Refunded tokens are offered to
@@ -510,12 +456,6 @@ impl RateLimitGovernor {
     /// chain of 503s from a host that just came back up) cannot wake N
     /// waiters to race for one slot. A refund that arrives with the
     /// queue empty simply raises the token count for the next arrival.
-    /// Refund a debit only if the same bucket generation is still installed.
-    pub fn refund(&self, host: &str, cost: u32, generation: RateGeneration) {
-        self.refund_scoped(host, "", cost, generation);
-    }
-
-    /// Refund only the matching scoped bucket generation.
     pub fn refund_scoped(
         &self,
         host: &str,
@@ -614,7 +554,10 @@ mod tests {
     async fn an_interactive_arrival_takes_the_next_token_ahead_of_a_waiting_head() {
         let governor = RateLimitGovernor::new();
         governor.register(RateLimit::new("prio.test", 1.0, 1, 1));
-        governor.acquire("prio.test", 1).await.expect("burst token");
+        governor
+            .acquire_generation_scoped("prio.test", crate::QuotaScope::HostOnly, 1)
+            .await
+            .expect("burst token");
         let backfill = Precedence::new(bifrost_types::WorkClass::Backfill, crate::Priority::Normal);
         let interactive = Precedence::new(
             bifrost_types::WorkClass::Interactive,
@@ -639,19 +582,20 @@ mod tests {
         let governor = RateLimitGovernor::new();
         governor.register(RateLimit::new("churn.test", 0.001, 1, 1));
         let old_generation = governor
-            .acquire_generation("churn.test", 1)
+            .acquire_generation_scoped("churn.test", crate::QuotaScope::HostOnly, 1)
             .await
             .expect("old debit succeeds")
             .expect("registered bucket has a generation");
-        governor.unregister("churn.test");
+        governor.unregister_scoped("churn.test", crate::QuotaScope::HostOnly);
         governor.register(RateLimit::new("churn.test", 0.001, 1, 1));
         governor
-            .acquire("churn.test", 1)
+            .acquire_generation_scoped("churn.test", crate::QuotaScope::HostOnly, 1)
             .await
             .expect("replacement bucket starts full");
 
-        governor.refund("churn.test", 1, old_generation);
-        let blocked = governor.acquire("churn.test", 1);
+        governor.refund_scoped("churn.test", crate::QuotaScope::HostOnly, 1, old_generation);
+        let blocked =
+            governor.acquire_generation_scoped("churn.test", crate::QuotaScope::HostOnly, 1);
         assert!(
             tokio::time::timeout(Duration::ZERO, blocked).await.is_err(),
             "stale refund credited replacement generation"

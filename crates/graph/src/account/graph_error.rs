@@ -3,7 +3,7 @@
 //! Every Graph-side failure that leaves a streaming helper or
 //! `Account` method passes through `into_account_error` (REST) or
 //! `ews_error_to_account_error` (EWS). Transport variants use
-//! `bifrost_net::into_account_error_with_throttle_scope` with Graph
+//! `bifrost_net::into_account_error` with Graph
 //! provider/protocol context and an explicit account throttle scope.
 //! Graph response variants build the `AccountError` directly
 //! through `AccountErrorBuilder`, classified by the typed
@@ -292,11 +292,7 @@ fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> Acc
 /// A typed hop-policy refusal is created before its operation and cursor scope
 /// are known. Add the account boundary context without changing its recovery.
 fn net_transport_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> AccountError {
-    let error = bifrost_net::into_account_error_with_throttle_scope(
-        net,
-        ctx.to_net_ctx(),
-        http_error_policy(ctx),
-    );
+    let error = bifrost_net::into_account_error(net, ctx.to_net_ctx(), http_error_policy(ctx));
     contextualize_transport_error(error, ctx)
 }
 
@@ -395,7 +391,7 @@ fn ews_transport_is_endpoint_missing(error: &bifrost_net::Error) -> bool {
 
 /// Convert a structured `EwsError` into the opaque `AccountError`.
 /// Stamps `Protocol::Ews` on every produced error and delegates
-/// transport variants to `bifrost_net::into_account_error_with_throttle_scope`
+/// transport variants to `bifrost_net::into_account_error`
 /// with the EWS context and explicit account throttle scope so the recovery
 /// taxonomy is identical to REST.
 #[must_use]
@@ -1386,6 +1382,9 @@ pub(crate) fn cursor_error_to_account_error(
         }
         CursorError::SchemaIncompatible => {
             decode_builder(bifrost_types::CursorDecodeFault::RetiredVersion)
+        }
+        CursorError::RetiredScope => {
+            decode_builder(bifrost_types::CursorDecodeFault::RetiredScope { scope })
         }
         CursorError::Decode(_) => decode_builder(bifrost_types::CursorDecodeFault::Malformed),
         CursorError::ScopeMismatch => {

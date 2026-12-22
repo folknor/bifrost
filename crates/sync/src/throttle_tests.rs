@@ -127,7 +127,7 @@ async fn net_local_hold_paces_without_recording_an_engine_hold() {
             bifrost_net::CommitEvidence::MayHaveCommitted,
         ] {
             for stamped in [false, true] {
-                let local = bifrost_net::into_account_error_with_throttle_scope(
+                let local = bifrost_net::into_account_error(
                     bifrost_net::Error::LocalHold {
                         key: budget.as_str().to_owned(),
                         held: hold.current().unwrap(),
@@ -285,11 +285,11 @@ fn wait_for_account_reads_only_the_account_key() {
     // point on that clock rather than on the wall clock.
     let now = Instant::now();
     let a = AccountId("acc-1".into());
-    bucket.record_for(
+    bucket.record(
         ThrottleKey::Account(a.clone()),
         now + Duration::from_secs(3),
     );
-    bucket.record_for(
+    bucket.record(
         ThrottleKey::Budget(bifrost_types::ThrottleBudget::new("test|mailbox:x")),
         now + Duration::from_secs(8),
     );
@@ -307,7 +307,7 @@ fn wait_for_account_excludes_mailbox_keys() {
     // point on that clock rather than on the wall clock.
     let now = Instant::now();
     let a = AccountId("acc-1".into());
-    bucket.record_for(
+    bucket.record(
         ThrottleKey::Owner {
             account: a.clone(),
             owner: PrincipalId("shared@example.com".into()),
@@ -336,7 +336,7 @@ fn reconcile_throttle_is_recorded_for_the_account() {
     };
     let bucket = ThrottleBucket::new();
 
-    record_reconcile_throttle(&bucket, &account, advice, &error);
+    bucket.observe(&account, &error);
 
     assert!(account_throttle_wait(&bucket, &account).is_some());
 
@@ -371,12 +371,12 @@ fn a_stamped_budget_is_recorded_alone_and_holds_without_a_hint() {
     .with_throttle(|throttle| throttle.add_budget(budget.clone()))
     .try_build()
     .expect("valid");
-    let RecoveryClass::Retry(advice) = error.recovery() else {
+    let RecoveryClass::Retry(_) = error.recovery() else {
         panic!("an unsent rate limit retries");
     };
     let bucket = ThrottleBucket::new();
 
-    record_throttle(&bucket, &account, advice, &error);
+    bucket.observe(&account, &error);
 
     assert_eq!(
         account_throttle_wait(&bucket, &account),
@@ -385,7 +385,7 @@ fn a_stamped_budget_is_recorded_alone_and_holds_without_a_hint() {
     );
     let wait = throttle_wait(&bucket, &account, &[ThrottleKey::Budget(budget)]);
     assert!(
-        wait.is_some_and(|wait| wait <= STAMPED_BUDGET_FALLBACK),
+        wait.is_some_and(|wait| wait <= bifrost_types::HINTLESS_HOLD_WAIT),
         "a hintless stamped budget holds for the local fallback, got {wait:?}"
     );
 }
@@ -411,10 +411,10 @@ fn a_hintless_mailbox_throttle_holds_its_mailbox_for_the_fallback() {
         builder.try_build().expect("valid")
     };
     let record = |bucket: &ThrottleBucket, error: &AccountError| {
-        let RecoveryClass::Retry(advice) = error.recovery() else {
+        let RecoveryClass::Retry(_) = error.recovery() else {
             panic!("an unsent rate limit retries");
         };
-        record_throttle(bucket, &account, advice, error);
+        bucket.observe(&account, error);
     };
 
     let bucket = ThrottleBucket::new();
@@ -433,7 +433,7 @@ fn a_hintless_mailbox_throttle_holds_its_mailbox_for_the_fallback() {
     };
     assert!(
         throttle_wait(&bucket, &account, &[inbox])
-            .is_some_and(|wait| wait <= STAMPED_BUDGET_FALLBACK)
+            .is_some_and(|wait| wait <= bifrost_types::HINTLESS_HOLD_WAIT)
     );
 
     let bucket = ThrottleBucket::new();
@@ -449,7 +449,7 @@ fn a_declared_key_reaches_an_account_that_was_never_enrolled() {
     let bystander = AccountId("bystander".into());
     let key = ThrottleKey::Budget(bifrost_types::ThrottleBudget::new("test|mailbox:x"));
     let bucket = ThrottleBucket::new();
-    bucket.record_for(key.clone(), Instant::now() + Duration::from_secs(30));
+    bucket.record(key.clone(), Instant::now() + Duration::from_secs(30));
 
     assert_eq!(account_throttle_wait(&bucket, &bystander), None);
     assert!(throttle_wait(&bucket, &bystander, &[key]).is_some());

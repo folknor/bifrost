@@ -934,7 +934,9 @@ fn failed_outcomes(ids: &[ObjectId], error: &AccountError) -> Vec<ItemOutcome<Mu
 
 fn unsupported_flags_warning(unsupported: &[String]) -> Warning {
     Warning::support_only(
-        WarningKind::StrategyDowngraded,
+        WarningKind::UnsupportedFlags {
+            flags: unsupported.to_vec(),
+        },
         format!("Gmail could not apply flags: {}", unsupported.join(", ")),
     )
 }
@@ -1845,9 +1847,9 @@ mod tests {
         // absent-from-the-report. The requested draft/sent state was not
         // achieved, so both flags surface as unsupported and the id gets
         // the partial-application lane rather than a plain success.
-        assert!(
-            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
-        );
+        assert!(matches!(&events[1], SyncEvent::Warning(Warning {
+                kind: WarningKind::UnsupportedFlags { flags }, ..
+            }) if flags == &["$gmail-label:SENT:SENT", "\\Draft"]));
         let SyncEvent::Batch(batch) = &events[0] else {
             panic!("the mutation batch must precede its warning");
         };
@@ -1895,9 +1897,9 @@ mod tests {
             script.requests().is_empty(),
             "no representable label means nothing to send"
         );
-        assert!(
-            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
-        );
+        assert!(matches!(&events[1], SyncEvent::Warning(Warning {
+                kind: WarningKind::UnsupportedFlags { flags }, ..
+            }) if flags == &["\\Draft"]));
         let SyncEvent::Batch(batch) = &events[0] else {
             panic!("every id must still land in a lane");
         };
@@ -1979,9 +1981,9 @@ mod tests {
         ))
         .await;
 
-        assert!(
-            matches!(&events[1], SyncEvent::Warning(warning) if warning.kind == WarningKind::StrategyDowngraded)
-        );
+        assert!(matches!(&events[1], SyncEvent::Warning(Warning {
+                kind: WarningKind::UnsupportedFlags { flags }, ..
+            }) if flags == &["$Junk"]));
         let SyncEvent::Batch(batch) = &events[0] else {
             panic!("the mutation batch must precede its warning");
         };

@@ -54,9 +54,12 @@ async fn establish_owed(
 /// Account-wide schema recovery: clear every durable row of the account and
 /// re-establish every scope it owes, revoking every pre-reset producer first.
 ///
-/// A schema bump means the ids the consumer holds were minted under an
-/// encoding the protocol has disowned, and re-minting them requires the
-/// inventory re-walk a surviving completion marker would skip. The clear
+/// Retired payloads arrive here only when their provider says the bump reached
+/// past the scope, which is the default (`bifrost_types::cursor::PayloadBump`);
+/// one declared scope-local is an ordinary `RestartScope`. The ids the consumer
+/// holds may then have been minted under an encoding the protocol has disowned,
+/// and re-minting them requires the inventory re-walk a surviving completion
+/// marker would skip. The clear
 /// writes an account rebaseline demand in the same store operation, so even
 /// for protocols whose establishment returns a `Ready` cursor from live state
 /// (JMAP) the re-walk happens in this attachment: every live receiver gets a

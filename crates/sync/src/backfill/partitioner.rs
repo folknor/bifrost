@@ -174,6 +174,9 @@ pub enum WindowMark {
 
 const WINDOW_OPEN: &[u8] = b"window:open";
 const WINDOW_CLOSED: &[u8] = b"window:closed";
+/// Between the mark and the provider's position, which runs to the end of the
+/// marker and is never parsed here.
+const POSITION_SEPARATOR: u8 = b'@';
 
 impl WindowMark {
     /// The `progress_marker` the runner mints for a batch.
@@ -187,11 +190,45 @@ impl WindowMark {
     /// Read a stored row's marker. Anything unrecognised is `Unmarked`.
     #[must_use]
     pub fn of(marker: Option<&bifrost_types::OpaqueProgressBytes>) -> Self {
-        match marker.map(|bytes| bytes.0.as_slice()) {
-            Some(WINDOW_OPEN) => Self::Open,
-            Some(WINDOW_CLOSED) => Self::Closed,
-            _ => Self::Unmarked,
+        Self::split(marker).0
+    }
+
+    /// The marker of a batch whose walk had reported `position` by the time
+    /// the batch was published: the provider can continue the partition after
+    /// everything the row stands for.
+    #[must_use]
+    pub(crate) fn marker_at(
+        closed: bool,
+        position: Option<&bifrost_types::OpaqueProgressBytes>,
+    ) -> bifrost_types::OpaqueProgressBytes {
+        let mut marker = Self::marker(closed);
+        if let Some(position) = position {
+            marker.0.push(POSITION_SEPARATOR);
+            marker.0.extend_from_slice(&position.0);
         }
+        marker
+    }
+
+    /// The mark and, if the row carries one, the provider's position.
+    pub(crate) fn split(
+        marker: Option<&bifrost_types::OpaqueProgressBytes>,
+    ) -> (Self, Option<bifrost_types::OpaqueProgressBytes>) {
+        let Some(marker) = marker else {
+            return (Self::Unmarked, None);
+        };
+        for (mark, prefix) in [(Self::Closed, WINDOW_CLOSED), (Self::Open, WINDOW_OPEN)] {
+            match marker.0.strip_prefix(prefix) {
+                Some([]) => return (mark, None),
+                Some([POSITION_SEPARATOR, position @ ..]) => {
+                    return (
+                        mark,
+                        Some(bifrost_types::OpaqueProgressBytes(position.to_vec())),
+                    );
+                }
+                _ => {}
+            }
+        }
+        (Self::Unmarked, None)
     }
 }
 
@@ -222,6 +259,27 @@ pub fn is_completion_partition(partition: &Partition) -> bool {
 mod tests {
     use super::*;
     use jiff::civil::date;
+
+    /// The provider's bytes come back whole whatever they hold, and a row
+    /// without them keeps its earlier spelling.
+    #[test]
+    fn a_window_mark_carries_the_providers_position() {
+        let position = bifrost_types::OpaqueProgressBytes(b"@window:closed\0".to_vec());
+        for (closed, mark) in [(true, WindowMark::Closed), (false, WindowMark::Open)] {
+            assert_eq!(
+                WindowMark::split(Some(&WindowMark::marker_at(closed, Some(&position)))),
+                (mark, Some(position.clone()))
+            );
+            let bare = WindowMark::marker_at(closed, None);
+            assert_eq!(bare, WindowMark::marker(closed));
+            assert_eq!(WindowMark::split(Some(&bare)), (mark, None));
+        }
+        let foreign = bifrost_types::OpaqueProgressBytes(b"window:openly".to_vec());
+        assert_eq!(
+            WindowMark::split(Some(&foreign)),
+            (WindowMark::Unmarked, None)
+        );
+    }
 
     fn now() -> Timestamp {
         date(2026, 5, 21)

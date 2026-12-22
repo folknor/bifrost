@@ -20,6 +20,9 @@ pub(crate) enum CursorError {
     EnvelopeUnknown,
     /// Cursor envelope version is older than this build can migrate.
     SchemaIncompatible,
+    /// Cursor envelope version is older than this build can migrate, and only
+    /// this scope's state is affected.
+    RetiredScope,
     /// Cursor operation is not supported for this scope.
     Unsupported,
     /// A calendarView cursor's fixed end bound is too near. It must be
@@ -51,6 +54,7 @@ impl std::fmt::Display for CursorError {
             Self::ProtocolMismatch => f.write_str("cursor protocol mismatch"),
             Self::EnvelopeUnknown => f.write_str("cursor envelope version unknown"),
             Self::SchemaIncompatible => f.write_str("cursor schema incompatible"),
+            Self::RetiredScope => f.write_str("cursor layout retired for this scope"),
             Self::Unsupported => f.write_str("unsupported cursor scope"),
             Self::CalendarWindowExpired => f.write_str("calendar cursor window expired"),
             Self::InventoryInProgress => {
@@ -107,11 +111,21 @@ pub(crate) fn routing_error(error: crate::error::GraphError) -> CursorError {
 /// v4: an acknowledged initial-inventory page has a next link but no delta
 /// link; the payload distinguishes that resumable inventory position from a
 /// live changes cursor so bifrost-sync can restart the right stream.
-/// v5: public-folder baselines contain admitted mail only. Decode failures
-/// recover account-wide, so a payload-specific version cannot isolate recovery.
+/// v5: public-folder baselines contain admitted mail only.
 /// v6: explicit delta, inventory-page and public-folder states replace sentinel
 /// fields. Older rows reseed through SchemaIncompatible before deserialization.
 pub(crate) const GRAPH_CURSOR_ENVELOPE_VERSION: u32 = 6;
+
+/// Only v2 changed ids, but every retired version still resets the account
+/// (the default history). A scope-by-scope reset would leave the other
+/// folders' retired cursors installed while each one is rebuilt. Backfill of a
+/// calendar still holding one cannot read its window, so it can deliver events
+/// the calendar's later repair has no authority to remove. The account reset
+/// drops every cursor first.
+const PAYLOAD: bifrost_types::cursor::PayloadSchema = bifrost_types::cursor::PayloadSchema::new(
+    ProtocolKind::Graph,
+    bifrost_types::PayloadVersion::new(GRAPH_CURSOR_ENVELOPE_VERSION),
+);
 pub(crate) const CHANGE_CURSOR_ENVELOPE_VERSION: u32 =
     bifrost_types::CHANGE_CURSOR_ENVELOPE_VERSION;
 
@@ -802,21 +816,41 @@ pub(crate) fn encode_cursor(
     })
 }
 
-pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<GraphCursorPayload, CursorError> {
-    let bytes = cursor
-        .server_state
-        .open(
-            ProtocolKind::Graph,
-            bifrost_types::PayloadVersion::new(GRAPH_CURSOR_ENVELOPE_VERSION),
-        )
-        .map_err(|fault| match fault {
-            bifrost_types::CursorDecodeFault::ProtocolMismatch => CursorError::ProtocolMismatch,
-            bifrost_types::CursorDecodeFault::FutureVersion => CursorError::EnvelopeUnknown,
-            _ => CursorError::SchemaIncompatible,
-        })?;
+fn open_fault(fault: bifrost_types::CursorDecodeFault) -> CursorError {
+    use bifrost_types::CursorDecodeFault;
+    match fault {
+        CursorDecodeFault::ProtocolMismatch => CursorError::ProtocolMismatch,
+        CursorDecodeFault::FutureVersion => CursorError::EnvelopeUnknown,
+        CursorDecodeFault::RetiredScope { .. } => CursorError::RetiredScope,
+        CursorDecodeFault::Malformed => {
+            CursorError::Decode("retired cursor could not be migrated".to_string())
+        }
+        // `RetiredVersion`. The remaining faults are never raised by opening,
+        // and the enum is `#[non_exhaustive]`.
+        _ => CursorError::SchemaIncompatible,
+    }
+}
 
-    let mut payload: GraphCursorPayload =
-        serde_json::from_slice(bytes).map_err(|error| CursorError::Decode(error.to_string()))?;
+/// The payload at the current layout, and the acknowledged page marker beside
+/// it, before the two are reconciled. Both come from one opened view: a caller
+/// must not read `cursor.server_state.bytes` or `cursor.advanced_through`
+/// itself, since a retired cursor holds them in their old layout.
+pub(crate) fn decode_parts(
+    cursor: &ChangeCursor,
+) -> Result<(GraphCursorPayload, Option<GraphPageMarker>), CursorError> {
+    let view = PAYLOAD.open(cursor).map_err(open_fault)?;
+    let payload = serde_json::from_slice(&view.bytes)
+        .map_err(|error| CursorError::Decode(error.to_string()))?;
+    let marker = view
+        .advanced_through
+        .as_deref()
+        .map(decode_page_marker)
+        .transpose()?;
+    Ok((payload, marker))
+}
+
+pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<GraphCursorPayload, CursorError> {
+    let (mut payload, marker) = decode_parts(cursor)?;
     // The outer `ChangeCursor::advanced_through` is the single source of
     // truth for page progress, in BOTH directions: the engine persists it
     // separately from the opaque payload bytes and may have acked a later
@@ -827,13 +861,7 @@ pub(crate) fn decode_cursor(cursor: &ChangeCursor) -> Result<GraphCursorPayload,
     // have two sources with a silent precedence rule; `encode_cursor` writes
     // both from the same value, so honoring the outer unconditionally loses
     // nothing.
-    payload.set_marker(
-        cursor
-            .advanced_through
-            .as_ref()
-            .map(decode_page_marker)
-            .transpose()?,
-    )?;
+    payload.set_marker(marker)?;
     Ok(payload)
 }
 
@@ -867,6 +895,27 @@ mod tests {
             decode_cursor(&cursor),
             Err(CursorError::SchemaIncompatible)
         ));
+    }
+
+    /// A scope-local retirement keeps its own fault through the Graph error
+    /// vocabulary, and so restarts the scope rather than clearing the account.
+    #[test]
+    fn a_scope_local_retirement_restarts_only_its_scope() {
+        use super::super::graph_error::{CursorErrorContext, cursor_error_to_account_error};
+        let scope = CursorScope::Folder(FolderId("pf".to_string()));
+        let error = open_fault(bifrost_types::CursorDecodeFault::RetiredScope {
+            scope: scope.clone(),
+        });
+        let error = cursor_error_to_account_error(
+            error,
+            CursorErrorContext::new(bifrost_types::AccountOperation::SyncChanges, scope.clone()),
+        );
+        assert_eq!(
+            error.recovery(),
+            &bifrost_types::RecoveryClass::Engine(bifrost_types::EngineDirective::RestartScope(
+                scope
+            ))
+        );
     }
 
     #[test]

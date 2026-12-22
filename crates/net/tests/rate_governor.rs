@@ -1,7 +1,7 @@
 //! Unit tests for `RateLimitGovernor`.
 //!
 //! T3: token-bucket math - debit drains, refill recovers,
-//! `refund` wakes a parked waiter.
+//! `refund_scoped` wakes a parked waiter.
 //!
 //! T4: cost-exceeds-burst short-circuits to
 //! `Error::CostExceedsBurst` with the exact integers the caller
@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use bifrost_net::QuotaScope::HostOnly;
 use bifrost_net::error::Error;
 use bifrost_net::rate::{RateLimit, RateLimitGovernor};
 
@@ -50,7 +51,7 @@ async fn a_cancelled_head_hands_the_front_over_without_letting_the_tail_overtake
     let governor = std::sync::Arc::new(RateLimitGovernor::new());
     governor.register(RateLimit::new("fifo.test", 0.001, 1, 3));
     let generation = governor
-        .acquire_generation("fifo.test", 3)
+        .acquire_generation_scoped("fifo.test", HostOnly, 3)
         .await
         .unwrap()
         .unwrap();
@@ -61,7 +62,10 @@ async fn a_cancelled_head_hands_the_front_over_without_letting_the_tail_overtake
         let governor = std::sync::Arc::clone(&governor);
         let tx = tx.clone();
         tasks.push(tokio::spawn(async move {
-            governor.acquire("fifo.test", cost).await.unwrap();
+            governor
+                .acquire_generation_scoped("fifo.test", HostOnly, cost)
+                .await
+                .unwrap();
             tx.send(id).unwrap();
         }));
         tokio::task::yield_now().await;
@@ -73,20 +77,20 @@ async fn a_cancelled_head_hands_the_front_over_without_letting_the_tail_overtake
     tokio::task::yield_now().await;
 
     for _ in 0..2 {
-        governor.refund("fifo.test", 1, generation);
+        governor.refund_scoped("fifo.test", HostOnly, 1, generation);
         tokio::task::yield_now().await;
         assert!(
             rx.try_recv().is_err(),
             "a partially funded head must not let its successor overtake"
         );
     }
-    governor.refund("fifo.test", 1, generation);
+    governor.refund_scoped("fifo.test", HostOnly, 1, generation);
     assert_eq!(
         rx.recv().await,
         Some(1),
         "the cancelled head handed the front to B"
     );
-    governor.refund("fifo.test", 1, generation);
+    governor.refund_scoped("fifo.test", HostOnly, 1, generation);
     assert_eq!(rx.recv().await, Some(2));
 }
 
@@ -95,7 +99,7 @@ async fn a_cheaper_later_waiter_cannot_overtake_the_fifo_head() {
     let governor = std::sync::Arc::new(RateLimitGovernor::new());
     governor.register(RateLimit::new("cost-fifo.test", 0.001, 1, 2));
     let generation = governor
-        .acquire_generation("cost-fifo.test", 2)
+        .acquire_generation_scoped("cost-fifo.test", HostOnly, 2)
         .await
         .unwrap()
         .unwrap();
@@ -105,18 +109,21 @@ async fn a_cheaper_later_waiter_cannot_overtake_the_fifo_head() {
         let governor = std::sync::Arc::clone(&governor);
         let tx = tx.clone();
         tokio::spawn(async move {
-            governor.acquire("cost-fifo.test", cost).await.unwrap();
+            governor
+                .acquire_generation_scoped("cost-fifo.test", HostOnly, cost)
+                .await
+                .unwrap();
             tx.send(id).unwrap();
         });
         tokio::task::yield_now().await;
     }
 
-    governor.refund("cost-fifo.test", 1, generation);
+    governor.refund_scoped("cost-fifo.test", HostOnly, 1, generation);
     tokio::task::yield_now().await;
     assert!(rx.try_recv().is_err(), "the one-unit follower overtook");
-    governor.refund("cost-fifo.test", 1, generation);
+    governor.refund_scoped("cost-fifo.test", HostOnly, 1, generation);
     assert_eq!(rx.recv().await, Some(0));
-    governor.refund("cost-fifo.test", 1, generation);
+    governor.refund_scoped("cost-fifo.test", HostOnly, 1, generation);
     assert_eq!(rx.recv().await, Some(1));
 }
 
@@ -124,24 +131,29 @@ async fn a_cheaper_later_waiter_cannot_overtake_the_fifo_head() {
 async fn unregister_releases_every_queued_waiter() {
     let governor = std::sync::Arc::new(RateLimitGovernor::new());
     governor.register(RateLimit::new("detach.test", 0.001, 1, 1));
-    governor.acquire("detach.test", 1).await.unwrap();
+    governor
+        .acquire_generation_scoped("detach.test", HostOnly, 1)
+        .await
+        .unwrap();
 
     let mut tasks = Vec::new();
     for _ in 0..2 {
         let governor = std::sync::Arc::clone(&governor);
         tasks.push(tokio::spawn(async move {
-            governor.acquire("detach.test", 1).await
+            governor
+                .acquire_generation_scoped("detach.test", HostOnly, 1)
+                .await
         }));
         tokio::task::yield_now().await;
     }
 
-    governor.unregister("detach.test");
+    governor.unregister_scoped("detach.test", HostOnly);
     for task in tasks {
         task.await.unwrap().unwrap();
     }
 }
 
-/// The final `unregister` wakes queued waiters, but a woken waiter does
+/// The final `unregister_scoped` wakes queued waiters, but a woken waiter does
 /// not resume instantly. If another account registers the SAME host in
 /// that window, the waiter finds a bucket under its host again. Matching
 /// only on the host name it concluded it was still queued and parked on
@@ -153,20 +165,30 @@ async fn a_waiter_woken_by_unregister_is_not_recaptured_by_a_re_registered_host(
     let governor = std::sync::Arc::new(RateLimitGovernor::new());
     let limit = || RateLimit::new("churn.test", 0.001, 1, 1);
     governor.register(limit());
-    governor.acquire("churn.test", 1).await.unwrap();
+    governor
+        .acquire_generation_scoped("churn.test", HostOnly, 1)
+        .await
+        .unwrap();
 
     let queued = {
         let governor = std::sync::Arc::clone(&governor);
-        tokio::spawn(async move { governor.acquire("churn.test", 1).await })
+        tokio::spawn(async move {
+            governor
+                .acquire_generation_scoped("churn.test", HostOnly, 1)
+                .await
+        })
     };
     tokio::task::yield_now().await;
 
     // Detach wakes the waiter; the replacement lands before it is
     // scheduled again. The new bucket is drained, so a waiter that
     // mistakes it for its own queue can never reach the front.
-    governor.unregister("churn.test");
+    governor.unregister_scoped("churn.test", HostOnly);
     governor.register(limit());
-    governor.acquire("churn.test", 1).await.unwrap();
+    governor
+        .acquire_generation_scoped("churn.test", HostOnly, 1)
+        .await
+        .unwrap();
 
     tokio::time::timeout(Duration::from_secs(30), queued)
         .await
@@ -188,7 +210,7 @@ async fn token_bucket_drains_refills_and_refunds_wake_waiter() {
     // Drain: 5 single-token acquires should each return immediately.
     for _ in 0..5 {
         governor
-            .acquire("rate.test", 1)
+            .acquire_generation_scoped("rate.test", HostOnly, 1)
             .await
             .expect("draining acquire");
     }
@@ -197,18 +219,22 @@ async fn token_bucket_drains_refills_and_refunds_wake_waiter() {
     // the waiter. Without the refund the acquire would have to wait
     // ~100ms for natural refill (10/sec means 100ms per token).
     let governor_clone = std::sync::Arc::clone(&governor);
-    let waiter = tokio::spawn(async move { governor_clone.acquire("rate.test", 1).await });
+    let waiter = tokio::spawn(async move {
+        governor_clone
+            .acquire_generation_scoped("rate.test", HostOnly, 1)
+            .await
+    });
 
     // Yield so the waiter has time to park on `Notify`.
     tokio::task::yield_now().await;
 
     // Refund: explicit token return, should wake the waiter.
     let generation = governor
-        .acquire_generation("rate.test", 0)
+        .acquire_generation_scoped("rate.test", HostOnly, 0)
         .await
         .unwrap()
         .unwrap();
-    governor.refund("rate.test", 1, generation);
+    governor.refund_scoped("rate.test", HostOnly, 1, generation);
 
     // The waiter should complete promptly. We give it generous
     // virtual time so the test does not race on busy CI.
@@ -227,10 +253,10 @@ async fn token_bucket_refills_on_tokio_virtual_time() {
     let governor = RateLimitGovernor::new();
     governor.register(limit("virtual.test", 1.0, 1));
     governor
-        .acquire("virtual.test", 1)
+        .acquire_generation_scoped("virtual.test", HostOnly, 1)
         .await
         .expect("initial token");
-    let waiting = governor.acquire("virtual.test", 1);
+    let waiting = governor.acquire_generation_scoped("virtual.test", HostOnly, 1);
     tokio::pin!(waiting);
     assert!(
         tokio::time::timeout(Duration::ZERO, &mut waiting)
@@ -250,7 +276,9 @@ async fn acquire_cost_exceeds_burst_short_circuits() {
     let governor = RateLimitGovernor::new();
     governor.register(RateLimit::new("burst.test", 1.0, 1, 3));
 
-    let res = governor.acquire("burst.test", 10).await;
+    let res = governor
+        .acquire_generation_scoped("burst.test", HostOnly, 10)
+        .await;
     match res {
         Err(Error::CostExceedsBurst { cost, burst }) => {
             assert_eq!(cost, 10);
@@ -260,15 +288,21 @@ async fn acquire_cost_exceeds_burst_short_circuits() {
     }
 }
 
-/// Sanity check: `cost_default_for` returns the registered default
+/// Sanity check: `cost_default_for_scoped` returns the registered default
 /// and `None` for unregistered hosts. Covers the N7 surface used by
 /// `RequestBuilder::send_streaming_inner`.
 #[tokio::test]
 async fn cost_default_for_returns_registered_default() {
     let governor = RateLimitGovernor::new();
     governor.register(RateLimit::new("default.test", 1.0, 7, 10));
-    assert_eq!(governor.cost_default_for("default.test"), Some(7));
-    assert_eq!(governor.cost_default_for("unknown.test"), None);
+    assert_eq!(
+        governor.cost_default_for_scoped("default.test", HostOnly),
+        Some(7)
+    );
+    assert_eq!(
+        governor.cost_default_for_scoped("unknown.test", HostOnly),
+        None
+    );
 }
 
 fn limit(host: &str, quota_per_second: f64, burst: u32) -> RateLimit {
@@ -282,10 +316,13 @@ fn limit(host: &str, quota_per_second: f64, burst: u32) -> RateLimit {
 async fn unregistered_hosts_are_unmetered() {
     let governor = RateLimitGovernor::new();
     governor
-        .acquire("nobody.test", 10_000)
+        .acquire_generation_scoped("nobody.test", HostOnly, 10_000)
         .await
         .expect("an unregistered host never blocks");
-    assert_eq!(governor.cost_default_for("nobody.test"), None);
+    assert_eq!(
+        governor.cost_default_for_scoped("nobody.test", HostOnly),
+        None
+    );
 }
 
 /// `cost > burst` errors, but `cost == burst` is legal - a request that
@@ -296,11 +333,11 @@ async fn cost_exactly_equal_to_burst_is_admitted() {
     let governor = RateLimitGovernor::new();
     governor.register(limit("edge.test", 10.0, 4));
     governor
-        .acquire("edge.test", 4)
+        .acquire_generation_scoped("edge.test", HostOnly, 4)
         .await
         .expect("draining the whole bucket in one debit is legal");
     let err = governor
-        .acquire("edge.test", 5)
+        .acquire_generation_scoped("edge.test", HostOnly, 5)
         .await
         .expect_err("one unit past burst is a configuration bug");
     assert!(matches!(err, Error::CostExceedsBurst { cost: 5, burst: 4 }));
@@ -313,14 +350,20 @@ async fn cost_exactly_equal_to_burst_is_admitted() {
 async fn zero_cost_requests_bypass_the_bucket() {
     let governor = RateLimitGovernor::new();
     governor.register(limit("zero.test", 1.0, 1));
-    governor.acquire("zero.test", 1).await.expect("drain");
-    tokio::time::timeout(Duration::from_millis(50), governor.acquire("zero.test", 0))
+    governor
+        .acquire_generation_scoped("zero.test", HostOnly, 1)
         .await
-        .expect("a zero-cost acquire must not park on an empty bucket")
-        .expect("zero cost is never over burst");
+        .expect("drain");
+    tokio::time::timeout(
+        Duration::from_millis(50),
+        governor.acquire_generation_scoped("zero.test", HostOnly, 0),
+    )
+    .await
+    .expect("a zero-cost acquire must not park on an empty bucket")
+    .expect("zero cost is never over burst");
 }
 
-/// `refund` clamps at `burst`, so an over-refund (or a refund racing a
+/// `refund_scoped` clamps at `burst`, so an over-refund (or a refund racing a
 /// natural refill) cannot inflate the bucket beyond its configured
 /// ceiling.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -328,19 +371,22 @@ async fn refund_clamps_at_burst() {
     let governor = RateLimitGovernor::new();
     governor.register(limit("clamp.test", 1.0, 1));
     let generation = governor
-        .acquire_generation("clamp.test", 1)
+        .acquire_generation_scoped("clamp.test", HostOnly, 1)
         .await
         .expect("drain")
         .unwrap();
 
-    governor.refund("clamp.test", 1_000, generation);
+    governor.refund_scoped("clamp.test", HostOnly, 1_000, generation);
     governor
-        .acquire("clamp.test", 1)
+        .acquire_generation_scoped("clamp.test", HostOnly, 1)
         .await
         .expect("the refund restored the single token");
 
-    let blocked =
-        tokio::time::timeout(Duration::from_millis(50), governor.acquire("clamp.test", 1)).await;
+    let blocked = tokio::time::timeout(
+        Duration::from_millis(50),
+        governor.acquire_generation_scoped("clamp.test", HostOnly, 1),
+    )
+    .await;
     assert!(
         blocked.is_err(),
         "a 1000-unit refund into a burst-1 bucket must leave exactly one token",
@@ -348,7 +394,7 @@ async fn refund_clamps_at_burst() {
 }
 
 /// Per-host attach counts are what let five Gmail accounts share one
-/// host bucket. The bucket survives every `unregister` but the last.
+/// host bucket. The bucket survives every `unregister_scoped` but the last.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn attach_counts_keep_a_shared_bucket_alive() {
     let governor = RateLimitGovernor::new();
@@ -356,25 +402,28 @@ async fn attach_counts_keep_a_shared_bucket_alive() {
     governor.register(limit("shared.test", 5.0, 5));
     governor.register(limit("shared.test", 5.0, 5));
 
-    governor.unregister("shared.test");
-    governor.unregister("shared.test");
+    governor.unregister_scoped("shared.test", HostOnly);
+    governor.unregister_scoped("shared.test", HostOnly);
     assert_eq!(
-        governor.cost_default_for("shared.test"),
+        governor.cost_default_for_scoped("shared.test", HostOnly),
         Some(1),
         "two of three accounts detached; the bucket must survive"
     );
 
-    governor.unregister("shared.test");
+    governor.unregister_scoped("shared.test", HostOnly);
     assert_eq!(
-        governor.cost_default_for("shared.test"),
+        governor.cost_default_for_scoped("shared.test", HostOnly),
         None,
         "the last detach reclaims the bucket"
     );
 
     // Over-unregistering an already-dropped host is a no-op, not a
     // panic or an underflow.
-    governor.unregister("shared.test");
-    assert_eq!(governor.cost_default_for("shared.test"), None);
+    governor.unregister_scoped("shared.test", HostOnly);
+    assert_eq!(
+        governor.cost_default_for_scoped("shared.test", HostOnly),
+        None
+    );
 }
 
 /// First registration wins. A second registration disagreeing on quota
@@ -386,9 +435,12 @@ async fn duplicate_registration_keeps_the_first_configuration() {
     governor.register(RateLimit::new("dup.test", 250.0, 5, 250));
     governor.register(RateLimit::new("dup.test", 1.0, 99, 1));
 
-    assert_eq!(governor.cost_default_for("dup.test"), Some(5));
+    assert_eq!(
+        governor.cost_default_for_scoped("dup.test", HostOnly),
+        Some(5)
+    );
     governor
-        .acquire("dup.test", 250)
+        .acquire_generation_scoped("dup.test", HostOnly, 250)
         .await
         .expect("the first registration's burst of 250 is still in force");
 }
@@ -403,9 +455,9 @@ async fn invalid_quotas_are_ignored_and_leave_the_host_unmetered() {
         ("infinite.test", f64::INFINITY),
     ] {
         governor.register(limit(host, quota, 1));
-        assert_eq!(governor.cost_default_for(host), None);
+        assert_eq!(governor.cost_default_for_scoped(host, HostOnly), None);
         governor
-            .acquire(host, u32::MAX)
+            .acquire_generation_scoped(host, HostOnly, u32::MAX)
             .await
             .expect("a host with an invalid registration is unmetered");
     }
@@ -420,9 +472,9 @@ async fn unusable_bursts_are_rejected_and_leave_the_host_unmetered() {
     ] {
         let host = limit.host.clone();
         assert!(!governor.register(limit));
-        assert_eq!(governor.cost_default_for(&host), None);
+        assert_eq!(governor.cost_default_for_scoped(&host, HostOnly), None);
         governor
-            .acquire(&host, u32::MAX)
+            .acquire_generation_scoped(&host, HostOnly, u32::MAX)
             .await
             .expect("a rejected declaration leaves the host unmetered");
     }
@@ -434,12 +486,15 @@ async fn invalid_duplicate_still_balances_the_existing_attach_count() {
     governor.register(limit("shared.test", 10.0, 10));
     governor.register(limit("shared.test", f64::NAN, 1));
 
-    governor.unregister("shared.test");
+    governor.unregister_scoped("shared.test", HostOnly);
     assert_eq!(
-        governor.cost_default_for("shared.test"),
+        governor.cost_default_for_scoped("shared.test", HostOnly),
         Some(1),
         "the first detach must leave the first account's bucket registered"
     );
-    governor.unregister("shared.test");
-    assert_eq!(governor.cost_default_for("shared.test"), None);
+    governor.unregister_scoped("shared.test", HostOnly);
+    assert_eq!(
+        governor.cost_default_for_scoped("shared.test", HostOnly),
+        None
+    );
 }

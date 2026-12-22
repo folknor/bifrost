@@ -561,11 +561,20 @@ impl InventoryFusion {
                     // it all over again and re-announces every id.
                     // An Outlook user whose folders were read once does not
                     // expect each of them to be read again at the next start.
-                    // A resumed walk authorizes nothing: it walked only the
-                    // suffix, and nothing here vouches that its prefix is the
-                    // same enumeration a backfill walk would make.
-                    if resumed.is_none()
-                        && matches!(checkpoint, Some(Checkpoint::Change(_)))
+                    // A resumed walk earns it too. Its prefix was acknowledged
+                    // row by row, with that prefix's debt, and the writer
+                    // refuses the marker while the scope owes any. What it may
+                    // not vouch for is a change behind the resume point: either
+                    // the resumed cursor carries those, or the scope's durable
+                    // rebaseline demand does, which needs a provider that can
+                    // sweep the established cursor.
+                    if let Some(Checkpoint::Change(established)) = &checkpoint
+                        && resumed.is_none_or(|resumed| {
+                            crate::inventory_walk::resume_covers_prefix(resumed)
+                                || account.is_some_and(|account| {
+                                    account.rebaseline_domain(established).is_ok()
+                                })
+                        })
                         && completion.end == bifrost_types::PartitionEnd::Exhausted
                         && completion.coverage.is_complete()
                         && completion.coverage.domain
@@ -1864,7 +1873,9 @@ mod tests {
         let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(4);
         let mut fusion = fusion_with_writer(writer_tx);
         let warning = bifrost_types::Warning::support_only(
-            bifrost_types::WarningKind::StrategyDowngraded,
+            bifrost_types::WarningKind::StrategyDowngraded(
+                bifrost_types::StrategyDowngrade::QResyncToCondstore,
+            ),
             "QResync->Condstore",
         );
         let stream: bifrost_types::AccountStream<bifrost_types::InventoryEvent> =
@@ -1889,7 +1900,9 @@ mod tests {
             .expect("the producer's warning must be forwarded, not absorbed");
         assert!(
             matches!(announced.event.as_ref(), SyncEvent::Warning(w)
-                if w.kind == bifrost_types::WarningKind::StrategyDowngraded),
+            if w.kind == bifrost_types::WarningKind::StrategyDowngraded(
+                bifrost_types::StrategyDowngrade::QResyncToCondstore,
+            )),
             "the forwarded event must be the producer's own warning, got {:?}",
             announced.event
         );

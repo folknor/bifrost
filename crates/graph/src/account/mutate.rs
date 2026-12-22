@@ -527,7 +527,9 @@ fn chunk_events<'a>(
         // may hold only preflight failures or 412s, and the stream may be
         // dropped right after this event, so the text claims nothing landed.
         yield SyncEvent::Warning(bifrost_types::Warning::support_only(
-            bifrost_types::WarningKind::StrategyDowngraded,
+            bifrost_types::WarningKind::UnsupportedFlags {
+                flags: unsupported.clone(),
+            },
             format!(
                 "Graph cannot express flags {}; only the supported flags can be sent",
                 unsupported.join(", ")
@@ -3285,8 +3287,13 @@ mod tests {
             let [SyncEvent::Warning(warning), SyncEvent::Batch(batch)] = events.as_slice() else {
                 panic!("{op:?}: {events:?}");
             };
-            assert_eq!(warning.kind, bifrost_types::WarningKind::StrategyDowngraded);
             let unsupported = unsupported_flag_tokens(&op);
+            assert_eq!(
+                warning.kind,
+                bifrost_types::WarningKind::UnsupportedFlags {
+                    flags: unsupported.clone(),
+                }
+            );
             assert!(
                 matches!(batch.items.as_slice(), [ItemOutcome::Succeeded(success)]
                 if success.output == MutationSuccess::Downgraded {

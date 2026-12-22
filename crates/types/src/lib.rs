@@ -153,7 +153,7 @@ pub use error::{
     BatchOutcome, BatchOutcomeBuilder, BatchSuccess, BatchUncertain, Cause, CauseChain,
     ClaimsChallenge, ClaimsDefect, ContactSlot, DetailVisibility, DiagnosticInfo, DiagnosticText,
     EngineDirective, EngineDirectiveIdentity, EngineNotice, EnhancedStatusCode, ErrorScope, Fatal,
-    FieldConstraint, FieldViolation, GmailSignal, GraphSignal, HINTLESS_HOLD_WAIT, HoldTarget,
+    FieldConstraint, FieldViolation, GoogleSignal, GraphSignal, HINTLESS_HOLD_WAIT, HoldTarget,
     ImapResponseCode, InternalCause, InternalErrorKind, ItemOutcome, JmapMethod,
     MailboxUnavailableKind, MutationEffect, MutationSuccess, OperatorOverrideReason, PayloadField,
     PrimaryCause, Protocol, ProtocolErrorKind, Provider, ReconcileAction, ReconcileAdvice,

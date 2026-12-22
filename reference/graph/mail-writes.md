@@ -174,8 +174,9 @@ A mixed op with an expressible half is sent; `Set` always writes all three
 owned fields. When the op names a token Graph does not model
 (`unsupported_flag_tokens`), each acknowledged id is
 `Downgraded { FlagsPartiallyApplied { unsupported } }`, never `Applied`, and
-the chunk opens with one `StrategyDowngraded` warning before its first
-request, claiming nothing landed. This matches Gmail's partial-flag lane.
+the chunk opens with one `WarningKind::UnsupportedFlags { flags }` warning.
+Graph lists the omitted tokens before its first request, so the warning says
+nothing about which writes succeeded.
 
 The flag judge canonicalizes read and `\seen`, and starred, flagged and
 `\flagged`, and accepts case variants of the `category:` prefix; categories

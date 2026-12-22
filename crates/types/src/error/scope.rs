@@ -228,97 +228,150 @@ fn object_type_name(ty: ObjectType) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[non_exhaustive]
-pub enum AccountOperation {
-    CategoryDefinitionsList,
-    MessageReactionsRead,
-    Discover,
-    EstablishCursor,
-    DiscoverCursorScopes,
-    DiscoverMemberships,
-    ScopeLifecycle,
-    SyncInventory,
-    SyncChanges,
-    Hydrate,
-    HydrateThread,
-    HydrateMessage,
-    OpenBlob,
-    OpenBlobRange,
-    OpenRawRfc822,
-    PushSubscribe,
-    PushUnsubscribe,
-    PushStream,
-    UpdateFlags,
-    SetStarred,
-    MarkReplied,
-    MarkForwarded,
-    MarkMdnSent,
-    BulkMove,
-    BulkDestroy,
-    MoveThread,
-    DeleteThread,
-    AddToContainer,
-    RemoveFromContainer,
-    SetKeyword,
-    SetLabelMembership,
-    SetCategory,
-    SetExtendedProperty,
-    SetImportance,
-    SetIsRead,
-    Send,
-    AttachmentUpload,
-    HostAttachment,
-    DraftCreate,
-    DraftUpdate,
-    DraftDiscard,
-    DraftSend,
-    CancelScheduledSend,
-    RescheduleSend,
-    Search,
-    SearchMessages,
-    ContainersList,
-    ContainerCreate,
-    ContainerRename,
-    ContainerMove,
-    ContainerDelete,
-    IdentitiesList,
-    IdentityUpdate,
-    VacationGet,
-    VacationSet,
-    QuotaGet,
-    FiltersList,
-    FilterCreate,
-    FilterUpdate,
-    FilterDelete,
-    FilterValidate,
-    AddressBooksList,
-    ContactsList,
-    ContactGet,
-    ContactCreate,
-    ContactUpdate,
-    ContactDelete,
-    ContactSearch,
-    ContactAutocomplete,
-    DirectorySearch,
-    DirectoryGroupsList,
-    DirectoryGroupExpand,
-    CalendarsList,
-    EventsInRange,
-    EventGet,
-    EventCreate,
-    EventUpdate,
-    EventDelete,
-    EventRsvp,
-    EventSearch,
-    EventAutocomplete,
-    Close,
-    Expunge,
+enum Replay {
+    Idempotent,
+    CheckTarget,
+    CheckAndDedupe,
+}
+
+enum AbsentTarget {
+    Report,
+    Skip,
+}
+
+// Define each operation together with its durable tag and recovery policy.
+// Keep declaration order stable for serializers and append new tags.
+macro_rules! account_operations {
+    ($( $(#[$attr:meta])* $name:ident = $tag:literal, $replay:ident, $absent:ident, )+) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum AccountOperation {
+            $( $(#[$attr])* $name = $tag, )+
+        }
+
+        impl AccountOperation {
+            /// All operations known to this version, in declaration order.
+            pub const KNOWN: &'static [Self] = &[$(Self::$name),+];
+
+            const fn replay(self) -> Replay {
+                match self {
+                    $( Self::$name => Replay::$replay, )+
+                }
+            }
+
+            const fn absent_target(self) -> AbsentTarget {
+                match self {
+                    $( Self::$name => AbsentTarget::$absent, )+
+                }
+            }
+
+            pub(crate) const fn from_ledger_tag(tag: u8) -> Option<Self> {
+                match tag {
+                    $( $tag => Some(Self::$name), )+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+account_operations! {
+    // Operation               Tag  Replay           Absent target
+    CategoryDefinitionsList  =  0, Idempotent,      Report,
+    MessageReactionsRead     =  1, Idempotent,      Report,
+    Discover                 =  2, Idempotent,      Report,
+    EstablishCursor          =  3, Idempotent,      Report,
+    DiscoverCursorScopes     =  4, Idempotent,      Report,
+    DiscoverMemberships      =  5, Idempotent,      Report,
+    ScopeLifecycle           =  6, Idempotent,      Report,
+    SyncInventory            =  7, Idempotent,      Report,
+    SyncChanges              =  8, Idempotent,      Report,
+    Hydrate                  =  9, Idempotent,      Report,
+    HydrateThread            = 10, Idempotent,      Report,
+    HydrateMessage           = 11, Idempotent,      Report,
+    OpenBlob                 = 12, Idempotent,      Report,
+    OpenBlobRange            = 13, Idempotent,      Report,
+    OpenRawRfc822            = 14, Idempotent,      Report,
+    PushSubscribe            = 15, CheckAndDedupe,  Report,
+    PushUnsubscribe          = 16, Idempotent,      Report,
+    PushStream               = 17, Idempotent,      Report,
+    UpdateFlags              = 18, Idempotent,      Skip,
+    SetStarred               = 19, Idempotent,      Skip,
+    MarkReplied              = 20, Idempotent,      Skip,
+    MarkForwarded            = 21, Idempotent,      Skip,
+    MarkMdnSent              = 22, Idempotent,      Skip,
+    BulkMove                 = 23, CheckTarget,     Skip,
+    BulkDestroy              = 24, CheckTarget,     Skip,
+    MoveThread               = 25, CheckTarget,     Skip,
+    DeleteThread             = 26, CheckTarget,     Skip,
+    AddToContainer           = 27, CheckTarget,     Skip,
+    RemoveFromContainer      = 28, CheckTarget,     Skip,
+    SetKeyword               = 29, Idempotent,      Skip,
+    SetLabelMembership       = 30, Idempotent,      Skip,
+    SetCategory              = 31, Idempotent,      Skip,
+    SetExtendedProperty      = 32, Idempotent,      Skip,
+    SetImportance            = 33, Idempotent,      Skip,
+    SetIsRead                = 34, Idempotent,      Skip,
+    Send                     = 35, CheckAndDedupe,  Report,
+    AttachmentUpload         = 36, CheckAndDedupe,  Report,
+    HostAttachment           = 37, CheckAndDedupe,  Report,
+    DraftCreate              = 38, CheckAndDedupe,  Report,
+    DraftUpdate              = 39, Idempotent,      Report,
+    DraftDiscard             = 40, CheckTarget,     Skip,
+    DraftSend                = 41, CheckAndDedupe,  Report,
+    CancelScheduledSend      = 42, CheckTarget,     Report,
+    RescheduleSend           = 43, CheckAndDedupe,  Report,
+    Search                   = 44, Idempotent,      Report,
+    SearchMessages           = 45, Idempotent,      Report,
+    ContainersList           = 46, Idempotent,      Report,
+    ContainerCreate          = 47, CheckAndDedupe,  Report,
+    ContainerRename          = 48, CheckTarget,     Report,
+    ContainerMove            = 49, CheckTarget,     Report,
+    ContainerDelete          = 50, CheckTarget,     Report,
+    IdentitiesList           = 51, Idempotent,      Report,
+    IdentityUpdate           = 52, Idempotent,      Report,
+    VacationGet              = 53, Idempotent,      Report,
+    VacationSet              = 54, Idempotent,      Report,
+    QuotaGet                 = 55, Idempotent,      Report,
+    FiltersList              = 56, Idempotent,      Report,
+    FilterCreate             = 57, CheckAndDedupe,  Report,
+    FilterUpdate             = 58, CheckAndDedupe,  Report,
+    FilterDelete             = 59, CheckTarget,     Report,
+    FilterValidate           = 60, Idempotent,      Report,
+    AddressBooksList         = 61, Idempotent,      Report,
+    ContactsList             = 62, Idempotent,      Report,
+    ContactGet               = 63, Idempotent,      Report,
+    ContactCreate            = 64, CheckAndDedupe,  Report,
+    ContactUpdate            = 65, Idempotent,      Report,
+    ContactDelete            = 66, CheckTarget,     Report,
+    ContactSearch            = 67, Idempotent,      Report,
+    ContactAutocomplete      = 68, Idempotent,      Report,
+    DirectorySearch          = 69, Idempotent,      Report,
+    DirectoryGroupsList      = 70, Idempotent,      Report,
+    DirectoryGroupExpand     = 71, Idempotent,      Report,
+    CalendarsList            = 72, Idempotent,      Report,
+    EventsInRange            = 73, Idempotent,      Report,
+    EventGet                 = 74, Idempotent,      Report,
+    EventCreate              = 75, CheckAndDedupe,  Report,
+    EventUpdate              = 76, Idempotent,      Report,
+    EventDelete              = 77, CheckTarget,     Report,
+    EventRsvp                = 78, CheckAndDedupe,  Report,
+    EventSearch              = 79, Idempotent,      Report,
+    EventAutocomplete        = 80, Idempotent,      Report,
+    Close                    = 81, Idempotent,      Report,
+    Expunge                  = 82, CheckTarget,     Report,
     /// `Account::scheduled_sends_list`.
-    ScheduledSendsList,
+    ScheduledSendsList       = 83, Idempotent,      Report,
 }
 
 impl AccountOperation {
+    /// Stable tag in the sync ledger error digest.
+    #[must_use]
+    pub const fn ledger_tag(self) -> u8 {
+        self as u8
+    }
+
     /// Whether a confirmed absent mutation subject is `MutationSuccess::Skipped`.
     ///
     /// Outlook users expect vanished mail to leave the view when moving,
@@ -329,92 +382,7 @@ impl AccountOperation {
     /// This applies to the subject only, never a missing destination or blob.
     #[must_use]
     pub const fn skips_absent_target(self) -> bool {
-        match self {
-            Self::UpdateFlags
-            | Self::SetStarred
-            | Self::MarkReplied
-            | Self::MarkForwarded
-            | Self::MarkMdnSent
-            | Self::BulkMove
-            | Self::BulkDestroy
-            | Self::MoveThread
-            | Self::DeleteThread
-            | Self::AddToContainer
-            | Self::RemoveFromContainer
-            | Self::SetKeyword
-            | Self::SetLabelMembership
-            | Self::SetCategory
-            | Self::SetExtendedProperty
-            | Self::SetImportance
-            | Self::SetIsRead
-            | Self::DraftDiscard => true,
-            Self::CategoryDefinitionsList
-            | Self::MessageReactionsRead
-            | Self::Discover
-            | Self::EstablishCursor
-            | Self::DiscoverCursorScopes
-            | Self::DiscoverMemberships
-            | Self::ScopeLifecycle
-            | Self::SyncInventory
-            | Self::SyncChanges
-            | Self::Hydrate
-            | Self::HydrateThread
-            | Self::HydrateMessage
-            | Self::OpenBlob
-            | Self::OpenBlobRange
-            | Self::OpenRawRfc822
-            | Self::PushSubscribe
-            | Self::PushUnsubscribe
-            | Self::PushStream
-            | Self::Send
-            | Self::AttachmentUpload
-            | Self::HostAttachment
-            | Self::DraftCreate
-            | Self::DraftUpdate
-            | Self::DraftSend
-            | Self::CancelScheduledSend
-            | Self::RescheduleSend
-            | Self::Search
-            | Self::SearchMessages
-            | Self::ContainersList
-            | Self::ContainerCreate
-            | Self::ContainerRename
-            | Self::ContainerMove
-            | Self::ContainerDelete
-            | Self::IdentitiesList
-            | Self::IdentityUpdate
-            | Self::VacationGet
-            | Self::VacationSet
-            | Self::QuotaGet
-            | Self::FiltersList
-            | Self::FilterCreate
-            | Self::FilterUpdate
-            | Self::FilterDelete
-            | Self::FilterValidate
-            | Self::AddressBooksList
-            | Self::ContactsList
-            | Self::ContactGet
-            | Self::ContactCreate
-            | Self::ContactUpdate
-            | Self::ContactDelete
-            | Self::ContactSearch
-            | Self::ContactAutocomplete
-            | Self::DirectorySearch
-            | Self::DirectoryGroupsList
-            | Self::DirectoryGroupExpand
-            | Self::CalendarsList
-            | Self::EventsInRange
-            | Self::EventGet
-            | Self::EventCreate
-            | Self::EventUpdate
-            | Self::EventDelete
-            | Self::EventRsvp
-            | Self::EventSearch
-            | Self::EventAutocomplete
-            | Self::Close
-            | Self::Expunge
-            | Self::ScheduledSendsList => false,
-        }
+        matches!(self.absent_target(), AbsentTarget::Skip)
     }
 
     /// Whether a `Protocol(PartialResponse)` on this operation adds
@@ -455,92 +423,7 @@ impl AccountOperation {
     /// id finds. Idempotent operations never reach this question.
     #[must_use]
     pub const fn reconcile_dedupes_by_client_id(self) -> bool {
-        match self {
-            Self::BulkDestroy
-            | Self::DeleteThread
-            | Self::DraftDiscard
-            | Self::CancelScheduledSend
-            | Self::ContainerDelete
-            | Self::FilterDelete
-            | Self::ContactDelete
-            | Self::EventDelete
-            | Self::Expunge
-            | Self::BulkMove
-            | Self::MoveThread
-            | Self::AddToContainer
-            | Self::RemoveFromContainer
-            | Self::ContainerRename
-            | Self::ContainerMove => false,
-            Self::PushSubscribe
-            | Self::Send
-            | Self::AttachmentUpload
-            | Self::HostAttachment
-            | Self::DraftCreate
-            | Self::DraftSend
-            | Self::RescheduleSend
-            | Self::ContainerCreate
-            | Self::FilterCreate
-            | Self::FilterUpdate
-            | Self::ContactCreate
-            | Self::EventCreate
-            | Self::EventRsvp => true,
-            Self::UpdateFlags
-            | Self::SetStarred
-            | Self::MarkReplied
-            | Self::MarkForwarded
-            | Self::MarkMdnSent
-            | Self::SetKeyword
-            | Self::SetLabelMembership
-            | Self::SetCategory
-            | Self::SetExtendedProperty
-            | Self::SetImportance
-            | Self::SetIsRead
-            | Self::CategoryDefinitionsList
-            | Self::MessageReactionsRead
-            | Self::Discover
-            | Self::EstablishCursor
-            | Self::DiscoverCursorScopes
-            | Self::DiscoverMemberships
-            | Self::ScopeLifecycle
-            | Self::SyncInventory
-            | Self::SyncChanges
-            | Self::Hydrate
-            | Self::HydrateThread
-            | Self::HydrateMessage
-            | Self::OpenBlob
-            | Self::OpenBlobRange
-            | Self::OpenRawRfc822
-            | Self::PushUnsubscribe
-            | Self::PushStream
-            | Self::DraftUpdate
-            | Self::Search
-            | Self::SearchMessages
-            | Self::ContainersList
-            | Self::IdentitiesList
-            | Self::IdentityUpdate
-            | Self::VacationGet
-            | Self::VacationSet
-            | Self::QuotaGet
-            | Self::FiltersList
-            | Self::FilterValidate
-            | Self::AddressBooksList
-            | Self::ContactsList
-            | Self::ContactGet
-            | Self::ContactUpdate
-            | Self::ContactSearch
-            | Self::ContactAutocomplete
-            | Self::DirectorySearch
-            | Self::DirectoryGroupsList
-            | Self::DirectoryGroupExpand
-            | Self::CalendarsList
-            | Self::EventsInRange
-            | Self::EventGet
-            | Self::EventUpdate
-            | Self::EventSearch
-            | Self::EventAutocomplete
-            | Self::ScheduledSendsList
-            | Self::Close => false,
-        }
+        matches!(self.replay(), Replay::CheckAndDedupe)
     }
 
     #[must_use]
@@ -575,92 +458,7 @@ impl AccountOperation {
         // settings drives the target to the same value.
         // FilterUpdate is an exception: Gmail implements it as delete+create,
         // and ManageSieve keys on script name, so replay can double-apply.
-        match self {
-            Self::PushSubscribe
-            | Self::Send
-            | Self::BulkMove
-            | Self::BulkDestroy
-            | Self::MoveThread
-            | Self::DeleteThread
-            | Self::AddToContainer
-            | Self::RemoveFromContainer
-            | Self::AttachmentUpload
-            | Self::HostAttachment
-            | Self::DraftCreate
-            | Self::DraftDiscard
-            | Self::DraftSend
-            | Self::CancelScheduledSend
-            | Self::RescheduleSend
-            | Self::ContainerCreate
-            | Self::ContainerRename
-            | Self::ContainerMove
-            | Self::ContainerDelete
-            | Self::FilterCreate
-            | Self::FilterUpdate
-            | Self::FilterDelete
-            | Self::ContactCreate
-            | Self::ContactDelete
-            | Self::EventCreate
-            | Self::EventDelete
-            | Self::EventRsvp
-            | Self::Expunge => false,
-            Self::CategoryDefinitionsList
-            | Self::MessageReactionsRead
-            | Self::Discover
-            | Self::EstablishCursor
-            | Self::DiscoverCursorScopes
-            | Self::DiscoverMemberships
-            | Self::ScopeLifecycle
-            | Self::SyncInventory
-            | Self::SyncChanges
-            | Self::Hydrate
-            | Self::HydrateThread
-            | Self::HydrateMessage
-            | Self::OpenBlob
-            | Self::OpenBlobRange
-            | Self::OpenRawRfc822
-            | Self::PushUnsubscribe
-            | Self::PushStream
-            | Self::UpdateFlags
-            | Self::SetStarred
-            | Self::MarkReplied
-            | Self::MarkForwarded
-            | Self::MarkMdnSent
-            | Self::SetKeyword
-            | Self::SetLabelMembership
-            | Self::SetCategory
-            | Self::SetExtendedProperty
-            | Self::SetImportance
-            | Self::SetIsRead
-            | Self::DraftUpdate
-            | Self::Search
-            | Self::SearchMessages
-            | Self::ContainersList
-            | Self::IdentitiesList
-            | Self::IdentityUpdate
-            | Self::VacationGet
-            | Self::VacationSet
-            | Self::QuotaGet
-            | Self::FiltersList
-            | Self::FilterValidate
-            | Self::AddressBooksList
-            | Self::ContactsList
-            | Self::ContactGet
-            | Self::ContactUpdate
-            | Self::ContactSearch
-            | Self::ContactAutocomplete
-            | Self::DirectorySearch
-            | Self::DirectoryGroupsList
-            | Self::DirectoryGroupExpand
-            | Self::CalendarsList
-            | Self::EventsInRange
-            | Self::EventGet
-            | Self::EventUpdate
-            | Self::EventSearch
-            | Self::EventAutocomplete
-            | Self::Close
-            | Self::ScheduledSendsList => true,
-        }
+        matches!(self.replay(), Replay::Idempotent)
     }
 }
 
@@ -709,99 +507,6 @@ pub enum Protocol {
     /// know their own protocol and must stamp it when propagating a shared
     /// helper's refusal.
     Unknown,
-}
-
-impl AccountOperation {
-    /// Stable tag in the sync ledger error digest. Append new tags; never renumber.
-    #[must_use]
-    pub const fn ledger_tag(self) -> u8 {
-        match self {
-            Self::CategoryDefinitionsList => 0,
-            Self::MessageReactionsRead => 1,
-            Self::Discover => 2,
-            Self::EstablishCursor => 3,
-            Self::DiscoverCursorScopes => 4,
-            Self::DiscoverMemberships => 5,
-            Self::ScopeLifecycle => 6,
-            Self::SyncInventory => 7,
-            Self::SyncChanges => 8,
-            Self::Hydrate => 9,
-            Self::HydrateThread => 10,
-            Self::HydrateMessage => 11,
-            Self::OpenBlob => 12,
-            Self::OpenBlobRange => 13,
-            Self::OpenRawRfc822 => 14,
-            Self::PushSubscribe => 15,
-            Self::PushUnsubscribe => 16,
-            Self::PushStream => 17,
-            Self::UpdateFlags => 18,
-            Self::SetStarred => 19,
-            Self::MarkReplied => 20,
-            Self::MarkForwarded => 21,
-            Self::MarkMdnSent => 22,
-            Self::BulkMove => 23,
-            Self::BulkDestroy => 24,
-            Self::MoveThread => 25,
-            Self::DeleteThread => 26,
-            Self::AddToContainer => 27,
-            Self::RemoveFromContainer => 28,
-            Self::SetKeyword => 29,
-            Self::SetLabelMembership => 30,
-            Self::SetCategory => 31,
-            Self::SetExtendedProperty => 32,
-            Self::SetImportance => 33,
-            Self::SetIsRead => 34,
-            Self::Send => 35,
-            Self::AttachmentUpload => 36,
-            Self::HostAttachment => 37,
-            Self::DraftCreate => 38,
-            Self::DraftUpdate => 39,
-            Self::DraftDiscard => 40,
-            Self::DraftSend => 41,
-            Self::CancelScheduledSend => 42,
-            Self::RescheduleSend => 43,
-            Self::Search => 44,
-            Self::SearchMessages => 45,
-            Self::ContainersList => 46,
-            Self::ContainerCreate => 47,
-            Self::ContainerRename => 48,
-            Self::ContainerMove => 49,
-            Self::ContainerDelete => 50,
-            Self::IdentitiesList => 51,
-            Self::IdentityUpdate => 52,
-            Self::VacationGet => 53,
-            Self::VacationSet => 54,
-            Self::QuotaGet => 55,
-            Self::FiltersList => 56,
-            Self::FilterCreate => 57,
-            Self::FilterUpdate => 58,
-            Self::FilterDelete => 59,
-            Self::FilterValidate => 60,
-            Self::AddressBooksList => 61,
-            Self::ContactsList => 62,
-            Self::ContactGet => 63,
-            Self::ContactCreate => 64,
-            Self::ContactUpdate => 65,
-            Self::ContactDelete => 66,
-            Self::ContactSearch => 67,
-            Self::ContactAutocomplete => 68,
-            Self::DirectorySearch => 69,
-            Self::DirectoryGroupsList => 70,
-            Self::DirectoryGroupExpand => 71,
-            Self::CalendarsList => 72,
-            Self::EventsInRange => 73,
-            Self::EventGet => 74,
-            Self::EventCreate => 75,
-            Self::EventUpdate => 76,
-            Self::EventDelete => 77,
-            Self::EventRsvp => 78,
-            Self::EventSearch => 79,
-            Self::EventAutocomplete => 80,
-            Self::Close => 81,
-            Self::Expunge => 82,
-            Self::ScheduledSendsList => 83,
-        }
-    }
 }
 
 #[cfg(test)]

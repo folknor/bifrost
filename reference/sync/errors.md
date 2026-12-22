@@ -44,8 +44,8 @@ The engine-side `Error` in `crates/sync/src/error.rs` is distinct from
 - **Persistence and acknowledgement**: `CheckpointStore`,
   `SchemaIncompatible`, `LedgerUnreadable`, `AckRejected`, `AckToken`,
   `AckStore`, `DeliveryLedgerMismatch`
-- **Scheduling and campaigns**: `Admission`, `ConflictingCallerVersions`,
-  `WaitBudgetExhausted`
+- **Scheduling and campaigns**: `InvalidConfig`, `Admission`,
+  `ConflictingCallerVersions`, `WaitBudgetExhausted`
 - **Push**: `PushTeardownUnconfirmed`, `PushSubscribeStalled`
 - **Wrapped and other**: `Account`, `Other`
 
@@ -53,11 +53,13 @@ Stream termination is the `SyncEvent::Terminated(AccountError)`
 variant; the engine dispatches every termination through
 `crate::recovery::plan_recovery(error)`, which collapses
 `AccountError::recovery()` into the closed
-`RecoveryPlan { Retry, Reconcile, Engine, Terminal(Fatal) }` enum.
-`RecoveryClass` is non-exhaustive, so this boundary cannot enforce
-compile-time exhaustiveness. It matches the three actionable advice variants
-directly, validates terminal errors with `Fatal::try_from`, and routes unknown
-nonterminal advice to operator override rather than panicking or replaying.
+`RecoveryPlan { Retry, Reconcile, Engine, Terminal }` enum.
+The terminal arm distinguishes `Cancelled(AccountError)` from
+`Failure(Fatal)`. Both stop work. The engine matches cancellation explicitly
+so closing an account never requests operator intervention.
+`RecoveryClass` is non-exhaustive. The engine matches the three actionable
+variants directly, validates permanent failures with `Fatal::try_from` and
+routes unknown advice to operator override.
 The operator warning retains the bounded `UnsupportedRecoveryClassification`
 reason and the original error. Its support-only message and protocol detail
 include the rejected recovery classification's debug representation, so an
@@ -84,10 +86,8 @@ reads, and a scope re-establishment that commits a live cursor calls
 `Account::push_restore_scope`. Withdrawal is instance-local and unpersisted;
 a reopened account starts with nothing withdrawn. Providers may keep
 coverage at the granularity they support; those that take the no-op default
-keep watching the scope. `Terminal(Fatal)` is the type-system collapse point
-that enforces "the engine has nothing left to try"; both the terminal arms
-(multiplexer and engine) emit a structured `TelemetryView` `warn!` rather
-than writing to any built-in queue or dashboard. Any operator-notification
+keep watching the scope. The multiplexer and engine log permanent failures
+with a structured `TelemetryView`. Any operator-notification
 queue is the consumer's to build off the broadcast
 `SyncEvent::Terminated`, plus the `EngineNotice::PushDegraded` warning for
 push failures, which never terminate anything.
@@ -280,10 +280,10 @@ Keys reach the work they hold two ways. A key LIFTED from a
 `ThrottleScope` (see below) is the account's own `Account` key or one of its
 `Owner` or `Folder` keys. A key DECLARED by `Account::throttle_keys` for
 the work about to be driven is looked up literally by
-`recovery::throttle_wait`, so an account that has
+`throttle::throttle_wait`, so an account that has
 never failed still sees the first deadline a sibling recorded under it.
-Every wait site asks the account what its work consumes, through
-`recovery::declared_keys`: the poll loop and the reconciler for the scope
+Each wait site calls `Account::throttle_keys` for its work.
+The poll loop and the reconciler ask for the scope
 (`ThrottleWork::Scope`), the backfill orchestrator and partition runner and
 the deferred-inventory worker for the scope, the mutation campaign for its
 unresolved targets plus a move's destination and supplied source
@@ -309,11 +309,10 @@ restart. An unserved `Restart` already parked at that epoch is kept, with its
 wake moved behind the hold, since a restart purges before it paces. Restart retries keep the failed
 scope's declared keys and local deadline and wait before opening another
 replacement; replacement establishment asks the replacement account for its
-declarations. Recovery repairs resolve an absolute hint once
-(`record_repair_throttle`), keep a local monotonic deadline, and pass an
-equivalent duration hint to the shared recorder. Recovery establishment
-rechecks holds after the checkpoint writer responds, before driving the
-provider. Restart rechecks after acquiring the reopen lock and releases both
+declarations. Recovery repairs use the deadline `ThrottleBucket::observe`
+returns for local pacing. The same call records the shared holds.
+Recovery establishment rechecks holds after the checkpoint writer responds,
+before driving the provider. Restart rechecks after acquiring the reopen lock and releases both
 lock and activity before waiting on a newly discovered hold. Every teardown
 refusal records its holds immediately; the first refusal remains the returned
 error, while local pacing keeps the longest deadline. Recovery also records
@@ -416,9 +415,9 @@ terminations) and their read-back (every per-item hydration failure the
 guard absorbs as uncertain, through the crate-internal
 run_object_readback path, plus a returned stream-level termination) funnel through
 `recovery::dispatch_stream_failure` (classified failures) or
-`recovery::observe_failure_throttles` (observation only), which record every
-primary, sibling and cleanup leg via `ThrottleBucket::observe`, and the local sleep those arms
-observe comes from `recovery::retry_delay` /
+`ThrottleBucket::observe` (observation only). Both paths record every
+primary, sibling and cleanup leg. The local sleep comes from
+`recovery::retry_delay` /
 `recovery::reconcile_delay`, which wait the carried `RetryHint` when it is
 longer than the caller's floor (one second here) and the floor otherwise: a
 zero or elapsed hint never shortens it, since net does not sleep after its
@@ -513,7 +512,7 @@ the closed `RecoveryPlan` with provider advice unchanged, including absent hints
 Retrying lanes resolve their own one-second hintless fallback, so campaigns
 retain disposition, read-back guidance and the source of timing advice.
 Per-item mutation failures observe shared holds and classify without emitting
-one stream-failure log per item. `observe_failure_throttles` also serves uncertain items and
+one stream-failure log per item. `ThrottleBucket::observe` also serves uncertain items and
 read-back failures without authorizing replay. Item classification observes the
 error once; its caller does not record it again.
 

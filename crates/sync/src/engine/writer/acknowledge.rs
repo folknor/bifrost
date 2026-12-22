@@ -286,14 +286,17 @@ impl Writer {
                 let mut clear_restart_guard = false;
                 let change_row = matches!(&req.checkpoint, Checkpoint::Change(_));
                 let current = if let Ok(_admitted) = retirements.validate(&req.scope, &admission) {
-                    let (confirmed, fused_generation) =
+                    let (clean_prefix, fused_generation) =
                         coverage.settle_checkpoint(req.publication.clone(), &req.checkpoint);
                     if let AckPersistOutcome::Committed {
                         completion,
                         restart_guard,
                     } = outcome
                     {
-                        clear_restart_guard = confirmed && restart_guard;
+                        // Only the guard this very write put there. One that
+                        // was standing before it belongs to recovery, or to a
+                        // row whose clear failed, and costs one more walk.
+                        clear_restart_guard = clean_prefix && restart_guard;
                         // Only a write that landed NOW confirms a fusion
                         // establishment for the marker: a replay answered
                         // `AlreadyPersisted` wrote nothing.
@@ -324,7 +327,7 @@ impl Writer {
                             account = ?account_id,
                             scope = ?req.scope,
                             %error,
-                            "could not clear the confirmed establishment's restart intent"
+                            "could not clear the restart intent of a landed establishment row"
                         ),
                     }
                 }
@@ -1221,9 +1224,10 @@ pub(super) async fn persist_ack_with_gap(
 
     // A receiver can void the establishment while this store call is in
     // flight. Save the restart with the row so a crash cannot skip a folder
-    // prefix that Outlook users still expect to receive. Only confirmation
-    // of the window can clear this guard, and a pre-existing restart intent
-    // belongs to recovery.
+    // prefix that Outlook users still expect to receive. The guard is cleared
+    // once this row is known to have landed in an undisturbed window: the
+    // prefix through it is then the consumer's, and an interrupted walk
+    // continues from it. A pre-existing restart intent belongs to recovery.
     let restart_guard = establishment_row && !candidate.restart_intents.contains(&req.scope);
     if restart_guard {
         candidate.record_restart_intent(&req.scope);

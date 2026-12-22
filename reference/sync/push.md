@@ -24,7 +24,8 @@ and reconcile failures record shared throttles and warn
 failure parks no poll, so it is never a `SyncEvent::Terminated`: an
 enterprise user whose push watch is refused still receives mail by polling,
 and an account-scoped termination would read as "account dead". The
-warning's error and scope keep the failing unit's attribution. Engine directives
+warning's error and scope keep the failing unit's attribution. Cancellation
+ends the watch without a degradation warning. Engine directives
 are submitted to the bounded recovery queue only while the boundary reads
 `Run`; a full queue or a paused/checkpointing boundary returns the original
 event for resubmission. A refusal may persist through a consumer pause.
@@ -89,7 +90,10 @@ holds, routes every unit/session failure, and resets failure counts only on
 `Healthy`. Counts
 cross replacement generations. Connection coverage losses owe a full reconcile
 at the next establishment; Registration cutover debt is reconciled at lane
-start. Every terminal unit or session failure broadcasts
+start. Cancellation of a session sets health to `Draining` and waits for
+the generation to end. A topology change cannot reopen a closed account.
+Cancellation emits no degradation warning. Every permanent unit or session
+failure broadcasts
 `EngineNotice::PushDegraded { lane: Some(..) }` with the error; it promises only
 that push failed while polling stays in place, not that the unit is never
 retried. A terminal SESSION failure parks the lane, Connection and

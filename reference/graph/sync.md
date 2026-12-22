@@ -251,12 +251,16 @@ alone would relabel an opaque delta link attached to the wrong collection.
 
 Every older envelope is refused as `SchemaIncompatible` before the payload is
 read, which drops every checkpoint of the account and re-establishes each
-scope through inventory. Reseeding is the only migration: ids are
-server-issued and cannot be rebuilt from stored bytes, and some old cursors
-cannot be read safely at all. Shared-mailbox `ThreadId`s from the first
-envelope parse as primary, so resuming them would keep thread reads and
-writes at `/me`. Outlook users expect a fresh inventory rather than a cursor
-misread under a changed format.
+scope through inventory. Shared-mailbox `ThreadId`s from the first envelope
+parse as primary, so resuming them would keep thread reads and writes at
+`/me`. Later envelopes changed no ids, but they reset the account as well: a
+scope reset would leave the other folders' retired cursors installed while
+each one is rebuilt, and backfill of a calendar in that state can deliver
+events its later repair has no authority to remove. The declaration is Graph's
+`PayloadSchema` (see
+[types/sync-vocabulary.md "Retired payload versions"](../types/sync-vocabulary.md#retired-payload-versions)).
+Outlook users expect a fresh inventory rather than a cursor misread under a
+changed format.
 
 The outer `advanced_through` is the only source of page progress. It
 overrides the payload's copy when present (the engine may have acknowledged a
@@ -265,7 +269,10 @@ must not pick the resume URL); `encode_cursor` writes both from one value. An
 `InventoryPage` with no outer marker is refused, and resume returns
 `CursorError::InventoryInProgress`, which restarts that scope only.
 
-`changes_stream` checks that the payload kind projects back to
+`changes_stream` sends every public-folder scope or payload to the
+public-folder poll, which reports an unreadable cursor for recovery; the delta
+walk refuses such a scope as unsupported, which would stop the folder. Both
+walks check that the payload kind projects back to
 `cursor.scope`; a readable mismatch terminates with
 `SyncState(CursorInvalid)` and restarts that scope. Decode faults map through
 the shared policy (see

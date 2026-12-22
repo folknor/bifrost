@@ -43,7 +43,7 @@ shape is account-level, `encode_foreign_account(accountId)` with an empty
 
 ### Decoding and refusals
 
-Header validation uses `OpaqueChangeState::open` in bifrost-types, and the
+Header validation uses `PayloadSchema::open` in bifrost-types, and the
 shared `CursorDecodeFault::builder` owns recovery classification:
 
 | Fault | Recovery |
@@ -148,18 +148,29 @@ and could starve inventory indefinitely.
 
 - Only an empty query completes the walk. A short page proves nothing, since
   RFC 8620 section 5.5 lets servers clamp the requested limit.
-- `anchorNotFound` on a query that sent an anchor is
-  `SyncState(CursorInvalid)`, restarting the scope without `Done`. Other
-  errors also end without `Done`.
+- `anchorNotFound` on a query that sent an anchor continues from the date of
+  the oldest message fetched so far: `before` that second's end, from position
+  zero, listing the messages of one second again. After eight such losses in a
+  row without reaching older mail, or when no message had a `receivedAt`, it
+  is `SyncState(CursorInvalid)`, ending the walk without `Done`. Other errors
+  also end without `Done`.
 - `InventoryWalk` refuses a page that re-serves the prior anchor as
   `Protocol(ContractViolation)` without `Done`, rather than record unproved
   coverage.
 - `inventory_partitioning` is `Full`: a positional `PageCount` plan would
   lose the anchor between engine partition calls. An explicit partition other
   than `Full` is refused `Unsupported(SyncInventory)` without a request.
+- After each page the walk reports an `EmailPosition`: the account id, the
+  mailbox a legacy per-mailbox scope is limited to, the anchor and the second of the oldest message fetched. A continued walk
+  anchors there and falls back to the date if the message is gone. The date
+  alone would not do, since an import can give any number of messages one
+  `receivedAt`. A position of another account or mailbox is refused: the primary
+  account can change between opens. Only messages the page listed set the date.
+- An id that `Email/get` leaves out of both `list` and `notFound` stops the
+  walk reporting positions, since a position certifies every id before it.
 
 Primary and shared inventory share one loop,
-`inventory::email_inventory_loop`. The `owner` tag is the only parameter:
+`inventory::email_walk`. The `owner` tag is what sets a shared scope apart:
 `Some(accountId)` for a shared scope qualifies the emitted ids and
 memberships into that account's namespace and routes a permission denial into
 a per-scope quarantine; `None` reduces to the plain error mapping. A shared
@@ -170,7 +181,9 @@ tag, so a share's mailbox ids cannot be conflated with the primary's.
 Mailbox inventory pages `Mailbox/query` (sortOrder, then name) by anchor and
 fetches each page with `Mailbox/get` at `maxObjectsInGet` (id, name, parent,
 role, sort order, totals, unread counts, subscription). It never sends an
-unbounded `ids: null`, and it completes only on an empty query.
+unbounded `ids: null`, and it completes only on an empty query. It reports no
+positions, because a mailbox's sort keys can change and move it across one. A
+lost anchor there is `SyncState(CursorInvalid)`.
 
 ## Change walks
 
@@ -200,7 +213,7 @@ on the wrong walk.
 |---|---|---|
 | Durable change walk | `cannotCalculateChanges` / `tooManyChanges` restart the scope through the engine | State-read |
 | Mailbox lifecycle | Reconciles a fresh name snapshot locally | State-read |
-| Inventory | `cannotCalculateChanges` / `tooManyChanges` are a contract violation; a lost anchor restarts the scope | Anchored query, or plain for get |
+| Inventory | `cannotCalculateChanges` / `tooManyChanges` are a contract violation; a lost anchor continues from its date, or ends the walk | Anchored query, or plain for get |
 
 ## Consumer rebaseline
 

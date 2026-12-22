@@ -21,7 +21,7 @@ pub use builder::{AccountErrorBuildError, AccountErrorBuilder, AccountErrorConte
 pub use cause::{
     AbsenceEvidence, AccessCause, AnswerEvidence, AttemptCause, AuthCause, BatchInputInvalidItem,
     BatchInputInvalidReason, Cause, CauseChain, ClaimsChallenge, ClaimsDefect, EnhancedStatusCode,
-    GmailSignal, GraphSignal, ImapResponseCode, InternalCause, JmapMethod, PrimaryCause,
+    GoogleSignal, GraphSignal, ImapResponseCode, InternalCause, JmapMethod, PrimaryCause,
     RequestCause, ServerCause, StateCause, Throttle, TransmissionState, TransportCause, WireCause,
 };
 pub use diagnostic::{

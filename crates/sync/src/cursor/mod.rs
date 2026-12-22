@@ -201,11 +201,13 @@ pub struct CursorRegistry {
     push_eligibility: tokio::sync::watch::Sender<()>,
 }
 
-pub struct ScopeDriveGuard {
+#[cfg(test)]
+pub(crate) struct ScopeDriveGuard {
     _guard: OwnedMutexGuard<()>,
     generation: DriveGeneration,
 }
 
+#[cfg(test)]
 impl ScopeDriveGuard {
     #[must_use]
     pub fn registry_generation(&self) -> TopologyGeneration {
@@ -717,7 +719,7 @@ impl CursorRegistry {
         // stale publication, but not the concurrent protocol stream, and
         // exclusive drive is the documented invariant. Entries no drive
         // holds are pruned instead, which is safe precisely because a
-        // held lease keeps a second `Arc` alive and `claim_drive` clones
+        // held lease keeps a second `Arc` alive and `lock_drive` clones
         // it under this same write lock.
         let mut leases = self.drive_leases.write().expect("poisoned");
         leases.retain(|_, lease| Arc::strong_count(lease) > 1);
@@ -876,11 +878,12 @@ impl CursorRegistry {
     /// staging registry while overlaying the latest live cursor for every
     /// retained scope. Account reopen builds the replacement off to the side;
     /// workers see neither a half-refreshed index nor an older staged cursor.
-    pub fn replace_topology_preserving_cursors(&self, replacement: &Self) {
-        self.replace_topology_admitting(replacement, |_, _| true);
+    #[cfg(test)]
+    pub(crate) fn replace_topology_preserving_cursors(&self, replacement: &Self) {
+        self.replace_topology_committing(replacement, |_, _| true, |_| {});
     }
 
-    /// [`Self::replace_topology_preserving_cursors`], keeping a staged cursor
+    /// Replace the topology, keeping a staged cursor
     /// only while `admit(scope, live_has_cursor)` holds, evaluated under the
     /// live registry's write lock. Answers the scopes it refused, whose
     /// staged cursor, incarnation and membership edges are dropped.
@@ -891,17 +894,10 @@ impl CursorRegistry {
     /// delete runs after this install and removes what it installed. A check
     /// made before the swap could pass and then reinstall a cursor the
     /// retirement had already deleted, for a worker to drive meanwhile.
-    pub(crate) fn replace_topology_admitting(
-        &self,
-        replacement: &Self,
-        admit: impl Fn(&CursorScope, bool) -> bool,
-    ) -> Vec<CursorScope> {
-        self.replace_topology_committing(replacement, admit, |_| {})
-    }
-
-    /// [`Self::replace_topology_admitting`], running `commit` after the swap
-    /// and the drive-generation bump, still under the write lock, with the
-    /// refused scopes. A reattach swaps its account handle and publishes the
+    ///
+    /// Run `commit` with the refused scopes after the swap and the
+    /// drive-generation bump, still under the write lock.
+    /// A reattach swaps its account handle and publishes the
     /// cutover's Topology marker there: a drive admitted before the bump
     /// cannot pair the replacement account with the retired registry, and
     /// one admitted after it cannot publish ahead of the marker.
@@ -1026,18 +1022,11 @@ impl CursorRegistry {
         refused
     }
 
-    /// Claim exclusive ownership of a scope's change cursor drive.
-    /// Polling and push reconciliation use the same lease, so no two
-    /// producers can start from and advance one scope concurrently.
-    ///
-    /// Published and working, but NOT the door a drive path may use:
-    /// [`CursorRegistry::with_drive`] is, because it bounds the lease to the
-    /// drive itself. Both call sites here once held a bare claim across a whole
-    /// poll iteration, which made a push invalidation wait out up to `poll_max`
-    /// of idle sleep - push was then strictly no better than polling. Do not
-    /// reintroduce a bare claim in a drive path; this stays only because
-    /// removing a published item is not this crate's call.
-    pub async fn claim_drive(&self, scope: &CursorScope) -> ScopeDriveGuard {
+    /// Hold a bare lease to exercise contention and generation fences in tests.
+    /// Production drives use `with_drive_entry` to release the lease before
+    /// recovery and cadence sleeps.
+    #[cfg(test)]
+    pub(crate) async fn claim_drive(&self, scope: &CursorScope) -> ScopeDriveGuard {
         let guard = self.lock_drive(scope).await;
         ScopeDriveGuard {
             _guard: guard,
@@ -1065,7 +1054,8 @@ impl CursorRegistry {
     /// retained, terminally parked cursor. Use [`CursorRegistry::with_drive`]
     /// for a drive bounded by this token and serialized against other drives.
     #[must_use]
-    pub fn scope_cancel(&self, scope: &CursorScope) -> Option<CancellationToken> {
+    #[cfg(test)]
+    pub(crate) fn scope_cancel(&self, scope: &CursorScope) -> Option<CancellationToken> {
         let state = self.state.read().expect("poisoned");
         state.scope_cancels.get(scope).cloned()
     }
@@ -1307,7 +1297,7 @@ impl CursorRegistry {
     /// landing MID-DRIVE ends it instead of waiting for a provider stream that
     /// may never yield again. That is the difference between "the replacement
     /// incarnation starts" and "the replacement incarnation blocks on
-    /// `claim_drive` for the life of the process": the fence alone rejects the
+    /// the lease for the life of the process": the fence alone rejects the
     /// dead drive's result but leaves it holding the lease.
     ///
     /// `None` means the scope is absent or parked, or that retirement or

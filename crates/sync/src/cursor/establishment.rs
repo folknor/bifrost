@@ -200,9 +200,16 @@ impl Establishments {
     /// confirms the window when it is at or past the terminal publication and
     /// the window is undisturbed: the consumer persisted the whole prefix.
     ///
-    /// Reports whether this write confirmed the window. If the walk also
-    /// authorized completion, returns the backfill lane generation under
-    /// which the completion marker may be written.
+    /// A row below the terminal publication certifies the prefix through its own
+    /// position, which is where a resumed walk continues. The window's vulnerable
+    /// part therefore starts after it: a later disturbance voids what was
+    /// published since, not a row the consumer had already made durable.
+    ///
+    /// Reports whether the row is such a clean prefix of the window, terminal
+    /// row included, so nothing about it needs a restart. If the write also
+    /// confirmed the window and the walk authorized completion, returns the
+    /// backfill lane generation under which the completion marker may be
+    /// written.
     pub(super) fn committed(
         &mut self,
         scope: &CursorScope,
@@ -217,20 +224,26 @@ impl Establishments {
         let Some(state) = self.scopes.get_mut(scope) else {
             return (false, None);
         };
-        let mut confirmed = false;
+        let mut clean = false;
         let mut completion = None;
-        if let Some(window) = state.window
+        if let Some(window) = state.window.as_mut()
             && !window.disturbed
-            && window.terminal.is_some_and(|terminal| number >= terminal)
+            && window.opened_at <= number
         {
-            confirmed = true;
-            completion = window.completion;
-            state.window = None;
+            clean = true;
+            if window.terminal.is_some_and(|terminal| number >= terminal) {
+                completion = window.completion;
+                state.window = None;
+            } else {
+                // Not the mint position: pages published while this write was
+                // pending still belong to the vulnerable part.
+                window.opened_at = PublicationNumber(number.0 + 1);
+            }
         }
         if state.window.is_none() && state.void.is_empty() {
             self.scopes.remove(scope);
         }
-        (confirmed, completion)
+        (clean, completion)
     }
 
     /// A reset or lineage begin of `scope` moved its fence: every publication
@@ -261,10 +274,13 @@ mod tests {
         state.registered(&scope, n(11));
         state.arm_terminal(&scope);
         state.registered(&scope, n(12));
-        // An intermediate page's row does not confirm the walk.
-        state.committed(&scope, n(11));
-        assert_eq!(state.disturb(n(13)), vec![(scope.clone(), n(10))]);
+        // An intermediate page's row does not confirm the walk, but it is a
+        // clean prefix, and stays one when the rest of the walk is voided.
+        assert_eq!(state.committed(&scope, n(11)), (true, None));
+        assert_eq!(state.disturb(n(13)), vec![(scope.clone(), n(12))]);
+        assert!(!state.void(&scope, n(11)));
         assert!(state.void(&scope, n(12)));
+        assert_eq!(state.committed(&scope, n(12)), (false, None));
         assert!(state.disturbed(&scope));
     }
 
@@ -286,13 +302,27 @@ mod tests {
         let scope = CursorScope::Account;
         let mut state = Establishments::default();
         state.open(&scope, n(10));
+        state.registered(&scope, n(12));
+        state.open(&scope, n(20));
+        assert_eq!(state.disturb(n(25)), vec![(scope.clone(), n(10))]);
+        assert!(state.void(&scope, n(12)));
+    }
+
+    /// A row of the previous attempt made its prefix durable, so the window
+    /// reaches back only to the publication after it.
+    #[test]
+    fn a_late_row_of_the_previous_attempt_confirms_nothing_but_its_prefix() {
+        let scope = CursorScope::Account;
+        let mut state = Establishments::default();
+        state.open(&scope, n(10));
         state.arm_terminal(&scope);
         state.registered(&scope, n(12));
         state.open(&scope, n(20));
-        // The previous attempt's terminal no longer confirms anything.
+        // The previous attempt's terminal no longer confirms the walk.
         state.committed(&scope, n(12));
-        assert_eq!(state.disturb(n(25)), vec![(scope.clone(), n(10))]);
-        assert!(state.void(&scope, n(12)));
+        assert_eq!(state.disturb(n(25)), vec![(scope.clone(), n(13))]);
+        assert!(!state.void(&scope, n(12)));
+        assert!(state.void(&scope, n(20)));
     }
 
     #[test]

@@ -237,7 +237,16 @@ impl PushSupervisor {
                     },
                 }
             }
-            RecoveryPlan::Terminal(f) => {
+            RecoveryPlan::Terminal(recovery::Terminal::Cancelled(_)) => {
+                if park {
+                    self.state(index, PushLaneState::Draining);
+                }
+                LaneDisposition {
+                    delay: Duration::ZERO,
+                    action: LaneAction::Terminal,
+                }
+            }
+            RecoveryPlan::Terminal(recovery::Terminal::Failure(f)) => {
                 // A degraded-push warning, not `Terminated`: polling continues,
                 // so an account-scoped termination would read as "account
                 // dead". Retained health moves first, so a reader woken by the
@@ -537,7 +546,7 @@ impl PushSupervisor {
                     if connection {
                         owe = true;
                     }
-                    // `failure` already set Parked for a terminal session.
+                    // `failure` set Parked for failure or Draining for cancellation.
                     // Every lane kind parks: Terminal is the classification
                     // that says no automatic retry, and a Registration lane
                     // (Graph subscriptions, Gmail watch) that re-ran on
@@ -571,6 +580,7 @@ impl PushSupervisor {
                             matches!(
                                 e.recovery(),
                                 bifrost_types::RecoveryClass::ProxyCredentialsRejected
+                                    | bifrost_types::RecoveryClass::Cancelled
                             )
                         });
                         if !self

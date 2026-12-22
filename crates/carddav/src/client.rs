@@ -2800,115 +2800,6 @@ mod directory_guard_contract_tests {
 
     #[tokio::test]
     async fn directory_round_three_every_account_operation_is_guarded_by_default() {
-        // Check the typed matrix against the authoritative enum source, so a
-        // newly added operation cannot silently fall outside this test.
-        let operations = [
-            AccountOperation::CategoryDefinitionsList,
-            AccountOperation::MessageReactionsRead,
-            AccountOperation::Discover,
-            AccountOperation::EstablishCursor,
-            AccountOperation::DiscoverCursorScopes,
-            AccountOperation::DiscoverMemberships,
-            AccountOperation::ScopeLifecycle,
-            AccountOperation::SyncInventory,
-            AccountOperation::SyncChanges,
-            AccountOperation::Hydrate,
-            AccountOperation::HydrateThread,
-            AccountOperation::HydrateMessage,
-            AccountOperation::OpenBlob,
-            AccountOperation::OpenBlobRange,
-            AccountOperation::OpenRawRfc822,
-            AccountOperation::PushSubscribe,
-            AccountOperation::PushUnsubscribe,
-            AccountOperation::PushStream,
-            AccountOperation::UpdateFlags,
-            AccountOperation::SetStarred,
-            AccountOperation::MarkReplied,
-            AccountOperation::MarkForwarded,
-            AccountOperation::MarkMdnSent,
-            AccountOperation::BulkMove,
-            AccountOperation::BulkDestroy,
-            AccountOperation::MoveThread,
-            AccountOperation::DeleteThread,
-            AccountOperation::AddToContainer,
-            AccountOperation::RemoveFromContainer,
-            AccountOperation::SetKeyword,
-            AccountOperation::SetLabelMembership,
-            AccountOperation::SetCategory,
-            AccountOperation::SetExtendedProperty,
-            AccountOperation::SetImportance,
-            AccountOperation::SetIsRead,
-            AccountOperation::Send,
-            AccountOperation::AttachmentUpload,
-            AccountOperation::HostAttachment,
-            AccountOperation::DraftCreate,
-            AccountOperation::DraftUpdate,
-            AccountOperation::DraftDiscard,
-            AccountOperation::DraftSend,
-            AccountOperation::CancelScheduledSend,
-            AccountOperation::RescheduleSend,
-            AccountOperation::Search,
-            AccountOperation::SearchMessages,
-            AccountOperation::ContainersList,
-            AccountOperation::ContainerCreate,
-            AccountOperation::ContainerRename,
-            AccountOperation::ContainerMove,
-            AccountOperation::ContainerDelete,
-            AccountOperation::IdentitiesList,
-            AccountOperation::IdentityUpdate,
-            AccountOperation::VacationGet,
-            AccountOperation::VacationSet,
-            AccountOperation::QuotaGet,
-            AccountOperation::FiltersList,
-            AccountOperation::FilterCreate,
-            AccountOperation::FilterUpdate,
-            AccountOperation::FilterDelete,
-            AccountOperation::FilterValidate,
-            AccountOperation::AddressBooksList,
-            AccountOperation::ContactsList,
-            AccountOperation::ContactGet,
-            AccountOperation::ContactCreate,
-            AccountOperation::ContactUpdate,
-            AccountOperation::ContactDelete,
-            AccountOperation::ContactSearch,
-            AccountOperation::ContactAutocomplete,
-            AccountOperation::DirectorySearch,
-            AccountOperation::DirectoryGroupsList,
-            AccountOperation::DirectoryGroupExpand,
-            AccountOperation::CalendarsList,
-            AccountOperation::EventsInRange,
-            AccountOperation::EventGet,
-            AccountOperation::EventCreate,
-            AccountOperation::EventUpdate,
-            AccountOperation::EventDelete,
-            AccountOperation::EventRsvp,
-            AccountOperation::EventSearch,
-            AccountOperation::EventAutocomplete,
-            AccountOperation::Close,
-            AccountOperation::Expunge,
-            AccountOperation::ScheduledSendsList,
-        ];
-        let source = include_str!("../../types/src/error/scope.rs");
-        let declared = source
-            .split("pub enum AccountOperation {")
-            .nth(1)
-            .expect("enum")
-            .split("\n}")
-            .next()
-            .expect("enum body")
-            .lines()
-            .filter_map(|line| line.trim().strip_suffix(','))
-            .filter(|name| {
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            operations
-                .iter()
-                .map(|op| format!("{op:?}"))
-                .collect::<Vec<_>>(),
-            declared
-        );
         let script = dav_script([DavResponse {
             retry_after: None,
             status: StatusCode::MULTI_STATUS,
@@ -2924,7 +2815,7 @@ mod directory_guard_contract_tests {
         client
             .directory_urls
             .observe(["https://dav.example.test/later/".to_string()]);
-        for operation in operations {
+        for &operation in AccountOperation::KNOWN {
             for verb in [
                 "GET", "HEAD", "OPTIONS", "PROPFIND", "REPORT", "PUT", "DELETE", "MOVE", "FUTURE",
             ] {

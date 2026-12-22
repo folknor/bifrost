@@ -58,9 +58,8 @@ pub use consumer::{
     SinkPush, TopologyRevision, WatchEvent,
 };
 
-// Engine-side error and the shared warning vocabulary. Terminal
-// account errors are surfaced through `bifrost_types::Fatal` (the
-// engine boundary newtype) via `RecoveryPlan::Terminal`.
+// Engine-side error and the shared warning vocabulary. Terminal recovery
+// distinguishes cancellation from a permanent `bifrost_types::Fatal`.
 pub use delivery::TopologyToken;
 pub use error::{
     AckOutcome, AckRejection, AckTokenFault, AdmissionFailure, CompletionRefusal, Error,

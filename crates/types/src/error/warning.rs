@@ -13,7 +13,6 @@ pub struct Warning {
     /// operation. A skipped share must retain its grant/transport distinction.
     pub error: Option<AccountError>,
     pub scope: Option<ErrorScope>,
-    pub strategy_downgrade: Option<StrategyDowngrade>,
 }
 
 impl Warning {
@@ -27,7 +26,6 @@ impl Warning {
             retry_count: 0,
             error: None,
             scope: None,
-            strategy_downgrade: None,
         }
     }
 
@@ -82,12 +80,6 @@ impl Warning {
         self
     }
 
-    #[must_use]
-    pub fn with_strategy_downgrade(mut self, downgrade: StrategyDowngrade) -> Self {
-        self.strategy_downgrade = Some(downgrade);
-        self
-    }
-
     /// Discovery's advisory skip lane, using the same evidence as page/open
     /// skips. Primary discovery can finish while a delegate is unavailable.
     #[must_use]
@@ -104,7 +96,25 @@ impl Warning {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WarningKind {
-    StrategyDowngraded,
+    /// Sync fell back to a weaker strategy.
+    StrategyDowngraded(StrategyDowngrade),
+    /// The provider cannot express these requested flag tokens. Only the
+    /// per-item outcomes say whether it wrote the representable subset.
+    UnsupportedFlags {
+        flags: Vec<String>,
+    },
+    /// The public folder exceeded the deletion baseline's item limit.
+    /// Additions still arrive, but removals may no longer propagate.
+    PublicFolderAdditionsOnly {
+        limit: usize,
+    },
+    /// A repair could not classify a public-folder row or establish its
+    /// version. The repair remains owed.
+    PublicFolderRepairUnresolved,
+    /// A repair exceeded the baseline limit and installed no new cursor.
+    PublicFolderRepairOverLimit {
+        limit: usize,
+    },
     ScopeSkipped,
     UidCountMismatch {
         expected: u32,

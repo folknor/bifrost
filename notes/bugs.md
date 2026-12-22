@@ -287,7 +287,9 @@ resumes instead of deleting. Residue:
   request stands. Whether the service may delete under a fusion walk in
   flight was not established.
 - Cross-attachment: if detach's delete fails, the row past the hole survives
-  into the next attachment. A bare durable purge mark was refused (every
+  into the next attachment. JMAP and Gmail mail now continue from such a row, so
+  the pages in the hole reach the consumer only through the rebaseline sweep the
+  scope owes. A bare durable purge mark was refused (every
   backfill read settles it first, and `run_backfill_orchestrator` records a
   failed attempt on a read error without walking, which is the refused
   hold-the-walk across detach). The shape is durable scratch-replay intent:

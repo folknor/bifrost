@@ -35,7 +35,7 @@ use crate::contact::{
 use crate::container::{ContainerId, ContainerKind, ContainerList, ContainerStyle, MutationTarget};
 use crate::cursor::{
     ChangeCursor, CursorDescriptor, CursorEstablishment, CursorScope, MembershipScope,
-    ScopeLifecycleEvent,
+    OpaqueProgressBytes, ScopeLifecycleEvent,
 };
 use crate::directory::{DirectoryCard, DirectoryGroup, DirectoryGroupId, DirectoryGroupMember};
 use crate::error::{AccountError, AccountOperation, ItemOutcome};
@@ -538,6 +538,33 @@ pub trait Account: Send + Sync {
             InventoryPartition::Full => self.inventory_stream(scope),
             _ => unsupported_inventory_stream(AccountOperation::SyncInventory, self.protocol()),
         }
+    }
+
+    /// Continue a partition walk after a position this account reported
+    /// ([`InventoryEvent::Position`]) and the consumer acknowledged.
+    ///
+    /// The stream covers what the earlier walk had not: everything that walk
+    /// would still have listed must appear. Listing something twice is safe.
+    /// What changed before the position since then is the change cursor's to
+    /// report, so an account may report positions only for a scope whose
+    /// change cursor is installed before its backfill begins.
+    ///
+    /// A position the account cannot continue from is answered with
+    /// [`InventoryEvent::PositionRefused`] as the first event, never with an
+    /// error: the engine would retry an error with the same position. The
+    /// completion's coverage describes the resumed part only, and the engine
+    /// takes no proof from it. The default refuses every position, which is
+    /// right for an account that reports none.
+    #[admission(SyncInventory)]
+    fn inventory_partition_resume(
+        &self,
+        _scope: CursorScope,
+        _partition: InventoryPartition,
+        _position: OpaqueProgressBytes,
+    ) -> AccountStream<InventoryEvent> {
+        Box::pin(futures::stream::once(async {
+            InventoryEvent::PositionRefused
+        }))
     }
 
     /// Work off inventory coverage debt with a provider-native re-read.

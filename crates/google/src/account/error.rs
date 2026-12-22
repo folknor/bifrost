@@ -7,7 +7,7 @@
 //! centrally rather than emitting `RecoveryClass` values directly.
 //!
 //! Transport-only signals use
-//! `bifrost_net::into_account_error_with_throttle_scope` with Gmail's
+//! `bifrost_net::into_account_error` with Gmail's
 //! explicit throttle policy, reusing the net layer's transmission-state
 //! evidence and parsed `RetryHint`. Where Gmail has a more precise
 //! interpretation (Gmail JSON error reason, history-id staleness,
@@ -21,7 +21,7 @@
 
 use bifrost_types::{
     AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause,
-    Cause, CursorScope, DiagnosticText, ErrorScope, GmailSignal, InternalCause, InternalErrorKind,
+    Cause, CursorScope, DiagnosticText, ErrorScope, GoogleSignal, InternalCause, InternalErrorKind,
     ItemOutcome, MutationSuccess, ObjectId, PrimaryCause, Protocol, ProtocolErrorKind, Provider,
     RequestCause, ResourceKind, RetryHint, ServerCause, StateCause, ThrottleScope,
     TransmissionState, WireCause,
@@ -630,7 +630,7 @@ fn translate_net_error(net_error: bifrost_net::Error, ctx: &GmailErrorContext) -
             .flatten();
         let mut policy = http_error_policy(ctx);
         policy.throttle_budget = budget;
-        let error = bifrost_net::into_account_error_with_throttle_scope(
+        let error = bifrost_net::into_account_error(
             net_error,
             bifrost_net::NetErrorContext {
                 provider: provider_for(ctx),
@@ -706,7 +706,7 @@ fn translate_response(resp: GmailResponseError, ctx: &GmailErrorContext) -> Acco
     let signal = reason
         .as_deref()
         .map(map_reason_to_signal)
-        .unwrap_or_else(|| GmailSignal::Unknown {
+        .unwrap_or_else(|| GoogleSignal::Unknown {
             code: status.to_string(),
         });
 
@@ -791,7 +791,7 @@ fn translate_response(resp: GmailResponseError, ctx: &GmailErrorContext) -> Acco
 
 fn classify_response(
     status: u16,
-    signal: &GmailSignal,
+    signal: &GoogleSignal,
     ctx: &GmailErrorContext,
     retry_hint: Option<RetryHint>,
 ) -> PrimaryCause {
@@ -801,37 +801,37 @@ fn classify_response(
         && (status == 401
             || matches!(
                 signal,
-                GmailSignal::InvalidCredentials | GmailSignal::AuthError
+                GoogleSignal::InvalidCredentials | GoogleSignal::AuthError
             ))
     {
         return PrimaryCause::Server(ServerCause::Unavailable { retry_hint });
     }
     // First, dispatch on Gmail reason (most precise).
     match signal {
-        GmailSignal::InvalidQuery => {
+        GoogleSignal::InvalidQuery => {
             return malformed_cause(format!("HTTP {status} invalidQuery"));
         }
-        GmailSignal::InvalidCredentials | GmailSignal::AuthError => {
+        GoogleSignal::InvalidCredentials | GoogleSignal::AuthError => {
             return PrimaryCause::Auth(AuthCause::reauthorization_required());
         }
-        GmailSignal::Forbidden => {
+        GoogleSignal::Forbidden => {
             return PrimaryCause::Access(AccessCause::PermissionDenied {
                 resource: ctx.resource.and_then(GmailResource::to_resource_kind),
             });
         }
-        GmailSignal::QuotaExceeded | GmailSignal::DailyLimitExceeded => {
+        GoogleSignal::QuotaExceeded | GoogleSignal::DailyLimitExceeded => {
             return PrimaryCause::Server(ServerCause::QuotaExhausted {
                 throttle: Default::default(),
                 retry_hint,
             });
         }
-        GmailSignal::RateLimitExceeded | GmailSignal::UserRateLimitExceeded => {
+        GoogleSignal::RateLimitExceeded | GoogleSignal::UserRateLimitExceeded => {
             return PrimaryCause::Server(ServerCause::RateLimited {
                 throttle: Default::default(),
                 retry_hint,
             });
         }
-        GmailSignal::BackendError => {
+        GoogleSignal::BackendError => {
             return PrimaryCause::Server(ServerCause::Unavailable { retry_hint });
         }
         // The history arms below name `CursorScope::Account` directly. That
@@ -841,7 +841,7 @@ fn classify_response(
         // `Cursor(Account)`, so the later `.scope(..)` writes the same value.
         // Reading `ctx.scope` instead would let optional diagnostic metadata
         // override a target the endpoint already fixes.
-        GmailSignal::FailedPrecondition
+        GoogleSignal::FailedPrecondition
             if ctx
                 .endpoint
                 .is_some_and(crate::client::GmailEndpoint::is_history) =>
@@ -853,10 +853,10 @@ fn classify_response(
         // outside the history endpoint a `failedPrecondition`
         // signals an etag/version mismatch on the targeted resource,
         // not a malformed client request.
-        GmailSignal::FailedPrecondition if ctx.surface != crate::quota::ApiSurface::Drive => {
+        GoogleSignal::FailedPrecondition if ctx.surface != crate::quota::ApiSurface::Drive => {
             return PrimaryCause::State(StateCause::ConcurrencyConflict);
         }
-        GmailSignal::HistoryNotFound
+        GoogleSignal::HistoryNotFound
             if ctx
                 .endpoint
                 .is_some_and(crate::client::GmailEndpoint::is_history) =>
@@ -868,8 +868,8 @@ fn classify_response(
         // Only a history response proves cursor loss. Elsewhere preserve the
         // HTTP classification: users must not lose sync progress because an
         // unrelated endpoint returned a misplaced history reason.
-        GmailSignal::HistoryNotFound => {}
-        GmailSignal::NotFound
+        GoogleSignal::HistoryNotFound => {}
+        GoogleSignal::NotFound
             if ctx
                 .endpoint
                 .is_some_and(crate::client::GmailEndpoint::is_history) =>
@@ -878,41 +878,41 @@ fn classify_response(
                 scope: CursorScope::Account,
             });
         }
-        GmailSignal::NotFound => return not_found_cause(ctx),
-        GmailSignal::PreconditionFailed => {
+        GoogleSignal::NotFound => return not_found_cause(ctx),
+        GoogleSignal::PreconditionFailed => {
             return PrimaryCause::State(StateCause::ConcurrencyConflict);
         }
         // A missing registration is retryable watch unavailability. Outlook
         // users expect polling to retain mail progress while push recovers;
         // a registration gap is not evidence that history has expired.
-        GmailSignal::PubSubSubscriptionDeleted | GmailSignal::PubSubSubscriptionExpired
+        GoogleSignal::PubSubSubscriptionDeleted | GoogleSignal::PubSubSubscriptionExpired
             if ctx.surface == crate::quota::ApiSurface::Gmail =>
         {
             return PrimaryCause::Server(ServerCause::Unavailable { retry_hint });
         }
-        GmailSignal::InvalidArgument => {
+        GoogleSignal::InvalidArgument => {
             return malformed_cause(format!("HTTP {status} invalidArgument"));
         }
-        GmailSignal::InsufficientPermissions => {
+        GoogleSignal::InsufficientPermissions => {
             return PrimaryCause::Access(AccessCause::InsufficientScope {
                 needed: scope_for(ctx),
             });
         }
-        GmailSignal::DomainPolicy => {
+        GoogleSignal::DomainPolicy => {
             return PrimaryCause::Access(AccessCause::PolicyBlocked);
         }
-        GmailSignal::ConditionNotMet => {
+        GoogleSignal::ConditionNotMet => {
             return PrimaryCause::State(StateCause::ConcurrencyConflict);
         }
-        GmailSignal::NotAuthorizedToAccessThisResource => {
+        GoogleSignal::NotAuthorizedToAccessThisResource => {
             return PrimaryCause::Access(AccessCause::PermissionDenied {
                 resource: ctx.resource.and_then(GmailResource::to_resource_kind),
             });
         }
         // An unrecognized reason classifies on the HTTP status; unknown
         // vocabulary is never string-matched.
-        GmailSignal::Unknown { .. } => {}
-        // GmailSignal is non-exhaustive in another crate, so a variant added
+        GoogleSignal::Unknown { .. } => {}
+        // GoogleSignal is non-exhaustive in another crate, so a variant added
         // there compiles here and takes the status fallback until dispatched.
         _ => {}
     }
@@ -1177,6 +1177,7 @@ fn translate_local(local: GmailLocalError, ctx: &GmailErrorContext) -> AccountEr
                 bifrost_types::CursorDecodeFault::ProtocolMismatch => "cursor_protocol_mismatch",
                 bifrost_types::CursorDecodeFault::FutureVersion => "cursor_future_version",
                 bifrost_types::CursorDecodeFault::RetiredVersion => "cursor_retired_version",
+                bifrost_types::CursorDecodeFault::RetiredScope { .. } => "cursor_retired_scope",
                 bifrost_types::CursorDecodeFault::ScopeMismatch { .. } => "cursor_scope_mismatch",
                 bifrost_types::CursorDecodeFault::IdentityMismatch => {
                     "cursor_account_identity_mismatch"
@@ -1303,8 +1304,8 @@ fn internal(
 
 /// Decode a Google reason (or `google.rpc` status spelling) through the
 /// shared vocabulary's own table; anything it does not name stays `Unknown`.
-fn map_reason_to_signal(reason: &str) -> GmailSignal {
-    GmailSignal::from_code(reason).unwrap_or_else(|| GmailSignal::Unknown {
+fn map_reason_to_signal(reason: &str) -> GoogleSignal {
+    GoogleSignal::from_code(reason).unwrap_or_else(|| GoogleSignal::Unknown {
         code: reason.to_owned(),
     })
 }
@@ -1516,7 +1517,7 @@ mod tests {
         assert_eq!(acc.telemetry_fields().native_code, Some("INVALID_ARGUMENT"));
         assert!(acc.chain().iter().any(|cause| matches!(
             cause.wire(),
-            Some(WireCause::Gmail(GmailSignal::InvalidArgument))
+            Some(WireCause::Gmail(GoogleSignal::InvalidArgument))
         )));
     }
 

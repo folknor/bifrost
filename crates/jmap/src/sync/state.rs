@@ -1,3 +1,4 @@
+use bifrost_types::cursor::PayloadSchema;
 use bifrost_types::{
     ChangeCursor, CursorScope, ObjectType, OpaqueChangeState, ProtocolKind, QueryId,
 };
@@ -36,6 +37,14 @@ use bifrost_types::{
 /// against whichever account is primary now. Same mechanism as v2: an older
 /// envelope is `SchemaIncompatible` and the account is reseeded.
 pub(crate) const PAYLOAD_ENVELOPE_VERSION: u32 = 3;
+
+/// Both bumps so far changed ids, so the default history (every retired
+/// version resets the account) is their declaration. A bump that keeps ids
+/// valid declares what it needs through `PayloadSchema::with_history`.
+const PAYLOAD: PayloadSchema = PayloadSchema::new(
+    ProtocolKind::Jmap,
+    bifrost_types::PayloadVersion::new(PAYLOAD_ENVELOPE_VERSION),
+);
 
 /// The OUTER envelope version, stamped on `ChangeCursor::envelope_version`.
 /// This versions the `bifrost-types` cursor wrapper (scope + opaque payload +
@@ -164,15 +173,15 @@ pub(crate) fn encode_for_scope(
     }))
 }
 
-pub(crate) fn decode(raw: &OpaqueChangeState) -> Result<JmapCursorState, JmapCursorError> {
-    let bytes = raw
-        .open(
-            ProtocolKind::Jmap,
-            bifrost_types::PayloadVersion::new(PAYLOAD_ENVELOPE_VERSION),
-        )
+fn decode(
+    scope: &CursorScope,
+    raw: &OpaqueChangeState,
+) -> Result<JmapCursorState, JmapCursorError> {
+    let view = PAYLOAD
+        .open_state(scope, raw, None)
         .map_err(JmapCursorError::DecodeFault)?;
 
-    decode_state(bytes)
+    decode_state(&view.bytes)
 }
 
 fn encode_state(state: &JmapCursorState) -> Vec<u8> {
@@ -310,7 +319,7 @@ pub(crate) fn cursor_for_scope(
 pub(crate) fn decode_cursor(
     cursor: &ChangeCursor,
 ) -> Result<(JmapScopeRepr, String, String), JmapCursorError> {
-    match decode(&cursor.server_state)? {
+    match decode(&cursor.scope, &cursor.server_state)? {
         JmapCursorState::Bound {
             scope,
             account_id,
@@ -327,6 +336,10 @@ pub(crate) fn decode_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(raw: &OpaqueChangeState) -> Result<JmapCursorState, JmapCursorError> {
+        super::decode(&CursorScope::Account, raw)
+    }
 
     #[test]
     fn bound_state_round_trips_through_opaque_bytes() {

@@ -1,9 +1,6 @@
 //! Consumer controls, durable boundaries, and injected push ingress.
 
-use bifrost_types::{
-    AccountError, AccountId, Checkpoint, CursorScope, InvalidationHint, Partition, Priority,
-    Warning,
-};
+use bifrost_types::{AccountError, AccountId, Checkpoint, InvalidationHint, Priority, Warning};
 
 /// Complete durable checkpoint boundary for one account.
 ///
@@ -17,25 +14,6 @@ use bifrost_types::{
 #[derive(Debug, Clone, Default)]
 pub struct DurableCheckpointSet {
     checkpoints: Vec<Checkpoint>,
-}
-
-/// Durable row identity for the checkpoint kinds supported by this engine.
-#[derive(PartialEq)]
-enum CheckpointLane<'a> {
-    Change(&'a CursorScope),
-    Backfill(&'a CursorScope, &'a Partition),
-}
-
-impl<'a> CheckpointLane<'a> {
-    fn of(checkpoint: &'a Checkpoint) -> Self {
-        match checkpoint {
-            Checkpoint::Change(cursor) => Self::Change(&cursor.scope),
-            Checkpoint::Backfill(backfill) => Self::Backfill(&backfill.scope, &backfill.partition),
-            // Checkpoint is non-exhaustive across crates. A new kind needs an
-            // explicit durable row identity before this engine can retain it.
-            _ => unreachable!("checkpoint kind requires a durable lane mapping"),
-        }
-    }
 }
 
 impl PartialEq for DurableCheckpointSet {
@@ -61,20 +39,31 @@ impl DurableCheckpointSet {
     /// the last one is the most recently made durable.
     #[must_use]
     pub fn new(checkpoints: Vec<Checkpoint>) -> Self {
-        let mut normalized: Vec<Checkpoint> = Vec::with_capacity(checkpoints.len());
+        let mut set = Self {
+            checkpoints: Vec::with_capacity(checkpoints.len()),
+        };
         for checkpoint in checkpoints {
-            let lane = CheckpointLane::of(&checkpoint);
-            let existing = normalized
-                .iter()
-                .position(|candidate| CheckpointLane::of(candidate) == lane);
-            match existing {
-                Some(slot) => normalized[slot] = checkpoint,
-                None => normalized.push(checkpoint),
-            }
+            set.insert(checkpoint);
         }
-        Self {
-            checkpoints: normalized,
+        set
+    }
+
+    pub(crate) fn insert(&mut self, checkpoint: Checkpoint) {
+        let lane = checkpoint.lane();
+        match self
+            .checkpoints
+            .iter_mut()
+            .find(|entry| entry.lane() == lane)
+        {
+            Some(slot) => *slot = checkpoint,
+            None => self.checkpoints.push(checkpoint),
         }
+    }
+
+    pub(crate) fn forget(&mut self, forget: impl Fn(&Checkpoint) -> bool) -> bool {
+        let before = self.checkpoints.len();
+        self.checkpoints.retain(|entry| !forget(entry));
+        self.checkpoints.len() != before
     }
 
     #[must_use]
@@ -193,7 +182,9 @@ pub trait Control: Send + Sync {
     fn resume(&self);
     fn priority(&self, p: Priority);
     fn bandwidth_cap(&self, bps: Option<bifrost_types::BandwidthCap>);
-    fn bandwidth_observed(&self) -> u64;
+    /// Latest bytes per second. Until the first sample, including when no
+    /// meter is configured, return `None` so missing data never looks idle.
+    fn bandwidth_observed(&self) -> Option<u64>;
 }
 
 /// Per-account control signal exchanged between the engine and the

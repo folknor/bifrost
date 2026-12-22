@@ -463,11 +463,7 @@ impl Campaign {
                 continue;
             }
             let keys = if cohort.phase == CohortPhase::Readback {
-                crate::throttle::declared_keys(
-                    account,
-                    account_id,
-                    bifrost_types::ThrottleWork::Objects(&ids),
-                )
+                account.throttle_keys(account_id, bifrost_types::ThrottleWork::Objects(&ids))
             } else {
                 campaign_keys(account, account_id, &ids, &self.op)
             };
@@ -1304,24 +1300,15 @@ pub(crate) fn campaign_keys(
     op: &BulkPipelineOp,
 ) -> Vec<bifrost_types::ThrottleKey> {
     use bifrost_types::ThrottleWork;
-    let mut keys =
-        crate::throttle::declared_keys(account, account_id, ThrottleWork::Objects(targets));
+    let mut keys = account.throttle_keys(account_id, ThrottleWork::Objects(targets));
     if let BulkPipelineOp::Move {
         destination,
         source,
     } = op
     {
-        keys.extend(crate::throttle::declared_keys(
-            account,
-            account_id,
-            ThrottleWork::Membership(destination),
-        ));
+        keys.extend(account.throttle_keys(account_id, ThrottleWork::Membership(destination)));
         if let Some(source) = source {
-            keys.extend(crate::throttle::declared_keys(
-                account,
-                account_id,
-                ThrottleWork::Membership(source),
-            ));
+            keys.extend(account.throttle_keys(account_id, ThrottleWork::Membership(source)));
         }
     }
     keys
@@ -1581,7 +1568,7 @@ pub(crate) fn classify_item_outcome(
             let original = failure.error.clone();
             // Per-item accounting is not a failed stream: retain provider advice
             // and shared holds without emitting one recovery log per item.
-            crate::recovery::observe_failure_throttles(throttles, account_id, &failure.error);
+            throttles.observe(account_id, &failure.error);
             match crate::recovery::plan_recovery(failure.error) {
                 RecoveryPlan::Retry(advice) => {
                     // A per-item 429 (Graph files them per `$batch`
@@ -1643,7 +1630,7 @@ pub(crate) fn classify_item_outcome(
             }
         }
         ItemOutcome::Uncertain(uncertain) => {
-            crate::recovery::observe_failure_throttles(throttles, account_id, &uncertain.error);
+            throttles.observe(account_id, &uncertain.error);
             let id = uncertain.item;
             let bucket = if uncertain.error.protocol() == Some(bifrost_types::Protocol::Ews)
                 && uncertain.error.operation() == Some(bifrost_types::AccountOperation::BulkMove)
@@ -2702,7 +2689,7 @@ mod partial_commit_throttle_tests {
         builder.try_build().unwrap()
     }
     #[tokio::test(start_paused = true)]
-    async fn observe_failure_throttles_holds_each_leg_under_its_own_scope() {
+    async fn observation_holds_each_leg_under_its_own_scope() {
         let mut record = PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
         let id = record.committed(
             StepEffect::Created,
@@ -2734,7 +2721,7 @@ mod partial_commit_throttle_tests {
         assert!(error.recovery().is_terminal());
         let bucket = crate::throttle::ThrottleBucket::default();
         let account = AccountId("account".into());
-        crate::recovery::observe_failure_throttles(&bucket, &account, &error);
+        bucket.observe(&account, &error);
         let now = tokio::time::Instant::now();
         assert_eq!(
             bucket.wait_for(

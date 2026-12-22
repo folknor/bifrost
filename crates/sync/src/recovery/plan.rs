@@ -14,13 +14,36 @@ pub(crate) enum RecoveryPlan {
     Retry(RetryAdvice),
     Reconcile(ReconcileAdvice),
     Engine(EngineDirective),
-    Terminal(Fatal),
+    Terminal(Terminal),
 }
 
-/// Collapse an `AccountError`'s recovery into a [`RecoveryPlan`]. The
-/// helper consumes the error so the terminal arm owns the value handed
-/// to [`Fatal::try_from`]; engine sites that need to retain a copy for
-/// telemetry should clone before calling.
+/// Both outcomes stop automatic recovery. A user closing an account
+/// expects no operator prompt or permanent failure notification.
+#[derive(Debug, Clone)]
+pub(crate) enum Terminal {
+    Cancelled(AccountError),
+    Failure(Fatal),
+}
+
+impl AsRef<AccountError> for Terminal {
+    fn as_ref(&self) -> &AccountError {
+        match self {
+            Self::Cancelled(error) => error,
+            Self::Failure(fatal) => fatal.as_ref(),
+        }
+    }
+}
+
+impl Terminal {
+    pub(crate) fn into_inner(self) -> AccountError {
+        match self {
+            Self::Cancelled(error) => error,
+            Self::Failure(fatal) => fatal.into_inner(),
+        }
+    }
+}
+
+/// Collapse an `AccountError`'s recovery into a [`RecoveryPlan`].
 ///
 /// Match the advice directly, without relying on parallel classification helpers.
 /// The upstream enum is non-exhaustive. A future nonterminal variant must not
@@ -30,8 +53,9 @@ pub(crate) fn plan_recovery(error: AccountError) -> RecoveryPlan {
         RecoveryClass::Retry(advice) => RecoveryPlan::Retry(advice),
         RecoveryClass::Reconcile(advice) => RecoveryPlan::Reconcile(advice),
         RecoveryClass::Engine(directive) => RecoveryPlan::Engine(directive),
+        RecoveryClass::Cancelled => RecoveryPlan::Terminal(Terminal::Cancelled(error)),
         _ => match Fatal::try_from(error) {
-            Ok(fatal) => RecoveryPlan::Terminal(fatal),
+            Ok(fatal) => RecoveryPlan::Terminal(Terminal::Failure(fatal)),
             Err(_) => RecoveryPlan::Engine(EngineDirective::OperatorOverrideRequired {
                 reason: bifrost_types::OperatorOverrideReason::UnsupportedRecoveryClassification,
             }),
@@ -76,7 +100,7 @@ pub(crate) fn dispatch_stream_failure(
     bucket: &ThrottleBucket,
     account: &AccountId,
 ) -> RecoveryPlan {
-    observe_failure_throttles(bucket, account, &error);
+    bucket.observe(account, &error);
     let view = error.telemetry_fields();
     tracing::debug!(
         target: "bifrost.sync.recovery",
@@ -92,15 +116,6 @@ pub(crate) fn dispatch_stream_failure(
     // Timing fallback belongs to the lane that actually retries. Preserve None
     // so consumers can distinguish provider advice from local pacing.
     plan_recovery(error)
-}
-
-/// Observe primary, sibling and cleanup throttles through the same owner.
-pub(crate) fn observe_failure_throttles(
-    bucket: &ThrottleBucket,
-    account: &AccountId,
-    error: &AccountError,
-) {
-    bucket.observe(account, error);
 }
 
 /// Resolve the effective sleep an engine path should observe before

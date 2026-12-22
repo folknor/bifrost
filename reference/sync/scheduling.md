@@ -64,7 +64,7 @@ those queues private and exposes their depths. The same capacity bounds the sepa
 admission queues used by engine work; admission overflow refuses the incoming
 request and does not increment a shed counter.
 
-`BudgetGate` exposes two semaphores per account (sync + mutation)
+`BudgetGate` manages two semaphores per account (sync + mutation)
 plus global caps. Acquisition takes the per-account permit first and
 the global permit second, so a waiter parked on a busy account cannot
 consume global capacity needed by another account. The account pools,
@@ -74,11 +74,10 @@ active account preserves its pools, forgetting retires them and cancels pending
 acquisitions, and a later attach explicitly creates fresh pools. A tombstone
 prevents a stray acquire after detach from lazily recreating the account's
 semaphores. `ConcurrencyBudget::validate` requires `per_account >= 2`
-and a mutation share that leaves at least one real sync permit; the
-gate does not mask a zero split by granting an extra permit. Its public
-constructor still floors the global semaphore at one permit, because direct
-construction bypasses builder validation and must not create a permanently
-blocked gate from `global: 0`.
+and a mutation share that leaves at least one real sync permit.
+The engine builder returns `Error::InvalidConfig` if validation fails.
+Direct construction through `BudgetGate::new` bypasses validation. The gate
+floors the global semaphore at one permit so `global: 0` cannot block all work.
 
 `Scheduler::pull` stays synchronous and non-blocking, returning
 `Option<WorkItem>`, so a consumer can ask whether work is available without
@@ -115,7 +114,7 @@ scope never holds one sync permit across its whole multi-partition walk),
 mutation attempts, the mutation READ-BACK guard (which runs after the attempt
 loop released the campaign's permit and would otherwise hydrate unbudgeted),
 and deferred inventory fusion. A change drive enters
-`CursorRegistry::with_drive` before requesting admission: the scope lease owner
+`CursorRegistry::with_drive_entry` before requesting admission: the scope lease owner
 may queue for budget, while the other producer waits for the lease without a
 scheduler permit. This keeps duplicate poll and push work from occupying scarce
 permits while unrelated scopes need to sync. The permit and lease are released
@@ -134,7 +133,8 @@ inventory. Pause and Stop interrupt both the retry delay and the queued wait.
 
 `Scheduler`, `BudgetGate`, and their configuration are publicly re-exported now
 that the engine uses them, and `SyncEngine::scheduler()` hands out the live
-handle.
+handle. Request a permit through `Scheduler::admit`. Only the scheduler
+acquires permits directly from the gate.
 
 ### Maintenance admission
 

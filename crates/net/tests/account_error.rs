@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use bifrost_net::{
     Error, FinalResponse, MalformedRedirectKind, NetErrorContext, RangeFailureKind,
-    into_account_error_with_throttle_scope,
+    into_account_error,
 };
 use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AuthErrorKind, Cause, ErrorScope, Protocol,
@@ -54,7 +54,7 @@ fn convert_with_throttle_scope(
     context: NetErrorContext,
     throttle_scope: Option<ThrottleScope>,
 ) -> AccountError {
-    into_account_error_with_throttle_scope(error, context, throttle_scope)
+    into_account_error(error, context, throttle_scope)
 }
 
 fn network(state: TransmissionState) -> Error {
@@ -313,7 +313,7 @@ fn status_410_with_recovery_target_restarts_scope() {
     // The diagnostic scope names a different cursor on purpose: the restart
     // must follow the cursor the request presented, not the support label.
     let target = bifrost_types::CursorScope::Folder(bifrost_types::FolderId("f1".to_owned()));
-    let err = into_account_error_with_throttle_scope(
+    let err = into_account_error(
         gone(),
         cursor_ctx(),
         bifrost_net::HttpErrorPolicy {
@@ -697,7 +697,7 @@ fn shared_http_status_precondition_and_payload_refusals() {
 #[test]
 fn http_413_is_a_terminal_payload_refusal_without_throttling() {
     for operation in [AccountOperation::Send, AccountOperation::Hydrate] {
-        let error = into_account_error_with_throttle_scope(
+        let error = into_account_error(
             Error::Status {
                 code: StatusCode::PAYLOAD_TOO_LARGE,
                 headers: HeaderMap::from_iter([header("retry-after", "120")]),
@@ -745,7 +745,7 @@ fn shared_http_status_policy_survives_attempt_history() {
             true,
         );
         let evidence = bifrost_net::RequestEvidence::new(vec![], ledger.verdict());
-        let error = into_account_error_with_throttle_scope(
+        let error = into_account_error(
             Error::AttemptHistory {
                 source: Box::new(Error::Status {
                     code: StatusCode::from_u16(status).unwrap(),
@@ -859,7 +859,7 @@ fn a_403_claims_challenge_is_a_reauthorization_only_where_the_provider_opts_in()
         );
         // Wrapped in attempt history, the shape a 403 after a retried 503
         // reaches the account crate in.
-        let error = into_account_error_with_throttle_scope(
+        let error = into_account_error(
             Error::AttemptHistory {
                 source: Box::new(Error::Status {
                     code: StatusCode::FORBIDDEN,

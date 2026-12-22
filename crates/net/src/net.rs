@@ -2032,14 +2032,23 @@ mod tests {
         net.detach_account(&id);
 
         assert_eq!(
-            net.governor().cost_default_for("first.example"),
+            net.governor()
+                .cost_default_for_scoped("first.example", crate::QuotaScope::HostOnly),
             None,
             "the oldest attachment is the one that went away"
         );
-        assert_eq!(net.governor().cost_default_for("second.example"), Some(1));
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("second.example", crate::QuotaScope::HostOnly),
+            Some(1)
+        );
 
         net.detach_account(&id);
-        assert_eq!(net.governor().cost_default_for("second.example"), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("second.example", crate::QuotaScope::HostOnly),
+            None
+        );
         net.detach_account(&id);
     }
 
@@ -2066,7 +2075,11 @@ mod tests {
             account_hosts_snapshot(&net, &AccountId("renamed".to_string())).is_none(),
             "a dead registration must not resurrect host bookkeeping under the new id"
         );
-        assert_eq!(net.governor().cost_default_for("gone.example"), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("gone.example", crate::QuotaScope::HostOnly),
+            None
+        );
     }
 
     #[test]
@@ -2080,8 +2093,16 @@ mod tests {
 
         first.detach();
 
-        assert_eq!(net.governor().cost_default_for("old.example"), None);
-        assert_eq!(net.governor().cost_default_for("new.example"), Some(1));
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("old.example", crate::QuotaScope::HostOnly),
+            None
+        );
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("new.example", crate::QuotaScope::HostOnly),
+            Some(1)
+        );
         assert_eq!(
             net.meter().account(id.clone()).bytes_in(),
             10,
@@ -2089,14 +2110,19 @@ mod tests {
         );
         first.detach();
         assert_eq!(
-            net.governor().cost_default_for("new.example"),
+            net.governor()
+                .cost_default_for_scoped("new.example", crate::QuotaScope::HostOnly),
             Some(1),
             "repeated stale teardown is idempotent"
         );
 
         second.meter().record_bytes_in(5);
         second.detach();
-        assert_eq!(net.governor().cost_default_for("new.example"), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("new.example", crate::QuotaScope::HostOnly),
+            None
+        );
         assert_eq!(net.meter().account(id).bytes_in(), 0);
         assert_eq!(
             second.meter().bytes_in(),
@@ -2126,9 +2152,17 @@ mod tests {
         let valid = net.attach_account(id, build_spec("shared.example"));
 
         invalid.detach();
-        assert_eq!(net.governor().cost_default_for("shared.example"), Some(1));
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("shared.example", crate::QuotaScope::HostOnly),
+            Some(1)
+        );
         valid.detach();
-        assert_eq!(net.governor().cost_default_for("shared.example"), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped("shared.example", crate::QuotaScope::HostOnly),
+            None
+        );
     }
 
     #[tokio::test(start_paused = true)]

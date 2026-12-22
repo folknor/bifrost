@@ -570,6 +570,21 @@ impl Account for GoogleAccount {
         )
     }
 
+    fn inventory_partition_resume(
+        &self,
+        scope: CursorScope,
+        _partition: bifrost_types::InventoryPartition,
+        position: bifrost_types::OpaqueProgressBytes,
+    ) -> AccountStream<InventoryEvent> {
+        inventory::inventory_resume_cancellable(
+            Arc::clone(&self.client),
+            Arc::clone(&self.scope_cache),
+            scope,
+            &position,
+            self.shutdown.clone(),
+        )
+    }
+
     fn rebaseline_domain(
         &self,
         cursor: &ChangeCursor,
@@ -2162,7 +2177,11 @@ mod tests {
             .pubsub
             .insert_handle(&SubscriptionHandle("watch-handle".to_owned()))
             .await;
-        assert_eq!(net.governor().cost_default_for(TEST_HOST), Some(1));
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
+            Some(1)
+        );
 
         // Drive the future into the stalled `users.stop` and then drop it
         // there, which is exactly the cancellation the guard has to survive.
@@ -2186,7 +2205,8 @@ mod tests {
             "a cancelled close must still retire the renewer and streams",
         );
         assert_eq!(
-            net.governor().cost_default_for(TEST_HOST),
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
             None,
             "a cancelled close must still shed the transport registration",
         );
@@ -2201,13 +2221,18 @@ mod tests {
     async fn close_dropped_before_first_poll_still_detaches() {
         let script = ScriptedDispatch::new([Canned::Pending]);
         let (account, net) = scripted_account(&script);
-        assert_eq!(net.governor().cost_default_for(TEST_HOST), Some(1));
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
+            Some(1)
+        );
 
         drop(account.close());
 
         assert!(account.shutdown.is_cancelled());
         assert_eq!(
-            net.governor().cost_default_for(TEST_HOST),
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
             None,
             "an unpolled dropped close must still shed the transport registration",
         );
@@ -2234,7 +2259,11 @@ mod tests {
         assert_eq!(requests.len(), 1, "close must reach users.stop");
         assert_eq!(requests[0].url.path(), "/stop");
         assert!(account.shutdown.is_cancelled());
-        assert_eq!(net.governor().cost_default_for(TEST_HOST), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
+            None
+        );
         assert!(!account.pubsub.has_handles().await);
     }
 
@@ -2265,7 +2294,11 @@ mod tests {
         }
         drop(first);
         second.await.expect("later close reports success");
-        assert_eq!(net.governor().cost_default_for(TEST_HOST), None);
+        assert_eq!(
+            net.governor()
+                .cost_default_for_scoped(TEST_HOST, bifrost_net::QuotaScope::HostOnly),
+            None
+        );
         // A close after teardown finished answers at once.
         account.close().await.expect("closed account closes again");
     }

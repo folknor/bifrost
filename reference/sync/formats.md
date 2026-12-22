@@ -114,8 +114,11 @@ A request recorded after the takes is current and stays outstanding.
 `bifrost-types` through `CHANGE_CURSOR_ENVELOPE_VERSION`; every producer stamps
 that constant, the persisted change envelope records it, and the engine calls
 `ChangeCursor::validate_envelope` before protocol dispatch. The inner version
-is protocol-owned and stays inside the payload, where a bump invalidates only
-that protocol's bytes.
+is protocol-owned and stays inside the payload. The provider declares what each
+bump of it means for stored cursors (see
+[types/sync-vocabulary.md "Retired payload versions"](../types/sync-vocabulary.md#retired-payload-versions)).
+Where it means an account reset, the clear covers every row of the engine
+account, including those of other protocols composed into it.
 
 `validate_envelope` is a strict equality gate, and the decoder is the single
 migration boundary that makes that safe. `decode_envelope` accepts the whole
@@ -356,7 +359,7 @@ Visibility follows consent:
 so they share a type, and neither accepts a payload version. The storage codec
 converts numeric values without changing their little-endian wire form.
 Payload opening and decode-fault recovery belong to bifrost-types
-(`OpaqueChangeState::open`, `CursorDecodeFault::builder`), not to
+(`PayloadSchema::open`, `CursorDecodeFault::builder`), not to
 provider-specific recovery tables.
 
 ### Acknowledgement token versions

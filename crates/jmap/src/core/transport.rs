@@ -22,7 +22,7 @@ pub(crate) struct TransportError {
 #[derive(Debug)]
 pub(crate) enum TransportCause {
     /// The net pipeline's own error, classified through
-    /// `bifrost_net::into_account_error_with_throttle_scope`.
+    /// `bifrost_net::into_account_error`.
     Net(bifrost_net::Error),
     /// This crate failed locally rather than on the wire: an invariant
     /// broken before anything was sent, or a client-side safety limit
@@ -129,7 +129,7 @@ impl TransportError {
     /// Construct a `TransportError` from a `bifrost_net::Error`,
     /// preserving the original net error so the JMAP conversion
     /// boundary can classify net evidence through
-    /// `bifrost_net::into_account_error_with_throttle_scope` with its
+    /// `bifrost_net::into_account_error` with its
     /// explicit account throttle scope.
     pub(crate) fn from_net(error: bifrost_net::Error) -> Self {
         let message = match &error {

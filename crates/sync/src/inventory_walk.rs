@@ -236,6 +236,14 @@ pub(crate) fn removals<'a>(
         .collect())
 }
 
+/// Whether the change cursor an inventory resumed from `cursor` ends with still
+/// reports what changed behind the resume point. IMAP resumes with the original
+/// MODSEQ, so it does. Graph's nextLink alone gives no such guarantee. Require
+/// proof before trusting other providers.
+pub(crate) fn resume_covers_prefix(cursor: &bifrost_types::ChangeCursor) -> bool {
+    cursor.server_state.protocol == bifrost_types::ProtocolKind::Imap
+}
+
 pub(crate) enum WalkDecision {
     Advance,
     StopAtBarrier { resume_from: Option<Checkpoint> },

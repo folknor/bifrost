@@ -244,8 +244,9 @@ impl Scheduler {
 
     /// Queue this operation for admission and wait for its concurrency
     /// budget. Callers hold the returned permit for the complete
-    /// protocol operation, and MUST acquire it outside any drive lease:
-    /// admission can block for as long as the budget is saturated.
+    /// protocol operation. For a change drive, take the scope lease
+    /// before requesting admission. A duplicate poll or push drive must
+    /// wait for the lease without consuming a permit another scope needs.
     ///
     /// `priority` is the account priority. Backfill runs in Background for
     /// Foreground/Normal accounts and Bulk for Background/Bulk accounts.

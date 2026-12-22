@@ -288,10 +288,9 @@ async fn handle_engine_directive(
                 &ctx.delivery,
                 warning_scope,
                 bifrost_types::Warning::user_safe(
-                    bifrost_types::WarningKind::StrategyDowngraded,
+                    bifrost_types::WarningKind::StrategyDowngraded(downgrade),
                     format!("downgraded sync strategy: {downgrade:?}"),
                 )
-                .with_strategy_downgrade(downgrade)
                 .with_error(error.clone())
                 .with_protocol_detail(DiagnosticText::support_only(format!("{downgrade:?}"))),
             );

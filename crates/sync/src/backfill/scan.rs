@@ -23,6 +23,7 @@ pub(crate) struct ParkedWalk {
     /// Carried unchanged across the park: the attempt is the same one.
     pub(crate) backfill_floor: crate::cursor::ScopeFence,
     pub(crate) undelivered_before: crate::cursor::UndeliveredMark,
+    pub(crate) progress: super::WalkProgress,
     pub(crate) labels: &'static WalkLabels,
     pub(crate) until: tokio::time::Instant,
 }
@@ -240,6 +241,7 @@ impl BackfillScan {
                 entry.baseline = Some(watermark);
                 entry.phase = ScanPhase::Settled;
                 entry.lost_pages = false;
+                coverage.backfill_finished(&key.0);
                 continue;
             }
             if entry.deadline().is_some_and(|until| until > now) {

@@ -2,7 +2,7 @@
 //!
 //! Every `crate::Error` exits the JMAP crate through
 //! [`into_account_error`]. Transport-level failures from the default
-//! HTTP transport use `bifrost_net::into_account_error_with_throttle_scope`
+//! HTTP transport use `bifrost_net::into_account_error`
 //! with JMAP's explicit account throttle scope;
 //! parsed JMAP method errors, problem-details responses, set-error
 //! responses, and local crate errors all funnel through
@@ -34,9 +34,7 @@ use bifrost_types::{AccountErrorKind, RequestErrorKind};
 #[cfg(test)]
 use std::time::Duration;
 
-use bifrost_net::{
-    NetErrorContext, into_account_error_with_throttle_scope as net_into_account_error,
-};
+use bifrost_net::{NetErrorContext, into_account_error as net_into_account_error};
 use bifrost_types::{
     AbsenceEvidence, AccessCause, AccountError, AccountErrorBuilder, AccountOperation,
     AttemptCause, Cause, CursorScope, DiagnosticText, ErrorScope, InternalCause, InternalErrorKind,

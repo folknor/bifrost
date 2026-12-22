@@ -22,7 +22,9 @@ pub struct NetConfig {
     /// connection. The driver reports expiry before any
     /// target-request bytes were transmitted.
     pub connect_timeout: Option<Duration>,
-    /// Idle eviction timeout for pooled connections.
+    /// Idle eviction timeout for pooled connections. The 60s default keeps
+    /// connections warm across a burst of mail opens while releasing sockets
+    /// between infrequent background polls, even across many account hosts.
     pub pool_idle_timeout: Duration,
     /// Maximum idle connections kept per host.
     pub pool_max_idle_per_host: usize,

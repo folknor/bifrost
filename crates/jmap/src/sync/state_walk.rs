@@ -116,6 +116,21 @@ impl InventoryWalk {
         }
     }
 
+    /// A walk that continues after `anchor`, the last id an earlier walk of the
+    /// same query was served.
+    pub(crate) fn resuming(scope: CursorScope, anchor: String) -> Self {
+        Self {
+            scope,
+            anchor: Some(anchor),
+        }
+    }
+
+    /// The anchor no longer exists: the next page is asked for by position in
+    /// whatever narrower query the caller continues with.
+    pub(crate) fn forget_anchor(&mut self) {
+        self.anchor = None;
+    }
+
     pub(crate) fn error_context(&self, operation: AccountOperation) -> JmapErrorContext {
         JmapErrorContext::cursor(operation, self.scope.clone())
     }

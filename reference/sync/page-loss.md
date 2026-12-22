@@ -552,7 +552,7 @@ returns.
 
 A provider deletion or a quarantine retires a scope without the reopen lock a
 reattach holds, so the cutover admits each staged cursor under the live
-registry's write lock (`CursorRegistry::replace_topology_admitting`): a scope
+registry's write lock (`CursorRegistry::replace_topology_committing`): a scope
 the reattach CARRIED from the live registry keeps the live cursor only while
 there still is one (the staged copy is never reinstalled, so a retirement that
 deleted the live cursor after the copy is not undone), and a scope it

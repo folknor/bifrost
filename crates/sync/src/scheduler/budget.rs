@@ -51,38 +51,32 @@ impl Default for ConcurrencyBudget {
 }
 
 impl ConcurrencyBudget {
-    /// Reject degenerate configurations: each account must retain at
-    /// least one sync permit and one mutation permit, and no zero
-    /// field is silently rewritten.
-    /// Construct the budget through this validated accessor so the
-    /// failure surface is a typed `Error` rather than a silent
-    /// rewrite.
-    ///
-    /// Returns `Error::Other` with a descriptive message on
-    /// invalid input; the engine surfaces this to the consumer at
-    /// build time.
+    /// The engine builder returns `Error::InvalidConfig` if a field is zero
+    /// or the split leaves either sync or mutation work without a permit.
     pub fn validate(&self) -> Result<(), Error> {
         if self.per_account < 2 {
-            return Err(Error::Other(
-                "ConcurrencyBudget: per_account must be >= 2".into(),
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: per_account must be >= 2",
             ));
         }
         if self.global == 0 {
-            return Err(Error::Other("ConcurrencyBudget: global must be > 0".into()));
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: global must be > 0",
+            ));
         }
         if self.mutation_share_num == 0 {
-            return Err(Error::Other(
-                "ConcurrencyBudget: mutation_share_num must be > 0".into(),
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: mutation_share_num must be > 0",
             ));
         }
         if self.mutation_share_den == 0 {
-            return Err(Error::Other(
-                "ConcurrencyBudget: mutation_share_den must be > 0".into(),
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: mutation_share_den must be > 0",
             ));
         }
         if self.mutation_permits() >= self.per_account {
-            return Err(Error::Other(
-                "ConcurrencyBudget: mutation share must leave at least one sync permit".into(),
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: mutation share must leave at least one sync permit",
             ));
         }
         Ok(())
@@ -229,7 +223,7 @@ impl BudgetGate {
     ///
     /// `kind` picks between the sync and mutation sub-pools. The
     /// global outer permit is shared.
-    pub async fn acquire(
+    pub(crate) async fn acquire(
         &self,
         account: &AccountId,
         kind: WorkKind,

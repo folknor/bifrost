@@ -1,27 +1,26 @@
 //! `detach`'s teardown phases each get their OWN `detach_timeout` budget.
 //!
-//! There are three: the worker awaits, the writer phase (the teardown discard
-//! drain plus the ack writer's final drain), and `Account::close()`. Sharing one
-//! deadline across them silently zeroes whichever phase runs last, which is a
+//! Detach waits for workers, drains the writer, takes the reopen lock
+//! and calls `Account::close()`. Sharing a deadline across them silently
+//! zeroes whichever phase runs last, which is a
 //! bug twice over - once for the close, which a straggler worker could report as
 //! hung on a path where nothing was wrong, and once for the writer, which a
 //! straggler worker could get aborted with unpersisted acknowledged work, the
 //! exact outcome the two-phase ordering and `take_ack_writer` exist to prevent.
 //!
-//! A fifth test pins the other side of the worker phase: a deferred inventory
-//! walk parked on its provider stream is no straggler, because it answers the
-//! slot's cancel.
+//! The scoped membership refresh and deferred inventory walk both exit
+//! on shutdown even if their provider streams stall.
 //!
 //! Every test runs current-thread under `start_paused`, so the elapsed readings
 //! below are virtual and exact rather than wall-clock guesses; there are no real
 //! sleeps here.
 
-mod common;
-
 use std::sync::Arc;
 use std::time::Duration;
 
-use bifrost_sync::{CheckpointStore, EngineConfig, InMemoryCheckpointStore, SyncEngine};
+use crate::engine::context::{WorkerRole, WorkerTask};
+use crate::test_common as common;
+use crate::{CheckpointStore, EngineConfig, InMemoryCheckpointStore, SyncEngine};
 use bifrost_types::{
     AccountFactory, AccountId, CursorScope, FolderId, MembershipScope, ScopeLifecycle,
     ScopeLifecycleEvent,
@@ -134,32 +133,117 @@ fn folder() -> CursorScope {
     CursorScope::Folder(FolderId("inbox".into()))
 }
 
-/// Use a folder model so a creation dispatches to the reopen listener.
-/// Its scoped establishment reads memberships under the reopen lock and
-/// stays in that dispatch until the worker deadline. A deferred inventory
-/// refresh would leave immediately on shutdown.
-async fn park_listener(
-    stub: &common::StubAccount,
-    events: tokio::sync::mpsc::Sender<ScopeLifecycleEvent>,
+/// A synthetic worker deliberately ignores shutdown. This keeps the deadline
+/// tests independent of which provider calls the real workers can cancel.
+async fn park_worker(
+    engine: &SyncEngine,
+    id: &AccountId,
 ) -> tokio::sync::oneshot::Receiver<tokio::time::Instant> {
     let (probe, parked, destroyed) = common::StallProbe::install();
-    *stub.memberships_stall.lock().expect("stall lock") =
-        Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
-    events
-        .send(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
-            MembershipScope::Folder(FolderId("new".into())),
-        )))
-        .await
-        .expect("send creation");
-    tokio::time::timeout(Duration::from_secs(120), parked)
-        .await
-        .expect("the listener reaches membership discovery")
-        .expect("the parked signal is not dropped");
+    let mut stream = common::stalled(
+        Vec::<()>::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Some(&probe),
+    );
+    let join = tokio::spawn(async move {
+        futures::StreamExt::next(&mut stream).await;
+    });
+    engine
+        .accounts
+        .get(id)
+        .expect("slot")
+        .workers
+        .lock()
+        .expect("workers")
+        .push(WorkerTask {
+            role: WorkerRole::Multiplexer,
+            abort: join.abort_handle(),
+            join,
+        });
+    parked.await.expect("synthetic worker parked");
     destroyed
 }
 
-/// The close still gets a full budget after the listener spends the worker
-/// deadline. Only the deadline abort can drop the parked stream.
+#[tokio::test(start_paused = true)]
+async fn scoped_membership_refresh_releases_the_listener_on_timeout_and_shutdown() {
+    let id = AccountId("scoped-refresh".into());
+    let mut stub = common::StubAccount::new(vec![folder()]);
+    let (events, rx) = tokio::sync::mpsc::channel(1);
+    stub.lifecycle_rx = std::sync::Mutex::new(Some(rx));
+    let membership = MembershipScope::Folder(FolderId("first".into()));
+    stub.memberships = vec![membership.clone()];
+    let stub = Arc::new(stub);
+    // Longer than the worker budget so a timeout cannot pass for shutdown.
+    let budget = Duration::from_secs(12);
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::default()))
+        .config(EngineConfig {
+            reopen_step_timeout: budget,
+            ..EngineConfig::default()
+        })
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(&stub)])),
+        )
+        .await
+        .expect("attach");
+    let cursors = Arc::clone(&engine.accounts.get(&id).expect("slot").cursors);
+    let stall_next = || {
+        let (probe, parked, destroyed) = common::StallProbe::install();
+        *stub.memberships_stall.lock().expect("stall lock") =
+            Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
+        (parked, destroyed)
+    };
+    let create = |name: &str| {
+        ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(MembershipScope::Folder(FolderId(
+            name.into(),
+        ))))
+    };
+    let (first, dropped) = stall_next();
+    events.send(create("first")).await.expect("first creation");
+    tokio::time::timeout(budget, first)
+        .await
+        .expect("first refresh starts")
+        .expect("parked");
+    let started = tokio::time::Instant::now();
+    let destroyed = tokio::time::timeout(budget * 2, dropped)
+        .await
+        .expect("the stalled listing must end while attached")
+        .expect("stream dropped");
+    assert_eq!(destroyed.duration_since(started), budget);
+    // Check before another listing could rebuild the first folder's edge.
+    let scope = CursorScope::Folder(FolderId("first".into()));
+    assert!(cursors.snapshot(&scope).is_some());
+    assert_eq!(cursors.scopes_for_membership(&membership), [scope]);
+
+    let (second, cancelled) = stall_next();
+    events
+        .send(create("second"))
+        .await
+        .expect("second creation");
+    tokio::time::timeout(budget, second)
+        .await
+        .expect("next creation proceeds")
+        .expect("parked");
+    assert!(
+        cursors
+            .snapshot(&CursorScope::Folder(FolderId("second".into())))
+            .is_some()
+    );
+
+    let started = tokio::time::Instant::now();
+    engine.detach(&id).await.expect("detach");
+    let destroyed = cancelled.await.expect("second stream dropped");
+    assert!(
+        destroyed.duration_since(started) < EngineConfig::default().detach_timeout,
+        "shutdown must drop the listing before the worker deadline"
+    );
+}
+
+/// The close still gets a full budget after the worker deadline expires.
+/// Only the deadline abort can drop the parked stream.
 /// Ablation: switch the clamp to `timeout_at(deadline, ...)` on the shared
 /// worker deadline and the close is cut off before it answers - `closed` still
 /// reads 1, since that counter is bumped on entry, and `close_returned`, which
@@ -168,14 +252,12 @@ async fn park_listener(
 async fn a_slow_close_after_a_straggler_worker_still_completes() {
     let account_id = AccountId("detach-close-after-straggler".to_owned());
     let mut stub = common::StubAccount::new(vec![folder()]);
-    let (events, rx) = tokio::sync::mpsc::channel(1);
-    stub.lifecycle_rx = std::sync::Mutex::new(Some(rx));
     let gate = Arc::new(tokio::sync::Notify::new());
     stub.close_gate = Some(Arc::clone(&gate));
     let stub = Arc::new(stub);
     let closed = Arc::clone(&stub.closed);
     let engine = attach(&account_id, Arc::clone(&stub)).await;
-    let destroyed = park_listener(&stub, events).await;
+    let destroyed = park_worker(&engine, &account_id).await;
 
     // Release the close a beat after it is entered, so it is genuinely slow and
     // genuinely finite. `notify_waiters` only reaches a waiter already parked,
@@ -200,10 +282,10 @@ async fn a_slow_close_after_a_straggler_worker_still_completes() {
     .expect("the detach ends")
     .expect("detach succeeds");
     releasing.await.expect("the releaser does not panic");
-    let dropped = destroyed.await.expect("membership stream dropped");
+    let dropped = destroyed.await.expect("worker stream dropped");
     assert!(
         dropped.duration_since(started) >= EngineConfig::default().detach_timeout,
-        "listener must spend the worker budget before close"
+        "straggler must spend the worker budget before close"
     );
 
     assert_eq!(
@@ -235,7 +317,7 @@ const ACKED_STATE: &[u8] = b"consumer-acked";
 struct StallingAckStore {
     inner: Arc<InMemoryCheckpointStore>,
     detached_result:
-        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), bifrost_sync::Error>>>>,
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), crate::Error>>>>,
     gate: Arc<tokio::sync::Notify>,
     /// Bumped when the gated write is ENTERED, before the park, so the test can
     /// wait for the writer to really be inside the store.
@@ -256,7 +338,7 @@ impl StallingAckStore {
         }
     }
 
-    fn is_gated(transition: &bifrost_sync::CheckpointTransition) -> bool {
+    fn is_gated(transition: &crate::CheckpointTransition) -> bool {
         matches!(
             &transition.checkpoint,
             bifrost_types::Checkpoint::Change(cursor)
@@ -266,27 +348,25 @@ impl StallingAckStore {
 }
 
 impl CheckpointStore for StallingAckStore {
-    bifrost_sync::delegate_store_bookkeeping!(inner);
+    crate::delegate_store_bookkeeping!(inner);
 
     fn clear_account_checkpoints<'a>(
         &'a self,
         account: &'a bifrost_types::AccountId,
-        fence: bifrost_sync::cursor::AttachmentFence,
-        ledger: bifrost_sync::cursor::DebtLedger,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
-    > {
+        fence: crate::cursor::AttachmentFence,
+        ledger: crate::cursor::DebtLedger,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::Error>> + Send + 'a>>
+    {
         self.inner.clear_account_checkpoints(account, fence, ledger)
     }
 
     fn apply_transition<'a>(
         &'a self,
         account: &'a AccountId,
-        fence: bifrost_sync::cursor::AttachmentFence,
-        transition: bifrost_sync::CheckpointTransition,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
-    > {
+        fence: crate::cursor::AttachmentFence,
+        transition: crate::CheckpointTransition,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::Error>> + Send + 'a>>
+    {
         if !Self::is_gated(&transition) {
             return self.inner.apply_transition(account, fence, transition);
         }
@@ -332,7 +412,7 @@ impl CheckpointStore for StallingAckStore {
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<
-                    Output = Result<Option<bifrost_types::ChangeCursor>, bifrost_sync::Error>,
+                    Output = Result<Option<bifrost_types::ChangeCursor>, crate::Error>,
                 > + Send
                 + 'a,
         >,
@@ -348,8 +428,8 @@ impl CheckpointStore for StallingAckStore {
         Box<
             dyn std::future::Future<
                     Output = Result<
-                        bifrost_sync::LaneRead<bifrost_types::BackfillCheckpoint>,
-                        bifrost_sync::Error,
+                        crate::LaneRead<bifrost_types::BackfillCheckpoint>,
+                        crate::Error,
                     >,
                 > + Send
                 + 'a,
@@ -361,11 +441,10 @@ impl CheckpointStore for StallingAckStore {
     fn put_ledger<'a>(
         &'a self,
         account: &'a AccountId,
-        fence: bifrost_sync::cursor::AttachmentFence,
-        ledger: bifrost_sync::DebtLedger,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<(), bifrost_sync::Error>> + Send + 'a>,
-    > {
+        fence: crate::cursor::AttachmentFence,
+        ledger: crate::DebtLedger,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), crate::Error>> + Send + 'a>>
+    {
         self.inner.put_ledger(account, fence, ledger)
     }
 
@@ -373,11 +452,7 @@ impl CheckpointStore for StallingAckStore {
         &'a self,
         account: &'a AccountId,
     ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<bifrost_sync::DebtLedger, bifrost_sync::Error>>
-                + Send
-                + 'a,
-        >,
+        Box<dyn std::future::Future<Output = Result<crate::DebtLedger, crate::Error>> + Send + 'a>,
     > {
         self.inner.get_ledger(account)
     }
@@ -385,20 +460,19 @@ impl CheckpointStore for StallingAckStore {
     fn retire_lane<'a>(
         &'a self,
         account: &'a AccountId,
-        fence: bifrost_sync::cursor::AttachmentFence,
+        fence: crate::cursor::AttachmentFence,
         scope: &'a CursorScope,
-        lane: bifrost_sync::PurgeLane,
-        expect: bifrost_sync::RetireExpect,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<bool, bifrost_sync::Error>> + Send + 'a>,
-    > {
+        lane: crate::PurgeLane,
+        expect: crate::RetireExpect,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, crate::Error>> + Send + 'a>>
+    {
         self.inner.retire_lane(account, fence, scope, lane, expect)
     }
 }
 
 /// A straggler worker must not cost the ack writer its final drain.
 ///
-/// Park the reopen listener and release the store just after the worker
+/// Park a stream worker and release the store just after the worker
 /// deadline. Sharing that deadline with the writer would abort the write.
 /// The release timer alone would account for the elapsed time, so measure
 /// the lifetime of the parked stream separately, inside its Drop.
@@ -406,8 +480,6 @@ impl CheckpointStore for StallingAckStore {
 async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     let account_id = AccountId("detach-writer-drain".to_owned());
     let mut stub = common::StubAccount::new(vec![folder()]);
-    let (events, rx) = tokio::sync::mpsc::channel(1);
-    stub.lifecycle_rx = std::sync::Mutex::new(Some(rx));
     stub.changes_hook = Some(Arc::new(|cursor| {
         if cursor.scope == folder() {
             vec![bifrost_types::SyncEvent::Done(Some(
@@ -439,7 +511,7 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     let mut subscriber = engine
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
-    let destroyed = park_listener(&stub, events).await;
+    let destroyed = park_worker(&engine, &account_id).await;
 
     // A real delivered publication supplies the acknowledgement token.
     let token = tokio::time::timeout(Duration::from_secs(120), async {
@@ -500,12 +572,12 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     // release timer alone would carry it past `detach_timeout`.
     let destroyed_at = tokio::time::timeout(Duration::from_secs(1), destroyed)
         .await
-        .expect("the stalled memberships stream is destroyed")
+        .expect("the stalled worker stream is destroyed")
         .expect("the drop stamp is delivered");
     assert!(
         destroyed_at.duration_since(started) >= EngineConfig::default().detach_timeout,
         "the staging requires a worker that really is a straggler: the parked \
-         memberships stream must survive until the worker deadline aborts it, so the \
+         worker stream must survive until the worker deadline aborts it, so the \
          writer phase begins with none of that deadline left. it was destroyed \
          {:?} after detach began",
         destroyed_at.duration_since(started)
@@ -526,7 +598,7 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
             .await
             .expect("the acknowledging task does not panic")
             .expect("the acknowledgement was persisted, not abandoned with the writer"),
-        bifrost_sync::AckOutcome::Durable,
+        crate::AckOutcome::Durable,
     );
 
     let persisted = store
@@ -673,7 +745,7 @@ async fn detached_backend_work_cannot_overwrite_a_successor_checkpoint() {
 
     gate.notify_one();
     assert!(matches!(finished.await.expect("backend completed"),
-        Err(bifrost_sync::Error::AttachmentFenced(id)) if id == account_id));
+        Err(crate::Error::AttachmentFenced(id)) if id == account_id));
     assert_eq!(
         store
             .get_change_cursor(&account_id, &scope)

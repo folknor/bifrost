@@ -905,10 +905,10 @@ pub enum WireCause {
     Jmap(JmapMethod),
     Imap(ImapResponseCode),
     Smtp(EnhancedStatusCode),
-    Gmail(GmailSignal),
-    GoogleCalendar(GmailSignal),
-    GooglePeople(GmailSignal),
-    GoogleDrive(GmailSignal),
+    Gmail(GoogleSignal),
+    GoogleCalendar(GoogleSignal),
+    GooglePeople(GoogleSignal),
+    GoogleDrive(GoogleSignal),
     MalformedResponse {
         protocol: Protocol,
         detail: Option<DiagnosticText>,
@@ -920,10 +920,10 @@ impl WireCause {
         match self {
             Self::Graph(GraphSignal::Unknown { code })
             | Self::Jmap(JmapMethod::Unknown { code })
-            | Self::GoogleCalendar(GmailSignal::Unknown { code })
-            | Self::GooglePeople(GmailSignal::Unknown { code })
-            | Self::GoogleDrive(GmailSignal::Unknown { code })
-            | Self::Gmail(GmailSignal::Unknown { code }) => Some(code.as_str()),
+            | Self::GoogleCalendar(GoogleSignal::Unknown { code })
+            | Self::GooglePeople(GoogleSignal::Unknown { code })
+            | Self::GoogleDrive(GoogleSignal::Unknown { code })
+            | Self::Gmail(GoogleSignal::Unknown { code }) => Some(code.as_str()),
             Self::Imap(ImapResponseCode::Unknown {
                 value: Some(value), ..
             }) => Some(value.as_str()),
@@ -1314,7 +1314,7 @@ wire_vocabulary! {
     /// Google API error `reason` vocabulary, shared by every Google surface
     /// (Gmail, Calendar, People, Drive). Aliases are the `google.rpc` status
     /// spellings Google sends in place of a reason for the same condition.
-    GmailSignal {
+    GoogleSignal {
         InvalidQuery => "invalidQuery",
         FailedPrecondition => "failedPrecondition",
         InvalidCredentials => "invalidCredentials",
@@ -1432,7 +1432,7 @@ mod tests {
     fn provider_vocabularies_decode_every_declared_spelling() {
         assert_vocabulary!(GraphSignal);
         assert_vocabulary!(JmapMethod);
-        assert_vocabulary!(GmailSignal);
+        assert_vocabulary!(GoogleSignal);
     }
 
     #[test]
@@ -1448,7 +1448,7 @@ mod tests {
             ("INVALID_ARGUMENT", "invalidArgument"),
             ("ACCESS_TOKEN_SCOPE_INSUFFICIENT", "insufficientPermissions"),
         ] {
-            let signal = GmailSignal::from_code(alias).expect("known Google code");
+            let signal = GoogleSignal::from_code(alias).expect("known Google code");
             assert_eq!(signal.code(), canonical);
         }
     }

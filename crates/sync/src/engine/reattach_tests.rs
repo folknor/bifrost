@@ -591,17 +591,14 @@ async fn repair_first_attempt_honours_hold_recorded_by_another_lane() {
     )])))
     .await;
     let error = throttle(20);
-    let crate::recovery::RecoveryPlan::Retry(advice) =
-        crate::recovery::plan_recovery(error.clone())
-    else {
-        panic!("retry")
-    };
-    crate::throttle::record_throttle(
-        &fixture.slot.throttles,
-        &AccountId("other-lane".into()),
-        &advice,
-        &error,
-    );
+    assert!(matches!(
+        crate::recovery::plan_recovery(error.clone()),
+        crate::recovery::RecoveryPlan::Retry(_)
+    ));
+    fixture
+        .slot
+        .throttles
+        .observe(&AccountId("other-lane".into()), &error);
     let writer = fixture.writer();
     let ctx = fixture.ctx(&writer);
     let repair = re_establish_scope_with_backoff(

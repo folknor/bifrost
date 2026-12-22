@@ -128,7 +128,7 @@ The mapping, in the order the boundary applies it:
 
 | Signal | Kind | Notes |
 |---|---|---|
-| Gmail reason from `GmailErrorEnvelope.primary_reason()` | Typed `WireCause::Gmail(GmailSignal::*)` and kind | `GmailSignal::from_code` also accepts the `google.rpc` status spellings; quota reasons per the [hold table](#gmail-project-quota-holds) |
+| Gmail reason from `GmailErrorEnvelope.primary_reason()` | Typed `WireCause::Gmail(GoogleSignal::*)` and kind | `GoogleSignal::from_code` also accepts the `google.rpc` status spellings; quota reasons per the [hold table](#gmail-project-quota-holds) |
 | HTTP 401, `authError` or `invalidCredentials` | `Authentication(ReauthorizationRequired)` | `AuthLost` except on [Drive session URLs](drive.md#refusal-classification) |
 | HTTP 403 outside the quota path | `Authorization(PermissionDenied)` | `NoPermission`, with the [scope](#oauth-scopes) needed |
 | Network failure (DNS, TLS, timeout) | `Transport(_)` with its `AttemptCause` | Retry for idempotent operations, Reconcile when a non-idempotent one was in flight |

@@ -6,8 +6,8 @@
 //! the `ConcurrencyBudget` permit arithmetic / validation the engine
 //! builder relies on.
 
-use bifrost_sync::ConcurrencyBudget;
 use bifrost_sync::scheduler::lanes::{LaneQueue, WorkItem, WorkKind};
+use bifrost_sync::{ConcurrencyBudget, Error};
 use bifrost_types::{AccountId, Priority};
 
 fn item(tag: &str) -> WorkItem {
@@ -89,7 +89,7 @@ fn mutation_permits_round_up_and_never_drop_below_one() {
     };
     assert_eq!(budget.mutation_permits(), 1);
     assert_eq!(budget.sync_permits(), 0);
-    assert!(budget.validate().is_err());
+    assert!(matches!(budget.validate(), Err(Error::InvalidConfig(_))));
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn mutation_share_numerator_clamps_to_denominator() {
     };
     assert_eq!(budget.mutation_permits(), 8);
     assert_eq!(budget.sync_permits(), 0);
-    assert!(budget.validate().is_err());
+    assert!(matches!(budget.validate(), Err(Error::InvalidConfig(_))));
 }
 
 #[test]
@@ -129,6 +129,9 @@ fn validate_rejects_every_zero_field() {
         },
     ];
     for (idx, budget) in cases.iter().enumerate() {
-        assert!(budget.validate().is_err(), "case {idx} must be rejected");
+        assert!(
+            matches!(budget.validate(), Err(Error::InvalidConfig(_))),
+            "case {idx} must be rejected"
+        );
     }
 }

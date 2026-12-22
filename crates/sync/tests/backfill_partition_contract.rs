@@ -101,6 +101,7 @@ async fn run(
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
         bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
+        &mut bifrost_sync::backfill::WalkProgress::default(),
     )
     .await
 }
@@ -140,6 +141,7 @@ async fn run_observed(
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
         bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
+        &mut bifrost_sync::backfill::WalkProgress::default(),
     )
     .await
     .expect("the partition runs");
@@ -408,6 +410,7 @@ async fn last_claim_proves(done: InventoryCompletion) -> bool {
         bifrost_sync::cursor::PendingCoverage::initial_fence(),
         None,
         bifrost_sync::cursor::PendingCoverage::initial_undelivered_mark(),
+        &mut bifrost_sync::backfill::WalkProgress::default(),
     )
     .await
     .expect("the partition runs");

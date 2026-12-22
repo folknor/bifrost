@@ -52,7 +52,7 @@ with their view: `MAGIC, 7, view code`, then the inner tag and fields.
 Inventory positions (tag 5) and Basic repair baselines (tag 6) are described
 below. Persisted cursor bytes keep their layout and singleton sentinel.
 
-Decoding (`OpaqueChangeState::open` for the header, then
+Decoding (`PayloadSchema::open` for the header, then
 `CursorDecodeFault::builder`) classifies:
 
 | Fault | Recovery |
@@ -470,9 +470,9 @@ not a suffix), the factory brings the primed connection to QRESYNC through
 policy is seeded from that member's committed profile
 (`ServerProfile::enabled("QRESYNC")`), never ENABLE's return value: a server
 that echoes `* ENABLED QRESYNC` and then refuses has still changed its wire
-behaviour. A member not enabled continues CONDSTORE-only with a one-shot
-`OperatorAttentionNeeded` warning; advertising without ENABLE, or refusing
-it, lands there too.
+behaviour. If the member lacks ENABLE or the server declines to enable
+QRESYNC, sync continues with CONDSTORE and a one-shot
+`StrategyDowngraded(QResyncToCondstore)` warning.
 
 The policy is one pool-owned `QresyncNegotiation`: `NotRequested`, `Enabled`
 or `Refused(QresyncRefusal)`, with reasons `KnownBrokenServer`,
@@ -525,12 +525,12 @@ profile stands (normally non-QRESYNC);
   as Basic on the same connection, consuming that SELECT's changed-message
   FETCH data rather than discarding it.
 
-Warnings carry `Warning::strategy_downgrade` (`QResyncToCondstore`,
-`QResyncToBasic`, `CondstoreToBasic`), and UID-count mismatches carry
-expected and actual counts. `EngineDirective::DowngradeStrategy` means "all
-strategies exhausted", which IMAP never derives at runtime since Basic is the
-universal fallback; the `strategy_failure` helper is wired and tested so the
-directive is producible.
+`WarningKind::StrategyDowngraded(StrategyDowngrade)` identifies the fallback
+(`QResyncToCondstore`, `QResyncToBasic`, `CondstoreToBasic`). UID-count
+mismatches report expected and actual counts.
+`EngineDirective::DowngradeStrategy` means "all strategies exhausted".
+IMAP never derives it at runtime since Basic is the universal fallback.
+The `strategy_failure` helper can produce the directive in tests.
 
 ## Scope wakes from data commands
 

@@ -224,16 +224,15 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
         let now = tokio::time::Instant::now();
         let receivers = slot.delivery.has_numbered_subscriber();
         for (scope, owed) in demands {
-            // A sighting sweep would invalidate the walk's unsent pages.
-            // Let a progressing walk finish. If it stalls or parks, the
-            // user still gets a repair for the pages it already exposed.
-            if owed.reason == crate::RebaselineReason::InventorySighting
-                && slot.coverage.backfill_has_recent_progress(scope)
-            {
-                continue;
-            }
             let demand = owed.id;
             if in_flight.values().any(|running| running == scope) || !receivers {
+                continue;
+            }
+            // A sweep refuses the backfill's pages for as long as it runs, so
+            // an unfinished backfill that is getting further goes first,
+            // whatever the sweep is owed for. If it stalls, the user still
+            // gets the repair.
+            if slot.coverage.backfill_holds_turn(scope) {
                 continue;
             }
             let state = scopes.entry(scope.clone()).or_default();
@@ -321,7 +320,10 @@ async fn drive(slot: &Arc<AccountSlot>, running: &mut tokio::task::JoinSet<Attem
                         held.demand = demand;
                         state.held = Some(held);
                     }
-                    Attempt::Incomplete => state.fail(Duration::ZERO),
+                    Attempt::Incomplete => {
+                        state.fail(Duration::ZERO);
+                        slot.coverage.yield_to_backfill(&scope);
+                    }
                     Attempt::Unsupported => {
                         // The notice went out with this refusal (or an
                         // earlier one for the same demand).
@@ -622,7 +624,7 @@ async fn leased_attempt(
     // backfill page or repair hint observed before the splice is applied.
     let Some((_, cohort)) = cursors.with_continuation(scope, coverage, |keyed| {
         (view_is(keyed, key, &domain, &domain_of)
-            && coverage.close_observation(scope, *attempt.as_bytes()))
+            && coverage.close_observation_in_turn(scope, *attempt.as_bytes()))
         .then(|| {
             slot.delivery.send_rebaseline_unit(
                 || Some(begin_event(scope, demand, attempt, domain.clone())),
@@ -799,7 +801,9 @@ async fn enumerate(
                     return None;
                 }
             }
-            bifrost_types::InventoryEvent::Progress(_) => {}
+            // A sweep is one piece: a position in it is of no use.
+            bifrost_types::InventoryEvent::Progress(_)
+            | bifrost_types::InventoryEvent::Position(_) => {}
             bifrost_types::InventoryEvent::Warning(warning) => {
                 // An item the walk could not represent: the enumeration is
                 // not authoritative for it.

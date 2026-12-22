@@ -1081,7 +1081,10 @@ async fn handle_drive_outcome(
                     }
                     DriveRecovery::Failed
                 }
-                RecoveryPlan::Terminal(fatal) => {
+                RecoveryPlan::Terminal(crate::recovery::Terminal::Cancelled(_)) => {
+                    DriveRecovery::Exit(PollExit::Park)
+                }
+                RecoveryPlan::Terminal(crate::recovery::Terminal::Failure(fatal)) => {
                     let err = fatal.as_ref();
                     let view = err.telemetry_fields();
                     tracing::warn!(

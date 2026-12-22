@@ -124,7 +124,7 @@ longer matches completes unmetered. Matching by host name alone would strand
 a woken waiter when another account reregistered the host before it resumed,
 which is ordinary detach and reopen churn. The cancellation guard is
 generation-scoped so it never evicts a recycled ticket of the replacement.
-Debits carry the generation from `acquire_generation`; guard-drop and
+Debits carry the generation from `acquire_generation_scoped`; guard-drop and
 acknowledged-response refunds require it, so detach and reopen cannot credit
 the replacement bucket.
 
@@ -350,7 +350,10 @@ pointer still matches. `Net::with_bandwidth_registry` injects it,
 `BandwidthRegistry::shared()` is the process registry the shared TLS Nets
 use, so a socket factory defaulting to it shares budgets with the default
 HTTP transport. Wire one registry into every Net, the engine and the IMAP
-factory: matching ids in different registries do not coordinate.
+factory. When two registries have live budgets for the same account id,
+each can spend the full cap. Creating the extra budget emits a warning
+on `bifrost_net::bandwidth`. The process tracks weak references for this
+check and keeps each registry's policy independent.
 
 ## Stream adapters
 

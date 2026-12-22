@@ -433,12 +433,15 @@ so either branch may win, and the runner's is `biased` toward cancellation on
 purpose. The guarantee is that no publication is ever partial, and no cursor advances past an item the
 consumer did not receive, so a discarded item is re-read by the next drive.
 
-After a deferred inventory walk establishes a cursor, the worker refreshes
-push routing. Shutdown cancels both the wait for the refresh mutex and the
-provider read. Each listing gets `EngineConfig::reopen_step_timeout` once it
-acquires the mutex. On timeout the worker logs a warning and releases the
-walk slot so other folders can start syncing. The established cursor and
-membership batches already linked remain in place.
+Deferred inventory and scoped recovery refresh push routing after
+establishment. Each membership listing gets `EngineConfig::reopen_step_timeout`.
+Shutdown cancels the read. For deferred inventory, shutdown also cancels the
+wait for the refresh mutex. The listing budget starts after that wait.
+
+On timeout the worker logs a warning and keeps the established cursor and
+any membership batches already linked. The deferred worker releases its walk
+slot. The reopen listener can continue processing recovery and folder changes
+without repeating the establishment.
 
 The push reconciler shares the registry's scope lifetime and drive tokens.
 Deletion or cursor replacement releases its lease even when the provider is
@@ -448,13 +451,11 @@ The engine drops pending provider streams on every pause, not only at
 teardown, so `Account::changes_stream` requires its streams to tolerate that
 and leave the account usable.
 
-**The reopen listener is both**, and which one depends on what it is doing when
-the token fires. Idle, its select covers the wait for the next request and it
-exits at once. Inside `handle_account_error` it does not: the recovery backoffs
-and the replacement-open boundaries consult the token, but the provider calls,
-writer requests, scope re-establishment and membership discovery it awaits do
-not, so a wedged provider operation keeps that worker alive until its own
-account reaches its worker deadline.
+The idle reopen listener exits as soon as shutdown cancels its wait for a
+request. During recovery, the listener checks the token during backoff,
+replacement open, provider establishment decisions and membership reads.
+A scoped repair waiting for a writer reply can still keep the listener
+alive until the account's worker deadline.
 
 The attachment shutdown token trips each active submission's `BulkStop`.
 When a bulk mutation campaign observes shutdown, it records
@@ -654,7 +655,9 @@ counter, pause/resume token, and the boundary channel.
 `pause().await` and `checkpoint_now().await` return
 `Result<DurableCheckpointSet, AccountError>`. The set contains one latest
 durable checkpoint per change scope and per backfill partition, and is empty
-when an idle account has never produced one. A lane's snapshot is its latest
+when an idle account has never produced one. `DurableCheckpointSet` uses
+`Checkpoint::lane` for both construction and updates. The control updates
+that set under the checkpoint watch lock. A lane's snapshot is its latest
 COMMITTED acknowledgement write in writer order, with no comparison of
 publication tokens: the writer is serial and the store overwrites a lane's row
 on every committed write, so an older publication whose acknowledgement really
@@ -849,10 +852,11 @@ one of them:
 The mutation pipeline records counters, not checkpoints; it does
 not call `record_checkpoint`.
 
-`bandwidth_observed` is fed by the optional bandwidth-feed task
-spawned in `attach` when `SyncEngineBuilder::with_bandwidth_meter`
-was set; the task polls `BandwidthMeter::account(id).observed_bps()`
-once per second and calls `control.observe_bandwidth(bps)`.
+`Control::bandwidth_observed` returns `None` until the first sample.
+`Some(0)` means the meter reported 0 B/s. When you supply a meter
+through `SyncEngineBuilder::with_bandwidth_meter`, `attach` starts a task
+that reads `BandwidthMeter::account(id).observed_bps()` once per second
+and calls `control.observe_bandwidth(bps)`.
 
 `Control` itself (the trait defined in `consumer.rs` and exported by
 `bifrost-sync`) is dyn-safe; `SyncControl` is the engine's concrete implementation.

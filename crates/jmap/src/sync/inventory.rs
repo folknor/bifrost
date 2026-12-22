@@ -1,10 +1,12 @@
+use std::collections::HashSet;
 use std::time::Instant;
 
 use bifrost_types::{
-    AccountStream, Batch, BlobId, CursorScope, Fingerprint, InventoryEntry, InventoryPartition,
-    MembershipScope, ObjectId, ObjectType, PageBoundary, PrincipalId as TypesPrincipalId,
-    ServerVersion, SyncEvent, ThreadId,
+    AccountStream, Batch, BlobId, CursorScope, Fingerprint, InventoryEntry, InventoryEvent,
+    InventoryPartition, MembershipScope, ObjectId, ObjectType, OpaqueProgressBytes, PageBoundary,
+    PrincipalId as TypesPrincipalId, ServerVersion, SyncEvent, ThreadId,
 };
+use futures::StreamExt as _;
 
 use crate::core::query;
 use crate::email::{Email, EmailGet, EmailQuery, Property as EmailProperty};
@@ -14,6 +16,134 @@ use super::capabilities::ObjectLimits;
 use super::state_walk::InventoryWalk;
 
 type MailAccount = crate::account::Account;
+
+/// How often in a row a walk replaces a deleted anchor without getting to older
+/// mail. Each replacement lists the messages of one second again.
+const MAX_ANCHOR_LOSSES: u32 = 8;
+
+const POSITION_VERSION: u8 = 1;
+
+/// How far an Email walk got: every message its query sorts up to and including
+/// `anchor` was delivered or found gone.
+///
+/// The anchor continues the walk exactly. If its message has been deleted, the
+/// date does: `receivedAt` is immutable and the query sorts on it, so
+/// everything received after second `oldest` lies in the prefix, and listing
+/// that second again covers the rest. The date alone would not do. An import
+/// can give a hundred thousand messages one `receivedAt`, and a walk continued
+/// by date would list the same first of them at every start.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EmailPosition {
+    v: u8,
+    account: String,
+    /// The one mailbox the walk was limited to, empty for the whole account.
+    mailbox: String,
+    anchor: String,
+    oldest: i64,
+}
+
+impl EmailPosition {
+    fn encode(account: &str, mailbox: &str, anchor: &str, oldest: i64) -> OpaqueProgressBytes {
+        OpaqueProgressBytes(
+            serde_json::to_vec(&Self {
+                v: POSITION_VERSION,
+                account: account.to_owned(),
+                mailbox: mailbox.to_owned(),
+                anchor: anchor.to_owned(),
+                oldest,
+            })
+            .expect("an inventory position serializes"),
+        )
+    }
+
+    /// `None` for bytes this build cannot read and for a position of another
+    /// selection: the account that is primary can change between opens.
+    fn decode(bytes: &OpaqueProgressBytes, account: &str, mailbox: &str) -> Option<Self> {
+        serde_json::from_slice::<Self>(&bytes.0)
+            .ok()
+            .filter(|position| {
+                position.v == POSITION_VERSION
+                    && position.account == account
+                    && position.mailbox == mailbox
+            })
+    }
+}
+
+/// One step of an inventory walk. The generic stream event has no place for a
+/// position, and only a partition walk's reader has a use for one.
+pub(crate) enum WalkStep {
+    Event(SyncEvent<InventoryEntry>),
+    Position(OpaqueProgressBytes),
+}
+
+fn events_only(walk: AccountStream<WalkStep>) -> AccountStream<SyncEvent<InventoryEntry>> {
+    Box::pin(walk.filter_map(|step| {
+        futures::future::ready(match step {
+            WalkStep::Event(event) => Some(event),
+            WalkStep::Position(_) => None,
+        })
+    }))
+}
+
+/// A partition's walk in the inventory envelope, positions included. With
+/// `from`, the walk continues there or refuses it. Mailboxes have no position:
+/// their sort keys (sort order, name) can change, so a mailbox can cross any
+/// point of the list between two walks.
+pub(crate) fn partition_events(
+    mail: MailAccount,
+    limits: ObjectLimits,
+    scope: CursorScope,
+    partition: InventoryPartition,
+    owner: Option<TypesPrincipalId>,
+    from: Option<&OpaqueProgressBytes>,
+) -> AccountStream<InventoryEvent> {
+    let query = match (
+        &partition,
+        super::state::JmapScopeRepr::from_cursor_scope(&scope),
+    ) {
+        (InventoryPartition::Full, Ok(super::state::JmapScopeRepr::Email)) => Some(String::new()),
+        (InventoryPartition::Full, Ok(super::state::JmapScopeRepr::Folder { mailbox_id, .. })) => {
+            Some(mailbox_id)
+        }
+        _ => None,
+    };
+    let from = match from {
+        Some(bytes) => {
+            let position = query
+                .as_deref()
+                .and_then(|mailbox| EmailPosition::decode(bytes, mail.id_str(), mailbox));
+            let Some(position) = position else {
+                return Box::pin(futures::stream::iter([InventoryEvent::PositionRefused]));
+            };
+            Some(position)
+        }
+        None => None,
+    };
+    // The domain is the PARTITION's extent, not the scope's. A partition that
+    // finished cleanly proves nothing about its neighbours, and a full-scope
+    // claim here would discharge their debt for free.
+    let mut lift = bifrost_types::lift_complete_walk(bifrost_types::CoverageDomain::for_partition(
+        scope.clone(),
+        &partition,
+    ));
+    let Some(mailbox_id) = query else {
+        return Box::pin(stream_partition(mail, limits, scope, partition, owner).map(lift));
+    };
+    Box::pin(
+        email_walk(
+            mail,
+            scope,
+            mailbox_id,
+            owner,
+            limits.max_objects_in_get.get(),
+            from,
+        )
+        .map(move |step| match step {
+            WalkStep::Event(event) => lift(event),
+            WalkStep::Position(position) => InventoryEvent::Position(position),
+        }),
+    )
+}
 
 pub(crate) fn stream(
     mail: MailAccount,
@@ -90,9 +220,14 @@ fn foreign_email_inventory(
     mailbox_id: String,
     owner: Option<TypesPrincipalId>,
 ) -> AccountStream<SyncEvent<InventoryEntry>> {
-    let filter =
-        (!mailbox_id.is_empty()).then(|| crate::email::query::Filter::in_mailbox(mailbox_id));
-    email_inventory_loop(mail, scope, filter, owner, limits.max_objects_in_get.get())
+    events_only(email_walk(
+        mail,
+        scope,
+        mailbox_id,
+        owner,
+        limits.max_objects_in_get.get(),
+        None,
+    ))
 }
 
 /// The paged `Email/query` + `Email/get` inventory walk, shared by the
@@ -103,13 +238,19 @@ fn foreign_email_inventory(
 /// spelling and routes a permission denial into a per-scope quarantine;
 /// `None` for the primary walk, where `shared_scope_error` reduces to the
 /// plain JMAP error mapping.
-fn email_inventory_loop(
+///
+/// After each page it reports the position it reached. A page whose
+/// `Email/get` left a requested id unanswered ends that for the rest of the
+/// walk: a position past such an id would certify a message nobody has seen.
+fn email_walk(
     mail: MailAccount,
     scope: CursorScope,
-    filter: Option<crate::email::query::Filter>,
+    // The one mailbox to list, empty for the whole account.
+    mailbox_id: String,
     owner: Option<TypesPrincipalId>,
     full_limit: usize,
-) -> AccountStream<SyncEvent<InventoryEntry>> {
+    from: Option<EmailPosition>,
+) -> AccountStream<WalkStep> {
     Box::pin(async_stream::stream! {
         // One accumulator for the paged walk. Each page is a `Query`
         // POST followed by a `Get` POST, and each emitted batch takes
@@ -117,12 +258,28 @@ fn email_inventory_loop(
         // both requests of its page.
         let (mail, tally) = mail.metered();
 
-        let mut walk = InventoryWalk::inventory(scope.clone());
+        let filter = (!mailbox_id.is_empty())
+            .then(|| crate::email::query::Filter::in_mailbox(mailbox_id.clone()));
+        // The receipt second of the oldest message listed so far.
+        let mut oldest = from.as_ref().map(|position| position.oldest);
+        let mut walk = match from {
+            Some(position) => InventoryWalk::resuming(scope.clone(), position.anchor),
+            None => InventoryWalk::inventory(scope.clone()),
+        };
+        // Set once an anchor was lost: only mail this old or older is listed.
+        let mut before = None;
+        let mut anchor_losses = 0;
+        let mut accounted = true;
         loop {
             let started = Instant::now();
             let mut query = EmailQuery::new();
-            if let Some(filter) = filter.clone() {
-                query = query.filter(filter);
+            let bound = before.map(crate::email::query::Filter::before);
+            match (filter.clone(), bound) {
+                (Some(filter), Some(bound)) => {
+                    query = query.filter(crate::core::query::Filter::and([filter, bound]));
+                }
+                (Some(filter), None) | (None, Some(filter)) => query = query.filter(filter),
+                (None, None) => {}
             }
             query = query
                 .sort([query::Comparator::new(crate::email::query::Comparator::ReceivedAt).descending()])
@@ -143,12 +300,25 @@ fn email_inventory_loop(
             let query_response = match query_response {
                 Ok(response) => response,
                 Err(err) => {
-                    yield super::error::terminated(super::error::shared_scope_error(
+                    // The anchor message was deleted, which a user does all
+                    // the time. Ask again for everything from the second it
+                    // was received in, listing that second twice.
+                    if walk.inventory_anchor().is_some()
+                        && anchor_losses < MAX_ANCHOR_LOSSES
+                        && is_anchor_not_found(&err)
+                        && let Some(bound) = oldest.and_then(end_of_second)
+                    {
+                        anchor_losses += 1;
+                        before = Some(bound);
+                        walk.forget_anchor();
+                        continue;
+                    }
+                    yield WalkStep::Event(super::error::terminated(super::error::shared_scope_error(
                         err,
                         &scope,
                         owner.as_ref(),
                         walk.query_error_context(bifrost_types::AccountOperation::SyncInventory),
-                    ));
+                    )));
                     return;
                 }
             };
@@ -159,10 +329,10 @@ fn email_inventory_loop(
             // tie ordering between queries. Existing survivors therefore
             // cannot cross this anchor. New arrivals and membership moves
             // behind it are covered by the change cursor seeded BEFORE
-            // inventory. If the anchor itself disappears, this query's
-            // explicitly anchored context maps anchorNotFound to the
-            // cursor-invalid restart lane. The get context below does not
-            // inherit that query-specific flag.
+            // inventory. If the anchor itself disappears and no date is known
+            // to continue from, this query's explicitly anchored context maps
+            // anchorNotFound to the cursor-invalid restart lane. The get
+            // context below does not inherit that query-specific flag.
             let ids = query_response.ids().to_vec();
             if ids.is_empty() {
                 break;
@@ -172,13 +342,14 @@ fn email_inventory_loop(
             // anchorOffset: 1 excludes the anchor even when queryState moves.
             // Echoing it would otherwise hot-loop without proving coverage.
             if let Some(fault) = walk.observe_inventory_page(&ids) {
-                yield super::error::terminated_contract_violation(
+                yield WalkStep::Event(super::error::terminated_contract_violation(
                     bifrost_types::AccountOperation::SyncInventory,
                     Some(bifrost_types::ErrorScope::Cursor(scope.clone())),
                     fault.describe("Email/query"),
-                );
+                ));
                 return;
             }
+            let mut unanswered: HashSet<String> = ids.iter().map(ToString::to_string).collect();
             let get_response = mail
                 .call(EmailGet::new().ids(ids).properties(inventory_properties()))
                 .await;
@@ -186,19 +357,30 @@ fn email_inventory_loop(
             let get_response = match get_response {
                 Ok(response) => response,
                 Err(err) => {
-                    yield super::error::terminated(super::error::shared_scope_error(
+                    yield WalkStep::Event(super::error::terminated(super::error::shared_scope_error(
                         err,
                         &scope,
                         owner.as_ref(),
                         walk.error_context(bifrost_types::AccountOperation::SyncInventory),
-                    ));
+                    )));
                     return;
                 }
             };
 
             let state = ServerVersion::jmap_state(mail.id_str(), bifrost_types::ObjectType::Email, get_response.state().to_string());
+            for missing in get_response.not_found() {
+                unanswered.remove(&missing.to_string());
+            }
+            let reached = oldest;
             let mut items = Vec::new();
             for email in get_response.into_list().into_iter().filter(email_has_id) {
+                // Only a message this page listed says how far the walk got:
+                // one the server volunteers may be of any date. The oldest of
+                // the page, not its last: Email/get may answer in any order.
+                let listed = email.id().is_some_and(|id| unanswered.remove(id.as_str()));
+                if listed && let Some(received) = email.received_at() {
+                    oldest = Some(oldest.map_or(received, |oldest: i64| oldest.min(received)));
+                }
                 let mut entry = email_to_inventory(email, &state);
                 // Every item's ids and memberships name the account they
                 // came from; a foreign (shared/delegate) item also carries
@@ -227,17 +409,39 @@ fn email_inventory_loop(
             // real cost is wasted round trips against a mailbox being emptied
             // underneath the walk, not lost or duplicated coverage.
             if !items.is_empty() {
-                yield SyncEvent::Batch(Batch {
+                yield WalkStep::Event(SyncEvent::Batch(Batch {
                     items,
                     page_boundary: PageBoundary::Page,
                     server_latency: started.elapsed(),
                     bytes_in: tally.take(),
                     checkpoint: None,
-                });
+                }));
+            }
+            if oldest < reached {
+                anchor_losses = 0;
+            }
+            accounted &= unanswered.is_empty();
+            if accounted
+                && let (Some(anchor), Some(oldest)) = (walk.inventory_anchor(), oldest)
+            {
+                yield WalkStep::Position(EmailPosition::encode(
+                    mail.id_str(), &mailbox_id, anchor, oldest,
+                ));
             }
         }
-        yield SyncEvent::Done(None);
+        yield WalkStep::Event(SyncEvent::Done(None));
     })
+}
+
+fn is_anchor_not_found(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Method(error)
+        if matches!(error.error_type(), crate::core::error::MethodErrorType::AnchorNotFound))
+}
+
+/// The first instant after `second`: `before` excludes the instant it names, and
+/// a receipt date may carry a fraction of its second.
+fn end_of_second(second: i64) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::from_second(second.checked_add(1)?).ok()
 }
 
 /// Qualify an item's mailbox memberships with the account it came from.
@@ -303,13 +507,14 @@ fn email_inventory(
     mail: MailAccount,
     limits: ObjectLimits,
 ) -> AccountStream<SyncEvent<InventoryEntry>> {
-    email_inventory_loop(
+    events_only(email_walk(
         mail,
         CursorScope::Type(ObjectType::Email),
-        None,
+        String::new(),
         None,
         limits.max_objects_in_get.get(),
-    )
+        None,
+    ))
 }
 
 pub(crate) fn inventory_properties() -> Vec<EmailProperty> {
@@ -990,10 +1195,10 @@ mod tests {
 
         // All routes share the same walk: primary, legacy filtered mailbox,
         // and foreign account inventory must each tolerate query-state churn.
-        for (filter, owner) in [
-            (None, None),
-            (Some(crate::email::query::Filter::in_mailbox("inbox")), None),
-            (None, Some(TypesPrincipalId("share".to_string()))),
+        for (mailbox, owner) in [
+            ("", None),
+            ("inbox", None),
+            ("", Some(TypesPrincipalId("share".to_string()))),
         ] {
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let client = crate::client::Client::with_transport(
@@ -1005,13 +1210,14 @@ mod tests {
                 "https://example.test/.well-known/jmap",
             )
             .expect("client builds");
-            let events = email_inventory_loop(
+            let events = events_only(email_walk(
                 crate::account::Account::new(client, "primary"),
                 CursorScope::Type(ObjectType::Email),
-                filter,
+                mailbox.to_owned(),
                 owner.clone(),
                 2,
-            )
+                None,
+            ))
             .collect::<Vec<_>>()
             .await;
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 5);
@@ -1050,13 +1256,14 @@ mod tests {
         )
         .expect("client builds");
         let scope = CursorScope::Type(ObjectType::Email);
-        let events = email_inventory_loop(
+        let events = events_only(email_walk(
             crate::account::Account::new(client, "primary"),
             scope.clone(),
-            None,
+            String::new(),
             None,
             2,
-        )
+            None,
+        ))
         .collect::<Vec<_>>()
         .await;
 
@@ -1083,6 +1290,256 @@ mod tests {
         assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
     }
 
+    /// A mailbox answering `Email/query` from its messages, sorted by date and
+    /// then in the listed order, with the filter, anchor and limit applied.
+    struct DatedMailbox {
+        messages: std::sync::Mutex<Vec<(&'static str, &'static str)>>,
+        /// Deleted once a query has been anchored on it, after which the query
+        /// is refused.
+        dies_as_anchor: Option<&'static str>,
+        /// Left out of `Email/get` altogether.
+        unanswered: Option<&'static str>,
+        /// `Email/get` adds a message nobody asked for, older than any.
+        volunteers: bool,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    // A double's `expect` asserts what the client sent; it is not an error path.
+    #[allow(clippy::unwrap_in_result)]
+    impl crate::test_wire::ServerDouble for DatedMailbox {
+        fn api_request(
+            &self,
+            _url: &str,
+            body: Vec<u8>,
+        ) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+            let request: serde_json::Value = serde_json::from_slice(&body).expect("request json");
+            let call = &request["methodCalls"][0];
+            let mut messages = self.messages.lock().expect("messages");
+            let answer = if call[0] == "Email/query" {
+                self.queries.lock().expect("queries").push(call[1].clone());
+                let anchor = call[1]["anchor"].as_str();
+                if anchor.is_some() && anchor == self.dies_as_anchor {
+                    messages.retain(|(id, _)| Some(*id) != anchor);
+                }
+                let before = call[1]["filter"]["before"].as_str();
+                let listed: Vec<&str> = messages
+                    .iter()
+                    .filter(|(_, received)| before.is_none_or(|before| *received < before))
+                    .map(|(id, _)| *id)
+                    .collect();
+                let start = match anchor {
+                    None => Some(0),
+                    Some(anchor) => listed.iter().position(|id| *id == anchor).map(|at| at + 1),
+                };
+                match start {
+                    None => serde_json::json!(["error", {"type": "anchorNotFound"}, call[2]]),
+                    Some(start) => serde_json::json!(["Email/query", {
+                        "accountId": "primary", "queryState": "q", "position": start,
+                        "ids": listed[start..].iter().take(2).collect::<Vec<_>>()
+                    }, call[2]]),
+                }
+            } else {
+                let mut list = Vec::new();
+                for id in call[1]["ids"].as_array().expect("ids") {
+                    if id.as_str() == self.unanswered {
+                        continue;
+                    }
+                    let received = messages
+                        .iter()
+                        .find(|(known, _)| *known == id)
+                        .expect("id")
+                        .1;
+                    list.push(serde_json::json!({
+                        "id": id, "size": 1, "mailboxIds": {}, "keywords": {},
+                        "receivedAt": received
+                    }));
+                }
+                if self.volunteers {
+                    list.push(serde_json::json!({
+                        "id": "X", "size": 1, "mailboxIds": {}, "keywords": {},
+                        "receivedAt": "2020-01-01T00:00:00Z"
+                    }));
+                }
+                // Any order is allowed.
+                list.reverse();
+                serde_json::json!(["Email/get", {
+                    "accountId": "primary", "state": "s", "list": list, "notFound": []
+                }, call[2]])
+            };
+            Ok(bytes::Bytes::from(
+                serde_json::json!({"sessionState": "session-1", "methodResponses": [answer]})
+                    .to_string(),
+            ))
+        }
+    }
+
+    const DATED: [(&str, &str); 5] = [
+        ("M1", "2026-01-05T00:00:00Z"),
+        ("M2", "2026-01-04T00:00:00Z"),
+        ("M3", "2026-01-04T00:00:00Z"),
+        ("M4", "2026-01-02T00:00:00Z"),
+        ("M5", "2026-01-01T00:00:00Z"),
+    ];
+
+    struct DatedWalk {
+        ids: Vec<String>,
+        positions: Vec<EmailPosition>,
+        last: InventoryEvent,
+        queries: Vec<serde_json::Value>,
+    }
+
+    async fn dated_walk(
+        messages: &[(&'static str, &'static str)],
+        dies_as_anchor: Option<&'static str>,
+        unanswered: Option<&'static str>,
+        from: Option<OpaqueProgressBytes>,
+    ) -> DatedWalk {
+        dated_walk_with(messages, dies_as_anchor, unanswered, from, false).await
+    }
+
+    async fn dated_walk_with(
+        messages: &[(&'static str, &'static str)],
+        dies_as_anchor: Option<&'static str>,
+        unanswered: Option<&'static str>,
+        from: Option<OpaqueProgressBytes>,
+        volunteers: bool,
+    ) -> DatedWalk {
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = crate::client::Client::with_transport(
+            DatedMailbox {
+                messages: std::sync::Mutex::new(messages.to_vec()),
+                dies_as_anchor,
+                unanswered,
+                volunteers,
+                queries: std::sync::Arc::clone(&queries),
+            },
+            inventory_test_session(),
+            "https://example.test/.well-known/jmap",
+        )
+        .expect("client builds");
+        let mut events = partition_events(
+            crate::account::Account::new(client, "primary"),
+            ObjectLimits {
+                max_objects_in_get: std::num::NonZeroUsize::new(2).unwrap(),
+                max_objects_in_set: std::num::NonZeroUsize::new(2).unwrap(),
+            },
+            CursorScope::Type(ObjectType::Email),
+            InventoryPartition::Full,
+            None,
+            from.as_ref(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let last = events.pop().expect("an end");
+        let mut ids = Vec::new();
+        let mut positions = Vec::new();
+        for event in events {
+            match event {
+                InventoryEvent::Batch(batch) => ids.extend(
+                    batch
+                        .items
+                        .iter()
+                        .map(|item| super::super::foreign::native_object(&item.id.0).to_owned()),
+                ),
+                InventoryEvent::Position(bytes) => {
+                    positions.push(EmailPosition::decode(&bytes, "primary", "").expect("readable"));
+                }
+                other => panic!("unexpected inventory event {other:?}"),
+            }
+        }
+        ids.sort_unstable();
+        let queries = queries.lock().expect("queries").clone();
+        DatedWalk {
+            ids,
+            positions,
+            last,
+            queries,
+        }
+    }
+
+    /// Every page reports the last id queried and the oldest date fetched,
+    /// though `Email/get` answered newest last, and a walk continued from
+    /// either page lists exactly the rest.
+    #[tokio::test]
+    async fn an_email_walk_continues_from_each_position_it_reports() {
+        let whole = dated_walk(&DATED, None, None, None).await;
+        assert!(matches!(whole.last, InventoryEvent::Done(_)));
+        assert_eq!(whole.ids, ["M1", "M2", "M3", "M4", "M5"]);
+        let anchors: Vec<_> = whole
+            .positions
+            .iter()
+            .map(|at| at.anchor.as_str())
+            .collect();
+        assert_eq!(anchors, ["M2", "M4", "M5"]);
+        for (position, rest) in whole
+            .positions
+            .iter()
+            .zip([&["M3", "M4", "M5"][..], &["M5"], &[]])
+        {
+            let bytes = EmailPosition::encode("primary", "", &position.anchor, position.oldest);
+            let resumed = dated_walk(&DATED, None, None, Some(bytes)).await;
+            assert_eq!(resumed.ids, rest);
+            assert_eq!(resumed.queries[0]["anchor"], position.anchor.as_str());
+            assert!(matches!(resumed.last, InventoryEvent::Done(_)));
+        }
+    }
+
+    /// A deleted anchor, in a resumed walk or in a running one, continues from
+    /// its date. M3 shares M2's second, so continuing any later than that
+    /// second would lose it.
+    #[tokio::test]
+    async fn a_deleted_anchor_continues_from_its_date() {
+        let position = EmailPosition::encode("primary", "", "M2", 1_767_484_800);
+        let resumed = dated_walk(&DATED, Some("M2"), None, Some(position)).await;
+        assert!(matches!(resumed.last, InventoryEvent::Done(_)));
+        assert_eq!(resumed.ids, ["M3", "M4", "M5"]);
+        assert_eq!(
+            resumed.queries[1]["filter"]["before"],
+            "2026-01-04T00:00:01Z"
+        );
+
+        let running = dated_walk(&DATED, Some("M2"), None, None).await;
+        assert!(matches!(running.last, InventoryEvent::Done(_)));
+        assert_eq!(running.ids, ["M1", "M2", "M3", "M4", "M5"]);
+    }
+
+    /// A message the server volunteers says nothing about how far the walk got.
+    /// Taking its date would continue past everything newer than it.
+    #[tokio::test]
+    async fn a_volunteered_message_does_not_move_the_date() {
+        let walk = dated_walk_with(&DATED, Some("M2"), None, None, true).await;
+        assert!(matches!(walk.last, InventoryEvent::Done(_)));
+        for id in ["M1", "M2", "M3", "M4", "M5"] {
+            assert!(walk.ids.iter().any(|listed| listed == id), "{id} is listed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_position_of_another_selection_or_version_is_refused_without_a_request() {
+        for bytes in [
+            EmailPosition::encode("former-primary", "", "M2", 0),
+            EmailPosition::encode("primary", "inbox", "M2", 0),
+            OpaqueProgressBytes(
+                br#"{"v":2,"account":"primary","mailbox":"","anchor":"M2","oldest":0}"#.to_vec(),
+            ),
+        ] {
+            let refused = dated_walk(&DATED, None, None, Some(bytes)).await;
+            assert!(matches!(refused.last, InventoryEvent::PositionRefused));
+            assert!(refused.queries.is_empty());
+        }
+    }
+
+    /// A position certifies every id before it, so an id the server listed and
+    /// then did not answer for stops the walk reporting any.
+    #[tokio::test]
+    async fn no_position_passes_an_id_the_server_left_unanswered() {
+        let walk = dated_walk(&DATED, None, Some("M3"), None).await;
+        let anchors: Vec<_> = walk.positions.iter().map(|at| at.anchor.as_str()).collect();
+        assert_eq!(anchors, ["M2"]);
+    }
+
+    /// The scripted messages have no date, so there is nowhere to continue
+    /// from.
     #[tokio::test]
     async fn a_missing_inventory_anchor_restarts_without_done() {
         use futures::StreamExt as _;
@@ -1097,13 +1554,14 @@ mod tests {
         )
         .expect("client builds");
         let scope = CursorScope::Type(ObjectType::Email);
-        let events = email_inventory_loop(
+        let events = events_only(email_walk(
             crate::account::Account::new(client, "primary"),
             scope.clone(),
-            None,
+            String::new(),
             None,
             2,
-        )
+            None,
+        ))
         .collect::<Vec<_>>()
         .await;
         assert_eq!(events.len(), 2);
@@ -1140,13 +1598,14 @@ mod tests {
         )
         .expect("client builds");
         let scope = CursorScope::Type(ObjectType::Email);
-        let events = email_inventory_loop(
+        let events = events_only(email_walk(
             crate::account::Account::new(client, "primary"),
             scope.clone(),
-            None,
+            String::new(),
             None,
             2,
-        )
+            None,
+        ))
         .collect::<Vec<_>>()
         .await;
 

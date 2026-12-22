@@ -348,7 +348,7 @@ mod tests {
                 .await
                 .err()
                 .expect("held request fails");
-            let error = crate::into_account_error_with_throttle_scope(
+            let error = crate::into_account_error(
                 error,
                 crate::NetErrorContext {
                     operation: AccountOperation::SyncInventory,
@@ -678,7 +678,7 @@ mod tests {
         assert!(
             matches!(&evidence.attempts()[0], Error::Status { code, body, .. } if *code == status && body.as_ref() == b"provider quota")
         );
-        let error = crate::into_account_error_with_throttle_scope(
+        let error = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation: AccountOperation::Send,
@@ -854,7 +854,7 @@ mod tests {
         assert!(
             matches!(evidence.attempts(), [Error::Network { transmission_state: TransmissionState::InFlight, message, .. }] if message == "earlier inflight reset")
         );
-        let error = crate::into_account_error_with_throttle_scope(
+        let error = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation: AccountOperation::Send,
@@ -992,7 +992,7 @@ mod tests {
                 matches!(&error, Error::LocalHold { evidence, .. } if evidence.attempts().len() == 1)
             );
         }
-        let error = crate::into_account_error_with_throttle_scope(
+        let error = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation,
@@ -1093,7 +1093,7 @@ mod tests {
         review_r1_streaming(StatusCode::TEMPORARY_REDIRECT, false).await;
     }
     fn final_review_reconciles(error: Error) {
-        let error = crate::into_account_error_with_throttle_scope(
+        let error = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation: AccountOperation::Send,
@@ -1156,7 +1156,7 @@ mod tests {
             .err()
             .expect("replacement token timed out");
         if status == StatusCode::UNAUTHORIZED {
-            let error = crate::into_account_error_with_throttle_scope(
+            let error = crate::into_account_error(
                 error,
                 crate::NetErrorContext {
                     operation: AccountOperation::Send,
@@ -1222,7 +1222,7 @@ mod tests {
         // rejected the write before doing any work, so an enterprise user
         // expects a retry after the wait, not a reconcile of a write that
         // never happened.
-        let error = crate::into_account_error_with_throttle_scope(
+        let error = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation: AccountOperation::Send,
@@ -1424,7 +1424,7 @@ mod tests {
             .expect("auth failure");
         assert!(matches!(&error, Error::AttemptHistory { evidence, .. }
             if evidence.verdict() != crate::CommitEvidence::MayHaveCommitted && matches!(evidence.attempts(), [Error::Network { transmission_state: TransmissionState::Unsent, .. }])));
-        let classified = crate::into_account_error_with_throttle_scope(
+        let classified = crate::into_account_error(
             error,
             crate::NetErrorContext {
                 operation: AccountOperation::Send,

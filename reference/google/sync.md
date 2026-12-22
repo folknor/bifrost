@@ -34,7 +34,9 @@ rather than minting an empty poisoned cursor. `cursor_from_state` projects to
 `ChangeCursor { scope: CursorScope::Account, advanced_through: None,
 envelope_version: 1, .. }`; Gmail does not page over time intervals.
 
-Payload header validation uses `OpaqueChangeState::open`, and
+`schema_version` is a frozen part of layout 1: a layout change bumps the
+envelope version, the only one whose retired values Gmail's `PayloadSchema`
+can describe. Payload header validation uses `PayloadSchema::open`, and
 `CursorDecodeFault::builder` owns the recovery classification (see
 [types/sync-vocabulary.md](../types/sync-vocabulary.md#change-cursors)). For Gmail:
 
@@ -83,13 +85,39 @@ The three read lanes share the label vocabulary and the shutdown rules below.
 
 ### Inventory walk
 
-`inventory_stream` samples `users.getProfile`, then walks
-`users.messages.list` in pages of 500 ids with `includeSpamTrash=true`, using
-the same `mail_list_query` builder as search. It hydrates each page with
-`users.messages.get` in `metadata` format, 32 at a time. Intermediate batches
-are `PageBoundary::Page`; the last is `Final` and is emitted even when empty,
-so an empty mailbox or a page whose messages all vanished still exposes the
-boundary.
+`inventory_stream` samples `users.getProfile`, then lists every id with
+`users.messages.list` in pages of 500 with `includeSpamTrash=true`, using
+the same `mail_list_query` builder as search. It sorts the ids (longest first,
+then greatest first) and hydrates them in that order with
+`users.messages.get` in `metadata` format, 100 to a batch and 32 at a time.
+When the list has more than one page, the walk first hydrates and emits the
+first 100 ids as listed, so mail appears before the listing is complete. An
+empty batch follows them, because the backfill runner publishes a batch when
+the next one arrives.
+Between list pages the walk yields `InventoryEvent::Progress`, which lets a
+pause interrupt a long listing.
+Intermediate batches are `PageBoundary::Page`; the last is `Final` and is
+emitted even when empty, so an empty mailbox or a batch whose messages all
+vanished still exposes the boundary.
+
+The walk's own order is what lets it continue after an interruption. Gmail
+documents no tie order for its list and no lifetime for a page token, so a
+place in the list means nothing to a later listing. After each batch the walk
+reports an `InventoryPosition`: the mailbox and the batch's last id. A
+continued walk lists every id again and hydrates only those below the position.
+An id at or above it that the earlier listing did not have arrived since, and
+the history feed reports it. Listing costs 5 quota units per 500 ids, against
+10,000 for hydrating them.
+
+- The first 100 messages, shown as listed, give a position with no id. It
+  skips nothing, but the continued walk goes straight to the sorted part, so
+  sessions too short to reach that part don't repeat the start each time.
+- A session must last for one whole listing and two batches to make progress.
+- A position of another mailbox, or one this build can't read, is refused.
+- A `messages.get` answered with another message is an obligation for the id
+  that was asked for.
+- The rebaseline walk uses the same order. It shows nothing early and reports
+  no positions.
 
 Hydration failures in the walk split three ways:
 
@@ -273,11 +301,13 @@ deferred termination in its phase.
 
 The two sync walks use `bifrost_net::pagination::check_next` for
 repeated-token detection and a 10,000-page budget; the classification of both
-refusals is on [errors.md](errors.md#page-refusals). Neither can resume mid-walk:
+refusals is on [errors.md](errors.md#page-refusals). A page token is never
+stored:
 
 - **Inventory**: a refusal or cancellation terminates without `Done`, a final
   boundary or a checkpoint, so partial enumeration never claims full or
-  degraded coverage.
+  degraded coverage. The next walk continues from the last acknowledged
+  position.
 - **Changes** (`MAX_HISTORY_PAGES`): a refusal discards the page in hand and
   emits `Terminated`; the next walk starts from the same `startHistoryId`.
 

@@ -517,7 +517,6 @@ impl AccountErrorBuilder {
 
         let recovery = recovery::derive(
             &kind,
-            self.scope.as_ref(),
             classification.operation,
             &classification_chain,
             throttle_scope,
@@ -541,7 +540,7 @@ impl AccountErrorBuilder {
         let barrier_leg = headline.and_then(|id| partial_commit.as_deref()?.leg_error(id));
         let remediation = match barrier_leg {
             Some(leg) => leg.suggested_remediation().cloned(),
-            None => recovery::suggest(&kind, &recovery, self.scope.as_ref(), &classification_chain),
+            None => recovery::suggest(&kind, &recovery, &classification_chain),
         };
         let message_key = message_key::derive(&kind);
 

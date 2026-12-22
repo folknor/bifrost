@@ -304,8 +304,7 @@ async fn round(
     if bifrost_types::effective_push_lanes(account.as_ref().as_ref()).is_empty() {
         return Step::Stop;
     }
-    let declared = crate::throttle::declared_keys(
-        account.account().as_ref(),
+    let declared = account.account().as_ref().throttle_keys(
         &slot.account_id,
         bifrost_types::ThrottleWork::PushRegistration(&scopes),
     );

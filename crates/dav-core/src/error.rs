@@ -257,7 +257,7 @@ pub fn parse_error(
 /// `Reconcile(CheckTarget)` and sent the consumer probing for a resource that was
 /// never written; `Unsent` derives `Retry(SameRequest)`, which is what a failed
 /// token read deserves. Wire-level transmission evidence comes from
-/// `bifrost_net::into_account_error_with_throttle_scope`, called with DAV's
+/// `bifrost_net::into_account_error`, called with DAV's
 /// explicit account throttle policy, which carries the state the transport
 /// actually observed.
 #[must_use]
@@ -797,7 +797,7 @@ mod tests {
     }
 
     fn into_redirect_loop(protocol: DavProtocol) -> AccountError {
-        bifrost_net::into_account_error_with_throttle_scope(
+        bifrost_net::into_account_error(
             bifrost_net::Error::RedirectLoop { hops: 11 },
             bifrost_net::NetErrorContext {
                 provider: None,
@@ -1212,7 +1212,7 @@ pub(crate) fn net_account_error(
         operation,
         scope: None,
     };
-    bifrost_net::into_account_error_with_throttle_scope(error, ctx, policy)
+    bifrost_net::into_account_error(error, ctx, policy)
 }
 
 fn http_error_policy(resource: ResourceKind) -> bifrost_net::HttpErrorPolicy {

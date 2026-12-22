@@ -225,10 +225,7 @@ reserving numbered delivery capacity, so a stalled store leaves that capacity
 available to other folders. A page refused after the write may leave a
 conservative sweep owed for the provider observation. The demand certifies
 no delivery, and the reservation and publication still check the walk fence.
-The repair lets an active backfill continue while it makes progress, and runs
-after it finishes, parks, or stalls.
-Continuity losses and live delivery gaps still get their own repair without
-that delay. Graph calendar backfill enumerates the installed calendar window
+Graph calendar backfill enumerates the installed calendar window
 so the same repair covers all its sightings.
 
 A provider can use a stable scope key for a slot whose native selection
@@ -292,6 +289,24 @@ because these reads can carry memberships attributed to the previous
 primary. New hydration still routes by the object id through the
 replacement, including when the old primary is now a share.
 
+- **The backfill goes first.** A sweep refuses every backfill page of its
+  scope while it runs and cannot be continued once interrupted, and every
+  first attach owes one. So a sweep, whatever it is owed for, waits while the
+  scope's backfill is unfinished and gets further (`BackfillTurn` in
+  `cursor/coverage.rs`). An enterprise user expects the first download to
+  finish before the client reads the mailbox a second time.
+
+  Getting further means a walk listed more items than any walk of the scope
+  had in this attachment. After ten minutes without that the sweep runs, so a
+  walk that keeps failing in one place, or lists old ground again, does not
+  hold the repair back. A sweep that ends incomplete gives an unfinished
+  backfill another ten minutes. The worker asks before it starts an attempt,
+  and the attempt asks again in the cut that closes the observation gate.
+  While a sweep holds the gate the orchestrator does not start the scope's
+  walk, and a walk that was waiting for admission ends there. Two limits follow: an account whose backfill keeps failing and which
+  is never attached for ten minutes keeps its repair owed, and a Gmail mailbox
+  whose id listing alone takes longer than that can lose its turn before the
+  first message.
 - **Exclusion.** The attempt holds the scope's establishment owner and drive
   lease (taken before scheduler admission) and its activity guard from before
   Begin through the End or abandonment: no poll, push, fusion or

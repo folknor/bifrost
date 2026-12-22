@@ -357,9 +357,9 @@ async fn deferred_inventory_fusion_waits_for_its_admission() {
 async fn the_engine_runs_every_scope_under_a_single_permit_budget() {
     // Two scopes, one sync permit for the account: every poll drive, the
     // backfill orchestrator and the push sweep now contend for the same
-    // permit. The property is liveness - a permit held across a drive must
-    // be released on every path, and admission must not sit inside a drive
-    // lease.
+    // permit. Change drives take the scope lease before admission so
+    // duplicate drives cannot tie up the only permit. Every path must
+    // release the permit for the other scope to make progress.
     let account_id = AccountId("single-permit-engine".to_owned());
     let scopes = vec![
         CursorScope::Type(ObjectType::Email),

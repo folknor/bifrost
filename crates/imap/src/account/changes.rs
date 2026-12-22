@@ -1706,20 +1706,15 @@ async fn send_strategy_downgrade<T>(
     to: SyncStrategy,
     reason: &str,
 ) -> Result<(), ChangeError> {
+    use bifrost_types::StrategyDowngrade;
+    let downgrade = match (from, to) {
+        (SyncStrategy::QResync, SyncStrategy::Condstore) => StrategyDowngrade::QResyncToCondstore,
+        (SyncStrategy::Condstore, SyncStrategy::Basic) => StrategyDowngrade::CondstoreToBasic,
+        (SyncStrategy::QResync, SyncStrategy::Basic) => StrategyDowngrade::QResyncToBasic,
+        _ => unreachable!("strategy downgrade must name a fallback"),
+    };
     tx.send(SyncEvent::Warning(
-        Warning::support_only(WarningKind::StrategyDowngraded, reason)
-            .with_strategy_downgrade(match (from, to) {
-                (SyncStrategy::QResync, SyncStrategy::Condstore) => {
-                    bifrost_types::StrategyDowngrade::QResyncToCondstore
-                }
-                (SyncStrategy::Condstore, SyncStrategy::Basic) => {
-                    bifrost_types::StrategyDowngrade::CondstoreToBasic
-                }
-                (SyncStrategy::QResync, SyncStrategy::Basic) => {
-                    bifrost_types::StrategyDowngrade::QResyncToBasic
-                }
-                _ => unreachable!("strategy downgrade must name an adjacent fallback"),
-            })
+        Warning::support_only(WarningKind::StrategyDowngraded(downgrade), reason)
             .with_protocol_detail(bifrost_types::DiagnosticText::support_only(format!(
                 "{from:?}->{to:?}"
             ))),
@@ -2065,8 +2060,7 @@ mod tests {
             let SyncEvent::Warning(warning) = rx.recv().await.expect("warning event") else {
                 panic!("expected a downgrade warning");
             };
-            assert_eq!(warning.kind, WarningKind::StrategyDowngraded);
-            assert_eq!(warning.strategy_downgrade, Some(downgrade));
+            assert_eq!(warning.kind, WarningKind::StrategyDowngraded(downgrade));
         }
     }
 

@@ -149,7 +149,7 @@ evidence. Mail-set specific outcomes are on [mail.md](mail.md#per-id-outcomes).
 
 | Error | Kind | Notes |
 |---|---|---|
-| `Transport`, net provenance | `bifrost_net::into_account_error_with_throttle_scope`, account throttle scope | Keeps `AttemptCause::transmission_state` |
+| `Transport`, net provenance | `bifrost_net::into_account_error`, account throttle scope | Keeps `AttemptCause::transmission_state` |
 | `Transport`, `LocalFailure::InvariantViolated` | `Internal(InvariantViolated)` | Not retried; exports keep the crate's reason, not the source |
 | `Transport`, `LocalFailure::LimitExceeded` | `Internal(LimitExceeded)` | Not retried |
 | Proxy CONNECT 407 | `Transport(ProxyAuthentication)` | Terminal `ProxyCredentialsRejected`, `CheckProxySettings` |

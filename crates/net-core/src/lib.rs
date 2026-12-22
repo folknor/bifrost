@@ -35,9 +35,7 @@ pub mod precedence;
 pub mod retry_after;
 pub mod tls;
 
-pub use account_error::{
-    NetErrorContext, into_account_error_with_throttle_scope, token_source_account_error,
-};
+pub use account_error::{NetErrorContext, into_account_error, token_source_account_error};
 pub use attempt::{
     AttemptLedger, AttemptOutcome, CommitEvidence, RequestEvidence, is_proven_refusal,
 };

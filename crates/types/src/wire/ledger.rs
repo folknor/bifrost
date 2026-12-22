@@ -684,10 +684,9 @@ pub fn decode_resource(tag: u8, version: u32) -> Result<ResourceKind, Error> {
     })
 }
 
-/// Historical decode table for `AccountOperation`, in wire-tag order.
-///
-/// Encoding is an exhaustive types-owned match. The round-trip test pins this
-/// decode table against those tags, preserving old rows when variants grow.
+// Independent fixture in historical wire order. Keep the tag checks
+// independent of the operation declaration that generates both directions.
+#[cfg(test)]
 const OPERATIONS: &[AccountOperation] = &[
     AccountOperation::CategoryDefinitionsList,
     AccountOperation::MessageReactionsRead,
@@ -785,9 +784,7 @@ pub fn encode_operation(operation: AccountOperation) -> u8 {
 /// ledger version. Tags below 83 have always decoded ungated; a later tag
 /// is refused below its first writable version.
 pub fn decode_operation(tag: u8, version: u32) -> Result<AccountOperation, Error> {
-    let operation = OPERATIONS
-        .get(tag as usize)
-        .copied()
+    let operation = AccountOperation::from_ledger_tag(tag)
         .ok_or_else(|| unknown_tag("account operation", tag))?;
     if operation == AccountOperation::ScheduledSendsList
         && version < SCHEDULED_SENDS_LIST_OPERATION_VERSION
@@ -977,6 +974,7 @@ mod tests {
     /// failing to compile.
     #[test]
     fn every_account_operation_tag_round_trips() {
+        assert_eq!(crate::AccountOperation::KNOWN, super::OPERATIONS);
         for (index, operation) in super::OPERATIONS.iter().enumerate() {
             let tag = super::encode_operation(*operation);
             assert_eq!(usize::from(tag), index, "table order defines the tag");

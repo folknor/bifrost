@@ -113,10 +113,21 @@ fn plan_recovery_engine_arm() {
 }
 
 #[test]
+fn closed_account_stops_without_operator_override() {
+    let error = AccountErrorBuilder::new(PrimaryCause::State(StateCause::AccountClosed))
+        .try_build()
+        .expect("valid");
+    assert!(matches!(
+        plan_recovery(error),
+        RecoveryPlan::Terminal(Terminal::Cancelled(_))
+    ));
+}
+
+#[test]
 fn plan_recovery_terminal_arm() {
     assert!(matches!(
         plan_recovery(build_terminal()),
-        RecoveryPlan::Terminal(_)
+        RecoveryPlan::Terminal(Terminal::Failure(_))
     ));
 }
 

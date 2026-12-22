@@ -222,7 +222,8 @@ provider-state hash as REST inventory.
 
 `live_ids` is capped at `PUBLIC_FOLDER_LIVE_IDS_CAP` (100,000), sized for
 public folders of tens of thousands of posts. Above it the baselines empty
-and the folder degrades to additions-only with one scoped `Warning` (see
+and the folder degrades to additions-only. Graph emits one scoped
+`WarningKind::PublicFolderAdditionsOnly { limit }` on that transition (see
 [sync/errors.md](../sync/errors.md)). A degraded folder cannot promise
 deletions, mail-to-non-mail retirement, sub-watermark admission, in-place
 edits or deduplication of scan additions. The scan that takes it back under
@@ -266,13 +267,14 @@ row the baseline lacks, below the watermark too. The residual is a row the
 consumer holds that leaves the mail projection and returns while the walk
 passes it: the repair's `End` removes it and the first poll gives it back.
 
-The repair returns no cursor, warns and completes degraded, leaving the
-demand owed, when the walk:
+The following scoped warnings leave the repair owed. Graph returns no
+cursor and reports incomplete coverage.
 
-- lists a row it cannot settle (no item class, rows of one id disagreeing on
-  mail-ness);
-- lists a mail row without a ChangeKey;
-- exceeds the baseline cap.
+- `PublicFolderRepairUnresolved` means a row lacks an item class, rows for
+  one id disagree on mail-ness, or a mail row lacks a ChangeKey.
+- `PublicFolderRepairOverLimit { limit }` means the walk exceeded the
+  baseline cap. The repair cannot switch the installed cursor to
+  additions-only sync.
 
 Known non-mail classes stay outside the mail projection and are recorded in
 the rebased cursor, but are kept out of the inventory warning lane, where

@@ -40,7 +40,8 @@ pub(super) struct BackfillWiring {
 /// hands it to `BackfillPlan::resume`, which either skips a scope a prior
 /// run finished (the steady-state delta case - it must not re-walk at
 /// all) or resumes after the furthest durably-checkpointed full page
-/// instead of re-paginating from page 0 on every re-attach.
+/// instead of re-paginating from page 0 on every re-attach. A plan of one
+/// partition continues inside it (`BackfillPlan::resume_position`).
 pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: BackfillWiring) {
     // The producer's door onto the account's backfill bound. Taken
     // before the destructure below so it carries the slot's shutdown token.
@@ -74,6 +75,11 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
         Arc::clone(&cursors),
         Arc::clone(&coverage),
     );
+    // Fusion walks these scopes, so no backfill of theirs holds a rebaseline
+    // sweep back. A later incarnation this orchestrator walks starts a turn.
+    for scope in &fusion_owned_scopes {
+        coverage.backfill_finished(scope);
+    }
     // Cold-start backfill pages broadcast onto the per-account channel
     // during `attach`, but a consumer can only call
     // `account_changes_stream` after `attach` inserts the slot into
@@ -107,6 +113,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
     // attach so lifecycle creation and explicit re-establishment receive
     // their own cold-start pass.
     loop {
+        let mut swept = false;
         // The pass's roster: the incarnations live as it starts, each
         // handed at most one turn. A scope that parks or is abandoned cannot
         // take every turn of the pass, and an incarnation registered
@@ -154,7 +161,14 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 tokio::time::Instant::now(),
                 &coverage,
             );
-            eligible.retain(|key| roster.contains(key));
+            // Every page of a scope a rebaseline sweep is reading would be
+            // refused, so its walk waits for the sweep instead of spending
+            // provider quota on pages nobody can take.
+            eligible.retain(|key| {
+                let sweeping = coverage.sweep_running(&key.0);
+                swept |= sweeping;
+                !sweeping && roster.contains(key)
+            });
             let Some((scope, incarnation)) =
                 next_backfill_scope(eligible, &ctx.viewed_scopes, &cursors)
             else {
@@ -184,6 +198,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 fence_at_walk_start,
                 backfill_floor,
                 labels,
+                mut progress,
             ) = if let Some(parked) = parked {
                 if coverage.undelivered_watermark(&scope) != parked.undelivered_before {
                     scan.note_lost_pages(incarnation_key.clone());
@@ -226,6 +241,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     parked.fence_at_walk_start,
                     parked.backfill_floor,
                     parked.labels,
+                    parked.progress,
                 )
             } else {
                 // What the walk has to beat: any page that reaches nobody bumps
@@ -233,6 +249,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // walk begins, so the settle is recorded against a validated
                 // reading and an earlier scope's sweep is not charged here.
                 let undelivered_before = scan.begin_walk(&incarnation_key, &coverage);
+                coverage.backfill_began(&scope);
                 // The incarnation this walk belongs to, snapshotted at its
                 // START and carried into the completion marker, so a reset
                 // anywhere inside the walk is never adopted as its own.
@@ -274,10 +291,11 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 let acc: &dyn Account = acc_arc.as_ref().as_ref();
                 // Both plan shapes drive the same `ScopeWalkDriver`, so the
                 // only thing that differs between them is how the durable
-                // checkpoint is turned into a starting driver: a fixed plan
-                // has no positional "resume from here" (its partitions are a
-                // known finite set), so its durable signal is binary, while an
-                // open-ended page walk resumes at the furthest acked window.
+                // checkpoint is turned into a starting driver: a fixed plan's
+                // partitions are a known finite set, so its durable signal is
+                // binary, while an open-ended page walk resumes at the furthest
+                // acked window. Where the walk of a single partition continues
+                // inside it is `BackfillPlan::resume_position`'s answer.
                 // `BackfillPlan::resume` is where that difference lives; the
                 // walk below is shared, which is what keeps the two shapes
                 // from drifting apart on barrier handling, completion-marker
@@ -365,7 +383,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     // gate's discard service (once no stream subscriber is left)
                     // or detach's copy retries the delete, which can fail too.
                     match discard_backfill_progress(&writer_tx, &account_id, request).await {
-                        DiscardOutcome::Deleted(floor) => backfill_floor = floor,
+                        DiscardOutcome::Deleted(floor) => {
+                            backfill_floor = floor;
+                            coverage.backfill_rewound(&scope);
+                        }
                         DiscardOutcome::Stale => {
                             scan.abandon(&incarnation_key);
                             continue;
@@ -397,10 +418,17 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                          walk from its beginning rather than resuming past them"
                     );
                 }
-                let resume = if restart_whole || whole_scope_retry {
-                    plan.walk_from_scratch()
+                let (progress, resume) = if restart_whole || whole_scope_retry {
+                    (
+                        crate::backfill::WalkProgress::default(),
+                        plan.walk_from_scratch(),
+                    )
                 } else {
-                    plan.resume(selected.checkpoint.as_ref())
+                    let stored = selected.checkpoint.as_ref();
+                    (
+                        plan.resume_position(stored, &ledger, &scope),
+                        plan.resume(stored),
+                    )
                 };
                 // Skip a scope whose backfill already reached a durable
                 // conclusion on a prior run. `get_backfill` only ever returns
@@ -408,6 +436,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // consumer has not durably persisted.
                 let ScopeResume::Walk(driver) = resume else {
                     scan.settled(incarnation_key);
+                    coverage.backfill_finished(&scope);
                     continue;
                 };
                 // The driver owns the sequence: a barrier stops the SCOPE, not
@@ -429,10 +458,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     fence_at_walk_start,
                     backfill_floor,
                     labels,
+                    progress,
                 )
             };
 
-            let _walking = coverage.active_backfill(&scope);
             while let Some(partition) = pending_partition.take().or_else(|| driver.next_partition())
             {
                 if shutdown.is_cancelled() {
@@ -459,6 +488,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     &cursors,
                     incarnation,
                     &mut held,
+                    &mut progress,
                 )
                 .await
                 else {
@@ -472,6 +502,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                                 fence_at_walk_start,
                                 backfill_floor,
                                 undelivered_before,
+                                progress,
                                 labels,
                                 until: tokio::time::Instant::now() + wait,
                             },
@@ -484,6 +515,9 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     Ok(outcome) => {
                         let complete = outcome.verdict.complete();
                         let step = driver.fold(&outcome);
+                        coverage.backfill_partition_done(&scope, outcome.seen);
+                        // The next partition starts at its own beginning.
+                        progress = crate::backfill::WalkProgress::default();
                         if !complete {
                             // An unresolved obligation means the
                             // enumeration space was not exhausted, so the
@@ -629,10 +663,19 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // between the checks above and this line cannot be adopted as the
             // baseline it was never checked against.
             scan.record_attempt(incarnation_key, concluded);
+            if concluded {
+                coverage.backfill_finished(&scope);
+            }
+        }
+        // A parked walk whose hold has expired is due at once. While a sweep
+        // keeps it out, due at once would be a busy loop.
+        let mut wake = scan.next_wake();
+        if swept {
+            wake = wake.max(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = tokio::time::sleep_until(scan.next_wake()) => {}
+            () = tokio::time::sleep_until(wake) => {}
         }
     }
 }
@@ -856,6 +899,9 @@ async fn run_backfill_partition_at_boundary(
     incarnation: crate::cursor::ScopeIncarnation,
     // Report a scope-local hold without retaining admission or a provider stream.
     held: &mut Option<std::time::Duration>,
+    // A pause interrupts the partition; the rerun below continues the same
+    // walk after its last published page.
+    progress: &mut crate::backfill::WalkProgress,
 ) -> Option<Result<crate::backfill::BackfillPartitionOutcome, Error>> {
     // One generation per partition pass, so a re-walk's proof is ordered after
     // the debt an earlier pass raised.
@@ -914,7 +960,10 @@ async fn run_backfill_partition_at_boundary(
         // scope is still in the registry it is re-walked from its replacement
         // incarnation's beginning; if the reset removed it, nothing walks it,
         // which is what a deleted folder should get.
-        if coverage.scope_fence(&scope) != fence_at_walk_start
+        //
+        // A rebaseline sweep that began since the walk did moves only the
+        // observation epoch, and refuses its pages all the same.
+        if !coverage.observation_is_current(&scope, fence_at_walk_start)
             || !cursors
                 .all_scope_incarnations()
                 .contains(&(scope.clone(), incarnation))
@@ -923,9 +972,8 @@ async fn run_backfill_partition_at_boundary(
                 target: "bifrost.sync.backfill",
                 account = ?account_id,
                 scope = ?scope,
-                "scope was reset between two partitions of a backfill walk; ending the \
-                 walk rather than publishing its later partitions against rows the \
-                 reset deleted"
+                "scope was reset or swept since this backfill walk began; ending the walk \
+                 rather than reading pages that would be refused"
             );
             return Some(Err(Error::Superseded));
         }
@@ -973,6 +1021,7 @@ async fn run_backfill_partition_at_boundary(
                     fence_at_walk_start,
                     Some(backfill_floor),
                     undelivered_before,
+                    progress,
                 ),
                 span,
             ))

@@ -299,8 +299,8 @@ The driver classifies results:
 | Batch succeeded | `Succeeded(Applied)` |
 | Empty patch | `Succeeded(Skipped)` |
 | Destroy fell back to Trash | `Succeeded(Downgraded { MovedToContainer(TRASH) })` |
-| Some flags unrepresentable, the rest applied | `Succeeded(Downgraded { FlagsPartiallyApplied { unsupported } })`, then `WarningKind::StrategyDowngraded` |
-| No representable flag at all | `Failed` with `Unsupported(UpdateFlags)`, plus the warning; nothing was sent |
+| Some flags unrepresentable, the rest applied | `Succeeded(Downgraded { FlagsPartiallyApplied { unsupported } })`, then `WarningKind::UnsupportedFlags { flags }` |
+| No representable flag at all | `Failed` with `Unsupported(UpdateFlags)`, then `WarningKind::UnsupportedFlags { flags }`. Gmail sends no request. |
 | Non-label move scope | `Failed` with `Request(Malformed)` |
 | Other non-404 error | `Failed(BatchFailure)` via `mutation_error`, or `Uncertain` if an earlier body was acknowledged |
 | Retry-class or auth-class error | Stream-level `Terminated`; see below |

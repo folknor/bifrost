@@ -132,7 +132,7 @@ The engine uses distinct names for three independent mechanisms:
 `cursor::coverage::PublicationStream` keys publication supersession and
 acknowledgement, `engine::backfill_bound::BackfillBound` waits for unread-page
 capacity and manages scheduler admission, and `push::supervisor::PushSupervisor`
-owns push sessions and their recovery. `control::DurableStream` keys durable
+owns push sessions and their recovery. `Checkpoint::lane` keys durable
 checkpoint snapshots by scope and partition. Scheduler lanes remain priority
 queues; `bifrost_types::PushLane` and `PushLaneKind` identify protocol push
 sessions. The backfill setting `BackfillConfig::lane_capacity` limits unread
@@ -149,17 +149,16 @@ The builder methods:
 
 - `budget(ConcurrencyBudget)`: sets `EngineConfig::budget`.
 - `config(EngineConfig)`: replaces the whole config.
-- `with_bandwidth_registry(Arc<bifrost_net_core::BandwidthRegistry>)`, on the
-  builder or engine, configures slot-owned payload budgets. Configure it before
-  attaching accounts, using one registry across every Net and the IMAP factory.
+- `with_bandwidth_registry(Arc<bifrost_net_core::BandwidthRegistry>)`
+  configures slot-owned payload budgets. Use one registry across the builder,
+  every Net and the IMAP factory.
   Each account has independent inbound and outbound budgets shared across its
   protocol legs. Without a registry, the engine only forwards caps to the
   account. See `reference/net/admission.md` "Bandwidth cap" for the payload
   smoothing bound.
 - `with_bandwidth_meter(Arc<bifrost_net_core::BandwidthMeter>)`: accepts
   `net.meter()` to share the HTTP counters with the engine and the IMAP
-  factory. When unset, `Control::bandwidth_observed` returns 0 for every
-  account.
+  factory. Without a meter, `Control::bandwidth_observed` returns `None`.
 - `build()`: validates the budget, constructs the scheduler with the
   configured lane capacity, and returns `SyncEngine`.
 

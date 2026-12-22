@@ -67,9 +67,9 @@ Cursor decode failures (`CursorProtocolMismatch`, `CursorEnvelopeUnknown`,
 `SchemaIncompatible`, `CursorError::Decode`) are
 `SyncState(SchemaIncompatible)`; `CursorError::Configuration` (a removed
 shared mailbox) is `SyncState(ScopeRevoked)`. Decode keeps
-`ProtocolMismatch`, `FutureVersion`, `RetiredVersion`, `Malformed` and
-`ScopeMismatch` at the boundary: the first four share account schema
-recovery, a readable scope mismatch restarts the scope.
+`ProtocolMismatch`, `FutureVersion`, `RetiredVersion`, `Malformed`,
+`RetiredScope` and `ScopeMismatch` at the boundary: the first four share
+account schema recovery, the last two restart the scope.
 
 ## Graph signal mapping
 

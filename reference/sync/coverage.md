@@ -957,7 +957,8 @@ producer:
   cumulative over the whole walk (`InventoryBatch` coverage doc). Fusion
   publishes it on the terminal `Done`, recording debt only when the walk was
   resumed from an acknowledged position, which walked a suffix while naming the
-  whole scope. The backfill runner HOLDS each page until the next stream event
+  whole scope. A backfill walk continued from a stored position is held to the
+  same rule. The backfill runner HOLDS each page until the next stream event
   and publishes the last data page with the completion's report
   (`PageClaim::Terminal`), so the proof reaches only a receiver that also got
   the walk's last data page; a separate proof-only publication after it would
@@ -1056,12 +1057,17 @@ later token. Joining leaves the receiver holding the prefix in place. Then:
   doubles) leaves the judgment at dispatch;
 - the window closes only when a change row numbered at or above the walk's
   terminal `Done` is durably written undisturbed. An intermediate page's row
-  certifies only its own prefix. A void publication whose write landed anyway
+  written undisturbed certifies its own prefix, so the window's vulnerable
+  part then starts at the publication after it
+  (`Establishments::committed`): a later disturbance does not void that row. A void publication whose write landed anyway
   (the disturbance landed while the write was pending) is remembered, so a retry is answered durable as
   before;
 - a change acknowledgement of an unconfirmed window writes a restart intent
-  atomically with its row. The acknowledgement clears its own intent only
-  when the terminal window is confirmed undisturbed. If a receiver departs
+  atomically with its row. The acknowledgement clears its own intent once the
+  ledger answers that the row was written to an undisturbed window, whether or
+  not it was the terminal one, so an interrupted walk continues from the row at
+  the next attach. An intent that was already standing is never cleared here:
+  recovery recorded it, or an earlier clear failed. If a receiver departs
   during the store call and the process exits before the live drive's restart
   is durable, attach uses the intent to retire the row and record the scope's
   rebaseline before resuming or adopting any saved receipt. A crash before

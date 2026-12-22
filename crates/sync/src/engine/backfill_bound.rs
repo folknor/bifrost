@@ -493,6 +493,7 @@ mod tests {
                 old,
                 None,
                 h.bound.coverage.undelivered_watermark(&scope),
+                &mut crate::backfill::WalkProgress::default(),
             )
             .await;
             assert!(matches!(result, Err(Error::Superseded)));

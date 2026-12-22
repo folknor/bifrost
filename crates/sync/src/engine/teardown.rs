@@ -209,3 +209,7 @@ pub(super) async fn await_ack_writer_until(
 #[cfg(test)]
 #[path = "teardown_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "detach_close_clamp.rs"]
+mod detach_close_clamp;

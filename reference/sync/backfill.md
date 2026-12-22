@@ -38,10 +38,9 @@ consumer persists the page items, then calls
 `SyncEngine::ack` with the page's acknowledgement token; the
 ack writer commits it through the store transition
 (`CheckpointStore::apply_transition`, row and ledger together). This keeps
-at-least-once intact for cold-start hydration - a crash between
-broadcast and the consumer's write re-walks the partition on restart
-(the orchestrator always restarts a scope from its first partition),
-so no inventory page is lost. An eager engine-side write would let the
+at-least-once intact for cold-start hydration: after a crash between
+broadcast and the consumer's write, the next walk starts at or before that
+page, so no inventory page is lost. An eager engine-side write would let the
 store record progress the consumer never durably persisted, losing
 that page's objects permanently. The orchestrator continuously rescans
 the cursor registry by scope incarnation and plans partitions from
@@ -98,8 +97,7 @@ must not shift backfill planning unless the account binds it to that
 inventory's time semantics. No protocol
 crate in this workspace advertises `PageCount`: JMAP Email reports `Full`,
 because its inventory pages `Email/query` by
-`anchor` rather than by integer position and an engine partition
-boundary would discard that anchor (see
+`anchor` rather than by integer position (see
 [Email inventory](../jmap/sync.md#email-inventory)). The
 `PageCount` strategy and the `OpenPages` plan it drives stay published
 for a protocol whose paging really is positionally stable.
@@ -181,9 +179,18 @@ debt, an outstanding backfill loss, an owed or in-flight backfill retirement
 or purge) and is a second store write after the cursor's: a failure between
 the two leaves only the old re-walk, and a change-only restart between them
 leaves a marker without a cursor, which is the lifetime an orchestrator
-marker already has across restarts. A resumed walk, a degraded or
+marker already has across restarts. A degraded or
 non-exhaustive one, or a window disturbed or reopened before its terminal row
-lands authorizes nothing, and the scope is walked on the next attach. For
+lands authorizes nothing, and the scope is walked on the next attach.
+
+A walk resumed from an acknowledged page earns the marker as well, although
+it proves nothing (see [coverage.md](coverage.md)): the consumer acknowledged
+its prefix row by row, the ledger has that prefix's debt, and the writer
+refuses the marker while any of it is open. Changes behind the resume point
+need another owner. The resumed cursor covers them for IMAP. Every other
+protocol owes the scope a rebaseline demand before the resume publishes, so
+the marker also requires that the account's `rebaseline_domain` accepts the
+established cursor. For
 Graph calendars the clean fusion `Done` claims `Full` over the installed
 view, so that view satisfies cold-start backfill.
 
@@ -298,12 +305,12 @@ is whether positional resume is also possible:
   final page whose marker had not yet landed costs one probe window,
   whose declared `Exhausted` then lands the marker.
 - **`Fixed`** (`Full` / `TimeWindowed` / `UidRange`): the partition list is
-  a known finite set with no positional "resume from here", so the signal
-  is binary - the completion marker is present (`backfill_complete_recorded`
-  -> **skip the whole plan**, no inventory call) or it is not (walk every
-  partition). A crash mid-plan leaves no marker and re-walks all partitions
-  on re-attach; re-emitting consumer-acked pages is idempotent, so nothing
-  is lost. Positional mid-plan resume is a possible future refinement.
+  a known finite set, so the signal is binary - the completion marker is
+  present (`backfill_complete_recorded` -> **skip the whole plan**, no
+  inventory call) or it is not (walk every partition). A plan of one
+  partition continues inside it (see "Continuing inside one partition"
+  below). A crash inside a plan of several re-walks all of them; re-emitting consumer-acked
+  pages is idempotent, so nothing is lost.
 
 Resume never skips a window the consumer has not durably persisted:
 `get_backfill` returns a consumer-acked checkpoint, the consumer persists
@@ -325,6 +332,55 @@ is defined as the no-checkpoint answer rather than a second code path.
 Pause and checkpoint waiters observe backfill boundaries through the
 ack writer, which announces the committed checkpoint under the lane
 retirement registry lock before releasing its publication boundary.
+
+### Continuing inside one partition
+
+JMAP and Gmail backfill a mailbox as one `Full` partition, which can take
+hours, so an interrupted walk continues where it stopped. The provider reports
+`InventoryEvent::Position` after a page: opaque bytes certifying that it
+delivered, proved absent or declared as an obligation everything before them.
+The runner stores the latest one in the row of the page it publishes next, in
+`progress_marker` behind the window mark (`WindowMark::marker_at`). A page
+published with an older position is listed again, which is safe.
+
+`BackfillPlan::resume_position` uses a stored position only for a plan of
+exactly that one partition. The walk still starts from the partition's
+beginning in these cases:
+
+- a lost page condemns the rows, or `needs_whole_scope_retry` applies
+- the scope has a barrier no operator waived
+- the earlier walk reached its end (a closed window), and the scope owes debt
+  that automatic repair will not close: an entry an operator or a spent budget
+  blocked, or a sighting with no repair target
+
+Repairable debt does not force a whole walk. The continued walk lists the end
+again and offers the completion marker again, and the writer accepts it once
+the repair lane has closed the debt. An enterprise user with one unreadable
+message does not expect hours of history to be read again at every start.
+Debt repair cannot close needs one walk of the whole partition that is not
+interrupted.
+
+A continued walk follows these rules in `run_partition`:
+
+- `Account::inventory_partition_resume` opens it. If its first event is
+  `PositionRefused`, the same call walks the partition whole. A dead position
+  costs an attempt one request, until the consumer acknowledges a page of the
+  whole walk and its row replaces the old one.
+- Its last page is `PageClaim::TerminalDebt`: the completion names the whole
+  partition, and debt behind the position was not looked at again.
+- `items_done` continues from the row's count.
+- A pause reruns the partition inside the same walk, from the last page the
+  walk published (`WalkProgress`), under the walk's own loss baseline. The
+  walk's degraded verdict is kept too. Otherwise the continued stream, which
+  knows nothing of an earlier obligation, could report a clean end, and the
+  marker could be stored before the page declaring that obligation is
+  acknowledged. A failed attempt continues from the acknowledged row instead.
+- An installed-view walk (Graph calendars) has no positions.
+
+Changes to the skipped prefix belong to the change cursor, which attach stores
+before any backfill starts, or to the rebaseline demand its loss records. A
+receiver dropped while the account is still attached loses the pages it did
+not read, and that loss discards the scope's rows. Detach first to keep them.
 
 ### Backfill flow control
 

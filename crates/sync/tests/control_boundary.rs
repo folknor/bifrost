@@ -213,9 +213,11 @@ async fn priority_and_bandwidth_snapshots_reflect_control_calls() {
         bifrost_types::BandwidthCap::new(125_000)
     );
 
-    assert_eq!(h.control.bandwidth_observed(), 0);
+    assert_eq!(h.control.bandwidth_observed(), None);
+    h.control.observe_bandwidth(0);
+    assert_eq!(h.control.bandwidth_observed(), Some(0));
     h.control.observe_bandwidth(42);
-    assert_eq!(h.control.bandwidth_observed(), 42);
+    assert_eq!(h.control.bandwidth_observed(), Some(42));
 }
 
 #[tokio::test]

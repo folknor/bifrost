@@ -25,6 +25,7 @@ pub use checkpoint::{BackfillCheckpointTarget, BackfillCheckpointWriter};
 pub use partitioner::{default_time_boundaries, page_windows, time_windows, uid_windows};
 pub use runner::{
     BackfillPartitionOutcome, BackfillRunner, LiveSupersedes, PartitionVerdict, ScopeWalkStep,
+    WalkProgress,
 };
 pub use scope_walk::ScopeWalkDriver;
 

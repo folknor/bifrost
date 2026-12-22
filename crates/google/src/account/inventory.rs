@@ -31,6 +31,9 @@ use super::scopes::{ScopeCache, labels_for_flags};
 
 const LIST_PAGE_SIZE: u32 = 500;
 const HYDRATE_BATCH_SIZE: usize = 32;
+/// Messages per inventory batch. Hydration is nearly all of a walk's quota, so
+/// this is what an interruption can cost: about 20 seconds at the quota rate.
+const INVENTORY_CHUNK: usize = 100;
 const MAX_INVENTORY_PAGES: usize = 10_000;
 
 /// Coverage for a checkpoint emitted after `obligations` were observed.
@@ -150,13 +153,25 @@ pub(crate) fn repair_inventory(
     })
 }
 
+/// The walk's data and end alone, without the positions and the progress a
+/// reader of the whole walk has no use for.
 #[cfg(test)]
 pub(crate) fn inventory_stream(
     client: Arc<GmailClient>,
     cache: ScopeCache,
     scope: CursorScope,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
-    inventory_stream_cancellable(client, cache, scope, CancellationToken::new())
+    Box::pin(
+        inventory_stream_cancellable(client, cache, scope, CancellationToken::new()).filter(
+            |event| {
+                futures::future::ready(!matches!(
+                    event,
+                    bifrost_types::InventoryEvent::Position(_)
+                        | bifrost_types::InventoryEvent::Progress(_)
+                ))
+            },
+        ),
+    )
 }
 
 /// Two properties here are load-bearing and were each paid for; do not relax
@@ -169,11 +184,13 @@ pub(crate) fn inventory_stream(
 /// page budget and repeated-token guard below run BEFORE hydration or emission
 /// of the page in hand, for exactly this reason.
 ///
-/// Accepted residual: there is no durable mid-walk resume token, so
-/// cancellation restarts the pass and the hydrated items of an unfinished page
-/// are discarded with it. That is wasted work, never wrong work - the
-/// alternative is a positional resume coordinate over a list Gmail does not
-/// promise is stable, which trades cheap repetition for silent skips.
+/// The walk orders the messages ITSELF, by id, and that order is what makes it
+/// resumable (see [`InventoryPosition`]). Do not go back to hydrating in list
+/// order: Gmail documents neither a tie order for its list nor how long a page
+/// token lives, so a place in the list means nothing to a later listing, and
+/// continuing from one can skip mail that no change will ever report. Listing
+/// again on every resume is cheap: a list request costs 5 quota units for 500
+/// ids, hydrating them costs 10,000.
 pub(crate) fn inventory_stream_cancellable(
     client: Arc<GmailClient>,
     cache: ScopeCache,
@@ -181,16 +198,40 @@ pub(crate) fn inventory_stream_cancellable(
     shutdown: CancellationToken,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     if !matches!(scope, CursorScope::Account) {
-        let account_error = error::into_account_error(
-            crate::error::Error::unsupported(bifrost_types::AccountOperation::SyncInventory),
-            error::GmailErrorContext::inventory(),
-        );
-        return Box::pin(stream::iter([bifrost_types::InventoryEvent::Terminated(
-            account_error,
-        )]));
+        return unsupported_scope();
     }
+    walk_inventory(client, cache, scope, shutdown, WalkMode::Whole)
+}
 
-    walk_inventory(client, cache, scope, shutdown, None)
+/// Continue the walk after `position`, or refuse it.
+pub(super) fn inventory_resume_cancellable(
+    client: Arc<GmailClient>,
+    cache: ScopeCache,
+    scope: CursorScope,
+    position: &bifrost_types::OpaqueProgressBytes,
+    shutdown: CancellationToken,
+) -> AccountStream<bifrost_types::InventoryEvent> {
+    if !matches!(scope, CursorScope::Account) {
+        return unsupported_scope();
+    }
+    match InventoryPosition::decode(position) {
+        Some(position) => {
+            walk_inventory(client, cache, scope, shutdown, WalkMode::Resume(position))
+        }
+        None => Box::pin(stream::iter([
+            bifrost_types::InventoryEvent::PositionRefused,
+        ])),
+    }
+}
+
+fn unsupported_scope() -> AccountStream<bifrost_types::InventoryEvent> {
+    let account_error = error::into_account_error(
+        crate::error::Error::unsupported(bifrost_types::AccountOperation::SyncInventory),
+        error::GmailErrorContext::inventory(),
+    );
+    Box::pin(stream::iter([bifrost_types::InventoryEvent::Terminated(
+        account_error,
+    )]))
 }
 
 pub(super) fn rebaseline_stream(
@@ -204,8 +245,158 @@ pub(super) fn rebaseline_stream(
         cache,
         CursorScope::Account,
         shutdown,
-        Some(installed),
+        WalkMode::Rebaseline(installed),
     )
+}
+
+/// What a walk of the mailbox is for.
+enum WalkMode {
+    /// Everything, showing some mail before the listing is complete.
+    Whole,
+    /// Everything the earlier walk had not accounted for.
+    Resume(InventoryPosition),
+    /// Everything, for the mailbox this installed cursor belongs to.
+    Rebaseline(GmailChangeState),
+}
+
+const POSITION_VERSION: u8 = 1;
+
+/// How far a walk of one mailbox got, in the walk's own id order.
+///
+/// With `after`, every message whose id is at or above it and that existed
+/// when that walk listed the mailbox was delivered, found gone, or declared as
+/// an obligation. A later walk lists again and hydrates only the ids below it.
+/// An id at or above it that the later listing has and the earlier one did not
+/// arrived since, and the history feed reports it: the change cursor is older
+/// than the first walk. Message ids are immutable, so nothing else can move
+/// across the boundary, the boundary message itself being deleted included.
+///
+/// Without `after` the walk has shown mail but accounted for no range. The
+/// position then only says not to spend another start on showing it: sessions
+/// too short to reach the ordered part would otherwise repeat it for ever.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct InventoryPosition {
+    v: u8,
+    mailbox: String,
+    after: Option<String>,
+}
+
+impl InventoryPosition {
+    fn encode(mailbox: &str, after: Option<&str>) -> bifrost_types::OpaqueProgressBytes {
+        bifrost_types::OpaqueProgressBytes(
+            serde_json::to_vec(&Self {
+                v: POSITION_VERSION,
+                mailbox: mailbox.to_owned(),
+                after: after.map(str::to_owned),
+            })
+            .expect("an inventory position serializes"),
+        )
+    }
+
+    /// `None` for bytes this build cannot read, another version's included.
+    fn decode(bytes: &bifrost_types::OpaqueProgressBytes) -> Option<Self> {
+        serde_json::from_slice::<Self>(&bytes.0)
+            .ok()
+            .filter(|position| position.v == POSITION_VERSION)
+    }
+}
+
+/// The walk's id order: any fixed total order would do. Gmail ids are
+/// hexadecimal numbers that grow with time, so longest and then greatest first
+/// also happens to show recent mail early.
+fn walk_order(a: &str, b: &str) -> std::cmp::Ordering {
+    b.len().cmp(&a.len()).then_with(|| b.cmp(a))
+}
+
+/// What hydrating one chunk of ids established.
+#[derive(Default)]
+struct HydratedChunk {
+    items: Vec<InventoryEntry>,
+    /// Objects the walk discovered but could not represent.
+    obligations: Vec<bifrost_types::InventoryObligation>,
+}
+
+/// Hydrate `ids`, accounting for every one of them, or fail the walk.
+async fn hydrate_chunk(
+    client: &Arc<GmailClient>,
+    label_names: &Arc<flags::LabelNameIndex>,
+    ids: &[String],
+) -> Result<HydratedChunk, bifrost_types::AccountError> {
+    // The id travels with its result: a per-item failure has to NAME the
+    // object it could not represent, or the obligation is a region with
+    // nothing to retry against.
+    let mut hydrated = stream::iter(ids.iter().cloned().map(|id| {
+        let client = Arc::clone(client);
+        let label_names = Arc::clone(label_names);
+        async move {
+            let outcome = match client.get_message(&id, "metadata").await {
+                // Accepting another message would deliver that one and count
+                // this one as accounted for.
+                Ok(message) if message.id != id => Err(crate::Error::provider_response(
+                    crate::error::ProviderFault::ContractViolation,
+                    "gmail users.messages.get answered with another message",
+                )),
+                Ok(message) => Ok(inventory_entry_from_message_indexed(&message, &label_names)),
+                Err(error) => Err(error),
+            };
+            (id, outcome)
+        }
+    }))
+    .buffer_unordered(HYDRATE_BATCH_SIZE);
+
+    let mut chunk = HydratedChunk::default();
+    while let Some((id, result)) = hydrated.next().await {
+        let error = match result {
+            Ok(item) => {
+                chunk.items.push(item);
+                continue;
+            }
+            Err(error) => error,
+        };
+        let account_error = error::into_account_error(error, error::GmailErrorContext::inventory());
+        if let Some(evidence) = absence_proven_by_cursor_bridge(&account_error, &id) {
+            // No new obligation is created for an absence established during
+            // this walk, and the proof is deliberately not carried in
+            // InventoryEvent. An acknowledged complete covering walk settles
+            // any earlier debt for this id; otherwise that debt stays for the
+            // repair lane, which reaches the same proof and reports it typed.
+            // A per-object evidence lane would settle such earlier debt sooner
+            // despite unrelated gaps, but it is not needed for enumeration
+            // correctness, and recording a fresh row only to close it would be
+            // manufactured debt.
+            tracing::debug!(
+                target: "bifrost_google::inventory",
+                evidence = ?evidence,
+                "message listed by this walk is gone; discharged"
+            );
+            continue;
+        }
+        if !account_error.recovery().is_item_local() {
+            // The recovery class needs stream-level action, such as retry,
+            // reconciliation, cursor recovery, or account authorization
+            // repair. Do not turn it into coverage debt for this one message;
+            // the unfinished chunk is discarded with the walk.
+            return Err(account_error);
+        }
+        // Everything else is an OBLIGATION, not a reason to discard the walk.
+        // A permanent failure attributable to this message can be repaired by
+        // id, so the walk continues and the checkpoint declares the gap.
+        chunk
+            .obligations
+            .push(bifrost_types::InventoryObligation::Object {
+                // The Gmail message id IS the stable identity, and it is stable
+                // across walks, so the same unreadable message re-raises the
+                // same key rather than minting a fresh obligation every pass -
+                // which is what would let it evade a retry budget.
+                key: MessageObligationKey(&id).encode(),
+                id: bifrost_types::ObjectId(id),
+                error: account_error,
+                // No provider-native repair token: a Gmail message is
+                // re-readable from its id alone.
+                repair: Vec::new(),
+            });
+    }
+    Ok(chunk)
 }
 
 fn walk_inventory(
@@ -213,45 +404,48 @@ fn walk_inventory(
     cache: ScopeCache,
     scope: CursorScope,
     shutdown: CancellationToken,
-    installed: Option<GmailChangeState>,
+    mode: WalkMode,
 ) -> AccountStream<bifrost_types::InventoryEvent> {
     Box::pin(async_stream::stream! {
         if shutdown.is_cancelled() {
             return;
         }
+        let installed = match &mode {
+            WalkMode::Rebaseline(installed) => Some(installed),
+            _ => None,
+        };
         // Every request this walk makes - prelude, each list page, and
         // the concurrent hydration fan-out - reports into one
         // accumulator, and each emitted batch takes and clears it. The
         // fan-out is exactly why the accumulator is needed: a single
-        // batch covers HYDRATE_BATCH_SIZE concurrent GETs plus its list
-        // page, so no per-response value could stand in for it.
+        // batch covers a chunk of concurrent GETs plus any list pages
+        // before it, so no per-response value could stand in for it.
         let (client, tally) = client.metered();
         let client = Arc::new(client);
         // Both preludes must complete before the first list page.
         //
         // The checkpoint anchors to the historyId sampled *before* the
-        // walk, not after it. `users.messages.list` returns newest-first,
-        // so a message arriving mid-walk sorts ahead of every page still
-        // to come and appears in none of them; anchoring to the id
-        // observed at the end would put that message in neither the
-        // inventory nor the subsequent change stream. Anchoring early
-        // replays a few rows instead, which is idempotent for the engine.
+        // walk, not after it. A message arriving mid-walk can miss every list
+        // page still to come; anchoring to the id observed at the end would
+        // put that message in neither the inventory nor the subsequent change
+        // stream. Anchoring early replays a few rows instead, which is
+        // idempotent for the engine.
         let prelude = async {
             let profile = client.get_profile().await?;
-            if let Some(installed) = &installed {
+            if let Some(installed) = installed {
                 // A token rotated to another mailbox must not authorize a
                 // consumer sweep of the mailbox the user already synced.
                 validate_gmail_profile(installed, &profile.email_address)?;
             }
             let checkpoint = inventory_checkpoint(&profile)?;
             let labels = labels_for_flags(&client, &cache).await?;
-            Ok::<_, crate::Error>((checkpoint, Arc::new(labels)))
+            Ok::<_, crate::Error>((profile, checkpoint, Arc::new(labels)))
         };
         let prelude = tokio::select! {
             () = shutdown.cancelled() => return,
             result = prelude => result,
         };
-        let (checkpoint, labels) = match prelude {
+        let (profile, checkpoint, labels) = match prelude {
             Ok(prelude) => prelude,
             Err(error) => {
                 let account_error = error::into_account_error(
@@ -262,17 +456,28 @@ fn walk_inventory(
                 return;
             }
         };
+        let mailbox = super::mailbox::MailboxAddress::from_provider_value(&profile.email_address);
+        if let WalkMode::Resume(position) = &mode
+            && !mailbox.matches(&position.mailbox)
+        {
+            // Another mailbox's ids say nothing about this one's.
+            yield bifrost_types::InventoryEvent::PositionRefused;
+            return;
+        }
+        let mailbox = mailbox.into_key();
         let label_names = Arc::new(flags::label_name_index(labels.as_slice()));
+        let mut started = Instant::now();
         let mut page_token = None;
         let mut pages_walked = 0;
         let mut seen_page_tokens = HashSet::new();
+        let mut listed: Vec<String> = Vec::new();
+        let mut shown: HashSet<String> = HashSet::new();
         // Objects this walk discovered but could not represent. Once non-empty
         // every later checkpoint declares DEGRADED coverage, because a
         // checkpoint must name every unresolved obligation preceding it.
         let mut obligations: Vec<bifrost_types::InventoryObligation> = Vec::new();
 
         loop {
-            let started = Instant::now();
             let page_result = tokio::select! {
                 () = shutdown.cancelled() => return,
                 result = client.list_messages(None, &[], Some(LIST_PAGE_SIZE), page_token.as_deref()) => result,
@@ -305,98 +510,84 @@ fn walk_inventory(
                 yield bifrost_types::InventoryEvent::Terminated(account_error);
                 return;
             }
+            listed.extend(page.messages.into_iter().map(|stub| stub.id));
 
-            let final_page = page.next_page_token.is_none();
-            // The id travels with its result: a per-item failure has to NAME
-            // the object it could not represent, or the obligation is a region
-            // with nothing to retry against.
-            let mut hydrated = stream::iter(page.messages.into_iter().map(|stub| {
-                let client = Arc::clone(&client);
-                let label_names = Arc::clone(&label_names);
-                async move {
-                    let outcome = client
-                        .get_message(&stub.id, "metadata")
-                        .await
-                        .map(|message| inventory_entry_from_message_indexed(
-                            &message,
-                            &label_names,
-                        ));
-                    (stub.id, outcome)
-                }
-            }))
-            .buffer_unordered(HYDRATE_BATCH_SIZE);
-
-            let mut items = Vec::with_capacity(HYDRATE_BATCH_SIZE);
-            loop {
-                let next = tokio::select! {
+            // A user opening a large mailbox for the first time expects to see
+            // mail at once, not after the whole listing.
+            if pages_walked == 1
+                && page.next_page_token.is_some()
+                && matches!(mode, WalkMode::Whole)
+            {
+                let ids = &listed[..listed.len().min(INVENTORY_CHUNK)];
+                let hydrated = tokio::select! {
                     () = shutdown.cancelled() => return,
-                    next = hydrated.next() => next,
+                    hydrated = hydrate_chunk(&client, &label_names, ids) => hydrated,
                 };
-                let Some((id, result)) = next else { break; };
-                match result {
-                    Ok(item) => {
-                        items.push(item);
-                    }
+                let chunk = match hydrated {
+                    Ok(chunk) => chunk,
                     Err(error) => {
-                        let account_error = error::into_account_error(
-                            error,
-                            error::GmailErrorContext::inventory(),
-                        );
-                        if let Some(evidence) =
-                            absence_proven_by_cursor_bridge(&account_error, &id)
-                        {
-                            // No new obligation is created for an absence
-                            // established during this walk, and the proof is
-                            // deliberately not carried in InventoryEvent. An
-                            // acknowledged complete covering walk settles any
-                            // earlier debt for this id; otherwise that debt
-                            // stays for the repair lane, which reaches the
-                            // same proof and reports it typed. A per-object
-                            // evidence lane would settle such earlier debt
-                            // sooner despite unrelated gaps, but it is not
-                            // needed for enumeration correctness, and
-                            // recording a fresh row only to close it would be
-                            // manufactured debt.
-                            tracing::debug!(
-                                target: "bifrost_google::inventory",
-                                evidence = ?evidence,
-                                "message listed by this walk is gone; discharged"
-                            );
-                            continue;
-                        }
-                        if !account_error.recovery().is_item_local() {
-                            // The recovery class needs stream-level action,
-                            // such as retry, reconciliation, cursor recovery,
-                            // or account authorization repair. Do not turn it
-                            // into coverage debt for this one message; the
-                            // unfinished page is discarded with the walk.
-                            yield bifrost_types::InventoryEvent::Terminated(account_error);
-                            return;
-                        }
-                        // Everything else is an OBLIGATION, not a reason to
-                        // discard the walk. A permanent failure attributable
-                        // to this message can be repaired by id, so the walk
-                        // continues and the checkpoint declares the gap.
-                        obligations.push(bifrost_types::InventoryObligation::Object {
-                            // The Gmail message id IS the stable identity, and
-                            // it is stable across walks, so the same
-                            // unreadable message re-raises the same key rather
-                            // than minting a fresh obligation every pass -
-                            // which is what would let it evade a retry budget.
-                            key: MessageObligationKey(&id).encode(),
-                            id: bifrost_types::ObjectId(id),
-                            error: account_error,
-                            // No provider-native repair token: a Gmail message
-                            // is re-readable from its id alone.
-                            repair: Vec::new(),
-                        });
-                        continue;
+                        yield bifrost_types::InventoryEvent::Terminated(error);
+                        return;
                     }
-                }
+                };
+                shown.extend(ids.iter().cloned());
+                obligations.extend(chunk.obligations);
+                yield page_batch(&scope, chunk.items, &obligations, started, &tally);
+                yield bifrost_types::InventoryEvent::Position(
+                    InventoryPosition::encode(&mailbox, None),
+                );
+                // A reader holds each batch until another shows it was not the
+                // last. The next one with mail comes when the listing is done,
+                // so an empty one releases the mail above now.
+                started = Instant::now();
+                yield page_batch(&scope, Vec::new(), &obligations, started, &tally);
             }
 
-            if final_page {
-                if let Some(installed) = &installed {
+            page_token = page.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+            // Hands control back between requests: a long listing must not
+            // keep a pause waiting until its end.
+            yield bifrost_types::InventoryEvent::Progress(bifrost_types::Progress::default());
+        }
+
+        listed.sort_unstable_by(|a, b| walk_order(a, b));
+        listed.dedup();
+        listed.retain(|id| !shown.contains(id));
+        drop(shown);
+        if let WalkMode::Resume(InventoryPosition { after: Some(after), .. }) = &mode {
+            listed.retain(|id| walk_order(after, id).is_lt());
+        }
+
+        // The last chunk is emitted even when it holds nothing, so an empty
+        // mailbox still exposes its final boundary.
+        let chunks = listed.len().div_ceil(INVENTORY_CHUNK).max(1);
+        for index in 0..chunks {
+            let from = index * INVENTORY_CHUNK;
+            // Fixed before hydration, whose results arrive in any order: the
+            // position is the chunk's own last id.
+            let ids = &listed[from..listed.len().min(from + INVENTORY_CHUNK)];
+            let hydrated = tokio::select! {
+                () = shutdown.cancelled() => return,
+                hydrated = hydrate_chunk(&client, &label_names, ids) => hydrated,
+            };
+            let chunk = match hydrated {
+                Ok(chunk) => chunk,
+                Err(error) => {
+                    yield bifrost_types::InventoryEvent::Terminated(error);
+                    return;
+                }
+            };
+            let declares = !chunk.obligations.is_empty();
+            obligations.extend(chunk.obligations);
+            let position = (installed.is_none())
+                .then(|| ids.last())
+                .flatten()
+                .map(|last| InventoryPosition::encode(&mailbox, Some(last)));
+
+            if index + 1 == chunks {
+                if let Some(installed) = installed {
                     // Check the owning mailbox again before authorizing
                     // completion, in case credentials changed mid-walk.
                     let profile = tokio::select! {
@@ -417,7 +608,7 @@ fn walk_inventory(
                 let coverage = coverage_of(&scope, &obligations);
                 yield bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
                     removed: Vec::new(),
-                    items,
+                    items: chunk.items,
                     page_boundary: PageBoundary::Final,
                     server_latency: started.elapsed(),
                     bytes_in: tally.take(),
@@ -428,11 +619,14 @@ fn walk_inventory(
                     coverage: coverage.clone(),
                     identity: None,
                 });
+                if let Some(position) = position {
+                    yield bifrost_types::InventoryEvent::Position(position);
+                }
                 // Offer the rebaseline cursor only at completion. Replaying
                 // from the pre-list history id lets users see a deletion of
                 // mail the sweep saw, even if it vanished before the next poll.
                 let checkpoint = if installed.is_none() || coverage.is_complete() {
-                    checkpoint
+                    checkpoint.clone()
                 } else {
                     None
                 };
@@ -441,24 +635,40 @@ fn walk_inventory(
                     coverage,
                     bifrost_types::PartitionEnd::Exhausted,
                 ));
-                break;
+                return;
             }
 
-            if !items.is_empty() {
-                let coverage = coverage_of(&scope, &obligations);
-                yield bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
-                    removed: Vec::new(),
-                    items,
-                    page_boundary: PageBoundary::Page,
-                    server_latency: started.elapsed(),
-                    bytes_in: tally.take(),
-                    checkpoint: bifrost_types::PageCheckpoint::new(None, &coverage),
-                    coverage,
-                    identity: None,
-                });
+            // A chunk that only raised obligations still sends a batch: the
+            // position after it certifies that they were declared.
+            if !chunk.items.is_empty() || declares {
+                yield page_batch(&scope, chunk.items, &obligations, started, &tally);
             }
-            page_token = page.next_page_token;
+            if let Some(position) = position {
+                yield bifrost_types::InventoryEvent::Position(position);
+            }
+            started = Instant::now();
         }
+    })
+}
+
+/// An intermediate batch, declaring every obligation the walk has raised.
+fn page_batch(
+    scope: &CursorScope,
+    items: Vec<InventoryEntry>,
+    obligations: &[bifrost_types::InventoryObligation],
+    started: Instant,
+    tally: &crate::client::ByteTally,
+) -> bifrost_types::InventoryEvent {
+    let coverage = coverage_of(scope, obligations);
+    bifrost_types::InventoryEvent::Batch(bifrost_types::InventoryBatch {
+        removed: Vec::new(),
+        items,
+        page_boundary: PageBoundary::Page,
+        server_latency: started.elapsed(),
+        bytes_in: tally.take(),
+        checkpoint: bifrost_types::PageCheckpoint::new(None, &coverage),
+        coverage,
+        identity: None,
     })
 }
 
@@ -1748,7 +1958,7 @@ mod tests {
         let client = scripted_client(vec![
             ok_json(json!({ "emailAddress": "person@example.com", "historyId": "100" })),
             ok_json(json!({ "labels": [] })),
-            ok_json(json!({ "messages": [{ "id": "gone" }, { "id": "live" }] })),
+            ok_json(json!({ "messages": [{ "id": "live" }, { "id": "vanished" }] })),
             canned(
                 StatusCode::NOT_FOUND,
                 br#"{"error":{"code":404,"message":"Not Found","status":"NOT_FOUND"}}"#,
@@ -1814,6 +2024,249 @@ mod tests {
             &events[1],
             bifrost_types::InventoryEvent::Done(completion)
                 if completion.checkpoint.accepted(false).is_some()
+        ));
+    }
+
+    /// Answers a mailbox of `ids` from the request itself, so a test states
+    /// what the mailbox holds and reads off what the walk asked for. `pages`
+    /// is the list order, one inner list per page.
+    fn mailbox_client(
+        pages: Vec<Vec<&'static str>>,
+        unreadable: &'static [&'static str],
+    ) -> (Arc<ScriptedDispatch>, Arc<GmailClient>) {
+        let answer = move |request: bifrost_net::test_support::RequestSnapshot| {
+            let path = request.url.path();
+            if path.ends_with("/profile") {
+                return ok_json(json!({ "emailAddress": "Person@example.com", "historyId": "9" }));
+            }
+            if path.ends_with("/labels") {
+                return ok_json(json!({ "labels": [] }));
+            }
+            if path.ends_with("/messages") {
+                let page: usize = request
+                    .url
+                    .query_pairs()
+                    .find(|(name, _)| name == "pageToken")
+                    .map_or(0, |(_, token)| token.parse().expect("page token"));
+                let messages: Vec<_> = pages[page].iter().map(|id| json!({ "id": id })).collect();
+                let mut body = json!({ "messages": messages });
+                if page + 1 < pages.len() {
+                    body["nextPageToken"] = json!((page + 1).to_string());
+                }
+                return ok_json(body);
+            }
+            let id = path.rsplit('/').next().expect("message id");
+            if unreadable.contains(&id) {
+                return canned(
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":{"code":400,"message":"Invalid argument","errors":[{"domain":"global","reason":"invalidArgument"}]}}"#,
+                );
+            }
+            ok_json(json!({ "id": id, "threadId": "t" }))
+        };
+        let script = ScriptedDispatch::responding(move |request| {
+            let canned = answer(request);
+            Box::pin(async move { canned })
+        });
+        let net = bifrost_net::test_support::scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            Arc::new(StaticTokenSource::new("token", None)),
+            RetryPolicy::disabled(),
+        );
+        let client = Arc::new(GmailClient::with_account_net("https://gmail.test", net));
+        (script, client)
+    }
+
+    fn empty_cache() -> ScopeCache {
+        Arc::new(super::super::scopes::ScopeCacheState::new(
+            super::super::scopes::ScopeSnapshot::empty(),
+        ))
+    }
+
+    fn resume_at(
+        client: Arc<GmailClient>,
+        position: &bifrost_types::OpaqueProgressBytes,
+    ) -> AccountStream<bifrost_types::InventoryEvent> {
+        inventory_resume_cancellable(
+            client,
+            empty_cache(),
+            CursorScope::Account,
+            position,
+            CancellationToken::new(),
+        )
+    }
+
+    /// Item ids per batch, and the positions with the number of batches sent
+    /// before each.
+    async fn walked(
+        walk: AccountStream<bifrost_types::InventoryEvent>,
+    ) -> (Vec<Vec<String>>, Vec<(usize, InventoryPosition)>) {
+        let mut batches = Vec::new();
+        let mut positions = Vec::new();
+        for event in walk.collect::<Vec<_>>().await {
+            match event {
+                bifrost_types::InventoryEvent::Batch(batch) => {
+                    let mut ids: Vec<_> = batch.items.into_iter().map(|item| item.id.0).collect();
+                    ids.sort_unstable();
+                    batches.push(ids);
+                }
+                bifrost_types::InventoryEvent::Position(position) => {
+                    let position = InventoryPosition::decode(&position).expect("readable");
+                    positions.push((batches.len(), position));
+                }
+                bifrost_types::InventoryEvent::Done(_)
+                | bifrost_types::InventoryEvent::Progress(_) => {}
+                other => panic!("unexpected inventory event {other:?}"),
+            }
+        }
+        (batches, positions)
+    }
+
+    /// The first page is shown before the listing is complete, and accounts
+    /// for nothing. The rest follows in the walk's own order whatever order
+    /// Gmail listed it in, and only that order is a position.
+    #[tokio::test]
+    async fn a_whole_walk_shows_the_first_page_then_orders_the_rest_itself() {
+        let (_, client) = mailbox_client(vec![vec!["15", "a0"], vec!["10", "9", "2f"]], &[]);
+        let (batches, positions) = walked(inventory_stream_cancellable(
+            client,
+            empty_cache(),
+            CursorScope::Account,
+            CancellationToken::new(),
+        ))
+        .await;
+        assert_eq!(
+            batches,
+            [vec!["15", "a0"], vec![], vec!["10", "2f", "9"]],
+            "the empty batch releases the mail before it"
+        );
+        let position = |after: Option<&str>| InventoryPosition {
+            v: POSITION_VERSION,
+            mailbox: "person@example.com".into(),
+            after: after.map(str::to_owned),
+        };
+        assert_eq!(positions, [(1, position(None)), (3, position(Some("9")))]);
+    }
+
+    /// A position is a place in the walk's id order, so it survives a listing
+    /// in another order, the deletion of the message it names, and new mail
+    /// ahead of it, which the history feed reports. Every id below it is
+    /// hydrated; "20" stands for one the first listing put behind the position
+    /// and the second puts ahead of it.
+    #[tokio::test]
+    async fn a_resumed_walk_hydrates_exactly_the_ids_below_its_position() {
+        let (script, client) = mailbox_client(vec![vec!["20", "50"], vec!["ff", "30", "1"]], &[]);
+        let position = InventoryPosition::encode("person@example.com", Some("40"));
+        let (batches, _) = walked(resume_at(client, &position)).await;
+        assert_eq!(batches, [vec!["1", "20", "30"]]);
+        assert!(
+            !script
+                .requests()
+                .iter()
+                .any(|request| request.url.path().ends_with("/50")
+                    || request.url.path().ends_with("/ff"))
+        );
+    }
+
+    /// Between two list requests the walk yields, so its reader can honour a
+    /// pause without waiting for the whole listing.
+    #[tokio::test]
+    async fn a_long_listing_hands_control_back_between_requests() {
+        let (script, client) = mailbox_client(vec![vec!["3"], vec!["2"], vec!["1"]], &[]);
+        let position = InventoryPosition::encode("person@example.com", None);
+        let mut walk = resume_at(client, &position);
+        for listed in 1..3 {
+            assert!(matches!(
+                walk.next().await,
+                Some(bifrost_types::InventoryEvent::Progress(_))
+            ));
+            let lists = script
+                .requests()
+                .iter()
+                .filter(|request| request.url.path().ends_with("/messages"))
+                .count();
+            assert_eq!(lists, listed);
+        }
+    }
+
+    /// The position of a walk that only showed mail skips nothing and does not
+    /// show it first again.
+    #[tokio::test]
+    async fn a_position_before_the_ordered_part_goes_straight_to_it() {
+        let (_, client) = mailbox_client(vec![vec!["10", "30"], vec!["20"]], &[]);
+        let position = InventoryPosition::encode("person@example.com", None);
+        let (batches, positions) = walked(resume_at(client, &position)).await;
+        assert_eq!(batches, [vec!["10", "20", "30"]]);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].1.after.as_deref(), Some("10"));
+    }
+
+    #[tokio::test]
+    async fn a_position_of_another_mailbox_or_version_is_refused() {
+        let foreign = InventoryPosition::encode("other@example.com", Some("40"));
+        let unreadable = bifrost_types::OpaqueProgressBytes(
+            br#"{"v":2,"mailbox":"person@example.com","after":"40"}"#.to_vec(),
+        );
+        for position in [foreign, unreadable] {
+            let (_, client) = mailbox_client(vec![vec!["10"]], &[]);
+            let events = resume_at(client, &position).collect::<Vec<_>>().await;
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [bifrost_types::InventoryEvent::PositionRefused]
+                ),
+                "{events:?}"
+            );
+        }
+    }
+
+    /// A chunk whose messages could all not be read still sends a batch before
+    /// its position: the position certifies that their debt was declared.
+    #[tokio::test]
+    async fn obligations_are_declared_before_the_position_that_passes_them() {
+        let (_, client) = mailbox_client(vec![vec!["20", "30"], vec!["10"]], &["20", "30"]);
+        let events = inventory_stream_cancellable(
+            client,
+            empty_cache(),
+            CursorScope::Account,
+            CancellationToken::new(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        let [
+            bifrost_types::InventoryEvent::Batch(first),
+            bifrost_types::InventoryEvent::Position(_),
+            ..,
+        ] = events.as_slice()
+        else {
+            panic!("the unreadable chunk declares itself first: {events:?}");
+        };
+        assert!(first.items.is_empty());
+        assert_eq!(first.coverage.obligations().len(), 2);
+    }
+
+    /// Accepting the answer would deliver one message and count another as
+    /// accounted for.
+    #[tokio::test]
+    async fn an_answer_for_another_message_leaves_the_requested_one_owed() {
+        let client = scripted_client(vec![
+            ok_json(json!({ "emailAddress": "person@example.com", "historyId": "100" })),
+            ok_json(json!({ "labels": [] })),
+            ok_json(json!({ "messages": [{ "id": "asked" }] })),
+            ok_json(json!({ "id": "other", "threadId": "t" })),
+        ]);
+        let events = inventory_stream(client, empty_cache(), CursorScope::Account)
+            .collect::<Vec<_>>()
+            .await;
+        let bifrost_types::InventoryEvent::Batch(batch) = &events[0] else {
+            panic!("the walk goes on: {events:?}");
+        };
+        assert!(batch.items.is_empty());
+        assert!(matches!(
+            batch.coverage.obligations(),
+            [bifrost_types::InventoryObligation::Object { id, .. }] if id.0 == "asked"
         ));
     }
 

@@ -495,7 +495,7 @@ impl From<bifrost_net::Error> for Error {
         // translation boundary in `account/error.rs` uses structured net
         // evidence to refine Status bodies and delegates generic mapping,
         // parsed RetryHint, and transmission state to
-        // `bifrost_net::into_account_error_with_throttle_scope` with Gmail's
+        // `bifrost_net::into_account_error` with Gmail's
         // explicit throttle policy. We deliberately
         // do NOT promote `Error::Status` into `Error::Response` here:
         // the body parsing happens after the net error has been

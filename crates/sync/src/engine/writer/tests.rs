@@ -5645,6 +5645,63 @@ async fn a_local_restart_survives_a_crash_behind_an_in_store_ack() {
     }
 }
 
+/// An acknowledged page of a fusion walk is where the next attach continues,
+/// so its row must not leave the restart intent that would retire it, whether
+/// the walk ends afterwards or not. An intent recovery recorded stays.
+///
+/// Ablation: clearing the guard only when the terminal row confirms the window
+/// leaves the intent standing after both rows.
+#[tokio::test]
+async fn an_acknowledged_fusion_page_leaves_no_restart_owed() {
+    for owed_by_recovery in [false, true] {
+        let account = AccountId("acct".into());
+        let scope = email_scope();
+        let backend = seeded_store().await;
+        let (_, control, writer, task) = retirement_writer(&backend, &account).await;
+        let coverage = control.publication_ledger();
+        coverage.receiver_joined(crate::delivery::ReceiverSequence::for_test(0));
+        coverage.open_establishment(&scope);
+        if owed_by_recovery {
+            writer
+                .record_restart_intent(scope.clone(), coverage.scope_fence(&scope))
+                .await
+                .unwrap();
+        }
+        let generation = backend
+            .read_change_lane(&account, &scope)
+            .await
+            .unwrap()
+            .generation;
+        let writer = writer.with_coverage(Arc::clone(&coverage));
+        for (state, terminal) in [(b"page-1".as_slice(), false), (b"fused", true)] {
+            if terminal {
+                coverage.arm_establishment_terminal(&scope);
+            }
+            let publication = coverage.register(
+                Checkpoint::Change(crate::test_common::cursor_for(&scope, state)),
+                crate::cursor::CoverageClaim {
+                    lane_generation: Some(generation),
+                    reports: Default::default(),
+                    generation: crate::cursor::WalkGeneration::for_test(2),
+                },
+            );
+            assert_eq!(writer.ack(publication).await.unwrap(), AckOutcome::Durable);
+            assert_eq!(
+                backend
+                    .get_ledger(&account)
+                    .await
+                    .unwrap()
+                    .restart_intents
+                    .is_empty(),
+                !owed_by_recovery,
+                "terminal: {terminal}"
+            );
+        }
+        drop(writer);
+        task.await.unwrap();
+    }
+}
+
 async fn retirement_writer(
     store: &Arc<FlakyLedgerStore>,
     account: &AccountId,

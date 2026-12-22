@@ -471,7 +471,7 @@ impl DavDispatch {
     /// that never emits the reauthorization signal the consumer needs. So the
     /// two auth-bearing net errors go through `net_account_error`, which passes
     /// DAV's explicit account throttle scope to
-    /// `bifrost_net::into_account_error_with_throttle_scope`. It maps `AuthLost`
+    /// `bifrost_net::into_account_error`. It maps `AuthLost`
     /// to `Auth(ReauthorizationRequired)` and `RefreshFailed` to
     /// `Auth(RefreshTransient)`. A token source whose own issuer request met a
     /// proxy CONNECT 407 (`ProxyAuthentication`, possibly under attempt history)
@@ -3980,7 +3980,7 @@ mod tests {
     /// failure into it turns a dead credential into a retry storm that never
     /// raises a reauthorization signal. So the two auth-bearing net errors go
     /// through `net_account_error`, which passes DAV's explicit account
-    /// throttle scope to `bifrost_net::into_account_error_with_throttle_scope`,
+    /// throttle scope to `bifrost_net::into_account_error`,
     /// and only the remainder keeps the `Unsent` transport classification.
     ///
     /// Nothing is scripted, so a case that reaches the wire panics on an

@@ -1090,9 +1090,27 @@ async fn re_establish_scope_inner(
                 if ctx.cursors.snapshot(&scope).is_some() {
                     acc.push_restore_scope(&scope);
                 }
-                if let Err(err) =
-                    link_discovered_memberships_at(acc, &ctx.cursors, topology_generation).await
-                {
+                // Push routing is best effort. Keep the established cursor and
+                // linked batches, but let later folders sync even if this
+                // listing stalls while the listener holds the reopen lock.
+                let linked = tokio::select! {
+                    biased;
+                    () = ctx.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(ctx.reopen_step_wait) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.changes",
+                            account = ?ctx.account_id,
+                            scope = ?scope,
+                            timeout = ?ctx.reopen_step_wait,
+                            "scope re-establishment: membership refresh timed out"
+                        );
+                        return;
+                    }
+                    result = link_discovered_memberships_at(
+                        acc, &ctx.cursors, topology_generation,
+                    ) => result,
+                };
+                if let Err(err) = linked {
                     if let Error::Account(error) = &err {
                         pacing.observe(ctx, error);
                     }

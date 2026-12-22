@@ -400,7 +400,7 @@ fn spawn_owed_close(
                 return None;
             };
             let error = closing.await.err()?;
-            let deadline = crate::throttle::record_repair_throttle(&throttles, &account_id, &error);
+            let deadline = throttles.observe(&account_id, &error);
             tracing::warn!(
                 target: "bifrost.sync.reopen",
                 account = ?account_id,

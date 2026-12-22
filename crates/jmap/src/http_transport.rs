@@ -609,7 +609,7 @@ impl Unpin for HttpByteStream {}
 
 fn transport_error_from_net(error: bifrost_net::Error) -> TransportError {
     // Preserve the original net error so the JMAP conversion boundary
-    // can classify it through bifrost_net::into_account_error_with_throttle_scope
+    // can classify it through bifrost_net::into_account_error
     // with JMAP's explicit account throttle scope. `TransportError::from_net`
     // also lifts the response body out of whichever variant carries it (`Status`
     // directly, `RateLimited` / `RetryBudgetExhausted` from the

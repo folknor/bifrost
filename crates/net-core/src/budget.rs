@@ -66,13 +66,29 @@ struct BudgetInner {
     blocking_wait_started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
+// Diagnostic only. A private Net and a default transport can each spend
+// the entire cap for one account. Track live budgets across registries
+// without sharing their policy or extending a reservation's lifetime.
+type LiveBudgets = HashMap<AccountId, Vec<Weak<BudgetInner>>>;
+static LIVE_BUDGETS: std::sync::LazyLock<Mutex<LiveBudgets>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 impl Drop for BudgetInner {
     fn drop(&mut self) {
-        let identity = std::ptr::from_ref(self);
-        if let Some((registry, id)) = &self.owner
-            && let Some(registry) = registry.upgrade()
-        {
-            registry.remove(id, identity);
+        let Some((registry, id)) = &self.owner else {
+            return;
+        };
+        if let Some(registry) = registry.upgrade() {
+            registry.remove(id, std::ptr::from_ref(self));
+        }
+        let mut live = LIVE_BUDGETS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entries) = live.get_mut(id) {
+            entries.retain(|entry| entry.strong_count() > 0);
+            if entries.is_empty() {
+                live.remove(id);
+            }
         }
     }
 }
@@ -518,7 +534,8 @@ impl BandwidthRegistry {
         Arc::clone(SHARED.get_or_init(|| Arc::new(Self::new())))
     }
 
-    /// Look up or create the single live budget for this account id.
+    /// Look up or create this registry's budget for the account. Warn if
+    /// another registry has a live budget for the same id.
     #[must_use]
     pub fn budget(self: &Arc<Self>, id: AccountId) -> BandwidthBudget {
         let mut budgets = self
@@ -529,7 +546,27 @@ impl BandwidthRegistry {
             return BandwidthBudget { inner };
         }
         let budget = BandwidthBudget::with_owner(None, Some((Arc::downgrade(self), id.clone())));
-        budgets.insert(id, Arc::downgrade(&budget.inner));
+        let weak = Arc::downgrade(&budget.inner);
+        budgets.insert(id.clone(), Weak::clone(&weak));
+        let split = {
+            let mut live = LIVE_BUDGETS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entries = live.entry(id).or_default();
+            // Never upgrade under either lock. Dropping the last strong
+            // reference would re-enter both locks through BudgetInner.
+            let split = entries.iter().any(|entry| entry.strong_count() > 0);
+            entries.push(weak);
+            split
+        };
+        drop(budgets);
+        if split {
+            tracing::warn!(
+                target: "bifrost_net::bandwidth",
+                "one account has budgets in multiple registries. Each can spend the full cap. \
+                 Share one BandwidthRegistry across the engine and transports."
+            );
+        }
         budget
     }
 

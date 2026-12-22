@@ -93,10 +93,8 @@ impl DriveStart<'_> {
         work: bifrost_types::ThrottleWork<'_>,
         kind: WorkKind,
     ) -> Result<Admitted, StartRefused> {
-        self.admit_keys(kind, |account| {
-            crate::throttle::declared_keys(account, self.account_id, work)
-        })
-        .await
+        self.admit_keys(kind, |account| account.throttle_keys(self.account_id, work))
+            .await
     }
 
     /// Multiple inputs (repair scopes or a move's objects and memberships) are

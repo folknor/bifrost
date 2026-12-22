@@ -702,10 +702,9 @@ async fn a_qresync_run_on_a_member_without_qresync_continues_as_condstore_on_the
 
     let warnings = warnings_of(&events);
     assert_eq!(warnings.len(), 1, "one downgrade warning: {warnings:?}");
-    assert_eq!(warnings[0].kind, WarningKind::StrategyDowngraded);
     assert_eq!(
-        warnings[0].strategy_downgrade,
-        Some(bifrost_types::StrategyDowngrade::QResyncToCondstore)
+        warnings[0].kind,
+        WarningKind::StrategyDowngraded(bifrost_types::StrategyDowngrade::QResyncToCondstore)
     );
     assert_eq!(
         change_labels(&events),
@@ -834,7 +833,10 @@ async fn a_qresync_run_on_a_member_that_already_selected_never_issues_enable() {
 
     let warnings = warnings_of(&events);
     assert_eq!(warnings.len(), 1, "one downgrade warning: {warnings:?}");
-    assert_eq!(warnings[0].kind, WarningKind::StrategyDowngraded);
+    assert_eq!(
+        warnings[0].kind,
+        WarningKind::StrategyDowngraded(bifrost_types::StrategyDowngrade::QResyncToCondstore)
+    );
     assert!(
         matches!(
             done_cursor(&events),
@@ -1100,10 +1102,9 @@ async fn nomodseq_mailbox_downgrades_condstore_to_basic_on_the_selected_connecti
         1,
         "expected one downgrade warning: {warnings:?}"
     );
-    assert_eq!(warnings[0].kind, WarningKind::StrategyDowngraded);
     assert_eq!(
-        warnings[0].strategy_downgrade,
-        Some(bifrost_types::StrategyDowngrade::CondstoreToBasic)
+        warnings[0].kind,
+        WarningKind::StrategyDowngraded(bifrost_types::StrategyDowngrade::CondstoreToBasic)
     );
     assert!(
         !events.iter().any(|e| matches!(e, SyncEvent::Batch(_))),

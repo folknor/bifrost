@@ -9,6 +9,8 @@
 mod topology;
 pub use topology::{RemovalProjection, ScopeShapes};
 
+use std::borrow::Cow;
+
 use crate::ids::{FolderId, LabelId, MailboxId, PrincipalId, QueryId};
 
 /// Protocol-owned payload layout. Deliberately distinct from the trait envelope.
@@ -172,7 +174,14 @@ pub struct OpaqueChangeState {
 pub enum CursorDecodeFault {
     ProtocolMismatch,
     FutureVersion,
+    /// Older than the current layout across a bump that invalidated more than
+    /// this scope: see [`PayloadBump::ResetAccount`].
     RetiredVersion,
+    /// Older than the current layout, but every bump since left other scopes'
+    /// state valid: see [`PayloadBump::ResetScope`].
+    RetiredScope {
+        scope: CursorScope,
+    },
     Malformed,
     ScopeMismatch {
         scope: CursorScope,
@@ -182,8 +191,8 @@ pub enum CursorDecodeFault {
 }
 
 impl CursorDecodeFault {
-    /// Build the shared classification. Scope mismatch carries its own cursor;
-    /// callers decorate other faults with diagnostic scope and detail.
+    /// Build the shared classification. The scoped faults carry their own
+    /// cursor; callers decorate other faults with diagnostic scope and detail.
     pub fn builder(
         &self,
         protocol: crate::Protocol,
@@ -191,11 +200,16 @@ impl CursorDecodeFault {
     ) -> crate::AccountErrorBuilder {
         // An enterprise user expects unreadable durable state to be rebuilt,
         // including dependent backfill state, rather than blamed on the server.
-        // A readable token filed under another scope needs only that scope reset.
+        // A readable token filed under another scope needs only that scope
+        // reset, and so does a layout its provider declared scope-local: a user
+        // should not wait for a whole account because one folder's saved
+        // position changed shape.
         let cause = match self {
-            Self::ScopeMismatch { scope } => crate::StateCause::CursorInvalid {
-                scope: scope.clone(),
-            },
+            Self::ScopeMismatch { scope } | Self::RetiredScope { scope } => {
+                crate::StateCause::CursorInvalid {
+                    scope: scope.clone(),
+                }
+            }
             Self::ProtocolMismatch
             | Self::FutureVersion
             | Self::RetiredVersion
@@ -208,23 +222,139 @@ impl CursorDecodeFault {
     }
 }
 
-impl OpaqueChangeState {
-    /// Open only the expected protocol and exact supported payload layout.
-    pub fn open(
+/// The payload-owned halves of a stored cursor. `advanced_through` has no
+/// version of its own: the payload version covers both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadParts {
+    pub bytes: Vec<u8>,
+    pub advanced_through: Option<OpaqueProgressBytes>,
+}
+
+/// Rewrites a payload from one version to the next. Pure: every read of the
+/// stored cursor repeats it until a checkpoint is written at the current
+/// version. `None` means the input is unreadable under the version it declares.
+pub type PayloadMigration = fn(&CursorScope, PayloadParts) -> Option<PayloadParts>;
+
+/// What one payload version bump did to state stored under the version before it.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum PayloadBump {
+    /// Only the layout changed, and the old bytes hold everything the new
+    /// layout needs.
+    Migrate(PayloadMigration),
+    /// The position cannot be carried over, but every object id and every
+    /// other scope's state is still valid. Dependent backfill rows survive.
+    ResetScope,
+    /// Ids or other state shared beyond this scope changed meaning, so the
+    /// consumer's stored ids must be minted again.
+    ResetAccount,
+}
+
+/// Classifies the bump from the given version to the next one, for a cursor
+/// of the given scope. Must be deterministic. Answer
+/// [`PayloadBump::ResetAccount`] for every version not listed.
+pub type PayloadHistory = fn(PayloadVersion, &CursorScope) -> PayloadBump;
+
+/// A provider's payload layout: the version it writes, and what each earlier
+/// version means. Every decode door of a provider opens through one schema, so
+/// no two of them can disagree about a retired cursor.
+#[derive(Debug, Clone, Copy)]
+pub struct PayloadSchema {
+    protocol: ProtocolKind,
+    current: PayloadVersion,
+    history: PayloadHistory,
+}
+
+/// A payload at the current version, borrowed unless it was migrated. It is a
+/// view: the stored cursor keeps its own bytes and version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadView<'a> {
+    pub bytes: Cow<'a, [u8]>,
+    pub advanced_through: Option<Cow<'a, OpaqueProgressBytes>>,
+}
+
+impl PayloadSchema {
+    /// A schema under which every retired version resets the account.
+    #[must_use]
+    pub const fn new(protocol: ProtocolKind, current: PayloadVersion) -> Self {
+        Self {
+            protocol,
+            current,
+            history: |_, _| PayloadBump::ResetAccount,
+        }
+    }
+
+    /// Declare what the bumps before the current version meant.
+    #[must_use]
+    pub const fn with_history(mut self, history: PayloadHistory) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// Open a stored cursor at the current version.
+    pub fn open<'a>(&self, cursor: &'a ChangeCursor) -> Result<PayloadView<'a>, CursorDecodeFault> {
+        self.open_state(
+            &cursor.scope,
+            &cursor.server_state,
+            cursor.advanced_through.as_ref(),
+        )
+    }
+
+    /// [`Self::open`] for a caller holding the cursor's parts.
+    ///
+    /// The whole span of bumps is judged before any migration runs: one
+    /// account reset outranks every scope reset, and either outranks a
+    /// migration. A layout-only bump therefore never hides the id change that
+    /// followed it. A migration that cannot read its input is `Malformed`,
+    /// since unreadable bytes say nothing about which other state they affect.
+    pub fn open_state<'a>(
         &self,
-        protocol: ProtocolKind,
-        version: PayloadVersion,
-    ) -> Result<&[u8], CursorDecodeFault> {
-        if self.protocol != protocol {
+        scope: &CursorScope,
+        state: &'a OpaqueChangeState,
+        advanced_through: Option<&'a OpaqueProgressBytes>,
+    ) -> Result<PayloadView<'a>, CursorDecodeFault> {
+        if state.protocol != self.protocol {
             return Err(CursorDecodeFault::ProtocolMismatch);
         }
-        if self.envelope_version > version {
+        if state.envelope_version > self.current {
             return Err(CursorDecodeFault::FutureVersion);
         }
-        if self.envelope_version < version {
-            return Err(CursorDecodeFault::RetiredVersion);
+        if state.envelope_version == self.current {
+            return Ok(PayloadView {
+                bytes: Cow::Borrowed(&state.bytes),
+                advanced_through: advanced_through.map(Cow::Borrowed),
+            });
         }
-        Ok(&self.bytes)
+        let bumps = || {
+            (state.envelope_version.get()..self.current.get())
+                .map(|from| (self.history)(PayloadVersion::new(from), scope))
+        };
+        let mut reset_scope = false;
+        for bump in bumps() {
+            match bump {
+                PayloadBump::ResetAccount => return Err(CursorDecodeFault::RetiredVersion),
+                PayloadBump::ResetScope => reset_scope = true,
+                PayloadBump::Migrate(_) => {}
+            }
+        }
+        if reset_scope {
+            return Err(CursorDecodeFault::RetiredScope {
+                scope: scope.clone(),
+            });
+        }
+        let mut parts = PayloadParts {
+            bytes: state.bytes.clone(),
+            advanced_through: advanced_through.cloned(),
+        };
+        for bump in bumps() {
+            if let PayloadBump::Migrate(migrate) = bump {
+                parts = migrate(scope, parts).ok_or(CursorDecodeFault::Malformed)?;
+            }
+        }
+        Ok(PayloadView {
+            bytes: Cow::Owned(parts.bytes),
+            advanced_through: parts.advanced_through.map(Cow::Owned),
+        })
     }
 }
 
@@ -400,6 +530,9 @@ mod tests {
             CursorDecodeFault::ProtocolMismatch,
             CursorDecodeFault::FutureVersion,
             CursorDecodeFault::RetiredVersion,
+            CursorDecodeFault::RetiredScope {
+                scope: CursorScope::Account,
+            },
             CursorDecodeFault::Malformed,
             CursorDecodeFault::ScopeMismatch {
                 scope: CursorScope::Account,
@@ -411,7 +544,10 @@ mod tests {
                 .scope(ErrorScope::Cursor(CursorScope::Account))
                 .try_build()
                 .expect("valid cursor classification");
-            let expected = if matches!(fault, CursorDecodeFault::ScopeMismatch { .. }) {
+            let expected = if matches!(
+                fault,
+                CursorDecodeFault::ScopeMismatch { .. } | CursorDecodeFault::RetiredScope { .. }
+            ) {
                 EngineDirective::RestartScope(CursorScope::Account)
             } else {
                 EngineDirective::SchemaIncompatible
@@ -420,29 +556,122 @@ mod tests {
         }
     }
 
+    fn payload_cursor(scope: CursorScope, version: u32, bytes: &[u8]) -> ChangeCursor {
+        ChangeCursor {
+            scope,
+            server_state: OpaqueChangeState {
+                protocol: ProtocolKind::Imap,
+                envelope_version: PayloadVersion::new(version),
+                bytes: bytes.to_vec(),
+            },
+            advanced_through: Some(OpaqueProgressBytes(bytes.to_vec())),
+            envelope_version: TraitEnvelopeVersion::new(CHANGE_CURSOR_ENVELOPE_VERSION),
+        }
+    }
+
     #[test]
-    fn opaque_payload_open_checks_protocol_before_exact_layout() {
-        let mut state = OpaqueChangeState {
-            protocol: ProtocolKind::Imap,
-            envelope_version: PayloadVersion::new(2),
-            bytes: vec![7],
-        };
+    fn a_schema_checks_protocol_before_version_and_retires_to_account_by_default() {
+        let cursor = payload_cursor(CursorScope::Account, 2, &[7]);
+        let schema = |protocol, version| PayloadSchema::new(protocol, PayloadVersion::new(version));
+        let current = schema(ProtocolKind::Imap, 2);
+        let view = current.open(&cursor).expect("current version");
+        assert!(matches!(view.bytes, Cow::Borrowed([7])));
         assert_eq!(
-            state.open(ProtocolKind::Imap, PayloadVersion::new(2)),
-            Ok(&[7][..])
+            view.advanced_through.as_deref(),
+            cursor.advanced_through.as_ref()
         );
+        for (schema, fault) in [
+            (
+                schema(ProtocolKind::Graph, 1),
+                CursorDecodeFault::ProtocolMismatch,
+            ),
+            (
+                schema(ProtocolKind::Imap, 1),
+                CursorDecodeFault::FutureVersion,
+            ),
+            (
+                schema(ProtocolKind::Imap, 3),
+                CursorDecodeFault::RetiredVersion,
+            ),
+        ] {
+            assert_eq!(schema.open(&cursor), Err(fault));
+        }
+    }
+
+    /// Bumps of the test schema, by the version they leave: 1 changed ids, 2
+    /// invalidated calendar positions only, 3 and 4 changed layout alone.
+    fn test_history(from: PayloadVersion, scope: &CursorScope) -> PayloadBump {
+        fn append(parts: PayloadParts, tag: u8) -> PayloadParts {
+            let mut parts = parts;
+            parts.bytes.push(tag);
+            if let Some(progress) = &mut parts.advanced_through {
+                progress.0.push(tag);
+            }
+            parts
+        }
+        match from.get() {
+            2 if matches!(scope, CursorScope::Type(ObjectType::CalendarEvent)) => {
+                PayloadBump::ResetScope
+            }
+            2 => PayloadBump::Migrate(|_, parts| Some(parts)),
+            3 => {
+                PayloadBump::Migrate(|_, parts| (!parts.bytes.is_empty()).then(|| append(parts, 4)))
+            }
+            4 => PayloadBump::Migrate(|_, parts| Some(append(parts, 5))),
+            _ => PayloadBump::ResetAccount,
+        }
+    }
+
+    #[test]
+    fn a_retired_payload_takes_the_strongest_meaning_of_the_bumps_it_crossed() {
+        let schema = PayloadSchema::new(ProtocolKind::Imap, PayloadVersion::new(5))
+            .with_history(test_history);
+        let mail = CursorScope::Type(ObjectType::Email);
+        let calendar = CursorScope::Type(ObjectType::CalendarEvent);
+
+        // Layout-only bumps run in order over both halves, and leave the
+        // stored cursor alone.
+        let stored = payload_cursor(mail.clone(), 2, &[9]);
+        let before = stored.clone();
+        let view = schema.open(&stored).expect("migrated");
+        assert_eq!(&*view.bytes, &[9, 4, 5]);
         assert_eq!(
-            state.open(ProtocolKind::Graph, PayloadVersion::new(1)),
-            Err(CursorDecodeFault::ProtocolMismatch)
+            view.advanced_through.as_deref(),
+            Some(&OpaqueProgressBytes(vec![9, 4, 5]))
         );
+        assert_eq!(stored, before);
+
+        // A scope reset outranks the migrations after it, for its scope only.
         assert_eq!(
-            state.open(ProtocolKind::Imap, PayloadVersion::new(1)),
-            Err(CursorDecodeFault::FutureVersion)
+            schema.open(&payload_cursor(calendar.clone(), 2, &[9])),
+            Err(CursorDecodeFault::RetiredScope {
+                scope: calendar.clone()
+            })
         );
-        state.envelope_version = PayloadVersion::new(1);
+        assert!(schema.open(&payload_cursor(calendar, 3, &[9])).is_ok());
+
+        // An id change is never hidden by the milder bumps after it, and an
+        // unlisted version resets the account.
+        for version in [0, 1] {
+            assert_eq!(
+                schema.open(&payload_cursor(mail.clone(), version, &[9])),
+                Err(CursorDecodeFault::RetiredVersion)
+            );
+        }
+        // Nor does an account reset lose to a scope reset it follows.
+        let later_ids = PayloadSchema::new(ProtocolKind::Imap, PayloadVersion::new(3))
+            .with_history(|from, _| match from.get() {
+                1 => PayloadBump::ResetScope,
+                _ => PayloadBump::ResetAccount,
+            });
         assert_eq!(
-            state.open(ProtocolKind::Imap, PayloadVersion::new(2)),
+            later_ids.open(&payload_cursor(mail.clone(), 1, &[9])),
             Err(CursorDecodeFault::RetiredVersion)
+        );
+
+        assert_eq!(
+            schema.open(&payload_cursor(mail, 3, &[])),
+            Err(CursorDecodeFault::Malformed)
         );
     }
 

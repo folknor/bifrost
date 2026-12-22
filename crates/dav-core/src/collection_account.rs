@@ -3,6 +3,7 @@
 
 use std::{collections::HashSet, marker::PhantomData, time::Instant};
 
+use bifrost_types::cursor::PayloadSchema;
 use bifrost_types::*;
 use futures::{Future, FutureExt, StreamExt, stream};
 
@@ -209,20 +210,23 @@ impl<D: Dialect> DavCollectionAccount<D> {
                 .builder(D::DAV.protocol(), AccountOperation::SyncChanges)
                 .scope(ErrorScope::Cursor(cursor.scope.clone()))
         };
-        let bytes = cursor
-            .server_state
-            .open(D::PROTOCOL_KIND, PayloadVersion::new(D::CURSOR_VERSION))
+        // Version 1 named resources relative to the request URL. Its ids are
+        // disowned, so the default meaning of a retired version (reset the
+        // account) is the right one for it.
+        let view = PayloadSchema::new(D::PROTOCOL_KIND, PayloadVersion::new(D::CURSOR_VERSION))
+            .open(cursor)
             .map_err(|fault| {
                 scoped(fault)
                     .try_build()
                     .expect("valid cursor header fault")
             })?;
-        let decoded = decode_snapshot(D::CURSOR_MAGIC, D::DAV.label(), bytes).map_err(|error| {
-            scoped(CursorDecodeFault::Malformed)
-                .text(DiagnosticText::support_only(error))
-                .try_build()
-                .expect("valid malformed cursor")
-        })?;
+        let decoded =
+            decode_snapshot(D::CURSOR_MAGIC, D::DAV.label(), &view.bytes).map_err(|error| {
+                scoped(CursorDecodeFault::Malformed)
+                    .text(DiagnosticText::support_only(error))
+                    .try_build()
+                    .expect("valid malformed cursor")
+            })?;
         // Native ids and bytes stay unchanged. Folder scopes cross-check the
         // payload collection; legacy Type scopes have no URL to compare.
         #[allow(clippy::unwrap_in_result)]

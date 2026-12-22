@@ -22,7 +22,9 @@
 //!
 //! This closes the at-least-once gap an eager engine-side write would
 //! open: a crash between broadcast and the consumer's write re-walks the
-//! partition on restart, so no inventory page is lost. A fixed plan
+//! partition on restart, so no inventory page is lost. A plan of one
+//! partition continues at the position the provider reported by the furthest
+//! acknowledged page, if it reported one (`WalkProgress`); any other fixed plan
 //! restarts from its first partition; an open-ended page walk resumes from
 //! the furthest acknowledged row, past its window only when that row's batch
 //! closed the window (`partitioner::WindowMark`). An eager write
@@ -234,6 +236,35 @@ impl LiveSupersedes {
     }
 }
 
+/// How far one partition walk has PUBLISHED, and whether anything it published
+/// was degraded. Carried across calls of [`BackfillRunner::run_partition`] that
+/// belong to the same walk, so a pause continues it instead of listing the
+/// partition again; the default starts at the partition's beginning.
+///
+/// A page the runner still held when the walk stopped is not in here. The
+/// degraded verdict is, because a continued stream knows nothing of what an
+/// earlier one could not represent: without it the walk could report itself
+/// clean, and its completion marker land while the page declaring the debt was
+/// never acknowledged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalkProgress {
+    position: Option<bifrost_types::OpaqueProgressBytes>,
+    items_done: u64,
+    degraded: bool,
+}
+
+impl WalkProgress {
+    /// A walk that continues after a stored, acknowledged row. The debt of its
+    /// prefix reached the ledger with that row, so it is not degraded here.
+    pub(crate) fn resuming(position: bifrost_types::OpaqueProgressBytes, items_done: u64) -> Self {
+        Self {
+            position: Some(position),
+            items_done,
+            degraded: false,
+        }
+    }
+}
+
 /// One partition's runner.
 pub struct BackfillRunner;
 
@@ -288,9 +319,11 @@ impl PartitionVerdict {
 /// Outcome for one partition pass. Counts never imply exhaustion or coverage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillPartitionOutcome {
-    /// Inventory entries and explicit removals before the supersedes filter.
+    /// Inventory entries and explicit removals before the supersedes filter,
+    /// including those of the prefix a continued walk resumed after.
     pub seen: u64,
-    /// Entries forwarded after filtering, excluding explicit removals.
+    /// Entries this call forwarded after filtering, excluding explicit
+    /// removals.
     pub kept: u64,
     /// The sole enumeration and coverage verdict.
     pub verdict: PartitionVerdict,
@@ -331,6 +364,9 @@ impl BackfillRunner {
         // ONE reading for all of them, or a loss in an earlier window would be
         // adopted as the next window's baseline.
         undelivered_before: crate::cursor::UndeliveredMark,
+        // Where this walk stands, updated as its pages are published. A caller
+        // re-running an interrupted partition of the same walk passes it back.
+        progress: &mut WalkProgress,
     ) -> Result<BackfillPartitionOutcome, Error> {
         if let Some(pass) = &admission
             && !publisher.shares_bound_ledger(pass.bound())
@@ -344,13 +380,31 @@ impl BackfillRunner {
         let partition_key = partition_key(&partition);
         // Bound barrier batches and completion proofs to the partition requested.
         let requested = bifrost_types::CoverageDomain::for_partition(scope.clone(), &partition);
-        let mut stream = match &publisher.backfill_sighting_repair {
-            Some(crate::delivery::BackfillSightingRepair::InstalledView(cursor)) => {
-                account.rebaseline_stream(cursor)
-            }
-            _ => account.inventory_partition_stream(scope.clone(), partition),
+        // A walk with nothing to continue from starts over, count and verdict
+        // included. An installed-view walk reads another enumeration than the
+        // partition's, which no position belongs to.
+        let installed_view = match &publisher.backfill_sighting_repair {
+            Some(crate::delivery::BackfillSightingRepair::InstalledView(cursor)) => Some(cursor),
+            _ => None,
         };
-        let mut seen_total: u64 = 0;
+        if progress.position.is_none() || installed_view.is_some() {
+            *progress = WalkProgress::default();
+        }
+        let mut resumed = progress.position.is_some();
+        let mut stream = match (installed_view, progress.position.clone()) {
+            (Some(cursor), _) => account.rebaseline_stream(cursor),
+            (None, Some(position)) => {
+                account.inventory_partition_resume(scope.clone(), partition.clone(), position)
+            }
+            (None, None) => account.inventory_partition_stream(scope.clone(), partition.clone()),
+        };
+        // The latest position the provider reported. A page is published with
+        // it only once the next event arrived, so it never runs ahead of what
+        // the page's acknowledgement vouches for; carrying an older one lists
+        // ground again, which is safe.
+        let mut position = progress.position.clone();
+        let mut opened = false;
+        let mut seen_total: u64 = progress.items_done;
         let mut kept_total: u64 = 0;
         let mut scope_walk = ScopeWalkStep::RequestNextPartition;
         let mut end = None;
@@ -416,6 +470,15 @@ impl BackfillRunner {
                     () = publisher.coverage.fence_moved(&scope, walk_fence) => return Err(Error::Superseded),
                     resumed = pass.resume() => resumed.map_err(capacity_error)?,
                 }
+                // A rebaseline sweep can begin while the permit was away. It
+                // moves only the observation epoch, which the fence arm does
+                // not see, and every page from here on would be refused.
+                if !publisher
+                    .coverage
+                    .observation_is_current(&scope, walk_fence)
+                {
+                    return Err(Error::Superseded);
+                }
             }
             let next = tokio::select! {
                 biased;
@@ -423,6 +486,50 @@ impl BackfillRunner {
                 next = stream.next() => next,
             };
             let Some(event) = next else { break };
+            match &event {
+                bifrost_types::InventoryEvent::Position(reported) => {
+                    position = Some(reported.clone());
+                    opened = true;
+                    continue;
+                }
+                // Nothing of the resumed stream was used, so the same call
+                // walks the partition whole: a dead position costs a request,
+                // never an attempt that fails on it again.
+                bifrost_types::InventoryEvent::PositionRefused if resumed && !opened => {
+                    tracing::info!(
+                        target: "bifrost.sync.backfill",
+                        scope = ?scope,
+                        "the account cannot continue from the stored position; walking the \
+                         partition from its start"
+                    );
+                    *progress = WalkProgress::default();
+                    resumed = false;
+                    position = None;
+                    seen_total = 0;
+                    stream = account.inventory_partition_stream(scope.clone(), partition.clone());
+                    continue;
+                }
+                bifrost_types::InventoryEvent::PositionRefused => {
+                    if let Some(page) = held.take() {
+                        flush_debt(
+                            page,
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            progress,
+                            position.take(),
+                        )
+                        .await;
+                    }
+                    let error = refused_mid_walk(&scope);
+                    delivery.publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+                    return Err(Error::Account(error));
+                }
+                bifrost_types::InventoryEvent::Batch(_) => opened = true,
+                _ => {}
+            }
             // Publish the held page before judging its successor, even
             // when the new batch breaks the provider contract.
             // A barrier must observe the last accepted checkpoint.
@@ -436,6 +543,8 @@ impl BackfillRunner {
                     &mut admission,
                     &mut walk,
                     PageClaim::Debt,
+                    progress,
+                    position.clone(),
                 )
                 .await?;
             }
@@ -446,7 +555,17 @@ impl BackfillRunner {
                     // A rejected completion or provider termination still
                     // owes the last data page, without proof of completion.
                     if let Some(page) = held.take() {
-                        flush_debt(page, &mint, publisher, live, &mut admission, &mut walk).await;
+                        flush_debt(
+                            page,
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            progress,
+                            position.take(),
+                        )
+                        .await;
                     }
                     if let Error::Account(error) = &error {
                         delivery
@@ -460,6 +579,9 @@ impl BackfillRunner {
                     let seen = u64::try_from(batch.items.len().saturating_add(batch.removed.len()))
                         .unwrap_or(u64::MAX);
                     seen_total = seen_total.saturating_add(seen);
+                    publisher
+                        .coverage
+                        .note_backfill_progress(&scope, seen_total);
                     let (kept, kept_removed) =
                         filter_inventory_supersedes(&batch.items, &batch.removed, live);
                     let kept_count = u64::try_from(kept.len()).unwrap_or(u64::MAX);
@@ -551,6 +673,8 @@ impl BackfillRunner {
                             &mut admission,
                             &mut walk,
                             PageClaim::Debt,
+                            progress,
+                            position.clone(),
                         )
                         .await?;
                     }
@@ -569,9 +693,14 @@ impl BackfillRunner {
                     // users expect an emptied folder to finish syncing.
                     // Send a terminal proof carrier through the same ack path
                     // as a data page, preserving selection and delivery fences.
+                    // A continued walk with nothing left to list sends one too.
+                    // It carries no proof, but its row records that the walk
+                    // reached the end, which is what lets the next one start
+                    // over for debt only a covering walk can close.
                     if held.is_none()
-                        && completion.coverage.is_complete()
-                        && extent == super::extent::TerminalExtent::Proves
+                        && (resumed
+                            || completion.coverage.is_complete()
+                                && extent == super::extent::TerminalExtent::Proves)
                     {
                         held = Some(HeldPage {
                             batch: bifrost_types::InventoryBatch {
@@ -587,9 +716,14 @@ impl BackfillRunner {
                             seen_total,
                         });
                     }
-                    // Wider completions ride the last data page debt-only.
+                    // Wider completions ride the last data page debt-only, and
+                    // so does a continued walk's: its report names the whole
+                    // partition while it walked only what follows its position,
+                    // and debt behind that position was not looked at again.
                     if let Some(page) = held.take() {
-                        let claim = if extent == super::extent::TerminalExtent::Proves {
+                        let claim = if resumed {
+                            PageClaim::TerminalDebt(&completion.coverage)
+                        } else if extent == super::extent::TerminalExtent::Proves {
                             PageClaim::Terminal(&completion.coverage)
                         } else {
                             tracing::warn!(
@@ -600,8 +734,17 @@ impl BackfillRunner {
                             );
                             PageClaim::TerminalDebt(&completion.coverage)
                         };
-                        page.publish(&mint, publisher, live, &mut admission, &mut walk, claim)
-                            .await?;
+                        page.publish(
+                            &mint,
+                            publisher,
+                            live,
+                            &mut admission,
+                            &mut walk,
+                            claim,
+                            progress,
+                            position.clone(),
+                        )
+                        .await?;
                     }
                     if !completion.coverage.is_complete() && !verdict.crossed() {
                         // The terminal summary has no checkpoint of its own to
@@ -640,9 +783,12 @@ impl BackfillRunner {
                 &mut admission,
                 &mut walk,
                 PageClaim::Debt,
+                progress,
+                position,
             )
             .await?;
         }
+        let degraded = walk.degraded() || progress.degraded;
         // Every completion sets `end` before its `break`, so `None` here means
         // the stream ended with neither `Done` nor `Terminated`. Nothing proved
         // how far the enumeration got, so the partition is incomplete whatever
@@ -664,12 +810,10 @@ impl BackfillRunner {
                 PartitionVerdict::StoppedAtBarrier
             } else {
                 match end {
-                    Some(bifrost_types::PartitionEnd::Exhausted) => PartitionVerdict::Exhausted {
-                        degraded: walk.degraded(),
-                    },
-                    Some(_) => PartitionVerdict::MoreBeyond {
-                        degraded: walk.degraded(),
-                    },
+                    Some(bifrost_types::PartitionEnd::Exhausted) => {
+                        PartitionVerdict::Exhausted { degraded }
+                    }
+                    Some(_) => PartitionVerdict::MoreBeyond { degraded },
                     None => PartitionVerdict::EndedUnannounced,
                 }
             },
@@ -699,6 +843,7 @@ impl HeldPage {
     /// Forward the page as a synthetic Batch carrying a BackfillCheckpoint.
     /// Durable persistence awaits the consumer ack (see module docs); the
     /// runner never writes to CheckpointStore.
+    #[allow(clippy::too_many_arguments)]
     async fn publish(
         self,
         mint: &PageMint,
@@ -707,6 +852,9 @@ impl HeldPage {
         admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
         walk: &mut InventoryWalk,
         claim: PageClaim<'_>,
+        progress: &mut WalkProgress,
+        // Where the provider can continue after this page, as last reported.
+        position: Option<bifrost_types::OpaqueProgressBytes>,
     ) -> Result<(), Error> {
         // FLOW CONTROL, and it belongs exactly here: after the page has been
         // read off the provider stream and BEFORE it is registered. Parking
@@ -764,8 +912,9 @@ impl HeldPage {
         let bf = BackfillCheckpoint {
             scope: mint.scope.clone(),
             partition: mint.partition.clone(),
-            progress_marker: Some(crate::backfill::partitioner::WindowMark::marker(
+            progress_marker: Some(crate::backfill::partitioner::WindowMark::marker_at(
                 closes_window,
+                position.as_ref(),
             )),
             progress: BackfillProgress {
                 items_done: self.seen_total,
@@ -803,6 +952,11 @@ impl HeldPage {
             record_refused_debt(publisher, claim).await;
             return Err(error);
         }
+        *progress = WalkProgress {
+            position,
+            items_done: self.seen_total,
+            degraded: progress.degraded || walk.degraded(),
+        };
         Ok(())
     }
 }
@@ -817,7 +971,6 @@ async fn arm_sighting_repair(
     has_entries: bool,
 ) -> Result<(), Error> {
     if publisher.backfill_sighting_repair.is_some() && has_entries {
-        publisher.coverage.note_backfill_sighting(&mint.scope);
         publisher
             .writer
             .ensure_rebaseline_demand(
@@ -877,6 +1030,7 @@ async fn reserve_page(
 /// Publish a held page debt-only on a path that is already failing the
 /// partition with its own error, which is the one reported. A refused flush
 /// leaves the attempt incomplete, and the partition is re-walked.
+#[allow(clippy::too_many_arguments)]
 async fn flush_debt(
     page: HeldPage,
     mint: &PageMint,
@@ -884,13 +1038,41 @@ async fn flush_debt(
     live: &LiveSupersedes,
     admission: &mut Option<crate::engine::backfill_bound::BackfillAdmission<'_>>,
     walk: &mut InventoryWalk,
+    progress: &mut WalkProgress,
+    position: Option<bifrost_types::OpaqueProgressBytes>,
 ) {
     if let Err(error) = page
-        .publish(mint, publisher, live, admission, walk, PageClaim::Debt)
+        .publish(
+            mint,
+            publisher,
+            live,
+            admission,
+            walk,
+            PageClaim::Debt,
+            progress,
+            position,
+        )
         .await
     {
         tracing::warn!(%error, "could not publish the held inventory page");
     }
+}
+
+/// `PositionRefused` answers a resume before anything else is sent. Anywhere
+/// else it would leave it open which pages of the stream still stand.
+fn refused_mid_walk(scope: &CursorScope) -> bifrost_types::AccountError {
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Internal(
+        bifrost_types::InternalCause::new(
+            bifrost_types::InternalErrorKind::AccountContract,
+            Some(bifrost_types::DiagnosticText::support_only(
+                "an inventory stream refused a position it was not opened with",
+            )),
+        ),
+    ))
+    .operation(bifrost_types::AccountOperation::SyncInventory)
+    .scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
+    .try_build()
+    .expect("valid inventory contract error")
 }
 
 fn filter_inventory_supersedes<'a>(
@@ -1022,6 +1204,7 @@ mod tests {
             coverage.scope_fence(&scope),
             None,
             at_start,
+            &mut WalkProgress::default(),
         )
         .await
         .expect("the partition runs");
@@ -1033,6 +1216,160 @@ mod tests {
             }
         }
         assert_eq!(pages, 2);
+    }
+
+    /// Two calls of one walk, as a pause makes them. The first page declares an
+    /// unreadable object and the connection then drops. The second call
+    /// continues after it, and its stream knows nothing of the object, so the
+    /// walk's own verdict has to survive: a clean one would publish the
+    /// completion marker while the page declaring the debt may never be
+    /// acknowledged. Nor does the continued part prove the partition its
+    /// completion names.
+    ///
+    /// Ablations: dropping `degraded` from `WalkProgress` reports the second
+    /// call clean; claiming `Terminal` for a resumed walk makes it prove.
+    #[tokio::test]
+    async fn a_continued_walk_keeps_its_verdict_and_proves_nothing() {
+        use bifrost_types::{
+            CoverageDomain, InventoryBatch, InventoryCompletion, InventoryCoverageReport,
+            InventoryEvent, InventoryObligation, OpaqueProgressBytes, PageBoundary, PageCheckpoint,
+            PartitionEnd,
+        };
+        let scope = CursorScope::Account;
+        let coverage = Arc::new(crate::cursor::PendingCoverage::new());
+        let (boundary, _view) = crate::cancel::Boundary::new();
+        let (priority, _p) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+        let (bandwidth, _b) = tokio::sync::watch::channel(None);
+        let control = crate::control::SyncControl::new_with_publications(
+            bifrost_types::AccountId("continued".into()),
+            boundary,
+            priority,
+            bandwidth,
+            Arc::clone(&coverage),
+        );
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(8));
+        let mut receiver = delivery.subscribe(control.clone());
+        let publisher = crate::delivery::PagePublisher::new(
+            Arc::clone(&delivery),
+            control,
+            crate::engine::writer::WriterHandle::closed(),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let clean = InventoryCoverageReport::complete(CoverageDomain::full(scope.clone()));
+        let page = |id: &str, coverage: InventoryCoverageReport| {
+            InventoryEvent::Batch(InventoryBatch {
+                items: vec![entry(id)],
+                removed: Vec::new(),
+                page_boundary: PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: PageCheckpoint::None,
+                coverage,
+                identity: None,
+            })
+        };
+        let owing = InventoryCoverageReport::degraded(
+            CoverageDomain::full(scope.clone()),
+            vec![InventoryObligation::Object {
+                key: bifrost_types::ObligationKey(b"x".to_vec()),
+                id: ObjectId("x".into()),
+                error: crate::test_common::close_refused(),
+                repair: Vec::new(),
+            }],
+        );
+        let first = vec![
+            page("a", owing),
+            InventoryEvent::Position(OpaqueProgressBytes(b"A".to_vec())),
+            InventoryEvent::Terminated(crate::test_common::close_refused()),
+        ];
+        let rest = vec![
+            page("b", clean.clone()),
+            InventoryEvent::Done(InventoryCompletion::complete(
+                CoverageDomain::full(scope.clone()),
+                None,
+                PartitionEnd::Exhausted,
+            )),
+        ];
+        let mut account = crate::test_common::StubAccount::new(vec![scope.clone()]);
+        account.partition_hook = Some(Arc::new(move |_, _| first.clone()));
+        account.partition_resume_hook = Some(Arc::new(move |_| rest.clone()));
+        let mut progress = WalkProgress::default();
+        let mut outcomes = Vec::new();
+        for _ in 0..2 {
+            outcomes.push(
+                BackfillRunner::run_partition(
+                    &account,
+                    scope.clone(),
+                    InventoryPartition::Full,
+                    &LiveSupersedes::new(),
+                    bifrost_types::TraitEnvelopeVersion::new(1),
+                    &publisher,
+                    coverage.next_generation(),
+                    None,
+                    coverage.scope_fence(&scope),
+                    None,
+                    coverage.undelivered_watermark(&scope),
+                    &mut progress,
+                )
+                .await,
+            );
+        }
+        assert!(outcomes[0].is_err());
+        assert_eq!(
+            *account.resumed_from.lock().unwrap(),
+            [OpaqueProgressBytes(b"A".to_vec())]
+        );
+        let outcome = outcomes[1].as_ref().expect("the walk ends");
+        assert_eq!(
+            outcome.verdict,
+            PartitionVerdict::Exhausted { degraded: true }
+        );
+        assert_eq!(outcome.seen, 2);
+        let mut last = None;
+        while let Ok(event) = receiver.try_recv() {
+            last = event.ack_token().cloned().or(last);
+        }
+        let crate::cursor::ClaimLookup::Apply(claim) = coverage.claim(last.expect("a page")) else {
+            panic!("the last page's claim is outstanding");
+        };
+        assert!(!claim.proves());
+
+        // With nothing left to list, the end still leaves a closed row.
+        account.partition_resume_hook = Some(Arc::new({
+            let scope = scope.clone();
+            move |_| {
+                vec![InventoryEvent::Done(InventoryCompletion::complete(
+                    CoverageDomain::full(scope.clone()),
+                    None,
+                    PartitionEnd::Exhausted,
+                ))]
+            }
+        }));
+        let mut progress = WalkProgress::resuming(OpaqueProgressBytes(b"end".to_vec()), 2);
+        BackfillRunner::run_partition(
+            &account,
+            scope.clone(),
+            InventoryPartition::Full,
+            &LiveSupersedes::new(),
+            bifrost_types::TraitEnvelopeVersion::new(1),
+            &publisher,
+            coverage.next_generation(),
+            None,
+            coverage.scope_fence(&scope),
+            None,
+            coverage.undelivered_watermark(&scope),
+            &mut progress,
+        )
+        .await
+        .expect("the walk ends");
+        let event = receiver.try_recv().expect("the end is published");
+        let Some(Checkpoint::Backfill(row)) = &event.checkpoint else {
+            panic!("a row closes the window: {event:?}");
+        };
+        assert_eq!(
+            crate::backfill::partitioner::WindowMark::of(row.progress_marker.as_ref()),
+            crate::backfill::partitioner::WindowMark::Closed
+        );
     }
 
     #[tokio::test]
@@ -1088,6 +1425,7 @@ mod tests {
         let live = LiveSupersedes::new();
         let mut admission = None;
         let mut walk = InventoryWalk::default();
+        let mut progress = WalkProgress::default();
         let publish = page.publish(
             &mint,
             &publisher,
@@ -1095,6 +1433,8 @@ mod tests {
             &mut admission,
             &mut walk,
             PageClaim::Debt,
+            &mut progress,
+            None,
         );
         tokio::pin!(publish);
         let request = tokio::select! {
@@ -1185,6 +1525,7 @@ mod tests {
             fence,
             None,
             undelivered,
+            &mut WalkProgress::default(),
         )
         .await;
         assert!(matches!(outcome, Err(Error::Superseded)), "{outcome:?}");

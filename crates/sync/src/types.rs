@@ -31,8 +31,12 @@ pub struct EngineConfig {
     /// `unsubscribe_push` and `reattach`, which answer `Error::AccountBusy`
     /// when it runs out.
     ///
+    /// Best-effort membership refreshes after scoped or deferred establishment
+    /// also get this budget. On timeout the engine keeps the established
+    /// cursor and any memberships already linked, and logs a warning.
+    ///
     /// Per step, not end to end, so a slow step cannot zero the next one. A
-    /// step that overruns fails its attempt with a retryable transport
+    /// required step that overruns fails its attempt with a retryable transport
     /// timeout: an enterprise user whose server hangs mid-reconnect expects a
     /// retry and then an error, not an account that stays frozen. It is how
     /// long the engine lets one step block the account's other reopen work,

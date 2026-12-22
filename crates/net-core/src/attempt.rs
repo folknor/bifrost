@@ -27,7 +27,10 @@ pub struct AttemptLedger {
     verdict: CommitEvidence,
 }
 
-/// Explicit authentication, quota and unsupported-method refusals prove no work.
+/// Treat authentication, quota and unsupported-method refusals as pre-commit.
+/// This assumes the quota gate runs before dispatch. A gateway could return
+/// 429 after an upstream commit, in which case replay could duplicate a write.
+/// Trusting the provider's quota response lets throttled sends retry.
 /// A 503 can follow a commit at an upstream server. Enterprise mail users must
 /// never duplicate a possibly committed write, but must be able to retry work
 /// proven not to have happened. Replayable attempts do not create ambiguity for

@@ -47,9 +47,10 @@ verdict, `CommitEvidence::{Unsent, Acknowledged, MayHaveCommitted}`. The
 send loop feeds it each attempt's resolved replay policy, across method
 rewrites too. DAV runs on the same loop and ledger.
 
-`is_proven_refusal` is the shared predicate: 401, 429, 405 and 501 prove the
-attempt did no work (authentication, quota, unsupported method). 503 does
-not: a gateway can return it after an upstream write committed.
+`is_proven_refusal` treats 401, 429, 405 and 501 as refusals before a
+commit. Retrying a 429 assumes the provider checks quota before dispatch.
+A gateway that returns 429 after an upstream commit risks a duplicate
+write. A 503 gives no assurance about a commit.
 `Error::proves_refusal` applies it to a finished error: true only when the
 target's answered status passes and no earlier attempt has a
 `MayHaveCommitted` verdict. A forward proxy's 407, an `AuthLost` with no
@@ -140,7 +141,7 @@ pub struct NetErrorContext {
     pub scope: Option<ErrorScope>,
 }
 
-pub fn into_account_error_with_throttle_scope(
+pub fn into_account_error(
     error: Error,
     ctx: NetErrorContext,
     policy: impl Into<HttpErrorPolicy>,

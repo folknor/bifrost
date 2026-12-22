@@ -189,10 +189,7 @@ pub(super) fn rebaseline_reason(
 }
 
 pub(super) fn inventory_resume_demand(cursor: &ChangeCursor) -> Option<crate::RebaselineReason> {
-    // IMAP resumes with the original MODSEQ so its live continuation still
-    // covers changes to the acknowledged prefix. Graph's nextLink alone
-    // gives no such guarantee. Require proof before trusting other providers.
-    (cursor.server_state.protocol != bifrost_types::ProtocolKind::Imap)
+    (!crate::inventory_walk::resume_covers_prefix(cursor))
         .then_some(crate::RebaselineReason::UntrustedInventoryResume)
 }
 
@@ -577,11 +574,7 @@ pub(in crate::engine) async fn run_establish(
         }
         // Only consume the previous failure's local hold after admission has
         // honored it; a stored row read must not erase retry pacing.
-        pacing.failed_keys = crate::throttle::declared_keys(
-            account,
-            account_id,
-            bifrost_types::ThrottleWork::Scope(&scope),
-        );
+        pacing.failed_keys = account.throttle_keys(account_id, bifrost_types::ThrottleWork::Scope(&scope));
         pacing.local_deadline = None;
         // The provider's decision, raced against shutdown and bounded by the
         // reopen step budget: callers hold the reopen lock, and a server that

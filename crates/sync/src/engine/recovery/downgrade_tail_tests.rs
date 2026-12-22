@@ -31,8 +31,12 @@ fn strategy_warnings(rx: &mut crate::ChangesReceiver) -> usize {
     let mut count = 0;
     while let Ok(event) = rx.try_recv() {
         if let SyncEvent::Warning(warning) = &*event.event
-            && matches!(warning.kind, bifrost_types::WarningKind::StrategyDowngraded)
+            && let bifrost_types::WarningKind::StrategyDowngraded(downgrade) = warning.kind
         {
+            assert_eq!(
+                downgrade,
+                bifrost_types::StrategyDowngrade::CondstoreToBasic
+            );
             count += 1;
         }
     }

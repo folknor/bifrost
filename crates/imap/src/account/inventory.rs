@@ -828,14 +828,18 @@ async fn run_inventory(
         && let Some(reason) = qresync_warning.take()
     {
         tx.send(SyncEvent::Warning(
-            Warning::support_only(WarningKind::StrategyDowngraded, reason)
-                .with_strategy_downgrade(bifrost_types::StrategyDowngrade::QResyncToCondstore)
-                .with_scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
-                .with_protocol_detail(DiagnosticText::support_only(format!(
-                    "{:?}->{:?}",
-                    SyncStrategy::QResync,
-                    SyncStrategy::Condstore
-                ))),
+            Warning::support_only(
+                WarningKind::StrategyDowngraded(
+                    bifrost_types::StrategyDowngrade::QResyncToCondstore,
+                ),
+                reason,
+            )
+            .with_scope(bifrost_types::ErrorScope::Cursor(scope.clone()))
+            .with_protocol_detail(DiagnosticText::support_only(format!(
+                "{:?}->{:?}",
+                SyncStrategy::QResync,
+                SyncStrategy::Condstore
+            ))),
         ))
         .await
         .map_err(|_| ChannelDropped)?;

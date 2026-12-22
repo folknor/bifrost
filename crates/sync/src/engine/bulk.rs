@@ -377,7 +377,7 @@ impl SyncEngine {
                 _ = boundary.changed(), if cleanup => { continue; },
                 admitted = gate.admit_keys(crate::scheduler::WorkKind::Mutation, |account| {
                     if campaign.is_readback(index) {
-                        crate::throttle::declared_keys(account, account_id, bifrost_types::ThrottleWork::Objects(&remaining))
+                        account.throttle_keys(account_id, bifrost_types::ThrottleWork::Objects(&remaining))
                     } else {
                         campaign_keys(account, account_id, &remaining, campaign.operation())
                     }
@@ -431,7 +431,7 @@ impl SyncEngine {
                     };
                     let stamp =
                         Stamp::at_receipt(incarnation, &slot.cursors, scope.as_ref(), error);
-                    crate::recovery::observe_failure_throttles(&slot.throttles, account_id, error);
+                    slot.throttles.observe(account_id, error);
                     stamp
                 };
                 let on_progress = |update| progress.provider(action, true, update);
@@ -601,15 +601,9 @@ impl SyncEngine {
                     }
 
                     bifrost_types::SyncEvent::Done(_) => break,
-                    // Forwarded on the same channel the engine uses for its own
-                    // campaign warnings a few lines above. Gmail deliberately
-                    // interleaves a `StrategyDowngraded` warning ahead of its
-                    // batch when it cannot represent a requested flag, and
-                    // absorbing it here left that announcement nowhere. The
-                    // structural answer still rides on
-                    // `MutationSuccess::Downgraded`, so this is a second copy
-                    // rather than the only one - but a lane the producer
-                    // deliberately wrote to should not dead-end in the engine.
+                    // Forward UnsupportedFlags independently of per-id outcomes.
+                    // Graph warns before the request and Gmail after the batch,
+                    // even when Gmail could not send any of the requested flags.
                     bifrost_types::SyncEvent::Warning(warning) => {
                         slot.delivery.publish_warning(EventScope::Account, warning);
                     }

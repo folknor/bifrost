@@ -904,15 +904,18 @@ impl Account for GraphAccount {
 
     fn changes_stream(&self, cursor: ChangeCursor) -> AccountStream<SyncEvent<Change>> {
         let parsed = scope::GraphScope::parse(&cursor.scope);
-        // A decoded `PublicFolder` payload routes to the no-delta-token
-        // poll strategy; any other (or undecodable) cursor stays on the
-        // existing delta changes path. The cursor kind is unambiguous,
-        // so no routing-map check is needed - the routing rides in the
-        // payload.
-        if matches!(
-            cursor::decode_cursor(&cursor).map(|p| p.kind()),
-            Ok(cursor::GraphCursorKind::PublicFolder(_))
-        ) {
+        // A public-folder scope or payload routes to the no-delta-token poll,
+        // which reports an unreadable or mismatched cursor itself. The scope
+        // must decide too: the delta walk refuses every public-folder scope as
+        // unsupported, so a retired or damaged public-folder cursor sent there
+        // would stop the folder for good instead of rebuilding it. No
+        // routing-map check is needed - the routing rides in the payload.
+        if matches!(parsed, Ok(scope::GraphScope::PublicFolder { .. }))
+            || matches!(
+                cursor::decode_cursor(&cursor),
+                Ok(cursor::GraphCursorPayload::PublicFolder(_))
+            )
+        {
             return public_folder::public_folder_changes_stream(self.clone(), cursor, parsed);
         }
         changes::changes_stream_admitted(self.clone(), cursor, parsed)
@@ -2024,6 +2027,30 @@ mod tests {
         let mut mismatched = lost;
         mismatched.scope = CursorScope::Folder(foreign::public_folder_id("other"));
         assert!(!account.cursor_continuity_lost(&mismatched));
+    }
+
+    /// A public-folder cursor that does not open must reach the engine's
+    /// recovery. Routed by payload alone it fell to the delta walk, whose
+    /// `Unsupported` for the scope stopped the folder with no rebuild.
+    #[tokio::test]
+    async fn an_unreadable_public_folder_cursor_asks_for_a_rebuild() {
+        use bifrost_types::{EngineDirective, RecoveryClass};
+        use futures::StreamExt as _;
+        let account = account();
+        let mut retired = public_folder_cursor("AAMkPF=");
+        retired.server_state.envelope_version = bifrost_types::PayloadVersion::new(1);
+        let mut damaged = public_folder_cursor("AAMkPF=");
+        damaged.server_state.bytes = b"{".to_vec();
+        for cursor in [retired, damaged] {
+            let events: Vec<_> = account.changes_stream(cursor).collect().await;
+            let [SyncEvent::Terminated(error)] = events.as_slice() else {
+                panic!("an unreadable cursor terminates: {events:?}");
+            };
+            assert_eq!(
+                error.recovery(),
+                &RecoveryClass::Engine(EngineDirective::SchemaIncompatible)
+            );
+        }
     }
 
     #[tokio::test]

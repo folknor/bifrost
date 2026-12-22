@@ -63,8 +63,7 @@ impl RepairPacing {
         ctx: &RecoveryContext<'_>,
         error: &AccountError,
     ) {
-        let deadline =
-            crate::throttle::record_repair_throttle(&ctx.throttles, &ctx.account_id, error);
+        let deadline = ctx.throttles.observe(&ctx.account_id, error);
         self.local_deadline = self.local_deadline.max(deadline);
     }
 
@@ -80,11 +79,9 @@ impl RepairPacing {
             Vec::new()
         };
         if let (Some(account), Some(scope)) = (account, scope) {
-            keys.extend(crate::throttle::declared_keys(
-                account,
-                &ctx.account_id,
-                bifrost_types::ThrottleWork::Scope(scope),
-            ));
+            keys.extend(
+                account.throttle_keys(&ctx.account_id, bifrost_types::ThrottleWork::Scope(scope)),
+            );
         }
         let local = self
             .local_deadline
@@ -115,8 +112,7 @@ impl RepairPacing {
             let result = gate
                 .admit_recovery(crate::scheduler::WorkKind::Sync, account, |account| {
                     if let Some(scope) = scope {
-                        crate::throttle::declared_keys(
-                            account,
+                        account.throttle_keys(
                             &ctx.account_id,
                             bifrost_types::ThrottleWork::Scope(scope),
                         )

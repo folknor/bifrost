@@ -13,12 +13,12 @@ use super::kind::{
     AccessErrorKind, AccountErrorKind, AuthErrorKind, MailboxUnavailableKind, ProtocolErrorKind,
     RequestErrorKind, ResourceKind, ServerErrorKind, SyncStateErrorKind, TransportErrorKind,
 };
-use super::scope::{AccountOperation, ErrorScope, Protocol};
+use super::scope::{AccountOperation, Protocol};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum RecoveryClass {
-    /// The control wait ended with its account incarnation; do not retry it.
+    /// The account closed or its control wait ended. Stop without reporting a failure.
     Cancelled,
     Retry(RetryAdvice),
     Reconcile(ReconcileAdvice),
@@ -115,12 +115,23 @@ impl RecoveryClass {
         matches!(self, Self::Engine(_))
     }
 
+    /// Stop automatic work on either cancellation or permanent failure.
     #[must_use]
     pub fn is_terminal(&self) -> bool {
+        self.is_cancelled() || self.is_fatal()
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Permanent failures eligible for operator reporting via [`Fatal`].
+    #[must_use]
+    pub fn is_fatal(&self) -> bool {
         match self {
-            Self::Retry(_) | Self::Reconcile(_) | Self::Engine(_) => false,
-            Self::Cancelled
-            | Self::AuthLost
+            Self::Retry(_) | Self::Reconcile(_) | Self::Engine(_) | Self::Cancelled => false,
+            Self::AuthLost
             | Self::ProxyCredentialsRejected
             | Self::NeedsAdminConsent { .. }
             | Self::NeedsPolicyChange
@@ -534,12 +545,9 @@ pub enum RemediationAction {
     ReportBug,
 }
 
-/// Newtype carrying a terminal-class [`AccountError`]. Constructed only
-/// through [`Fatal::try_from`], which rejects any `AccountError` whose
-/// `RecoveryClass` is not terminal. Engine boundaries that specifically
-/// need "the engine has nothing more to try" (operator-notification
-/// queues, permanent-failure dashboards) consume this type so the
-/// type system enforces the precondition.
+/// A permanent failure for operator reporting. [`Fatal::try_from`] accepts
+/// only [`RecoveryClass::is_fatal`]. An enterprise user closing an account
+/// expects work to stop without a permanent failure on the dashboard.
 ///
 /// A `Fatal` may carry a partial-commit record: terminal means no automatic
 /// execution recovery remains, never that nothing happened. Standing effects
@@ -565,7 +573,7 @@ impl TryFrom<AccountError> for Fatal {
     type Error = AccountError;
 
     fn try_from(err: AccountError) -> Result<Self, Self::Error> {
-        if err.recovery().is_terminal() {
+        if err.recovery().is_fatal() {
             Ok(Self(err))
         } else {
             Err(err)
@@ -666,7 +674,6 @@ impl From<&str> for OperatorOverrideReason {
 // scan this entire chain because its diagnostic suffix has been excluded.
 pub(crate) fn derive(
     kind: &AccountErrorKind,
-    _scope: Option<&ErrorScope>,
     operation: Option<AccountOperation>,
     chain: &CauseChain,
     throttle_scope: Option<ThrottleScope>,
@@ -760,7 +767,6 @@ fn derive_internal(tx_state: TransmissionState, idempotent: bool) -> RecoveryCla
 pub(crate) fn suggest(
     kind: &AccountErrorKind,
     recovery: &RecoveryClass,
-    _scope: Option<&ErrorScope>,
     chain: &CauseChain,
 ) -> Option<RemediationAction> {
     // Keyed on the recovery, not only the kind: a partial-commit projection
@@ -1136,7 +1142,8 @@ fn retry_later(recovery: &RecoveryClass) -> Option<RemediationAction> {
 mod tests {
     use super::*;
     use crate::error::{
-        AttemptCause, InternalCause, InternalErrorKind, TransportCause, TransportErrorKind,
+        AttemptCause, ErrorScope, InternalCause, InternalErrorKind, TransportCause,
+        TransportErrorKind,
     };
 
     fn chain(cause: Cause) -> CauseChain {
@@ -1320,7 +1327,6 @@ mod tests {
     fn transport_unsent_retries_same_request() {
         let recovery = derive(
             &AccountErrorKind::Transport(super::super::kind::TransportErrorKind::Network),
-            None,
             Some(AccountOperation::Send),
             &transport_chain(TransmissionState::Unsent),
             None,
@@ -1342,7 +1348,6 @@ mod tests {
     fn non_idempotent_inflight_transport_reconciles() {
         let recovery = derive(
             &AccountErrorKind::Transport(super::super::kind::TransportErrorKind::Network),
-            None,
             Some(AccountOperation::Send),
             &transport_chain(TransmissionState::InFlight),
             None,
@@ -1365,7 +1370,6 @@ mod tests {
         // This case pins the read default for an in-flight transport drop.
         let recovery = derive(
             &AccountErrorKind::Transport(super::super::kind::TransportErrorKind::Network),
-            None,
             Some(AccountOperation::SyncChanges),
             &transport_chain(TransmissionState::InFlight),
             None,
@@ -1390,7 +1394,6 @@ mod tests {
             let derive_for = |state| {
                 derive(
                     &AccountErrorKind::Transport(super::super::kind::TransportErrorKind::Network),
-                    None,
                     Some(operation),
                     &transport_chain(state),
                     None,
@@ -1409,7 +1412,6 @@ mod tests {
     fn refresh_transient_retries_after_auth_refresh() {
         let recovery = derive(
             &AccountErrorKind::Authentication(AuthErrorKind::RefreshTransient),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Auth(crate::error::AuthCause::RefreshTransient)),
             None,
@@ -1431,7 +1433,6 @@ mod tests {
     fn admin_consent_is_terminal_with_needed_scope() {
         let recovery = derive(
             &AccountErrorKind::Authorization(AccessErrorKind::AdminConsentRequired),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Access(AccessCause::AdminConsentRequired {
                 needed: "mail.read",
@@ -1453,7 +1454,6 @@ mod tests {
     fn concurrency_conflict_retries_after_state_refresh() {
         let recovery = derive(
             &AccountErrorKind::ConcurrencyConflict,
-            None,
             Some(AccountOperation::UpdateFlags),
             &chain(Cause::State(StateCause::ConcurrencyConflict)),
             None,
@@ -1476,7 +1476,6 @@ mod tests {
         let recovery = derive(
             &AccountErrorKind::Request(RequestErrorKind::Malformed),
             None,
-            None,
             &chain(Cause::Request(crate::error::RequestCause::Malformed {
                 detail: crate::error::DiagnosticText::support_only("bad request"),
             })),
@@ -1492,7 +1491,6 @@ mod tests {
     fn protocol_partial_non_idempotent_reconciles() {
         let recovery = derive(
             &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
-            None,
             Some(AccountOperation::Send),
             &chain(Cause::Wire(crate::error::WireCause::Jmap(
                 crate::error::JmapMethod::ServerPartialFail,
@@ -1510,7 +1508,6 @@ mod tests {
         let hint = RetryHint::After(Duration::from_secs(5));
         let recovery = derive(
             &AccountErrorKind::Server(ServerErrorKind::RateLimited),
-            None,
             Some(AccountOperation::Search),
             &chain(Cause::Server(ServerCause::RateLimited {
                 throttle: Default::default(),
@@ -1537,7 +1534,6 @@ mod tests {
         let hint = RetryHint::After(Duration::from_secs(45));
         let recovery = derive(
             &AccountErrorKind::Server(ServerErrorKind::QuotaExhausted),
-            None,
             Some(AccountOperation::Send),
             &CauseChain::new(vec![
                 Cause::Server(ServerCause::QuotaExhausted {
@@ -1573,7 +1569,6 @@ mod tests {
         // acknowledgement) + non-idempotent reconciles.
         let recovery = derive(
             &AccountErrorKind::Server(ServerErrorKind::QuotaExhausted),
-            None,
             Some(AccountOperation::Send),
             &CauseChain::new(vec![
                 Cause::Server(ServerCause::QuotaExhausted {
@@ -1603,7 +1598,6 @@ mod tests {
         // landed, so probe the target instead of blind-retrying.
         let recovery = derive(
             &AccountErrorKind::Server(ServerErrorKind::Unavailable),
-            None,
             Some(AccountOperation::Send),
             &CauseChain::new(vec![
                 Cause::Server(ServerCause::Unavailable { retry_hint: None }),
@@ -1629,7 +1623,6 @@ mod tests {
         // is still safely retryable.
         let recovery = derive(
             &AccountErrorKind::Server(ServerErrorKind::RateLimited),
-            None,
             Some(AccountOperation::SyncChanges),
             &CauseChain::new(vec![
                 Cause::Server(ServerCause::RateLimited {
@@ -1650,7 +1643,6 @@ mod tests {
     fn server_5xx_retries_and_4xx_refuses() {
         let retry = derive(
             &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(503) }),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Server(ServerCause::error(Some(503)))),
             None,
@@ -1659,7 +1651,6 @@ mod tests {
         );
         let refused = derive(
             &AccountErrorKind::Server(ServerErrorKind::Error { status: Some(451) }),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Server(ServerCause::error(Some(451)))),
             None,
@@ -1718,21 +1709,8 @@ mod tests {
 
     #[test]
     fn cursor_invalid_uses_its_cause_scope() {
-        let scope = ErrorScope::Cursor(crate::CursorScope::Account);
-        let scoped = derive(
-            &AccountErrorKind::SyncState(SyncStateErrorKind::CursorInvalid),
-            Some(&scope),
-            Some(AccountOperation::SyncChanges),
-            &chain(Cause::State(StateCause::CursorInvalid {
-                scope: CursorScope::Account,
-            })),
-            None,
-            None,
-            None,
-        );
         let account = derive(
             &AccountErrorKind::SyncState(SyncStateErrorKind::CursorInvalid),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::State(StateCause::CursorInvalid {
                 scope: CursorScope::Account,
@@ -1742,10 +1720,6 @@ mod tests {
             None,
         );
 
-        assert!(matches!(
-            scoped,
-            RecoveryClass::Engine(EngineDirective::RestartScope(crate::CursorScope::Account))
-        ));
         assert_eq!(
             account,
             RecoveryClass::Engine(EngineDirective::RestartScope(CursorScope::Account))
@@ -1770,7 +1744,6 @@ mod tests {
         // Arm 1: transport drop after send, non-idempotent op.
         let transport_drop = derive(
             &AccountErrorKind::Transport(super::super::kind::TransportErrorKind::Network),
-            None,
             Some(AccountOperation::Send),
             &transport_chain(TransmissionState::InFlight),
             None,
@@ -1781,7 +1754,6 @@ mod tests {
         // duplicate. The only arm that also asks for dedupe-by-client-id.
         let partial = derive(
             &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
-            None,
             Some(AccountOperation::Send),
             &chain(Cause::Wire(crate::error::WireCause::Jmap(
                 crate::error::JmapMethod::ServerPartialFail,
@@ -1794,7 +1766,6 @@ mod tests {
         // Arm 3: a client-side failure after a non-idempotent send.
         let internal = derive(
             &AccountErrorKind::Internal(InternalErrorKind::Panicked),
-            None,
             Some(AccountOperation::Send),
             &CauseChain::new(vec![
                 Cause::Internal(InternalCause::new(InternalErrorKind::Panicked, None)),
@@ -1867,7 +1838,6 @@ mod tests {
             }
             derive(
                 &AccountErrorKind::Internal(InternalErrorKind::InvariantViolated),
-                None,
                 Some(operation),
                 &CauseChain::new(causes),
                 None,
@@ -1919,7 +1889,6 @@ mod tests {
                 suggest(
                     &AccountErrorKind::Internal(InternalErrorKind::InvariantViolated),
                     &recovery,
-                    None,
                     &chain,
                 ),
                 Some(RemediationAction::ReportBug)
@@ -1931,7 +1900,6 @@ mod tests {
     fn engine_directives_preserve_state_payloads() {
         let downgrade = derive(
             &AccountErrorKind::SyncState(SyncStateErrorKind::StrategyFailure),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::State(StateCause::StrategyFailure {
                 downgrade: StrategyDowngrade::CondstoreToBasic,
@@ -1942,7 +1910,6 @@ mod tests {
         );
         let operator = derive(
             &AccountErrorKind::SyncState(SyncStateErrorKind::OperatorOverrideNeeded),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::State(StateCause::OperatorOverrideNeeded {
                 reason: OperatorOverrideReason::EstablishRetryBudgetExhausted,
@@ -1972,7 +1939,6 @@ mod tests {
             &AccountErrorKind::Authorization(AccessErrorKind::MailboxUnavailable {
                 kind: MailboxUnavailableKind::Transient,
             }),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Access(AccessCause::MailboxUnavailable {
                 kind: MailboxUnavailableKind::Transient,
@@ -1985,7 +1951,6 @@ mod tests {
             &AccountErrorKind::Authorization(AccessErrorKind::MailboxUnavailable {
                 kind: MailboxUnavailableKind::Permanent,
             }),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::Access(AccessCause::MailboxUnavailable {
                 kind: MailboxUnavailableKind::Permanent,
@@ -1999,50 +1964,15 @@ mod tests {
         assert_eq!(permanent, RecoveryClass::ProviderRefused);
     }
 
-    /// Catalog every `RecoveryClass` variant exactly once. Used by the
-    /// helper-exclusivity and `Fatal::try_from` round-trip tests below
-    /// so adding a new `RecoveryClass` variant fails to compile here
-    /// rather than silently slipping past the invariants.
-    fn every_recovery_variant() -> Vec<RecoveryClass> {
-        vec![
-            RecoveryClass::Retry(RetryAdvice {
-                disposition: RetryDisposition::SameRequest,
-                retry_hint: None,
-                reason: RetryReason::Transport,
-                throttle_scope: None,
-            }),
-            RecoveryClass::Reconcile(ReconcileAdvice {
-                reason: ReconcileReason::TransportDropAfterSend,
-                guidance: ReconcileGuidance {
-                    actions: vec![ReconcileAction::CheckTarget],
-                },
-                retry_hint: None,
-                throttle_scope: None,
-            }),
-            RecoveryClass::Engine(EngineDirective::RestartAccount),
-            RecoveryClass::AuthLost,
-            RecoveryClass::NeedsAdminConsent { needed: "scope.x" },
-            RecoveryClass::NeedsPolicyChange,
-            RecoveryClass::NoPermission { resource: None },
-            RecoveryClass::Unsupported(AccountOperation::Send),
-            RecoveryClass::ClientBug,
-            RecoveryClass::ProviderContractViolation,
-            RecoveryClass::ProviderRefused,
-            RecoveryClass::UnknownPermanent,
-            RecoveryClass::InternalFailure,
-        ]
-    }
-
-    /// types-D11: the four `RecoveryClass` helpers are mutually
-    /// exclusive and exhaustive over every variant.
     #[test]
     fn recovery_helpers_are_mutually_exclusive_and_exhaustive() {
-        for variant in every_recovery_variant() {
+        for (variant, _, _) in class_table() {
             let flags = [
                 variant.is_retryable(),
                 variant.requires_reconciliation(),
                 variant.requires_engine_action(),
-                variant.is_terminal(),
+                variant.is_fatal(),
+                variant.is_cancelled(),
             ];
             let true_count = flags.iter().filter(|f| **f).count();
             assert_eq!(
@@ -2052,14 +1982,28 @@ mod tests {
         }
     }
 
-    /// types-D12: build a representative `AccountError` per
+    #[test]
+    fn cancellation_stops_work_without_a_fatal_error() {
+        for state in [
+            StateCause::AccountClosed,
+            StateCause::ControlWaitEnded {
+                detail: crate::DiagnosticText::support_only("account stopped"),
+            },
+        ] {
+            let error = build(crate::PrimaryCause::State(state));
+            assert!(error.recovery().is_terminal());
+            let original = Fatal::try_from(error).expect_err("cancellation is not fatal");
+            assert_eq!(original.recovery(), &RecoveryClass::Cancelled);
+        }
+    }
+
+    /// Build a representative `AccountError` per
     /// `RecoveryClass` shape and verify `Fatal::try_from` succeeds iff
-    /// the variant is terminal. We construct each error through the
+    /// the variant is fatal. We construct each error through the
     /// builder using a primary cause that produces the target
     /// recovery class.
     #[test]
-    fn fatal_try_from_round_trips_terminal_only() {
-        use crate::CursorScope;
+    fn fatal_try_from_round_trips_permanent_failures_only() {
         use crate::error::AccountErrorBuilder;
 
         let terminal_cases: Vec<(&str, AccountError)> = vec![
@@ -2199,36 +2143,20 @@ mod tests {
                 "{name} should not convert to Fatal"
             );
         }
-
-        // Silence unused: helper for cursor-scoped engine variants.
-        let _scoped = build_with_scope(
-            crate::error::PrimaryCause::State(StateCause::CursorInvalid {
-                scope: CursorScope::Account,
-            }),
-            ErrorScope::Cursor(CursorScope::Account),
-        );
     }
 
     #[test]
     fn scope_revoked_derives_disable_scope() {
-        let scope = ErrorScope::Cursor(CursorScope::Folder(crate::FolderId("Shared/alice".into())));
-        let recovery = derive(
-            &AccountErrorKind::SyncState(SyncStateErrorKind::ScopeRevoked),
-            Some(&scope),
-            Some(AccountOperation::SyncChanges),
-            &chain(Cause::State(StateCause::ScopeRevoked {
-                scope: CursorScope::Folder(crate::FolderId("Shared/alice".into())),
-            })),
-            None,
-            None,
-            None,
+        let folder = CursorScope::Folder(crate::FolderId("Shared/alice".into()));
+        let error = build_with_scope(
+            crate::PrimaryCause::State(StateCause::ScopeRevoked {
+                scope: folder.clone(),
+            }),
+            ErrorScope::Account,
         );
-
         assert_eq!(
-            recovery,
-            RecoveryClass::Engine(EngineDirective::DisableScope(CursorScope::Folder(
-                crate::FolderId("Shared/alice".into())
-            )))
+            error.recovery(),
+            &RecoveryClass::Engine(EngineDirective::DisableScope(folder))
         );
     }
 
@@ -2236,7 +2164,6 @@ mod tests {
     fn scope_revoked_routes_without_diagnostic_scope() {
         let recovery = derive(
             &AccountErrorKind::SyncState(SyncStateErrorKind::ScopeRevoked),
-            None,
             Some(AccountOperation::SyncChanges),
             &chain(Cause::State(StateCause::ScopeRevoked {
                 scope: CursorScope::Folder(crate::FolderId("Shared/alice".into())),
@@ -2393,7 +2320,6 @@ mod tests {
         ] {
             let recovery = derive(
                 &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
-                None,
                 op,
                 &chain(Cause::Attempt(crate::error::AttemptCause::new(
                     TransmissionState::InFlight,
@@ -2410,7 +2336,6 @@ mod tests {
         assert!(matches!(
             derive(
                 &AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
-                None,
                 Some(AccountOperation::UpdateFlags),
                 &chain(Cause::Attempt(crate::error::AttemptCause::new(
                     TransmissionState::InFlight

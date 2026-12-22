@@ -321,7 +321,8 @@ pub(crate) fn route_watch_event(
                     ),
                 );
             }
-            RecoveryPlan::Terminal(fatal) => {
+            RecoveryPlan::Terminal(crate::recovery::Terminal::Cancelled(_)) => {}
+            RecoveryPlan::Terminal(crate::recovery::Terminal::Failure(fatal)) => {
                 // Not `Terminated`: polling continues, so an account-scoped
                 // termination would read as "account dead" to a consumer UI.
                 broadcast(
@@ -519,6 +520,22 @@ mod tests {
         ));
         assert!(reopen.try_recv().is_ok());
     }
+    #[test]
+    fn sink_cancellation_neither_degrades_push_nor_requests_recovery() {
+        let (sink, account, _, _, mut reopen, mut rx) = setup();
+        let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+            bifrost_types::StateCause::AccountClosed,
+        ))
+        .try_build()
+        .unwrap();
+        assert!(matches!(
+            sink.push(account, WatchEvent::Terminated(error)),
+            SinkPush::Accepted
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(reopen.try_recv().is_err());
+    }
+
     /// A terminal failure is acted on inside `push` itself: the broadcast
     /// carries a `PushDegraded` warning with the pushed error before `push`
     /// returns, never `Terminated` (polling continues), and nothing is stored

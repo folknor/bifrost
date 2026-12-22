@@ -828,6 +828,21 @@ fn admit_mail(mut walk: ItemWalk) -> ItemWalk {
     walk
 }
 
+fn additions_only_warning(folder_id: &str) -> Warning {
+    Warning::support_only(
+        WarningKind::PublicFolderAdditionsOnly {
+            limit: PUBLIC_FOLDER_LIVE_IDS_CAP,
+        },
+        format!(
+            "public folder {folder_id} exceeds {PUBLIC_FOLDER_LIVE_IDS_CAP} items; \
+             deletion reconcile disabled, syncing additions only",
+        ),
+    )
+    .with_scope(ErrorScope::Cursor(CursorScope::Folder(public_folder_id(
+        folder_id,
+    ))))
+}
+
 /// Build a scoped warning for item classes a poll returned that the parser
 /// or admission rejects (`Task`, `IPM.Contact`, ...), so the
 /// silent omission is visible to an operator. `None` when nothing was
@@ -1835,8 +1850,8 @@ fn public_folder_inventory(
                                (no item class, conflicting classes, or a mail row without a \
                                ChangeKey); the repair stays owed and is retried";
                 yield InventoryEvent::Warning(Warning::support_only(
-                    WarningKind::StrategyDowngraded, message,
-                ));
+                    WarningKind::PublicFolderRepairUnresolved, message,
+                ).with_scope(ErrorScope::Cursor(scope.clone())));
                 let obligation = bifrost_types::InventoryObligation::Region {
                     key: bifrost_types::ObligationKey(b"ews:rebaseline-find-item".to_vec()),
                     failure_label: "ews:rebaseline-find-item".into(),
@@ -1899,20 +1914,18 @@ fn public_folder_inventory(
         // mode (the documented one-warning-on-degrade contract).
         let baseline = capped_baseline(scan_set, item_versions(&items), item_flags(&items), false);
         let degraded = baseline.degraded;
-        if degraded {
-            yield bifrost_types::InventoryEvent::Warning(Warning::support_only(
-                WarningKind::StrategyDowngraded,
-                format!(
-                    "public folder {} exceeds {} items; deletion reconcile \
-                     disabled, syncing additions only",
-                    folder.0, PUBLIC_FOLDER_LIVE_IDS_CAP,
-                ),
-            ));
-        }
         // A repaired baseline over the cap is empty, so its continuation
         // could never retract a sighting the repair published. The repair is
         // incomplete, never a completion the engine has to see through.
         if rebaseline && degraded {
+            yield InventoryEvent::Warning(Warning::support_only(
+                WarningKind::PublicFolderRepairOverLimit { limit: PUBLIC_FOLDER_LIVE_IDS_CAP },
+                format!(
+                    "public folder {} exceeds {PUBLIC_FOLDER_LIVE_IDS_CAP} items; \
+                     the repair stays owed and is retried",
+                    folder.0,
+                ),
+            ).with_scope(ErrorScope::Cursor(scope.clone())));
             let obligation = bifrost_types::InventoryObligation::Region {
                 key: bifrost_types::ObligationKey(b"ews:rebaseline-over-cap".to_vec()),
                 failure_label: "ews:rebaseline-over-cap".into(),
@@ -1926,6 +1939,9 @@ fn public_folder_inventory(
                 None, super::inventory::coverage_of(&scope, &[obligation]), PartitionEnd::MoreBeyond,
             ));
             return;
+        }
+        if degraded {
+            yield InventoryEvent::Warning(additions_only_warning(&folder.0));
         }
         let boundary_ids = boundary_ids_at(watermark.as_deref(), &items);
         // Carry the known non-mail classes forward so the next poll does not
@@ -2427,14 +2443,7 @@ fn reduce_public_folder_poll(
         warnings.push(warning);
     }
     if degrade_transition {
-        warnings.push(Warning::support_only(
-            WarningKind::StrategyDowngraded,
-            format!(
-                "public folder {} exceeds {} items; deletion reconcile \
-                 disabled, syncing additions only",
-                pf.folder_id, PUBLIC_FOLDER_LIVE_IDS_CAP,
-            ),
-        ));
+        warnings.push(additions_only_warning(&pf.folder_id));
     }
 
     PollOutcome::Apply {
@@ -3573,9 +3582,15 @@ mod tests {
                 find_item_response(empty),
             ]);
             let repair: Vec<_> = account.rebaseline_stream(&installed).collect().await;
-            let [InventoryEvent::Warning(_), InventoryEvent::Done(done)] = repair.as_slice() else {
+            let [InventoryEvent::Warning(warning), InventoryEvent::Done(done)] = repair.as_slice()
+            else {
                 panic!("expected a refused repair: {repair:?}");
             };
+            assert_eq!(warning.kind, WarningKind::PublicFolderRepairUnresolved);
+            assert_eq!(
+                warning.scope,
+                Some(ErrorScope::Cursor(installed.scope.clone()))
+            );
             assert!(!done.coverage.is_complete(), "{row}");
             assert_eq!(done.end, PartitionEnd::MoreBeyond);
             assert!(done.checkpoint.accepted(false).is_none());
@@ -5218,9 +5233,17 @@ mod tests {
             1,
             "exactly one over-cap warning on transition"
         );
-        assert!(
-            matches!(warnings[0].kind, WarningKind::StrategyDowngraded),
-            "the over-cap warning is the downgrade warning"
+        assert_eq!(
+            warnings[0].kind,
+            WarningKind::PublicFolderAdditionsOnly {
+                limit: PUBLIC_FOLDER_LIVE_IDS_CAP,
+            }
+        );
+        assert_eq!(
+            warnings[0].scope,
+            Some(ErrorScope::Cursor(CursorScope::Folder(public_folder_id(
+                "AAMkPF="
+            ))))
         );
         // The addition still emitted before the fold degraded the folder.
         assert_eq!(count_object_change(&changes, "fresh", false), 1);

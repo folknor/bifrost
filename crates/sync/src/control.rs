@@ -5,12 +5,11 @@
 //! the priority watch sender, the bandwidth meters, and the
 //! per-generation checkpoint signal.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Control, DurableCheckpointSet};
-use bifrost_types::{AccountError, AccountId, Checkpoint, CursorScope, Partition, Priority};
+use bifrost_types::{AccountError, AccountId, Checkpoint, CursorScope, Priority};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -64,27 +63,6 @@ struct CheckpointSnapshot {
     quiescent: bool,
 }
 
-/// Scope/partition identity for persisted checkpoint snapshots. Publication
-/// supersession and outstanding acknowledgements belong to the coverage ledger.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum DurableStream {
-    Change(CursorScope),
-    Backfill(CursorScope, Partition),
-    Unkeyed,
-}
-
-impl DurableStream {
-    fn of(checkpoint: &Checkpoint) -> Self {
-        match checkpoint {
-            Checkpoint::Change(cursor) => Self::Change(cursor.scope.clone()),
-            Checkpoint::Backfill(backfill) => {
-                Self::Backfill(backfill.scope.clone(), backfill.partition.clone())
-            }
-            _ => Self::Unkeyed,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WriterState {
     #[default]
@@ -107,7 +85,6 @@ struct SyncControlInner {
     checkpoint_tx: watch::Sender<CheckpointSnapshot>,
     writer_state: watch::Sender<WriterState>,
     writer_step_budget: std::sync::OnceLock<std::time::Duration>,
-    durable: std::sync::Mutex<HashMap<DurableStream, Checkpoint>>,
     /// Monotonic generation counter; bumped by `pause` /
     /// `checkpoint_now` AFTER their boundary request is in force (see
     /// `open_boundary_generation`), so every quiescence observation made
@@ -132,7 +109,7 @@ struct SyncControlInner {
     retirement_store: std::sync::OnceLock<std::sync::Weak<crate::engine::writer::FencedStore>>,
     priority: watch::Sender<Priority>,
     bandwidth_cap: watch::Sender<Option<bifrost_types::BandwidthCap>>,
-    bandwidth_observed: AtomicU64,
+    bandwidth_observed: std::sync::OnceLock<AtomicU64>,
     bandwidth_cap_owner: bifrost_net_core::BandwidthCapOwner,
 }
 
@@ -349,7 +326,6 @@ impl SyncControl {
                 checkpoint_tx,
                 writer_state: watch::Sender::new(WriterState::Idle),
                 writer_step_budget: Default::default(),
-                durable: std::sync::Mutex::new(HashMap::new()),
                 generation: AtomicU64::new(0),
                 active: AtomicU64::new(0),
                 publications,
@@ -358,7 +334,7 @@ impl SyncControl {
                 retirement_store: Default::default(),
                 priority,
                 bandwidth_cap,
-                bandwidth_observed: AtomicU64::new(0),
+                bandwidth_observed: std::sync::OnceLock::new(),
                 bandwidth_cap_owner: Default::default(),
             }),
             admitted: false,
@@ -657,18 +633,11 @@ impl SyncControl {
     }
 
     fn insert_durable(&self, checkpoint: Checkpoint) {
-        let mut durable = self
-            .inner
-            .durable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        durable.insert(DurableStream::of(&checkpoint), checkpoint);
-        let checkpoints = DurableCheckpointSet::new(durable.values().cloned().collect());
-        // Sent under the map lock, so two announcers cannot publish their
-        // views out of order.
+        // The watch lock serializes lane updates and quiescence publication.
+        // A waiter always reads the same set the next writer will update.
         self.inner
             .checkpoint_tx
-            .send_modify(|snapshot| snapshot.checkpoints = checkpoints);
+            .send_modify(|snapshot| snapshot.checkpoints.insert(checkpoint));
     }
 
     /// Drop `scope`'s backfill lanes, and its change lane when `change_lane`,
@@ -683,11 +652,7 @@ impl SyncControl {
     /// next committed acknowledgement: an under-report makes a consumer
     /// resynchronise more, never trust progress that is gone.
     pub(crate) fn forget_scope_durable(&self, scope: &CursorScope, change_lane: bool) {
-        self.forget_durable(|stream, _| match stream {
-            DurableStream::Change(lane) => change_lane && lane == scope,
-            DurableStream::Backfill(lane, _) => lane == scope,
-            DurableStream::Unkeyed => false,
-        });
+        self.forget_lanes_durable(scope, change_lane, true);
     }
 
     /// Drop the lanes of `scope` the writer is about to delete or overwrite
@@ -699,10 +664,14 @@ impl SyncControl {
     /// reason `forget_scope_durable` gives: an under-report costs a consumer a
     /// resynchronisation, an over-report hands it progress that is gone.
     pub(crate) fn forget_lanes_durable(&self, scope: &CursorScope, change: bool, backfill: bool) {
-        self.forget_durable(|stream, _| match stream {
-            DurableStream::Change(lane) => change && lane == scope,
-            DurableStream::Backfill(lane, _) => backfill && lane == scope,
-            DurableStream::Unkeyed => false,
+        self.forget_durable(|entry| {
+            let (lane, partition) = entry.lane();
+            let selected = if partition.is_some() {
+                backfill
+            } else {
+                change
+            };
+            lane == scope && selected
         });
     }
 
@@ -727,7 +696,7 @@ impl SyncControl {
     /// Drop every lane: an account schema clear deletes, or may have deleted,
     /// every row the snapshot names.
     pub(crate) fn forget_all_durable(&self) {
-        self.forget_durable(|_, _| true);
+        self.forget_durable(|_| true);
     }
 
     /// Drop every lane a write of `written` replaces or compacts away: the
@@ -738,37 +707,19 @@ impl SyncControl {
     /// write, acknowledgement or not; a committed acknowledgement announces
     /// its own row again afterwards.
     pub(crate) fn forget_overwritten(&self, written: &Checkpoint) {
-        self.forget_durable(|stream, held| match (written, stream, held) {
-            (Checkpoint::Change(cursor), DurableStream::Change(scope), _) => &cursor.scope == scope,
-            (
-                Checkpoint::Backfill(candidate),
-                DurableStream::Backfill(scope, partition),
-                Checkpoint::Backfill(stored),
-            ) => {
-                &candidate.scope == scope
-                    && (&candidate.partition == partition
-                        || crate::cursor::store::backfill_checkpoint_compacts(candidate, stored))
-            }
-            _ => false,
+        let lane = written.lane();
+        self.forget_durable(|held| {
+            held.lane() == lane
+                || matches!((written, held),
+                    (Checkpoint::Backfill(candidate), Checkpoint::Backfill(stored))
+                        if crate::cursor::store::backfill_checkpoint_compacts(candidate, stored))
         });
     }
 
-    fn forget_durable(&self, forget: impl Fn(&DurableStream, &Checkpoint) -> bool) {
-        let mut durable = self
-            .inner
-            .durable
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = durable.len();
-        durable.retain(|stream, held| !forget(stream, held));
-        if durable.len() == before {
-            return;
-        }
-        let checkpoints = DurableCheckpointSet::new(durable.values().cloned().collect());
-        // Under the map lock, as in `announce_durable`.
+    fn forget_durable(&self, forget: impl Fn(&Checkpoint) -> bool) {
         self.inner
             .checkpoint_tx
-            .send_modify(|snapshot| snapshot.checkpoints = checkpoints);
+            .send_if_modified(|snapshot| snapshot.checkpoints.forget(forget));
     }
 
     /// Register a protocol operation that may broadcast work. The
@@ -1004,7 +955,10 @@ impl SyncControl {
 
     /// Engine-side hook: bandwidth meter feeds observed throughput.
     pub fn observe_bandwidth(&self, bps: u64) {
-        self.inner.bandwidth_observed.store(bps, Ordering::Relaxed);
+        self.inner
+            .bandwidth_observed
+            .get_or_init(|| AtomicU64::new(bps))
+            .store(bps, Ordering::Relaxed);
     }
 
     /// Apply the latest policy while holding the control snapshot stable.
@@ -1340,8 +1294,11 @@ impl Control for SyncControl {
         self.inner.bandwidth_cap.send_replace(bps);
     }
 
-    fn bandwidth_observed(&self) -> u64 {
-        self.inner.bandwidth_observed.load(Ordering::Relaxed)
+    fn bandwidth_observed(&self) -> Option<u64> {
+        self.inner
+            .bandwidth_observed
+            .get()
+            .map(|sample| sample.load(Ordering::Relaxed))
     }
 }
 
