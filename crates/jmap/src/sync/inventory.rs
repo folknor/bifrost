@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use bifrost_types::{
@@ -239,9 +239,7 @@ fn foreign_email_inventory(
 /// `None` for the primary walk, where `shared_scope_error` reduces to the
 /// plain JMAP error mapping.
 ///
-/// After each page it reports the position it reached. A page whose
-/// `Email/get` left a requested id unanswered ends that for the rest of the
-/// walk: a position past such an id would certify a message nobody has seen.
+/// Reports a position after each answered page once a receipt date is known.
 fn email_walk(
     mail: MailAccount,
     scope: CursorScope,
@@ -269,7 +267,6 @@ fn email_walk(
         // Set once an anchor was lost: only mail this old or older is listed.
         let mut before = None;
         let mut anchor_losses = 0;
-        let mut accounted = true;
         loop {
             let started = Instant::now();
             let mut query = EmailQuery::new();
@@ -349,7 +346,6 @@ fn email_walk(
                 ));
                 return;
             }
-            let mut unanswered: HashSet<String> = ids.iter().map(ToString::to_string).collect();
             let get_response = mail
                 .call(EmailGet::new().ids(ids).properties(inventory_properties()))
                 .await;
@@ -368,17 +364,23 @@ fn email_walk(
             };
 
             let state = ServerVersion::jmap_state(mail.id_str(), bifrost_types::ObjectType::Email, get_response.state().to_string());
-            for missing in get_response.not_found() {
-                unanswered.remove(&missing.to_string());
-            }
+            let emails = match inventory_page(query_response.ids(), get_response, email_inventory_id) {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    yield WalkStep::Event(super::error::terminated_contract_violation(
+                        bifrost_types::AccountOperation::SyncInventory,
+                        Some(bifrost_types::ErrorScope::Cursor(scope.clone())),
+                        format!("Email/get {reason} during inventory"),
+                    ));
+                    return;
+                }
+            };
             let reached = oldest;
-            let mut items = Vec::new();
-            for email in get_response.into_list().into_iter().filter(email_has_id) {
-                // Only a message this page listed says how far the walk got:
-                // one the server volunteers may be of any date. The oldest of
-                // the page, not its last: Email/get may answer in any order.
-                let listed = email.id().is_some_and(|id| unanswered.remove(id.as_str()));
-                if listed && let Some(received) = email.received_at() {
+            let mut items = Vec::with_capacity(emails.len());
+            for email in emails {
+                // Email/get may answer in any order. Only the oldest date
+                // among this page's messages says how far the walk got.
+                if let Some(received) = email.received_at() {
                     oldest = Some(oldest.map_or(received, |oldest: i64| oldest.min(received)));
                 }
                 let mut entry = email_to_inventory(email, &state);
@@ -391,23 +393,8 @@ fn email_walk(
                 items.push(entry);
             }
 
-            // A page that materialized nothing does NOT end the walk: only an
-            // empty `Email/query` answer does. So a run of ids the `Email/get`
-            // could not answer (destroyed between the query and the get, or
-            // returned without an id) is walked through silently, emitting no
-            // batch, and the walk overshoots by however many such pages it
-            // meets. That overshoot is unbounded in principle - nothing here
-            // caps how far a barren stretch may run - and in practice ends at
-            // the first surviving message, since the ids come from a query the
-            // server just answered.
-            //
-            // Accepted rather than bounded, because a cap would have to choose
-            // between two wrong answers: ending the walk early reports
-            // coverage the walk does not have (the same error the missing
-            // and re-served-anchor exits refuse to make), and terminating
-            // without `Done` restarts a scope that is behaving correctly. The
-            // real cost is wasted round trips against a mailbox being emptied
-            // underneath the walk, not lost or duplicated coverage.
+            // Every message on a page can disappear between query and get.
+            // An all-notFound page needs no batch, but older mail may remain.
             if !items.is_empty() {
                 yield WalkStep::Event(SyncEvent::Batch(Batch {
                     items,
@@ -420,10 +407,7 @@ fn email_walk(
             if oldest < reached {
                 anchor_losses = 0;
             }
-            accounted &= unanswered.is_empty();
-            if accounted
-                && let (Some(anchor), Some(oldest)) = (walk.inventory_anchor(), oldest)
-            {
+            if let (Some(anchor), Some(oldest)) = (walk.inventory_anchor(), oldest) {
                 yield WalkStep::Position(EmailPosition::encode(
                     mail.id_str(), &mailbox_id, anchor, oldest,
                 ));
@@ -596,10 +580,19 @@ fn mailbox_inventory(
             };
 
             let state = ServerVersion::jmap_state(mail.id_str(), bifrost_types::ObjectType::Mailbox, response.state().to_string());
-            let items = response
-                .into_list()
+            let mailboxes = match inventory_page(query_response.ids(), response, mailbox_inventory_id) {
+                Ok(rows) => rows,
+                Err(reason) => {
+                    yield super::error::terminated_contract_violation(
+                        bifrost_types::AccountOperation::SyncInventory,
+                        Some(bifrost_types::ErrorScope::Cursor(scope.clone())),
+                        format!("Mailbox/get {reason} during inventory"),
+                    );
+                    return;
+                }
+            };
+            let items = mailboxes
                 .into_iter()
-                .filter(mailbox_has_id)
                 .map(|mailbox| {
                     // A mailbox row's id and parent use the container
                     // namespace the listing and memberships use.
@@ -639,24 +632,46 @@ pub(super) fn mailbox_inventory_properties() -> Vec<MailboxProperty> {
     ]
 }
 
-/// Whether a fetched object carries an id we can hand to a consumer.
-///
-/// An object arriving with no `id`, or an empty one, cannot become an
-/// inventory row: `ObjectId("")` is a handle to nothing, and once qualified
-/// for a foreign account it becomes the equally bogus `"acct-9\u{1f}"`, which
-/// then routes later reads at whatever that string happens to collide with.
-/// The rest of the crate already refuses the shape - hydration drops the
-/// object so the submitted id falls through to the `PartialResponse` lane, and
-/// container discovery filters it - so the inventory walks, the one path that
-/// used to manufacture the row instead, drop it here. Under the crate's closed
-/// per-item accounting an unidentifiable object is not an item.
-fn email_has_id(email: &Email) -> bool {
-    email.id().is_some_and(|id| !id.as_str().is_empty())
+/// lift_complete_walk certifies each batch as well as Done. Check the whole
+/// page before publication so missing or conflicting answers cannot hide
+/// mail or folders. A volunteered row can fall outside a mailbox selection.
+fn inventory_page<O: crate::core::Object>(
+    requested: &[O::Id],
+    response: crate::core::get::GetResponse<O>,
+    identity: impl Fn(&O) -> Option<&O::Id>,
+) -> Result<Vec<O>, &'static str> {
+    // As in read_answers, repeated notFound states one absence. Process
+    // that lane first so any subsequent row for an answered id conflicts.
+    let mut answered: HashMap<_, _> = requested.iter().map(|id| (id, false)).collect();
+    for missing in response.not_found() {
+        if let Some(seen) = answered.get_mut(missing) {
+            *seen = true;
+        }
+    }
+    let mut rows = Vec::with_capacity(requested.len());
+    for row in response.into_list() {
+        let Some(seen) = identity(&row).and_then(|id| answered.get_mut(id)) else {
+            continue;
+        };
+        if *seen {
+            return Err("returned conflicting answers for a requested id");
+        }
+        *seen = true;
+        rows.push(row);
+    }
+    if answered.values().any(|seen| !seen) {
+        return Err("omitted requested ids");
+    }
+    Ok(rows)
 }
 
-/// Mailbox counterpart of [`email_has_id`]; same reasoning.
-fn mailbox_has_id(mailbox: &Mailbox) -> bool {
-    mailbox.id().is_some_and(|id| !id.as_str().is_empty())
+// Qualifying an empty id would create a handle that routes to no object.
+fn email_inventory_id(email: &Email) -> Option<&crate::email::EmailId> {
+    email.id().filter(|id| !id.as_str().is_empty())
+}
+
+fn mailbox_inventory_id(mailbox: &Mailbox) -> Option<&crate::mailbox::MailboxId> {
+    mailbox.id().filter(|id| !id.as_str().is_empty())
 }
 
 pub(crate) fn email_to_inventory(email: Email, state: &ServerVersion) -> InventoryEntry {
@@ -927,7 +942,7 @@ mod tests {
             "keywords": {}
         }))
         .expect("email deserializes");
-        assert!(!super::email_has_id(&missing));
+        assert!(super::email_inventory_id(&missing).is_none());
 
         let empty: Email = serde_json::from_value(serde_json::json!({
             "id": "",
@@ -937,7 +952,7 @@ mod tests {
             "keywords": {}
         }))
         .expect("email deserializes");
-        assert!(!super::email_has_id(&empty));
+        assert!(super::email_inventory_id(&empty).is_none());
 
         let present: Email = serde_json::from_value(serde_json::json!({
             "id": "M1",
@@ -947,15 +962,15 @@ mod tests {
             "keywords": {}
         }))
         .expect("email deserializes");
-        assert!(super::email_has_id(&present));
+        assert!(super::email_inventory_id(&present).is_some());
 
         let mailbox: Mailbox = serde_json::from_value(serde_json::json!({"name": "Inbox"}))
             .expect("mailbox deserializes");
-        assert!(!super::mailbox_has_id(&mailbox));
+        assert!(super::mailbox_inventory_id(&mailbox).is_none());
         let mailbox: Mailbox =
             serde_json::from_value(serde_json::json!({"id": "X1", "name": "Inbox"}))
                 .expect("mailbox deserializes");
-        assert!(super::mailbox_has_id(&mailbox));
+        assert!(super::mailbox_inventory_id(&mailbox).is_some());
     }
 
     /// In-process query scripts for delivery churn, anchor loss, and a
@@ -977,6 +992,7 @@ mod tests {
     #[derive(Clone)]
     struct MailboxInventoryTransport {
         calls: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        first_page: Option<serde_json::Value>,
     }
 
     // A double's `expect` asserts what the client sent; it is not an error path.
@@ -1021,7 +1037,7 @@ mod tests {
                     let ids = call[1]["ids"].as_array().expect("bounded get ids");
                     assert!(!ids.is_empty());
                     assert!(ids.len() <= 2);
-                    serde_json::json!({
+                    let mut page = serde_json::json!({
                         "accountId": "primary",
                         "state": "mailbox-state",
                         "list": ids.iter().map(|id| serde_json::json!({
@@ -1029,7 +1045,14 @@ mod tests {
                             "name": format!("mailbox-{}", id.as_str().expect("mailbox id"))
                         })).collect::<Vec<_>>(),
                         "notFound": []
-                    })
+                    });
+                    if ids[0] == "X1"
+                        && let Some(first) = &self.first_page
+                    {
+                        page["list"] = first["list"].clone();
+                        page["notFound"] = first["notFound"].clone();
+                    }
+                    page
                 }
                 other => panic!("unexpected method {other}"),
             };
@@ -1290,6 +1313,14 @@ mod tests {
         assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
     }
 
+    #[derive(Clone, Copy)]
+    enum EmailReply {
+        Unanswered(&'static str),
+        NotFound(&'static str),
+        AlsoNotFound(&'static str),
+        Repeated(&'static str),
+    }
+
     /// A mailbox answering `Email/query` from its messages, sorted by date and
     /// then in the listed order, with the filter, anchor and limit applied.
     struct DatedMailbox {
@@ -1297,8 +1328,7 @@ mod tests {
         /// Deleted once a query has been anchored on it, after which the query
         /// is refused.
         dies_as_anchor: Option<&'static str>,
-        /// Left out of `Email/get` altogether.
-        unanswered: Option<&'static str>,
+        reply: Option<EmailReply>,
         /// `Email/get` adds a message nobody asked for, older than any.
         volunteers: bool,
         queries: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
@@ -1340,9 +1370,23 @@ mod tests {
                 }
             } else {
                 let mut list = Vec::new();
+                let mut not_found = Vec::new();
                 for id in call[1]["ids"].as_array().expect("ids") {
-                    if id.as_str() == self.unanswered {
-                        continue;
+                    match self.reply {
+                        Some(EmailReply::Unanswered(missing)) if id == missing => continue,
+                        Some(EmailReply::NotFound(missing)) if id == missing => {
+                            not_found.push(id);
+                            continue;
+                        }
+                        Some(EmailReply::AlsoNotFound(target)) if id == target => {
+                            not_found.push(id);
+                        }
+                        Some(EmailReply::Repeated(target)) if id == target => {
+                            list.push(serde_json::json!({
+                                "id": id, "mailboxIds": {"other": true}, "keywords": {}
+                            }));
+                        }
+                        _ => {}
                     }
                     let received = messages
                         .iter()
@@ -1363,7 +1407,7 @@ mod tests {
                 // Any order is allowed.
                 list.reverse();
                 serde_json::json!(["Email/get", {
-                    "accountId": "primary", "state": "s", "list": list, "notFound": []
+                    "accountId": "primary", "state": "s", "list": list, "notFound": not_found
                 }, call[2]])
             };
             Ok(bytes::Bytes::from(
@@ -1391,16 +1435,16 @@ mod tests {
     async fn dated_walk(
         messages: &[(&'static str, &'static str)],
         dies_as_anchor: Option<&'static str>,
-        unanswered: Option<&'static str>,
+        reply: Option<EmailReply>,
         from: Option<OpaqueProgressBytes>,
     ) -> DatedWalk {
-        dated_walk_with(messages, dies_as_anchor, unanswered, from, false).await
+        dated_walk_with(messages, dies_as_anchor, reply, from, false).await
     }
 
     async fn dated_walk_with(
         messages: &[(&'static str, &'static str)],
         dies_as_anchor: Option<&'static str>,
-        unanswered: Option<&'static str>,
+        reply: Option<EmailReply>,
         from: Option<OpaqueProgressBytes>,
         volunteers: bool,
     ) -> DatedWalk {
@@ -1409,7 +1453,7 @@ mod tests {
             DatedMailbox {
                 messages: std::sync::Mutex::new(messages.to_vec()),
                 dies_as_anchor,
-                unanswered,
+                reply,
                 volunteers,
                 queries: std::sync::Arc::clone(&queries),
             },
@@ -1506,12 +1550,10 @@ mod tests {
     /// A message the server volunteers says nothing about how far the walk got.
     /// Taking its date would continue past everything newer than it.
     #[tokio::test]
-    async fn a_volunteered_message_does_not_move_the_date() {
+    async fn a_volunteered_message_neither_appears_nor_moves_the_date() {
         let walk = dated_walk_with(&DATED, Some("M2"), None, None, true).await;
         assert!(matches!(walk.last, InventoryEvent::Done(_)));
-        for id in ["M1", "M2", "M3", "M4", "M5"] {
-            assert!(walk.ids.iter().any(|listed| listed == id), "{id} is listed");
-        }
+        assert_eq!(walk.ids, ["M1", "M2", "M3", "M4", "M5"]);
     }
 
     #[tokio::test]
@@ -1529,13 +1571,51 @@ mod tests {
         }
     }
 
-    /// A position certifies every id before it, so an id the server listed and
-    /// then did not answer for stops the walk reporting any.
-    #[tokio::test]
-    async fn no_position_passes_an_id_the_server_left_unanswered() {
-        let walk = dated_walk(&DATED, None, Some("M3"), None).await;
+    /// Neither a position nor a complete batch or end may certify a gap.
+    async fn assert_second_email_page_refused(reply: EmailReply) {
+        let walk = dated_walk_with(&DATED, None, Some(reply), None, true).await;
         let anchors: Vec<_> = walk.positions.iter().map(|at| at.anchor.as_str()).collect();
         assert_eq!(anchors, ["M2"]);
+        let InventoryEvent::Terminated(error) = walk.last else {
+            panic!("invalid page must terminate inventory, got {:?}", walk.last);
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ContractViolation
+            )
+        );
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Cursor(CursorScope::Type(
+                ObjectType::Email
+            )))
+        );
+        assert_eq!(walk.queries.len(), 2);
+        assert_eq!(walk.ids, ["M1", "M2"]);
+    }
+
+    #[tokio::test]
+    async fn no_position_passes_an_id_the_server_left_unanswered() {
+        assert_second_email_page_refused(EmailReply::Unanswered("M3")).await;
+    }
+
+    #[tokio::test]
+    async fn email_inventory_refuses_a_row_also_in_not_found() {
+        assert_second_email_page_refused(EmailReply::AlsoNotFound("M3")).await;
+    }
+
+    #[tokio::test]
+    async fn email_inventory_refuses_repeated_rows() {
+        assert_second_email_page_refused(EmailReply::Repeated("M3")).await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_not_found_allows_inventory_to_continue() {
+        let walk = dated_walk(&DATED, None, Some(EmailReply::NotFound("M3")), None).await;
+        assert!(matches!(walk.last, InventoryEvent::Done(_)));
+        assert_eq!(walk.ids, ["M1", "M2", "M4", "M5"]);
+        assert_eq!(walk.positions[1].anchor, "M4");
     }
 
     /// The scripted messages have no date, so there is nowhere to continue
@@ -1679,24 +1759,120 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn mailbox_inventory_batches_get_by_the_advertised_limit() {
-        use futures::StreamExt as _;
-
+    async fn mailbox_walk(
+        first_page: Option<serde_json::Value>,
+    ) -> (Vec<InventoryEvent>, Vec<serde_json::Value>) {
         let transport = MailboxInventoryTransport {
-            calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            calls: Default::default(),
+            first_page,
         };
+        let session = inventory_test_session();
+        let limits = session.object_limits();
         let client = crate::client::Client::with_transport(
             transport.clone(),
-            inventory_test_session(),
+            session,
             "https://example.test/.well-known/jmap",
         )
         .expect("client builds");
-        let events = mailbox_inventory(crate::account::Account::new(client, "primary"), 2)
-            .collect::<Vec<_>>()
-            .await;
-
+        let events = partition_events(
+            crate::account::Account::new(client, "primary"),
+            limits,
+            CursorScope::Type(ObjectType::Mailbox),
+            InventoryPartition::Full,
+            None,
+            None,
+        )
+        .collect::<Vec<_>>()
+        .await;
         let calls = transport.calls.lock().expect("calls").clone();
+        (events, calls)
+    }
+
+    async fn assert_first_mailbox_page_refused(page: serde_json::Value) {
+        let (events, calls) = mailbox_walk(Some(page)).await;
+        let [InventoryEvent::Terminated(error)] = events.as_slice() else {
+            panic!("expected only a refusal, got {events:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ContractViolation
+            )
+        );
+        assert_eq!(
+            error.scope(),
+            Some(&bifrost_types::ErrorScope::Cursor(CursorScope::Type(
+                ObjectType::Mailbox
+            )))
+        );
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_refuses_an_unanswered_id_before_the_batch() {
+        assert_first_mailbox_page_refused(serde_json::json!({
+            "list": [{"id": "X2"}, {"id": "unrelated"}], "notFound": []
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_refuses_a_row_also_in_not_found() {
+        assert_first_mailbox_page_refused(serde_json::json!({
+            "list": [{"id": "X1"}, {"id": "X2"}], "notFound": ["X1"]
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_refuses_repeated_rows() {
+        assert_first_mailbox_page_refused(serde_json::json!({
+            "list": [{"id": "X1"}, {"id": "X2"}, {"id": "X1", "parentId": "X2"}],
+            "notFound": []
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_ignores_volunteered_folders() {
+        let (events, _) = mailbox_walk(Some(serde_json::json!({
+            "list": [{"id": "unrelated"}, {"id": "X2"}], "notFound": ["X1", "X1"]
+        })))
+        .await;
+        let [
+            InventoryEvent::Batch(first),
+            InventoryEvent::Batch(_),
+            InventoryEvent::Done(_),
+        ] = events.as_slice()
+        else {
+            panic!("expected two pages and completion, got {events:?}");
+        };
+        assert_eq!(first.items.len(), 1);
+        assert_eq!(
+            super::super::foreign::native_object(&first.items[0].id.0),
+            "X2"
+        );
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_continues_after_an_all_not_found_page() {
+        let (events, _) = mailbox_walk(Some(serde_json::json!({
+            "list": [], "notFound": ["X1", "X2"]
+        })))
+        .await;
+        let [InventoryEvent::Batch(batch), InventoryEvent::Done(_)] = events.as_slice() else {
+            panic!("expected the next page and completion, got {events:?}");
+        };
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(
+            batch.items[0].id.0,
+            super::super::foreign::encode_foreign("primary", "X3").0
+        );
+    }
+
+    #[tokio::test]
+    async fn mailbox_inventory_batches_get_by_the_advertised_limit() {
+        let (events, calls) = mailbox_walk(None).await;
         assert_eq!(
             calls
                 .iter()
@@ -1719,10 +1895,10 @@ mod tests {
         let ids = events
             .iter()
             .flat_map(|event| match event {
-                SyncEvent::Batch(batch) => {
+                InventoryEvent::Batch(batch) => {
                     batch.items.iter().map(|item| item.id.0.clone()).collect()
                 }
-                SyncEvent::Done(_) => Vec::new(),
+                InventoryEvent::Done(_) => Vec::new(),
                 other => panic!("unexpected inventory event {other:?}"),
             })
             .collect::<Vec<_>>();
@@ -1732,6 +1908,10 @@ mod tests {
                 .map(|id| super::super::foreign::encode_foreign("primary", id).0)
                 .to_vec()
         );
-        assert!(matches!(events.last(), Some(SyncEvent::Done(None))));
+        assert!(matches!(
+            events.last(),
+            Some(InventoryEvent::Done(done))
+                if matches!(done.checkpoint, bifrost_types::PageCheckpoint::None)
+        ));
     }
 }

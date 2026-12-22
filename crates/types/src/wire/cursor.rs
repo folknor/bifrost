@@ -264,14 +264,38 @@ const SCOPE_QUERY: u8 = 2;
 const SCOPE_FOLDER: u8 = 3;
 const SCOPE_FOLDER_TYPE: u8 = 4;
 
-const OBJTYPE_EMAIL: u8 = 0;
-const OBJTYPE_MAILBOX: u8 = 1;
-const OBJTYPE_THREAD: u8 = 2;
-const OBJTYPE_EVENT: u8 = 3;
-const OBJTYPE_CONTACT: u8 = 4;
-const OBJTYPE_EMAIL_SUBMISSION: u8 = 5;
-const OBJTYPE_CALENDAR_EVENT: u8 = 6;
-const OBJTYPE_CONTACT_GROUP: u8 = 7;
+// The decoder and round-trip tests need every variant. Make adding one
+// without registering it here a compile error, even in a non-test build.
+macro_rules! cursor_variants {
+    ($kind:ident { $($variant:ident),+ $(,)? }) => {{
+        const _: fn($kind) = |value| match value {
+            $($kind::$variant)|+ => (),
+        };
+        &[$($kind::$variant),+]
+    }};
+}
+
+const OBJECT_TYPES: &[ObjectType] = cursor_variants!(ObjectType {
+    Email,
+    Mailbox,
+    Thread,
+    Contact,
+    EmailSubmission,
+    CalendarEvent,
+    ContactGroup,
+});
+
+const PROTOCOLS: &[ProtocolKind] = cursor_variants!(ProtocolKind {
+    Jmap,
+    Imap,
+    Gmail,
+    Graph,
+    CardDav,
+    CalDav,
+});
+
+// Historical Event scopes denote the same calendar event domain.
+const RETIRED_EVENT_TAG: u8 = 3;
 
 /// Encode a cursor scope using stable storage tags.
 #[must_use]
@@ -281,7 +305,7 @@ pub fn encode_scope(scope: &CursorScope) -> Vec<u8> {
         CursorScope::Account => out.push(SCOPE_ACCOUNT),
         CursorScope::Type(ty) => {
             out.push(SCOPE_TYPE);
-            out.push(encode_obj_type(*ty));
+            out.push(ty.cursor_tag());
         }
         CursorScope::Query(q) => {
             out.push(SCOPE_QUERY);
@@ -294,7 +318,7 @@ pub fn encode_scope(scope: &CursorScope) -> Vec<u8> {
         CursorScope::FolderType { folder, ty } => {
             out.push(SCOPE_FOLDER_TYPE);
             write_string(&mut out, &folder.0);
-            out.push(encode_obj_type(*ty));
+            out.push(ty.cursor_tag());
         }
     }
     out
@@ -352,65 +376,38 @@ pub fn decode_scope(bytes: &[u8]) -> Result<CursorScope, Error> {
     Ok(scope)
 }
 
-fn encode_obj_type(ty: ObjectType) -> u8 {
-    ty.cursor_tag()
-}
-
 fn decode_obj_type(tag: u8) -> Result<ObjectType, Error> {
-    if tag == TAG_RESERVED {
-        return Err(Error::SchemaIncompatible);
-    }
     match tag {
-        OBJTYPE_EMAIL => Ok(ObjectType::Email),
-        OBJTYPE_MAILBOX => Ok(ObjectType::Mailbox),
-        OBJTYPE_THREAD => Ok(ObjectType::Thread),
-        OBJTYPE_CONTACT => Ok(ObjectType::Contact),
-        OBJTYPE_EMAIL_SUBMISSION => Ok(ObjectType::EmailSubmission),
-        // Historical Event scopes denote the same calendar event domain.
-        OBJTYPE_EVENT | OBJTYPE_CALENDAR_EVENT => Ok(ObjectType::CalendarEvent),
-        OBJTYPE_CONTACT_GROUP => Ok(ObjectType::ContactGroup),
-        other => Err(Error::Malformed(format!(
-            "cursor envelope: unknown object type tag {other}"
-        ))),
+        TAG_RESERVED => Err(Error::SchemaIncompatible),
+        RETIRED_EVENT_TAG => Ok(ObjectType::CalendarEvent),
+        _ => OBJECT_TYPES
+            .iter()
+            .copied()
+            .find(|ty| ty.cursor_tag() == tag)
+            .ok_or_else(|| {
+                Error::Malformed(format!("cursor envelope: unknown object type tag {tag}"))
+            }),
     }
 }
 
 // ---------- change-cursor payload codec ----------
 
-// These persisted cursor tags predate the ledger's broader Protocol vocabulary.
-// For example Graph is 3 here and 6 in the ledger. A semantic From conversion
-// must never be used to substitute one codec's storage tags for the other's.
-const PROTOCOL_JMAP: u8 = 0;
-const PROTOCOL_IMAP: u8 = 1;
-const PROTOCOL_GMAIL: u8 = 2;
-const PROTOCOL_GRAPH: u8 = 3;
-const PROTOCOL_CARDDAV: u8 = 4;
-const PROTOCOL_CALDAV: u8 = 5;
-
-fn encode_protocol(p: ProtocolKind) -> u8 {
-    p.cursor_tag()
-}
-
+// Cursor tags predate the ledger's broader Protocol vocabulary. Graph
+// is 3 here and 6 in the ledger, so only cursor_tag can supply these tags.
 fn decode_protocol(tag: u8) -> Result<ProtocolKind, Error> {
     if tag == TAG_RESERVED {
         return Err(Error::SchemaIncompatible);
     }
-    match tag {
-        PROTOCOL_JMAP => Ok(ProtocolKind::Jmap),
-        PROTOCOL_IMAP => Ok(ProtocolKind::Imap),
-        PROTOCOL_GMAIL => Ok(ProtocolKind::Gmail),
-        PROTOCOL_CARDDAV => Ok(ProtocolKind::CardDav),
-        PROTOCOL_CALDAV => Ok(ProtocolKind::CalDav),
-        PROTOCOL_GRAPH => Ok(ProtocolKind::Graph),
-        other => Err(Error::Malformed(format!(
-            "cursor envelope: unknown protocol tag {other}"
-        ))),
-    }
+    PROTOCOLS
+        .iter()
+        .copied()
+        .find(|protocol| protocol.cursor_tag() == tag)
+        .ok_or_else(|| Error::Malformed(format!("cursor envelope: unknown protocol tag {tag}")))
 }
 
 fn encode_change_payload(c: &ChangeCursor) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(encode_protocol(c.server_state.protocol));
+    out.push(c.server_state.protocol.cursor_tag());
     out.extend_from_slice(&c.server_state.envelope_version.get().to_le_bytes());
     write_bytes(&mut out, &c.server_state.bytes);
     match &c.advanced_through {
@@ -625,6 +622,27 @@ mod migration_tests {
             },
             advanced_through: None,
             envelope_version: crate::TraitEnvelopeVersion::new(version),
+        }
+    }
+
+    #[test]
+    fn cursor_tags_round_trip_every_object_type() {
+        for &ty in OBJECT_TYPES {
+            let scope = CursorScope::Type(ty);
+            assert_eq!(decode_scope(&encode_scope(&scope)).unwrap(), scope);
+        }
+    }
+
+    #[test]
+    fn cursor_tags_round_trip_every_protocol() {
+        for &protocol in PROTOCOLS {
+            let mut cursor = cursor_at(ENGINE_VERSION);
+            cursor.server_state.protocol = protocol;
+            let bytes = encode_envelope(&Checkpoint::Change(cursor.clone()));
+            let Checkpoint::Change(decoded) = decode_envelope(&bytes).unwrap() else {
+                panic!("expected a change checkpoint");
+            };
+            assert_eq!(decoded, cursor);
         }
     }
 
