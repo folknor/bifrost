@@ -1033,15 +1033,19 @@ async fn attached_account_bearer_reaches_only_the_graph_origin() {
             http::StatusCode::OK,
             b"{}",
         )]);
-    let mut client = GraphClient::with_api_base("https://graph.test/v1.0", "token");
-    Arc::get_mut(&mut client.inner)
-        .expect("new client is exclusive")
-        .net = Some(bifrost_net::test_support::scripted_net(
-        &wire,
-        bifrost_net::NetConfig::default(),
-    ));
-    client.attach_account(AccountId("graph-origins".to_string()));
+    let net = bifrost_net::test_support::scripted_net(&wire, bifrost_net::NetConfig::default());
+    let id = AccountId("graph-origins".to_string());
+    let sibling = net.attach_account(id.clone(), AccountSpec::new(None));
+    sibling.set_bandwidth_cap(bifrost_types::BandwidthCap::new(12345));
+    let template = GraphClient::with_net(
+        net,
+        "https://graph.test/v1.0",
+        Arc::new(StaticTokenSource::new("token", None)),
+    );
+    let client = template.open_transport(id).unwrap();
+    assert!(template.account_net().is_none());
     let account_net = client.account_net().expect("account net attached");
+    assert_eq!(account_net.bandwidth_cap(), Some(12345));
 
     let refused = account_net
         .get("https://elsewhere.test/v1.0/me")

@@ -33,6 +33,10 @@ pub(crate) enum GraphError {
     /// context and an explicit account throttle scope.
     Net(bifrost_net::Error),
 
+    /// The URL itself was the credential. Only the upload session can
+    /// have lost authorization, even on the account's own Graph origin.
+    UploadSession(Box<GraphError>),
+
     /// Graph returned a non-success status. The response is parsed
     /// into a `GraphResponseError` so classification works on the
     /// typed `GraphSignal`, never on `error.message` substrings.
@@ -170,10 +174,10 @@ impl std::fmt::Debug for GraphInnerError {
 }
 
 impl GraphError {
-    /// The underlying failure, independent of mailbox routing context.
+    /// The underlying failure, independent of mailbox and credential context.
     pub(crate) fn terminal(&self) -> &Self {
         match self {
-            Self::MailboxContext { source, .. } => source.terminal(),
+            Self::MailboxContext { source, .. } | Self::UploadSession(source) => source.terminal(),
             _ => self,
         }
     }
@@ -192,7 +196,9 @@ impl GraphError {
     #[must_use]
     pub(crate) fn response_status(&self) -> Option<StatusCode> {
         match self {
-            Self::MailboxContext { source, .. } => source.response_status(),
+            Self::MailboxContext { source, .. } | Self::UploadSession(source) => {
+                source.response_status()
+            }
             Self::Response(response) => Some(response.status),
             Self::Net(error) => match error.terminal() {
                 bifrost_net::Error::Status { code, .. } => Some(*code),

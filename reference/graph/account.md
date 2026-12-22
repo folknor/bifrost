@@ -14,11 +14,17 @@ helper modules and `GraphAccount` stay crate-private. Consumers use
 `Arc<dyn Account>`. Raw REST helpers and wire types are crate-private.
 
 `GraphClient` is public only as factory input. `new` and `with_api_base` take
-a raw token; `with_source` and `with_account_net` take a shared
-`Arc<dyn TokenSource>` that `attach_account` hands to bifrost-net. The client
-speaks `v1.0` only; no beta endpoint is configurable.
+a raw token. The other constructors take a shared `Arc<dyn TokenSource>`.
+The client speaks `v1.0` only.
 
 ## Per-open transport
+
+Pass your [`Net`](../net.md#two-tier-handle) to
+`GraphClient::with_net(net, api_base, source)` or
+`GraphClient::with_cloud_net(net, cloud, source)` to choose proxy routing,
+TLS trust and the bandwidth registry. Both use the same attachment policy as
+`with_source` and `with_cloud` on `Net::shared_default()`. Graph sets the
+account's rate bucket, trusted Graph origin and execution budget on each open.
 
 The factory's client is a template that no opened account sends on. Every
 `open` first calls `open_transport`, which forks the template into a client
@@ -43,7 +49,8 @@ replacement and then `detach()`es the displaced one: `Net::attach_account`
 issues a distinct token per call and never unregisters an earlier one, and
 detaching after the install keeps shared counts from reaching zero.
 
-A client built with `with_account_net` has no parent `Net` to mint from.
+A client built with `with_account_net` or `with_cloud_account_net` keeps
+the supplied handle's policy and has no parent `Net` to attach to.
 Every client built from clones of the same seed binds to the first engine
 account id presented to `open`; the first open retags the transport if
 necessary, and later opens under that id share it. The binding survives a
@@ -93,8 +100,8 @@ shared mailboxes and an optional `PublicFolderScope`:
 `account::MicrosoftCloud` owns the validated Graph REST base and the Outlook
 Autodiscover and EWS base together. Constructors are `global()`, `us_gov()`
 (GCC High, L4), `us_gov_dod()` (L5), `china()` and `custom(graph, outlook)`.
-`GraphClient::with_cloud` and `with_cloud_account_net` configure both. GCC
-uses the global cloud:
+`GraphClient::with_cloud`, `with_cloud_net` and `with_cloud_account_net`
+configure both endpoints. GCC uses the global cloud:
 
 | Cloud | Graph REST | Outlook |
 |---|---|---|

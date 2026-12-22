@@ -46,6 +46,8 @@ pub(crate) struct GraphErrorContext {
     /// cursor failure filed under the same scope cannot. The recovery
     /// target is derived from `scope`, so the two cannot disagree.
     delta_request: bool,
+    /// The request used a pre-authenticated URL instead of an account token.
+    upload_session: bool,
 }
 
 impl GraphErrorContext {
@@ -62,6 +64,7 @@ impl GraphErrorContext {
             idempotency_override: None,
             budget: None,
             delta_request: false,
+            upload_session: false,
         }
     }
 
@@ -78,6 +81,7 @@ impl GraphErrorContext {
             idempotency_override: None,
             budget: None,
             delta_request: false,
+            upload_session: false,
         }
     }
 
@@ -168,6 +172,11 @@ pub(crate) fn into_account_error(error: GraphError, ctx: GraphErrorContext) -> A
         GraphError::MailboxContext { budget, source } => {
             into_account_error(*source, ctx.with_budget(budget))
         }
+        GraphError::UploadSession(source) => {
+            let mut ctx = ctx.with_scope(ErrorScope::UploadSession);
+            ctx.upload_session = true;
+            into_account_error(*source, ctx)
+        }
         GraphError::Net(net) => net_to_account_error(net, &ctx),
         GraphError::Response(response) => response_to_account_error(response, &ctx),
         GraphError::Json { message, body } => json_parse_to_account_error(&message, body, &ctx),
@@ -257,10 +266,9 @@ fn internal(kind: InternalErrorKind, message: String, ctx: &GraphErrorContext) -
 /// forced token refresh, which is strictly stronger evidence than the
 /// envelope, and Graph's own 401 arm derives the same recovery class.
 ///
-/// A Conditional Access claims challenge is the one exception to the
-/// non-envelope rule: the `WWW-Authenticate` header, not the body, is the
-/// evidence, so a 403 carrying it is refined whatever its body is. Left on
-/// bifrost-net's mapping it would read as `PermissionDenied`.
+/// Refine claims challenges and anonymous upload 401s even without an
+/// envelope. The status and headers suffice, and only Graph knows which
+/// credential the request presented.
 #[must_use]
 fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> AccountError {
     let error = bifrost_net::account_error::into_account_error_with_terminal(
@@ -272,7 +280,9 @@ fn net_to_account_error(net: bifrost_net::Error, ctx: &GraphErrorContext) -> Acc
             let response = GraphResponseError::from_response(status, headers, body, retry_after);
             (response.signal.is_some()
                 || response.body.is_empty()
-                || claims_challenge(&response.headers).is_some())
+                || (ctx.upload_session && status == StatusCode::UNAUTHORIZED)
+                || ((!ctx.upload_session || status == StatusCode::FORBIDDEN)
+                    && claims_challenge(&response.headers).is_some()))
             .then(|| response_to_account_error(response, ctx))
         },
     );
@@ -313,7 +323,7 @@ fn http_error_policy(ctx: &GraphErrorContext) -> bifrost_net::HttpErrorPolicy {
             overrides: &[(400, bifrost_net::StatusOverride::CursorInvalid)],
             cursor_recovery_target: ctx.cursor_recovery_target(),
             // Graph documents its claims challenge on 403 as well as 401.
-            claims_challenge_on_403: true,
+            claims_challenge_on_403: !ctx.upload_session,
         },
         throttle_scope: throttle_scope_for(),
         throttle_budget: ctx.budget.clone(),
@@ -755,7 +765,19 @@ fn response_to_account_error(
     // envelope; that is provider contract violation territory unless
     // the status code itself carries enough information (5xx is enough,
     // regardless of whether an edge server supplied an HTML body).
-    let cause = if let Some(challenge) = claims_challenge(&headers) {
+    let challenge = claims_challenge(&headers);
+    let cause = if ctx.upload_session
+        && (status == StatusCode::UNAUTHORIZED
+            || (status == StatusCode::FORBIDDEN && challenge.is_some())
+            || matches!(signal, Some(GraphSignal::InvalidAuthenticationToken)))
+    {
+        // Outlook users expect a fresh upload session when its URL stops
+        // working. Retrying HostAttachment creates one. Signing in again
+        // cannot replace the refused URL, even on a failed cleanup DELETE.
+        PrimaryCause::Server(ServerCause::Unavailable { retry_hint })
+    } else if !ctx.upload_session
+        && let Some(challenge) = challenge
+    {
         // A claims challenge outranks the envelope code, which on such a
         // response may be `AccessDenied`, `Forbidden` or anything else.
         PrimaryCause::Auth(AuthCause::ReauthorizationRequired {

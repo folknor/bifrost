@@ -325,11 +325,7 @@ impl GraphClient {
 
     /// Configure Graph and Exchange together before registering the account.
     pub fn with_cloud(cloud: MicrosoftCloud, source: Arc<dyn TokenSource>) -> Self {
-        let mut client = Self::with_source(cloud.graph_base(), source);
-        Arc::get_mut(&mut client.inner)
-            .expect("new client is exclusive")
-            .cloud = cloud;
-        client
+        Self::with_cloud_net(Net::shared_default(), cloud, source)
     }
 
     /// Inject an account transport with an explicit pair of cloud endpoints.
@@ -347,7 +343,6 @@ impl GraphClient {
 
     // pub: consumers may need sovereign-cloud or test Graph API endpoints before registration.
     pub fn with_api_base(api_base: impl Into<String>, access_token: impl Into<String>) -> Self {
-        // Bases are trimmed once in `with_bases_and_source`.
         let token_source: Arc<dyn TokenSource> =
             Arc::new(StaticTokenSource::new(access_token, None));
         Self::with_source(api_base, token_source)
@@ -358,9 +353,20 @@ impl GraphClient {
     // refresh-token store) so a token it refreshes and persists is read
     // live at every wire authentication without reopening the client.
     pub fn with_source(api_base: impl Into<String>, source: Arc<dyn TokenSource>) -> Self {
-        let api_base = Base::parse(api_base);
-        let rate_limit_host = host_from_api_base(&api_base);
-        let outlook_base = derive_outlook_base(&api_base);
+        Self::with_net(Net::shared_default(), api_base, source)
+    }
+
+    /// Use your own proxy, TLS trust and bandwidth registry. Each factory
+    /// open attaches a fresh account with Graph's transport policy.
+    pub fn with_net(net: Net, api_base: impl Into<String>, source: Arc<dyn TokenSource>) -> Self {
+        let graph = Base::parse(api_base);
+        let outlook = derive_outlook_base(&graph);
+        Self::with_cloud_net(net, MicrosoftCloud { graph, outlook }, source)
+    }
+
+    /// Like [`Self::with_net`] with an explicit pair of cloud endpoints.
+    pub fn with_cloud_net(net: Net, cloud: MicrosoftCloud, source: Arc<dyn TokenSource>) -> Self {
+        let rate_limit_host = host_from_api_base(&cloud.graph);
         // Coordinated once here, so every registration `open` mints (an old
         // and a new account overlap during a reopen) shares one token cache
         // and one refresh flight; Net keeps a coordinating source as given.
@@ -368,12 +374,9 @@ impl GraphClient {
         Self {
             tally: None,
             inner: Arc::new(ClientInner {
-                net: Some(Net::shared_default()),
+                net: Some(net),
                 account_net: RwLock::new(None),
-                cloud: MicrosoftCloud {
-                    graph: api_base,
-                    outlook: outlook_base,
-                },
+                cloud,
                 rate_limit_host,
                 token_source: source,
                 outlook_source: None,
@@ -1585,10 +1588,11 @@ impl GraphClient {
             .send()
             .await;
         self.record_bytes(&counter);
-        // The aux paths are never mailbox-metered, so no mailbox context
-        // applies to their failures.
-        let response = sent.map_err(|error| {
-            self.with_mailbox_context(&Resource::Unmetered, None, GraphError::Net(error))
+        // Both paths are unmetered. Keep the credential choice with the
+        // failure, since a single hosting operation uses both credentials.
+        let response = sent.map_err(|error| match target {
+            AuxTarget::Bearer(_) => GraphError::Net(error),
+            AuxTarget::Anonymous(_) => GraphError::UploadSession(Box::new(GraphError::Net(error))),
         })?;
         Ok(RestResponse::from(response))
     }

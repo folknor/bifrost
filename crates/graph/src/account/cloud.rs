@@ -702,7 +702,9 @@ async fn upload_chunks(
                     response.body,
                     response.retry_after,
                 );
-                return Err(GraphError::Response(err));
+                return Err(GraphError::UploadSession(Box::new(GraphError::Response(
+                    err,
+                ))));
             }
         }
     }
@@ -1464,6 +1466,61 @@ mod tests {
             1,
             "no sharing link for a failed upload"
         );
+    }
+
+    #[tokio::test]
+    async fn upload_session_credentials_never_drive_account_sign_in() {
+        use bifrost_types::{AccountErrorKind, RemediationAction, ServerErrorKind};
+        use http::StatusCode;
+
+        let challenge =
+            r#"Bearer error="insufficient_claims", claims="eyJhY2Nlc3NfdG9rZW4iOnt9fQ==""#;
+        for refusal in [
+            ScriptedRestResponse::empty(StatusCode::UNAUTHORIZED),
+            ScriptedRestResponse::text(StatusCode::UNAUTHORIZED, "expired"),
+            ScriptedRestResponse::empty(StatusCode::UNAUTHORIZED)
+                .with_header("www-authenticate", challenge),
+            ScriptedRestResponse::text(StatusCode::FORBIDDEN, "denied")
+                .with_header("www-authenticate", challenge),
+            ScriptedRestResponse::json(
+                StatusCode::FORBIDDEN,
+                json!({"error":{"code":"AccessDenied"}}),
+            )
+            .with_header("www-authenticate", challenge),
+            ScriptedRestResponse::json(
+                StatusCode::BAD_REQUEST,
+                json!({"error":{"code":"InvalidAuthenticationToken"}}),
+            ),
+        ] {
+            let (client, error) = host_with([refusal.clone(), refusal]).await;
+            assert_cancelled_once(&client, 1);
+            let record = error.partial_commit().expect("the session was created");
+            let CompensationOutcome::Failed(cancel) = record.compensations()[0].outcome() else {
+                panic!("the session refused cleanup");
+            };
+            for failure in [&error, cancel] {
+                assert_eq!(
+                    failure.kind(),
+                    &AccountErrorKind::Server(ServerErrorKind::Unavailable)
+                );
+                assert_eq!(failure.scope(), Some(&ErrorScope::UploadSession));
+                assert!(failure.recovery().is_retryable());
+                assert!(!matches!(
+                    failure.suggested_remediation(),
+                    Some(RemediationAction::Reauthorize { .. })
+                ));
+            }
+        }
+
+        // The session creation POST still uses the account bearer.
+        let client = GraphClient::new("token");
+        client.script_rest([ScriptedRestResponse::empty(StatusCode::FORBIDDEN)
+            .with_header("www-authenticate", challenge)]);
+        let error = classify(create_upload_session(&client, "a.txt").await.unwrap_err());
+        assert!(matches!(
+            error.suggested_remediation(),
+            Some(RemediationAction::Reauthorize { challenge: Some(_) })
+        ));
     }
 
     #[tokio::test]

@@ -95,7 +95,8 @@ seconds, `At(_)` for an HTTP date); a `$batch` subresponse's hint is anchored
 when the envelope is decoded, so an item classified after its siblings or a
 move probe does not restart its wait.
 
-A Conditional Access claims challenge (a Bearer `WWW-Authenticate` with
+On a request with an account token, a Conditional Access claims challenge
+(a Bearer `WWW-Authenticate` with
 `error="insufficient_claims"`) is `Authentication(ReauthorizationRequired)`
 -> `AuthLost` whatever the body: it asks for a new token, and a user expects
 a sign-in prompt rather than "no permission"; as `PermissionDenied` it would
@@ -108,6 +109,17 @@ net's one forced refresh first (see [net/auth.md "Target 401 recovery"](../net/a
 challenge has no refresh path, so after signing in the consumer installs the
 token in the live source (`OAuthRefresher::install`), or the refused token
 keeps being sent.
+
+OneDrive chunk PUTs and session DELETEs use the session URL as their only
+credential. `execute_aux` tags their failures with `GraphError::UploadSession`
+so the classifier can distinguish them from the authenticated POSTs in
+[`host_attachment`](mail-writes.md#hosting-attachments-on-onedrive).
+A 401, a 403 with a claims challenge or `InvalidAuthenticationToken` means
+`Server(Unavailable)` with `ErrorScope::UploadSession`, even when the URL
+shares the Graph origin. Outlook users expect to retry the upload with a
+fresh session. Signing in again cannot renew that URL. Retrying
+`host_attachment` creates a new session, and a failed DELETE stays in the
+compensation record.
 
 A non-envelope 5xx batch body keeps the status classification, 507 quota
 handling included, as an empty body would: an HTML proxy error should retry
