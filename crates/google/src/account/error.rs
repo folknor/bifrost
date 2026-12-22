@@ -697,7 +697,9 @@ fn translate_response(resp: GmailResponseError, ctx: &GmailErrorContext) -> Acco
 
     let project = resp.headers.project.as_ref().filter(|_| {
         ctx.surface == crate::quota::ApiSurface::Gmail
-            && crate::quota::project_kind(status, &resp.body).is_some()
+            && env
+                .and_then(|env| crate::quota::project_kind(status, env))
+                .is_some()
     });
     let retry_hint = project
         // The monotonic deadline net enforces for the project hold, so the

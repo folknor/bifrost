@@ -112,9 +112,9 @@ for.
 
 A 429 that net absorbs is not returned as an `AccountError`, so it does not
 populate the engine's throttle bucket. `observe_errors` still sees the
-response before the retry and can record a provider hold (Gmail per project,
-Graph per mailbox), and only requests using the matching `hold_gate` see that
-hold before dispatch. Declaring the same engine throttle budget alone does
+response before the retry and can record a provider hold (Gmail per account
+or project, Graph per mailbox). Only requests checking the matching key see
+that hold before dispatch. Declaring the same engine throttle budget alone does
 not propagate an absorbed response to work on another transport or gate. A
 terminal throttle reaches the engine through error translation; a net
 `LocalHold` supplies operation-only pacing

@@ -33,7 +33,7 @@ Each page covers one subsystem:
   projection, time and recurrence writes, moves, RSVP, versions.
 - [google/drive.md](google/drive.md): Drive resumable upload, session URL
   admission, cleanup and partial commits.
-- [google/errors.md](google/errors.md): Gmail project quota holds, error
+- [google/errors.md](google/errors.md): Gmail account and project holds, error
   translation, local refusals, page refusals, API attribution and scopes,
   support exports.
 

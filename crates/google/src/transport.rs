@@ -657,17 +657,11 @@ impl GmailApi {
         if let Some(guard) = self.dispatch_guard.clone() {
             builder = builder.dispatch_guard(move || guard());
         }
-        let project = self
-            .quota_project
-            .as_ref()
-            .filter(|_| surface == crate::quota::ApiSurface::Gmail)
-            .cloned();
-        let gate = project.as_ref().map(|budget| {
-            self.account_net()
-                .shared_hold(crate::quota::project_hold_key(budget))
+        let gates = (surface == crate::quota::ApiSurface::Gmail).then(|| {
+            crate::quota::GmailGates::new(self.account_net(), self.quota_project.as_ref())
         });
-        if let Some(gate) = gate.as_ref() {
-            builder = builder.hold_gate(gate.key());
+        if let Some(gates) = &gates {
+            builder = gates.apply(builder);
         }
         let observed = Arc::new(std::sync::Mutex::new(None));
         let sink = Arc::clone(&observed);
@@ -679,17 +673,8 @@ impl GmailApi {
                 &response.headers,
                 response.retry_after,
             );
-            if let (Some(budget), Some(gate), Some(kind)) = (
-                project.as_ref(),
-                gate.as_ref(),
-                crate::quota::project_kind(response.status.as_u16(), &response.body),
-            ) {
-                let deadline = crate::quota::resolve_deadline(kind, &headers, wall_now, now);
-                gate.record(deadline, kind);
-                headers.project = Some(crate::quota::ProjectObservation {
-                    budget: budget.clone(),
-                    deadline,
-                });
+            if let Some(gates) = &gates {
+                gates.observe(response, &mut headers, wall_now, now);
             }
             *sink.lock().expect("response observation poisoned") = Some(headers);
         });

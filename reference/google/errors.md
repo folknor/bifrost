@@ -1,12 +1,27 @@
 # Errors, quota holds and diagnostics
 
-This page covers how Google failures become `AccountError`s: Gmail project
-quota holds, the translation boundary and its mapping rules, local refusal
+This page covers how Google failures become `AccountError`s, including Gmail
+holds, the translation boundary and its mapping rules, local refusal
 families, page refusals, API attribution and OAuth scopes, and what support
 exports may contain. The shared contract (`AccountErrorKind`, `RecoveryClass`
 and the central `derive` mapping, blame families, partial commits) is
 [error-model.md](../error-model.md); this page states only Google's mapping
 onto it.
+
+## Gmail account holds
+
+Every Gmail request checks a hold keyed by the engine account id in the
+`google.gmail` namespace on its Net. A Gmail 429 that doesn't select a
+[configured project](#gmail-project-quota-holds) publishes this hold, even
+with an unreadable body. So does `userRateLimitExceeded` on a 403.
+Other accounts and the Calendar, People and Drive APIs remain independent.
+
+An enterprise user opening mail during a brief throttle expects other mail
+requests to wait quietly. Net
+[absorbs short account holds](../net/admission.md#provider-holds) even if
+the request that received the 429 is already retrying. Longer holds refuse
+locally with account scope and no project budget. If both holds are live,
+the project refusal takes precedence.
 
 ## Gmail project quota holds
 
@@ -34,8 +49,9 @@ there is no project gate.
 
 ### Hold deadline
 
-The client observes each error response before net's retry decision and
-resolves its deadline once. A provider `Retry-After` wins: net has already
+For either scope, `GmailGates` reads the error body before net's retry
+decision to distinguish a project limit from a user concurrency limit.
+It resolves the deadline once. A provider `Retry-After` wins: net has already
 parsed it into a `RetryHint` (see
 [Retry-After hints](../net/errors.md#retry-after-hints)). The hold keeps a
 delta-seconds hint as `RetryHint::Until` anchored at receipt
@@ -45,10 +61,10 @@ projection; an HTTP date stays absolute. Without a hint:
 - a daily limit waits until the next civil midnight in `America/Los_Angeles`,
   computed with jiff and a bundled tz database (not a fixed offset and not
   24 hours, since transition days are 23 or 25 hours)
-- a project rate limit uses a one-second fallback
+- other holds use a one-second fallback
 
-The error carries the hold's monotonic deadline as `ServerCause`'s
-`RetryHint::Until`, so engine pacing ends when net's refusal does, whatever the
+Project errors and local refusals report the monotonic deadline on
+`ServerCause` as `RetryHint::Until`. Engine pacing ends with net's refusal, whatever the
 wall clock does. Net records the deadline with its shared hold's maximum
 semantics. Only the injected client clock computes the midnight fallback and
 the reported wall time; no Gmail path reads the real wall clock or reparses
@@ -56,13 +72,13 @@ the reported wall time; no Gmail path reads the real wall clock or reparses
 
 ### The gate
 
-Every Gmail funnel attaches the gate: typed requests, raw builders,
-`users.watch` and `users.stop`. Label lifecycle polling and watch renewal make
-no wire call while held, including a request already waiting for admission
-when another account recorded the hold. A local refusal:
+Typed requests, raw builders, `users.watch` and `users.stop` all check the
+applicable gates. Label lifecycle polling and watch renewal make no wire call
+while held, including a request already waiting for admission when another
+request recorded the hold. A local refusal:
 
-- uses the hold's winning kind, stamps the same budget and keeps prior attempt
-  evidence
+- uses the hold's winning kind, stamps any project budget that caused the
+  refusal and keeps prior attempt evidence
 - reports `RetryHint::Until` at the hold's deadline and never renews it
 - carries effective `InFlight` evidence and reconciles through
   `ThrottledMidFlight` when a prior non-idempotent attempt was acknowledged,
@@ -71,8 +87,8 @@ when another account recorded the hold. A local refusal:
   decoration, so the engine paces without installing another shared hold
 
 Holds are in memory, per `Net`. Dropping every account handle and reopening on
-the same `Net` keeps the hold; different projects are independent. Raising the
-provider quota early doesn't clear a recorded deadline. Recovery under a daily
+the same `Net` keeps the hold. Each project has its own project hold. Raising
+the provider quota early doesn't clear a recorded deadline. Recovery under a daily
 hold can end with "recovery wait budget exhausted" before midnight; that is
 intended, since the recovery lane is bounded and exhaustion doesn't authorize
 another attempt through an active gate.

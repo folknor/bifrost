@@ -28,11 +28,12 @@ use crate::error::{
 use crate::exchange::{Hop, RequestDeadline};
 use crate::net::{AccountNet, into_byte_stream, wrap_delivery, wrap_metered};
 use crate::rate::{RateGeneration, RateLimitGovernor};
-use crate::redirect::{
-    FollowRedirects, RedirectAction, RedirectPolicy, classify_redirect, classify_redirect_with_mode,
-};
+use crate::redirect::FollowRedirects;
 use crate::retry::RetryPolicy;
 use crate::trace::{TraceExchange, TraceOutcome};
+
+mod admission;
+mod response;
 
 /// Whether the transport may send a request again after bytes of an earlier
 /// attempt may have reached the server.
@@ -265,8 +266,8 @@ impl RateDebit {
         self.armed = false;
     }
 
-    fn refund_acknowledged(&self) {
-        if let Some(generation) = self.generation {
+    fn refund(&mut self) {
+        if let Some(generation) = self.generation.take() {
             self.governor
                 .refund_scoped(&self.host, &self.quota_scope, self.cost, generation);
         }
@@ -275,11 +276,8 @@ impl RateDebit {
 
 impl Drop for RateDebit {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(generation) = self.generation
-        {
-            self.governor
-                .refund_scoped(&self.host, &self.quota_scope, self.cost, generation);
+        if self.armed {
+            self.refund();
         }
     }
 }
@@ -360,6 +358,7 @@ struct RequestBuilderInner {
     /// Additional concurrency claims, composed with the account claim.
     concurrency: Vec<(ConcurrencyLimit, usize)>,
     hold_gate: Option<crate::HoldKey>,
+    absorbing_gate: Option<crate::HoldKey>,
     absorb_short_holds: bool,
     error_observer: Option<ErrorObserver>,
     error_status_observer: Option<ErrorObserver>,
@@ -456,6 +455,15 @@ impl RequestBuilder {
     #[must_use]
     pub fn hold_gate(mut self, key: impl Into<crate::HoldKey>) -> Self {
         self.inner.hold_gate = Some(key.into());
+        self
+    }
+
+    /// Set an independent key whose short holds this request sleeps through.
+    /// A live `hold_gate` takes precedence when both keys are held. Both
+    /// gates share the sleep allowance described by `absorb_short_holds`.
+    #[must_use]
+    pub fn absorb_short_holds_on(mut self, key: impl Into<crate::HoldKey>) -> Self {
+        self.inner.absorbing_gate = Some(key.into());
         self
     }
 
@@ -566,6 +574,7 @@ impl RequestBuilder {
                 bytes_in: None,
                 concurrency: Vec::new(),
                 hold_gate: None,
+                absorbing_gate: None,
                 absorb_short_holds: false,
                 error_observer: None,
                 error_status_observer: None,
@@ -1242,64 +1251,6 @@ fn normalize_claims(
     Ok(normalized)
 }
 
-/// Decide an observed hold: an absorbing gate sleeps it when it fits both
-/// the remaining absorb budget and the deadline, and every other case
-/// refuses with the hold in hand. A timer waking past the deadline keeps
-/// the hold as the caller's pacing evidence rather than a bare timeout.
-/// The caller has released its claims and rate debit before calling, so the
-/// sleep holds neither.
-async fn absorb_or_refuse(
-    held: crate::Held,
-    absorbing: bool,
-    budget: Duration,
-    deadline: RequestDeadline,
-) -> Result<Duration, crate::Held> {
-    let wait = held.deadline.remaining();
-    if !absorbing || wait > budget || !deadline.fits(wait) {
-        return Err(held);
-    }
-    let slept = deadline.sleep(wait).await;
-    if slept.is_err() || deadline.remaining().is_err() {
-        return Err(held);
-    }
-    Ok(wait)
-}
-
-/// Whether the issuer-given expiry of `token` has passed, on the tokio clock
-/// the token refresher also judges expiry by. Opaque tokens never are.
-fn token_expired(token: &AccessToken) -> bool {
-    token
-        .expires_at()
-        .is_some_and(|at| tokio::time::Instant::from_std(at) <= tokio::time::Instant::now())
-}
-
-fn local_hold(
-    key: &crate::HoldKey,
-    held: crate::Held,
-    prior_attempts: &mut Vec<Error>,
-    ledger: &crate::AttemptLedger,
-) -> Error {
-    Error::LocalHold {
-        key: key.as_str().to_owned(),
-        held,
-        evidence: crate::RequestEvidence::from_ledger(
-            std::mem::take(prior_attempts),
-            ledger.clone(),
-        ),
-    }
-}
-
-async fn acquire_claims(
-    claims: Vec<(ConcurrencyLimit, usize)>,
-    precedence: crate::precedence::Precedence,
-) -> Vec<ConcurrencyPermit> {
-    let mut permits = Vec::with_capacity(claims.len());
-    for (limit, demand) in claims {
-        permits.push(limit.acquire_as(demand, precedence).await);
-    }
-    permits
-}
-
 /// Drive a request to a streamable response, running the retry loop
 /// against the configured policy. The body is exposed unmetered;
 /// outer wrappers add metering. Used by `RequestBuilder::send` (which
@@ -1340,9 +1291,12 @@ pub(crate) async fn send_streaming_inner(
         ended: false,
     };
     let mut trace = None;
-    let result = exchange(builder, buffered, span.clone(), &mut trace)
-        .instrument(span)
-        .await;
+    // Boxed: the walker's state is several KiB, every protocol layer above
+    // nests this future, and debug builds keep more than one copy of each
+    // nested future on the polling thread's stack. Inline, a bulk mutation
+    // overflowed a default 2 MiB thread.
+    let result =
+        Box::pin(exchange(builder, buffered, span.clone(), &mut trace).instrument(span)).await;
     if let Some(trace) = trace {
         trace.finish(match &result {
             Ok(internal) => TraceOutcome::Response(internal.status),
@@ -1356,6 +1310,77 @@ pub(crate) async fn send_streaming_inner(
     result
 }
 
+type Bearer = (Arc<dyn crate::TokenSource>, AccessToken);
+
+/// One exchange keeps the same ledger, hold allowance and clock across
+/// redirects. Only the attempt and authentication budgets restart per hop.
+struct Exchange<'a> {
+    account: &'a AccountNet,
+    hop: Hop,
+    hop_policy: Option<Arc<dyn crate::HopPolicy>>,
+    credential_origin_error: Option<Error>,
+    clock: crate::exchange::ExecutionClock,
+    claims: Vec<(ConcurrencyLimit, usize)>,
+    precedence: crate::precedence::Precedence,
+    hold_watch: Option<crate::hold::HoldWatch<'a>>,
+    hold_remaining: Duration,
+    dispatch_guard: Option<DispatchGuard>,
+
+    policy: RetryPolicy,
+    attempts: AttemptBudget,
+    auth_budget: AuthBudget,
+    // A bare second 401 or permanent refresh failure still needs the
+    // challenge the first 401 made. Never apply it to a different hop.
+    hop_claims: Option<(bifrost_types::ClaimsChallenge, FinalResponse)>,
+    refreshed_token: Option<Bearer>,
+    redirects: RedirectBudget,
+    redirect_policy: FollowRedirects,
+    redirect_guard: Option<RedirectGuard>,
+    statuses_as_data: Vec<StatusCode>,
+    error_status_observer: Option<ErrorObserver>,
+    error_observer: Option<ErrorObserver>,
+
+    retry_after_history: Vec<bifrost_types::RetryHint>,
+    history: AttemptEvidence,
+    bytes_in: RequestByteCounter,
+    bytes_out: u64,
+}
+
+/// Dropping an unanswered attempt releases its permits and refunds its
+/// armed debit. After acknowledgement only explicit refunds return quota.
+struct Capacity {
+    permit: Vec<ConcurrencyPermit>,
+    debit: Option<RateDebit>,
+}
+
+impl Capacity {
+    fn acknowledge(&mut self) {
+        if let Some(debit) = &mut self.debit {
+            debit.disarm();
+        }
+    }
+
+    fn refund(self) {
+        if let Some(mut debit) = self.debit {
+            debit.refund();
+        }
+    }
+}
+
+struct Attempt {
+    capacity: Capacity,
+    bearer: Option<Bearer>,
+    replayable: bool,
+    route: Option<crate::proxy::Route>,
+    proxy: Option<crate::proxy::Admission>,
+}
+
+struct Delivery {
+    response: crate::wire::Response,
+    receipt: FinalResponse,
+    permit: Vec<ConcurrencyPermit>,
+}
+
 /// The exchange walker behind [`send_streaming_inner`], polled inside the
 /// exchange's `bifrost.net.request` span.
 async fn exchange(
@@ -1364,12 +1389,11 @@ async fn exchange(
     span: tracing::Span,
     trace: &mut Option<TraceExchange>,
 ) -> Result<InternalStreaming, Error> {
-    use crate::telemetry::{RetryReason, WaitSource};
     let RequestBuilderInner {
         account,
         method,
         url,
-        mut credential_origin_error,
+        credential_origin_error,
         mut headers,
         body,
         cost,
@@ -1383,6 +1407,7 @@ async fn exchange(
         bytes_in: caller_bytes_in,
         concurrency,
         hold_gate,
+        absorbing_gate,
         absorb_short_holds,
         error_observer,
         error_status_observer,
@@ -1415,7 +1440,6 @@ async fn exchange(
     }
 
     let policy = retry.unwrap_or_else(|| account.default_retry().clone());
-    let retry_attempt_limit = policy.max_attempts;
     let redirect_policy = redirect_override.unwrap_or_else(|| account.follow_redirects().clone());
     // Claims for the logical request, normalized once and taken per wire
     // attempt (see `ConcurrencyLimit`): acquired after the known-hold check
@@ -1441,7 +1465,7 @@ async fn exchange(
     // bounded by its per-attempt header and inactivity timeouts plus any
     // deadline the caller set. Claim waits are bounded by the end-to-end
     // deadline alone and expire as `Timeout { Unsent }`.
-    let mut clock = crate::exchange::ExecutionClock::start(
+    let clock = crate::exchange::ExecutionClock::start(
         timeout.end_to_end(),
         if buffered && execution_budget && timeout.takes_execution_budget() {
             account.execution_timeout()
@@ -1449,8 +1473,6 @@ async fn exchange(
             None
         },
     );
-    let mut deadline = clock.deadline();
-    let mut permit: Option<Vec<ConcurrencyPermit>> = None;
     if !headers.contains_key(http::header::USER_AGENT) {
         let value = http::header::HeaderValue::from_str(account.user_agent()).map_err(|e| {
             Error::InvalidRequest {
@@ -1485,403 +1507,90 @@ async fn exchange(
         span.record("host", host);
     }
 
-    let mut retry_after_history: Vec<bifrost_types::RetryHint> = Vec::new();
-    let mut bytes_out = 0_u64;
-    // One counter for the whole request, so error drains, 401 recovery,
-    // redirects and retries all contribute. When the caller supplied one
-    // it IS that counter, which is what lets an `Err` return still carry
-    // the bytes that came off the wire.
-    let bytes_in = caller_bytes_in.unwrap_or_else(RequestByteCounter::new);
-    // Network retry budget is independent from the 401-recovery
-    // budget. A 401 forces a token refresh + retry that must not
-    // burn the network budget (otherwise a single stale cache hit
-    // halves the retries left for transient 5xx). Cap 401 retries at
-    // 1; the second 401 returns `Error::AuthLost`.
-    let mut attempts = AttemptBudget::new(policy.max_attempts);
-    let mut auth_budget = AuthBudget(false);
-    // The claims challenge this hop's first 401 made, and that 401's
-    // evidence. The forced refresh after it is an ordinary one (it is the
-    // only way a raw source's rejected token leaves the shared cache), so the
-    // requirement still stands if the retry is refused without a challenge of
-    // its own or the refresh fails for good. Scoped to the hop: a redirect
-    // resets it with the auth budget, so one resource's challenge is never
-    // attached to another's refusal.
-    let mut hop_claims: Option<(bifrost_types::ClaimsChallenge, FinalResponse)> = None;
-    // Redirect hop count. Each redirect hop is a fresh logical
-    // request - retry-budget zero, auth-budget zero, but one tick
-    // against the configured `RedirectPolicy::max_hops`.
     let redirect_limit = match &redirect_policy {
         FollowRedirects::Disabled => 0,
         FollowRedirects::Enabled(policy) => policy.max_hops,
     };
-    let mut redirects = RedirectBudget {
-        used: 0,
-        limit: redirect_limit,
+    let mut walk = Exchange {
+        account: &account,
+        hop,
+        hop_policy,
+        credential_origin_error,
+        clock,
+        claims,
+        precedence,
+        hold_watch: account.net().inner.holds.watch(
+            hold_gate.as_ref(),
+            absorb_short_holds,
+            absorbing_gate.as_ref(),
+        ),
+        hold_remaining: policy.max_absorbed_wait,
+        dispatch_guard,
+        attempts: AttemptBudget::new(policy.max_attempts),
+        policy,
+        auth_budget: AuthBudget(false),
+        hop_claims: None,
+        refreshed_token: None,
+        redirects: RedirectBudget {
+            used: 0,
+            limit: redirect_limit,
+        },
+        redirect_policy,
+        redirect_guard,
+        statuses_as_data,
+        error_status_observer,
+        error_observer,
+        retry_after_history: Vec::new(),
+        history: AttemptEvidence::default(),
+        bytes_in: caller_bytes_in.unwrap_or_else(RequestByteCounter::new),
+        bytes_out: 0,
     };
 
-    let mut prior_attempts = Vec::new();
-    // HTTP acknowledgement does not prove a mutation was rejected. In
-    // particular a POST's 303 can follow a successful commit. Keep this
-    // across method rewrites so a held replacement GET cannot authorize
-    // replaying the original operation.
-    let mut ledger = crate::AttemptLedger::default();
-    let mut pending_response = None;
-    let mut refreshed_token: Option<(Arc<dyn crate::TokenSource>, AccessToken)> = None;
-    // Wire attempts actually dispatched, across retries, 401 refresh and
-    // redirect hops.
-    let mut dispatched_attempts = 0_u32;
-    // Hold time this request has slept at its gate (`absorb_short_holds`).
-    let mut hold_slept = Duration::ZERO;
-    // Whether the coming dispatch already bounced once on an expired token.
-    let mut expiry_bounced = false;
-    let outcome = async {
-        'outer: loop {
-            // Every pass starts holding no claim: each `continue` below
-            // released it before its wait.
-            debug_assert!(permit.is_none());
-            deadline.remaining()?;
-            // Subscribed before the check below, so a hold published at any
-            // point after it reaches the admission waits of this pass.
-            let mut hold_watch = hold_gate
-                .as_ref()
-                .map(|key| account.shared_hold(key).watch());
-            // A hold already known is decided before any admission, token,
-            // claim or attempt state is touched, so neither sleeping it nor
-            // refusing on it spends any of them. A known-held Graph mailbox
-            // envelope never queues for mailbox capacity.
-            if let Some(key) = hold_gate.as_ref()
-                && let Some(held) = account.shared_hold(key).current()
-            {
-                match absorb_or_refuse(
-                    held,
-                    absorb_short_holds,
-                    policy.max_absorbed_wait.saturating_sub(hold_slept),
-                    deadline,
-                )
-                .await
-                {
-                    Ok(slept) => {
-                        hold_slept += slept;
-                        continue 'outer;
-                    }
-                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
-                }
-            }
-            let hop_credential = hop.credential(hop_policy.as_deref())?;
-            // Per-leg HopPolicy admission above is authoritative for its own
-            // source, including Outlook and DAV on composed account handles.
-            // Account bearers and caller Authorization headers must pass account
-            // admission before lookup or dispatch. HopPolicy owns its credentials.
-            if hop_policy.is_none()
-                && (hop.headers.contains_key(AUTHORIZATION)
-                    || (hop.auth_for_next_hop && account.token_source().is_some()))
-                && let Some(origins) = &account.inner.trusted_origins
-            {
-                if let Some(error) = credential_origin_error.take() {
-                    return Err(error);
-                }
-                let _admitted = origins.admit_url(&hop.url)?;
-            }
-            let hop_source = match &hop_credential {
-                Some(crate::HopCredential::Bearer(source)) => Some(Arc::clone(source.as_source())),
-                Some(_) => None,
-                None if hop.auth_for_next_hop => account.token_source().cloned(),
-                None => None,
-            };
-            if let Some(crate::HopCredential::Header(value)) = &hop_credential {
-                hop.headers.insert(AUTHORIZATION, value.clone());
-            }
-            // Resolved per attempt rather than once, because a redirect hop
-            // can rewrite the method: RFC 7231 section 6.4 turns a 301/302/303 on a
-            // POST into a GET, and the GET that results is replayable even
-            // though the request the caller wrote was not.
-            let replayable = request_is_replayable(hop.replay, &hop.method, &hop.headers);
-            // A proxy credential this Net already saw refused is never sent
-            // again (see `proxy::Routing`). Checked here, before rate
-            // admission and token lookup, so a known refusal neither waits on
-            // a governor nor starts an issuer call; and again at dispatch.
-            let routing = &account.net().inner.proxy;
-            let route = deadline
-                .bound(routing.route(&hop.url, &hop.headers))
-                .await??;
-            let route_key = route.as_ref().and_then(|route| route.key.clone());
-            if route_key
-                .as_ref()
-                .is_some_and(|key| routing.is_rejected(key))
-            {
-                ledger.record_error(&Error::ProxyAuthentication, replayable);
-                return Err(Error::ProxyAuthentication);
-            }
+    let Delivery {
+        response,
+        receipt,
+        permit,
+    } = match walk.run(&span, trace).await {
+        Ok(delivery) => delivery,
+        Err(error) => return Err(walk.history.finish(error)),
+    };
+    let status = receipt.status;
+    let headers = receipt.headers.clone();
+    let retry_after = receipt.retry_after;
+    // Body failures still need the acknowledged response in their history.
+    walk.history.attempts.push(status_evidence(receipt));
+    Ok(InternalStreaming {
+        evidence: walk.history,
+        status,
+        headers,
+        retry_after,
+        body: into_byte_stream(response, account.read_timeout()),
+        deadline: walk.clock.deadline(),
+        bytes_out: walk.bytes_out,
+        bytes_in: walk.bytes_in,
+        account,
+        permit,
+        span,
+        trace_id: trace.trace_id(),
+    })
+}
 
-            // Mint a fresh `Authorization` from the token source, before any
-            // claim is taken, so an issuer refresh never waits on a slot. The
-            // token source itself handles single-flight refresh.
-            //
-            // Error classification: `auth.rs::arc_err_to_error` already
-            // sorts the underlying failure into the right typed variant -
-            // `AuthLost` for terminal auth failures (revoked refresh
-            // token, 401/403 from the token endpoint), `RefreshFailed`
-            // wrapping a transient `Network`/`Timeout` for everything
-            // else. We pass the variant through unchanged so callers can
-            // pattern-match for retry-vs-give-up decisions; collapsing
-            // every variant into `AuthLost` would discard that signal.
-            let token = if let Some(source) = &hop_source {
-                // Use the value returned by refresh even if a coordinating
-                // source exposes a stale current() view. Bind it to the exact
-                // source selected for this origin, and clear it on relocation.
-                // It is kept until the attempt that sends it dispatches, so a
-                // hold or expiry bounce before dispatch cannot lose it.
-                // A replacement that expired while an earlier pass queued is
-                // refreshed against itself, never by re-reading `current()`,
-                // which may still expose the token the server rejected.
-                match &mut refreshed_token {
-                    Some((refreshed_source, token)) if Arc::ptr_eq(source, refreshed_source) => {
-                        if token_expired(token) {
-                            *token = deadline
-                                .bound(source.refresh_if_unchanged(token.clone()))
-                                .await??;
-                        }
-                        Some(token.clone())
-                    }
-                    _ => Some(deadline.bound(source.current()).await??),
-                }
-            } else {
-                if hop_policy.is_none() && hop.auth_for_next_hop {
-                    return Err(Error::InvalidRequest {
-                        field: "bearer_auth",
-                        detail: "bearer authentication requires an AccountSpec token source".into(),
-                    });
-                }
-                None
-            };
-
-            // Claim this attempt's concurrency. Bounded by the end-to-end
-            // deadline alone, and the wait is excluded from the execution
-            // budget.
-            // A credential future can win its race with an already passed
-            // execution deadline; never enter a claim wait the total
-            // deadline alone (possibly none) would bound.
-            deadline.remaining()?;
-            let queued_from = tokio::time::Instant::now();
-            // A hold published on this request's key while it queues ends
-            // the wait at once: the queue place and any permits of a
-            // multi-limit claim already granted are dropped with the wait,
-            // so a held request never sits on capacity its siblings need.
-            // A wait the total deadline ends while the key is held reports
-            // the hold, not a bare timeout.
-            let claimed = clock
-                .total()
-                .bound(crate::hold::HoldWatch::unless_held(
-                    hold_watch.as_mut(),
-                    acquire_claims(claims.clone(), precedence),
-                ))
-                .await;
-            // The queue wait is excluded from execution time however it
-            // ended, so an interrupted wait is not charged against the
-            // hold decision below.
-            clock.pause_for(queued_from.elapsed());
-            deadline = clock.deadline();
-            let claimed = match claimed {
-                Ok(claimed) => claimed,
-                Err(timeout) => match hold_gate
-                    .as_ref()
-                    .and_then(|key| account.shared_hold(key).current())
-                {
-                    Some(held) => Err(held),
-                    None => return Err(timeout),
-                },
-            };
-            let granted = match claimed {
-                Ok(granted) => granted,
-                Err(held) => {
-                    let key = hold_gate.as_ref().expect("a hold comes from the gate");
-                    match absorb_or_refuse(
-                        held,
-                        absorb_short_holds,
-                        policy.max_absorbed_wait.saturating_sub(hold_slept),
-                        deadline,
-                    )
-                    .await
-                    {
-                        Ok(slept) => {
-                            hold_slept += slept;
-                            continue 'outer;
-                        }
-                        Err(held) => {
-                            return Err(local_hold(key, held, &mut prior_attempts, &ledger));
-                        }
-                    }
-                }
-            };
-            permit = Some(granted);
-            // A hold recorded while this request queued is decided before it
-            // joins the rate queue, with the claim released first. Decided
-            // before the deadline check below, so a grant that lands as both
-            // a hold and the deadline do reports the hold, not a timeout.
-            if let Some(key) = hold_gate.as_ref()
-                && let Some(held) = account.shared_hold(key).current()
-            {
-                permit = None;
-                match absorb_or_refuse(
-                    held,
-                    absorb_short_holds,
-                    policy.max_absorbed_wait.saturating_sub(hold_slept),
-                    deadline,
-                )
-                .await
-                {
-                    Ok(slept) => {
-                        hold_slept += slept;
-                        continue 'outer;
-                    }
-                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
-                }
-            }
-            deadline.remaining()?;
-
-            // Acquire a rate-limit slot. No-op if no host is configured.
-            // Surfaces `Error::CostExceedsBurst` if the caller asked for
-            // more units than the host's bucket can ever hold; that is a
-            // configuration bug, not a transient condition, so we do not
-            // burn retry budget on it.
-            //
-            // A hold published on this request's key while it waits here
-            // ends the wait at once (its ticket leaves the queue and wakes
-            // the next head), releases the claim and is decided like the
-            // checks above. A deadline that ends the wait while the key is
-            // held reports the hold rather than a bare timeout.
-            let rate_generation = if let Some(ref h) = hop.host {
-                let admitted = deadline
-                    .bound(crate::hold::HoldWatch::unless_held(
-                        hold_watch.as_mut(),
-                        account.net().governor().acquire_as(
-                            h,
-                            &hop.quota_scope,
-                            hop.cost_units,
-                            precedence,
-                        ),
-                    ))
-                    .await;
-                let admitted = match admitted {
-                    Ok(admitted) => admitted,
-                    Err(timeout) => match hold_gate
-                        .as_ref()
-                        .and_then(|key| account.shared_hold(key).current())
-                    {
-                        Some(held) => Err(held),
-                        None => return Err(timeout),
-                    },
-                };
-                match admitted {
-                    Ok(generation) => generation?,
-                    Err(held) => {
-                        permit = None;
-                        let key = hold_gate.as_ref().expect("a hold comes from the gate");
-                        match absorb_or_refuse(
-                            held,
-                            absorb_short_holds,
-                            policy.max_absorbed_wait.saturating_sub(hold_slept),
-                            deadline,
-                        )
-                        .await
-                        {
-                            Ok(slept) => {
-                                hold_slept += slept;
-                                continue 'outer;
-                            }
-                            Err(held) => {
-                                return Err(local_hold(key, held, &mut prior_attempts, &ledger));
-                            }
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-            // Until the server acknowledges the request, cancellation or
-            // any early return must restore the debited slot. Once a
-            // response arrives the guard is disarmed because the server
-            // has consumed the attempt. Explicit retry and redirect paths
-            // below retain their existing refund rules.
-            let mut rate_debit = hop.host.as_ref().map(|h| {
-                RateDebit::new(
-                    account.net().governor().clone(),
-                    h.clone(),
-                    hop.quota_scope.clone(),
-                    hop.cost_units,
-                    rate_generation,
-                )
-            });
-
-            // A token whose issuer-given expiry passed while this attempt
-            // queued for its claim or rate slot would only earn a 401 and
-            // spend the single auth recovery. Release both and resolve again
-            // outside admission, once per dispatch: a source that keeps
-            // handing back an expired token is left to the server's answer.
-            // Opaque tokens carry no expiry and are not checked.
-            if !expiry_bounced && token.as_ref().is_some_and(token_expired) {
-                expiry_bounced = true;
-                permit = None;
-                rate_debit = None;
-                continue 'outer;
-            }
-
-            if let Some(policy) = &hop_policy {
-                // Dialect exclusions can change while admission or token
-                // lookup waits. Check the final targets immediately before
-                // dispatch, including on retries of the same hop.
-                policy.check_target(&hop.method, &hop.url, &hop.headers)?;
-            }
-
-            // The dispatch-time check: a hold recorded during rate admission
-            // or after the claim grant still stops this attempt. The claim
-            // and the armed rate debit (refunded on drop) are released
-            // before the hold is slept.
-            if let Some(key) = hold_gate.as_ref()
-                && let Some(held) = account.shared_hold(key).current()
-            {
-                permit = None;
-                rate_debit = None;
-                match absorb_or_refuse(
-                    held,
-                    absorb_short_holds,
-                    policy.max_absorbed_wait.saturating_sub(hold_slept),
-                    deadline,
-                )
-                .await
-                {
-                    Ok(slept) => {
-                        hold_slept += slept;
-                        continue 'outer;
-                    }
-                    Err(held) => return Err(local_hold(key, held, &mut prior_attempts, &ledger)),
-                }
-            }
-
-            if dispatch_guard.as_ref().is_some_and(|admit| !admit()) {
-                return Err(Error::Cancelled);
-            }
-
-            // Numbered only now, so a bounce before dispatch never counts as
-            // an attempt; the replacement token is spent by this dispatch.
-            let attempt = attempts.begin();
-            refreshed_token = None;
-            expiry_bounced = false;
-
-            // Final latch check, atomically with the epoch this dispatch runs
-            // in: a refusal learned while the waits above were pending stops
-            // it, and a CONNECT refusal it receives latches only if no clear
-            // happened since. The rate debit guard refunds on this return.
-            let admission = match &route_key {
-                Some(key) => {
-                    let Some(admission) = routing.admit(key) else {
-                        ledger.record_error(&Error::ProxyAuthentication, replayable);
-                        return Err(Error::ProxyAuthentication);
-                    };
-                    Some(admission)
-                }
-                None => None,
-            };
+impl Exchange<'_> {
+    async fn run(
+        &mut self,
+        span: &tracing::Span,
+        trace: &mut TraceExchange,
+    ) -> Result<Delivery, Error> {
+        use crate::telemetry::{RetryReason, WaitSource};
+        let account = self.account;
+        let mut dispatched_attempts = 0_u32;
+        loop {
+            let mut admitted = self.admit().await?;
+            // Holds and expiry bounces do not count as attempts.
+            let attempt = self.attempts.begin();
+            let replayable = admitted.replayable;
+            let hop = &self.hop;
+            let deadline = self.clock.deadline();
 
             // Record outbound body bytes against the per-account meter
             // before we issue the request. Each retry is another wire
@@ -1893,26 +1602,26 @@ async fn exchange(
             if let Some(ref b) = hop.body {
                 let out_n = u64::try_from(b.len()).unwrap_or(u64::MAX);
                 account.meter().record_bytes_out(out_n);
-                bytes_out = bytes_out.saturating_add(out_n);
+                self.bytes_out = self.bytes_out.saturating_add(out_n);
             }
 
             let header_clock = crate::upload::HeaderClock::new();
             // Decided per attempt against the hop actually sent: a redirect
             // off the first-hop origin carries no trace context.
             let remaining = deadline.remaining()?;
-            let attempt_trace = trace.start_attempt(&hop.url, &hop.method, redirects.used);
+            let attempt_trace = trace.start_attempt(&hop.url, &hop.method, self.redirects.used);
             let attempt_span_id = attempt_trace
                 .as_ref()
                 .and_then(|attempt| attempt.span_id.clone());
             let request = build_request(
-                account.net().inner.clients.select(route.as_ref()),
+                account.net().inner.clients.select(admitted.route.as_ref()),
                 &hop.method,
                 &hop.url,
                 &hop.headers,
                 &hop.body,
-                token.as_ref(),
+                admitted.bearer.as_ref().map(|(_, token)| token),
                 remaining,
-                &account,
+                account,
                 &header_clock,
                 attempt_trace.as_ref(),
             );
@@ -1933,7 +1642,7 @@ async fn exchange(
             // `Retry-After` the response carries is anchored here, before
             // any body drain, sleep or caller can delay its reading.
             let received = tokio::time::Instant::now();
-            let response = match dispatched {
+            match dispatched {
                 Ok(r) => {
                     trace.finish_attempt(TraceOutcome::Response(r.status()));
                     crate::telemetry::attempt_answered(
@@ -1946,17 +1655,19 @@ async fn exchange(
                     // authentication, so it cannot be evidence that this
                     // non-idempotent attempt committed. Keep any earlier
                     // commit evidence sticky across redirects and retries.
-                    ledger.record(crate::AttemptOutcome::Response(r.status()), replayable);
-                    pending_response = Some(FinalResponse::received(
+                    self.history
+                        .ledger
+                        .record(crate::AttemptOutcome::Response(r.status()), replayable);
+                    let receipt = FinalResponse::received(
                         r.status(),
                         r.headers().clone(),
                         Bytes::new(),
                         received,
-                    ));
-                    if let Some(debit) = rate_debit.as_mut() {
-                        debit.disarm();
+                    );
+                    admitted.capacity.acknowledge();
+                    if let Some(delivery) = self.handle_response(r, receipt, admitted).await? {
+                        return Ok(delivery);
                     }
-                    r
                 }
                 Err(e) => {
                     trace.finish_attempt(TraceOutcome::Failed(e.kind_name()));
@@ -1966,23 +1677,22 @@ async fn exchange(
                         &e,
                         attempt_span_id.as_deref(),
                     );
-                    if let Some(admission) = &admission
+                    if let Some(admission) = &admitted.proxy
                         && matches!(e, Error::ProxyAuthentication)
                     {
-                        routing.reject(admission);
+                        account.net().inner.proxy.reject(admission);
                     }
-                    ledger.record_error(&e, replayable);
-                    if policy.network_errors
-                        && attempts.can_retry()
+                    self.history.ledger.record_error(&e, replayable);
+                    if self.policy.network_errors
+                        && self.attempts.can_retry()
                         && transport_error_is_replayable(&e, replayable)
                     {
-                        let delay = backoff_for(&policy, attempt);
-                        prior_attempts.push(e);
+                        let delay = backoff_for(&self.policy, attempt);
+                        self.history.attempts.push(e);
                         // The backoff holds no claim, and the still-armed
                         // debit of an unanswered attempt refunds now rather
                         // than after the sleep.
-                        permit = None;
-                        rate_debit = None;
+                        drop(admitted);
                         crate::telemetry::retrying(
                             RetryReason::Transport,
                             attempt,
@@ -1997,350 +1707,6 @@ async fn exchange(
                     return Err(e);
                 }
             };
-
-            let receipt = pending_response
-                .as_mut()
-                .expect("dispatch recorded the response");
-            let status = receipt.status;
-
-            // A 407 to an absolute-form request is the forward proxy (or a
-            // chain behind it) refusing proxy credentials, whatever the
-            // caller selected as data or as retryable: replaying it re-sends
-            // the refused password, and a DAV caller must not read it as an
-            // origin answer. The body is not read, so a stalled proxy body
-            // cannot turn the refusal into a timeout. Recorded above as the
-            // response it is. A downstream proxy can refuse this destination
-            // after the first hop accepted our credential, so leave the shared
-            // latch alone and keep healthy destinations reachable.
-            if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED
-                && route.as_ref().is_some_and(|route| route.forward)
-            {
-                let final_response = pending_response
-                    .take()
-                    .expect("response recorded at receipt");
-                drop(response);
-                return Err(Error::ProxyAuthenticationResponse { final_response });
-            }
-
-            if status.as_u16() >= 400 && !statuses_as_data.contains(&status) {
-                // Before the drain, so a hold the observer publishes is in
-                // force while a slow diagnostic body is still arriving.
-                if let Some(observer) = error_status_observer.as_ref() {
-                    observer(&*receipt);
-                }
-                read_capped_response_body(
-                    response,
-                    receipt,
-                    &account,
-                    deadline,
-                    &bytes_in,
-                    error_observer.as_ref(),
-                )
-                .await?;
-                let evidence = pending_response
-                    .take()
-                    .expect("response recorded at receipt");
-                if status == StatusCode::UNAUTHORIZED
-                    && let Some(source) = hop_source.as_ref()
-                {
-                    // If the diagnostic drain used the remaining time, users
-                    // still need the rejected credential's sign-in guidance.
-                    if deadline.check_body().is_err() || !auth_budget.take() {
-                        return Err(Error::AuthLost {
-                            transmission_state: Some(TransmissionState::Acknowledged),
-                            final_response: Some(evidence),
-                            claims: hop_claims.take().map(|(claims, _)| claims),
-                        });
-                    }
-                    hop_claims = crate::claims::claims_challenge(&evidence.headers)
-                        .map(|claims| (claims, evidence.clone()));
-                    prior_attempts.push(status_evidence(evidence));
-                    if let Some(debit) = rate_debit.as_ref() {
-                        debit.refund_acknowledged();
-                    }
-                    // The refresh holds no claim.
-                    permit = None;
-                    let rejected_token = token.expect("authenticated request minted a token");
-                    let refresh = source.refresh_if_unchanged(rejected_token);
-                    let replacement = match deadline.bound(refresh).await? {
-                        Ok(replacement) => replacement,
-                        // The issuer refused for good after a claims
-                        // challenge: the user must sign in, and that sign-in
-                        // must still request the claims. A transient issuer
-                        // failure stays the refresh failure it is.
-                        // A coordinating source bypasses the refresher and
-                        // can hand the issuer's 401 or 403 back directly.
-                        Err(error)
-                            if hop_claims.is_some()
-                                && crate::auth::is_terminal_auth_error(&error) =>
-                        {
-                            let (claims, first) = hop_claims.take().expect("checked");
-                            return Err(Error::AuthLost {
-                                transmission_state: Some(TransmissionState::Acknowledged),
-                                final_response: Some(first),
-                                claims: Some(claims),
-                            });
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    crate::telemetry::retrying(
-                        RetryReason::AuthRefresh,
-                        attempt,
-                        None,
-                        Some(status),
-                    );
-                    refreshed_token = Some((Arc::clone(source), replacement));
-                    attempts.discard_current();
-                    continue 'outer;
-                }
-                if status == StatusCode::UNAUTHORIZED
-                    && hop_policy.is_none()
-                    && hop.auth_self_stripped
-                    && !hop.auth_for_next_hop
-                {
-                    return Err(Error::UnauthenticatedRedirectHop {
-                        message: format!(
-                            "redirect hop to {} answered 401 after the redirect walker stripped \
-                         Authorization on a cross-origin hop; the account credential was never \
-                         presented to this hop",
-                            hop.url
-                        ),
-                        final_response: evidence,
-                    });
-                }
-                // An expired request must still report the conflict so the
-                // user can refresh stale state before retrying the write.
-                if is_conflict_status(status) && deadline.check_body().is_err() {
-                    return Err(status_evidence(evidence));
-                }
-                let throttled_at_deadline =
-                    status == StatusCode::TOO_MANY_REQUESTS && deadline.check_body().is_err();
-                if throttled_at_deadline
-                    || policy.statuses.contains(&status)
-                    || status.is_server_error()
-                {
-                    // The hint was anchored when the headers arrived, so
-                    // the body drain above already counts against it.
-                    // Resolve it to a wait only when choosing the actual
-                    // wait. An elapsed hint means no server-imposed wait;
-                    // dropping it as an absent duration would select local
-                    // exponential backoff instead.
-                    let retry_after = evidence.retry_after;
-                    if let Some(ra) = retry_after {
-                        retry_after_history.push(ra);
-                    }
-                    if throttled_at_deadline
-                        || attempt >= policy.max_attempts
-                        || !status_error_is_replayable(status, replayable)
-                    {
-                        if status == StatusCode::TOO_MANY_REQUESTS {
-                            return Err(Error::RateLimited {
-                                final_response: evidence,
-                            });
-                        }
-                        return Err(Error::RetryBudgetExhausted {
-                            final_response: Some(evidence),
-                            retry_after_history,
-                            stop_reason: if !status_error_is_replayable(status, replayable) {
-                                crate::RetryStopReason::ReplayForbidden
-                            } else {
-                                crate::RetryStopReason::AttemptBudget
-                            },
-                        });
-                    }
-                    // The effective wait is the server's, never shorter than
-                    // local backoff: a `Retry-After: 0` or an already elapsed
-                    // hint must not retry hot.
-                    let backoff = backoff_for(&policy, attempt);
-                    let server_wait =
-                        retry_after.map(|hint| hint.min_delay(std::time::SystemTime::now()));
-                    let wait = server_wait.map_or(backoff, |server| server.max(backoff));
-                    let wait_source = if server_wait.is_some_and(|server| server > backoff) {
-                        WaitSource::Server
-                    } else {
-                        WaitSource::Backoff
-                    };
-                    // Net absorbs only short waits (see `RetryPolicy`). A
-                    // longer one, or one the deadline leaves no attempt
-                    // after, returns now with the server's uncapped hint so
-                    // the caller paces the retry no earlier than asked. The
-                    // old shape clamped the hint and retried early.
-                    if wait > policy.max_absorbed_wait || !deadline.fits(wait) {
-                        crate::telemetry::wait_returned(status, wait);
-                        return Err(server_wait_refusal(status, evidence, retry_after_history));
-                    }
-                    // A throttled attempt must keep its debit so sibling
-                    // requests cannot spend the quota it just used.
-                    if status != StatusCode::TOO_MANY_REQUESTS
-                        && let Some(debit) = rate_debit.as_ref()
-                    {
-                        debit.refund_acknowledged();
-                    }
-                    crate::telemetry::retrying(
-                        RetryReason::Status,
-                        attempt,
-                        Some((wait, wait_source)),
-                        Some(status),
-                    );
-                    // The absorbed wait holds no claim.
-                    permit = None;
-                    let started = tokio::time::Instant::now();
-                    let slept = deadline.sleep(wait).await;
-                    // A timer can wake past a deadline the wait fitted when
-                    // it was checked. The received failure and its hint are
-                    // still the caller's best pacing evidence, so they win
-                    // over a bare timeout.
-                    if slept.is_err() || deadline.remaining().is_err() {
-                        return Err(server_wait_refusal(status, evidence, retry_after_history));
-                    }
-                    crate::telemetry::waited(wait_source, started.elapsed());
-                    prior_attempts.push(status_evidence(evidence));
-                    continue;
-                }
-                return Err(status_evidence(evidence));
-            }
-
-            // Successful and selected statuses share one body
-            // path. A selected redirect bypasses following just like a selected
-            // 401 bypasses refresh: the caller owns that complete response.
-            // Enterprise consumers need complete precondition/fallback bodies,
-            // with the same limits and evidence as any other response.
-            let pass_through = status.is_success() || statuses_as_data.contains(&status);
-            if pass_through {
-                return Ok(response);
-            }
-
-            if status.is_redirection() {
-                let active_policy: Option<&RedirectPolicy> = match &redirect_policy {
-                    FollowRedirects::Disabled => None,
-                    FollowRedirects::Enabled(p) => Some(p),
-                };
-                match active_policy {
-                    None => return Ok(response),
-                    Some(policy) => {
-                        let action = if let Some(hop_policy) = &hop_policy {
-                            classify_redirect_with_mode(
-                                policy,
-                                &hop.method,
-                                &hop.url,
-                                status,
-                                &receipt.headers,
-                                hop_policy.method_rewrite(),
-                            )?
-                        } else {
-                            classify_redirect(
-                                policy,
-                                &hop.method,
-                                &hop.url,
-                                status,
-                                &receipt.headers,
-                            )?
-                        };
-                        match action {
-                            RedirectAction::PassThrough => {
-                                return Ok(response);
-                            }
-                            RedirectAction::Follow(step) => {
-                                if redirect_guard
-                                    .as_ref()
-                                    .is_some_and(|guard| !guard(&hop.url, &step.next_url))
-                                {
-                                    return Err(Error::RedirectRejected {
-                                        message: format!(
-                                            "request redirect guard rejected {} -> {}",
-                                            hop.url, step.next_url
-                                        ),
-                                    });
-                                }
-                                read_capped_response_body(
-                                    response, receipt, &account, deadline, &bytes_in, None,
-                                )
-                                .await?;
-                                let evidence = pending_response
-                                    .take()
-                                    .expect("response recorded at receipt");
-                                prior_attempts.push(status_evidence(evidence));
-                                // The drained hop's claim is released; the
-                                // next hop claims afresh.
-                                permit = None;
-                                redirects.follow()?;
-                                // The next hop will issue a fresh request
-                                // and debit anew, so refund the slot the
-                                // 3xx debited. Otherwise a 10-hop chain
-                                // would burn 10 units instead of one.
-                                if let Some(debit) = rate_debit.as_ref() {
-                                    debit.refund_acknowledged();
-                                }
-                                hop.follow(step, hop_policy.as_deref(), &account)?;
-                                crate::telemetry::retrying(
-                                    RetryReason::Redirect,
-                                    attempt,
-                                    None,
-                                    Some(status),
-                                );
-                                refreshed_token = None;
-                                // Reset retry counter for the next hop:
-                                // a redirect is a fresh logical request,
-                                // its retries should not eat into the
-                                // budget of the prior hop.
-                                attempts = AttemptBudget::new(retry_attempt_limit);
-                                auth_budget = AuthBudget(false);
-                                hop_claims = None;
-                                continue 'outer;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Any remaining informational status is terminal at this layer.
-            read_capped_response_body(response, receipt, &account, deadline, &bytes_in, None)
-                .await?;
-            return Err(status_evidence(
-                pending_response
-                    .take()
-                    .expect("response recorded at receipt"),
-            ));
-        }
-    }
-    .await;
-    match outcome {
-        Ok(response) => {
-            let receipt = pending_response.expect("response recorded at receipt");
-            let status = receipt.status;
-            let headers = receipt.headers.clone();
-            let retry_after = receipt.retry_after;
-            // Body failures still need the acknowledged response in their history.
-            prior_attempts.push(status_evidence(receipt));
-            Ok(InternalStreaming {
-                evidence: AttemptEvidence {
-                    attempts: prior_attempts,
-                    ledger,
-                },
-                status,
-                headers,
-                retry_after,
-                body: into_byte_stream(response, account.read_timeout()),
-                account,
-                deadline,
-                bytes_out,
-                bytes_in,
-                permit: permit
-                    .take()
-                    .expect("a dispatched attempt holds its claims"),
-                span,
-                trace_id: trace.trace_id(),
-            })
-        }
-        Err(error) => {
-            if let Some(receipt) = pending_response {
-                prior_attempts.push(status_evidence(receipt));
-            }
-            Err(AttemptEvidence {
-                attempts: prior_attempts,
-                ledger,
-            }
-            .finish(error))
         }
     }
 }
@@ -2606,7 +1972,7 @@ mod tests {
     use crate::auth::StaticTokenSource;
     use crate::config::NetConfig;
     use crate::rate::{RateLimit, RateLimitGovernor};
-    use crate::redirect::FollowRedirects;
+    use crate::redirect::{FollowRedirects, RedirectPolicy};
     use crate::test_support::{Canned, ScriptedDispatch, canned, canned_with_headers};
     use http::header::{LOCATION, RETRY_AFTER};
     use std::sync::Arc;

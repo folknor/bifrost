@@ -92,41 +92,70 @@ impl SharedHold {
 
     #[must_use]
     pub fn current(&self) -> Option<Held> {
+        self.registry.live_entries().get(&self.key).copied()
+    }
+}
+
+impl HoldRegistry {
+    fn live_entries(&self) -> std::sync::MutexGuard<'_, HashMap<crate::HoldKey, Held>> {
         let now = Instant::now();
-        let mut entries = self
-            .registry
-            .entries
-            .lock()
-            .expect("hold registry poisoned");
+        let mut entries = self.entries.lock().expect("hold registry poisoned");
         entries.retain(|_, held| held.deadline.instant > now);
-        entries.get(&self.key).copied()
+        entries
     }
 
-    /// Watch this key for a hold. Subscribed before the caller's own
-    /// `current()` check, so a hold recorded between that check and the
-    /// wait is never missed.
-    pub(crate) fn watch(&self) -> HoldWatch {
-        HoldWatch {
-            published: self.registry.published.subscribe(),
-            hold: self.clone(),
+    /// Subscribe once for both keys, before the first admission check.
+    pub(crate) fn watch<'a>(
+        &'a self,
+        primary: Option<&'a crate::HoldKey>,
+        absorb_primary: bool,
+        absorbing: Option<&'a crate::HoldKey>,
+    ) -> Option<HoldWatch<'a>> {
+        if primary.is_none() && absorbing.is_none() {
+            return None;
         }
+        Some(HoldWatch {
+            published: self.published.subscribe(),
+            registry: self,
+            keys: [(primary, absorb_primary), (absorbing, true)],
+        })
     }
 }
 
-/// A subscription to one key's hold (`SharedHold::watch`).
-pub(crate) struct HoldWatch {
+pub(crate) struct HoldWatch<'a> {
     published: watch::Receiver<u64>,
-    hold: SharedHold,
+    registry: &'a HoldRegistry,
+    keys: [(Option<&'a crate::HoldKey>, bool); 2],
 }
 
-impl HoldWatch {
-    /// Resolves with the key's live hold: at once if one is current,
+pub(crate) struct GateHit<'a> {
+    pub(crate) key: &'a crate::HoldKey,
+    pub(crate) held: Held,
+    pub(crate) absorbing: bool,
+}
+
+impl<'a> HoldWatch<'a> {
+    /// Read both keys under one lock. A primary refusal (e.g. project
+    /// quota) must survive a simultaneous short account hold.
+    pub(crate) fn current(&self) -> Option<GateHit<'a>> {
+        let entries = self.registry.live_entries();
+        self.keys.into_iter().find_map(|(key, absorbing)| {
+            let key = key?;
+            Some(GateHit {
+                key,
+                held: *entries.get(key)?,
+                absorbing,
+            })
+        })
+    }
+
+    /// Resolves with a matching live hold: at once if one is current,
     /// otherwise on the first publication that leaves one. A publication
     /// for another key, or a hold that expired before it was looked at,
     /// keeps waiting. Cancellation-safe.
-    pub(crate) async fn held(&mut self) -> Held {
+    async fn held(&mut self) -> GateHit<'a> {
         loop {
-            if let Some(held) = self.hold.current() {
+            if let Some(held) = self.current() {
                 return held;
             }
             if self.published.changed().await.is_err() {
@@ -137,13 +166,13 @@ impl HoldWatch {
         }
     }
 
-    /// Run an admission wait unless this key is held first. The hold is
+    /// Run an admission wait unless a key is held first. The hold is
     /// polled first, and the admission future is owned here, so a hold
     /// that wins drops it (its queue place and any partial grant with it).
     pub(crate) async fn unless_held<F: std::future::Future>(
         watch: Option<&mut Self>,
         admission: F,
-    ) -> Result<F::Output, Held> {
+    ) -> Result<F::Output, GateHit<'a>> {
         let Some(watch) = watch else {
             return Ok(admission.await);
         };
@@ -579,6 +608,43 @@ mod tests {
         ));
         assert!(first.as_mut().now_or_never().is_none());
         assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_request_observes_both_keys_and_preserves_the_refusing_key() {
+        let script = ScriptedDispatch::new([]);
+        let net = scripted_net(&script, NetConfig::default());
+        let account = account(&net);
+        let limit = ConcurrencyLimit::new(1);
+        let _permit = limit.acquire().await;
+        let request = || {
+            account
+                .get("https://hold.test")
+                .without_bearer_auth()
+                .concurrency_limit(limit.clone())
+                .hold_gate("project")
+        };
+        let mut project_only = std::pin::pin!(request().send());
+        let mut both = std::pin::pin!(request().absorb_short_holds_on("user").send());
+        assert!(project_only.as_mut().now_or_never().is_none());
+        assert!(both.as_mut().now_or_never().is_none());
+
+        net.shared_hold("user")
+            .record(deadline(60), HoldKind::RateLimited);
+        assert!(project_only.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            both.as_mut().now_or_never(),
+            Some(Err(Error::LocalHold { key, .. })) if key == "user"
+        ));
+
+        // The project gate still refuses even a shorter hold immediately.
+        net.shared_hold("project")
+            .record(deadline(1), HoldKind::RateLimited);
+        assert!(matches!(
+            request().absorb_short_holds_on("user").send().now_or_never(),
+            Some(Err(Error::LocalHold { key, .. })) if key == "project"
+        ));
+        assert!(script.requests().is_empty());
     }
 
     async fn retry_is_refused(status: StatusCode) {

@@ -81,7 +81,7 @@ pub(crate) struct NetInner {
     pub(crate) next_registration_id: AtomicU64,
     /// Keyed concurrency scopes shared only by accounts on this Net.
     concurrency_limits: Mutex<HashMap<crate::LimitKey, WeakLimit>>,
-    holds: Arc<crate::hold::HoldRegistry>,
+    pub(crate) holds: Arc<crate::hold::HoldRegistry>,
 }
 
 impl Net {

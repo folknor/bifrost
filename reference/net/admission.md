@@ -58,8 +58,8 @@ rate debit. Already dispatched attempts finish.
 
 The claim queue and rate admission do not wait out a hold published
 meanwhile. Every `record` that leaves a live hold signals the registry; the
-request, subscribed before its first check, rereads its own key and a hold
-on it ends the wait at once, releasing its queue place and any permits.
+request subscribes before its first check and rereads its keys together.
+A matching hold ends the wait at once, releasing its queue place and any permits.
 An enterprise user whose mailbox was just throttled expects the throttle
 reported or briefly absorbed now, not a request sitting on the mailbox's
 capacity until its deadline turns the hold into a timeout. A deadline ending
@@ -72,7 +72,14 @@ time, plus hold time already slept, is at most
 `RetryPolicy::max_absorbed_wait` and fits the deadline is slept holding no
 claim or debit, and the pass restarts; any other hold refuses. Bounces never
 number an attempt, and the gate's sleep allowance is separate from the
-status-retry one. Graph opts in; Gmail's project hold does not.
+status-retry one. Graph opts in.
+
+`RequestBuilder::absorb_short_holds_on(key)` sets an independent key with
+the same sleep policy and shares the request's gate sleep allowance.
+If both keys have live holds, the primary `hold_gate` takes precedence.
+Gmail uses the independent key for
+[account holds](../google/errors.md#gmail-account-holds) and keeps immediate
+refusal for its optional project gate.
 
 `LocalHold` translates to the hold's server kind with
 `RetryHint::Until(deadline.instant)`, the deadline net enforces, so later

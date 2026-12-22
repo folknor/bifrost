@@ -17,8 +17,10 @@ crates/net/src/
   net.rs           Net + AccountNet; shared clients; attach/detach;
                    download_stream; connect_tunnel
   exchange.rs      Hop transitions + RequestDeadline
-  request.rs       RequestBuilder, responses, Dispatch seam, retry loop,
-                   redirect walk
+  request.rs       RequestBuilder, responses, Dispatch seam, exchange loop
+  request/
+    admission.rs   credentials, provider holds, claims and rate debits
+    response.rs    delivery, status retries, 401 recovery and redirects
   redirect.rs      FollowRedirects, RedirectPolicy, classify_redirect
   proxy.rs         ProxyConfig, routing snapshot, CONNECT, proxy latch
   hold.rs          shared hold registry (values in net-core)

@@ -1,12 +1,12 @@
-//! Gmail project quota classification and absolute response-time deadlines.
+//! Gmail quota classification and absolute response-time deadlines.
 
 use std::time::{Duration, SystemTime};
 
-use bifrost_net::{HoldDeadline, HoldKind};
+use bifrost_net::{AccountNet, FinalResponse, HoldDeadline, HoldKind, RequestBuilder, SharedHold};
 use bifrost_types::ThrottleBudget;
 use jiff::{Timestamp, ToSpan};
 
-use crate::error::{GmailResponseHeaders, parse_gmail_envelope};
+use crate::error::{GmailErrorEnvelope, GmailResponseHeaders};
 #[cfg(test)]
 use crate::quota::ApiSurface;
 
@@ -33,8 +33,74 @@ pub(crate) fn project_budget_from_hold(key: &str) -> Option<ThrottleBudget> {
     key.strip_prefix("gmail-project|").map(project_budget)
 }
 
-pub(crate) fn project_kind(status: u16, body: &[u8]) -> Option<HoldKind> {
-    let envelope = parse_gmail_envelope(body)?;
+/// Only Gmail requests consult or publish these holds. Match the engine
+/// account even across handles, independently of quota project membership.
+pub(crate) struct GmailGates {
+    account: SharedHold,
+    project: Option<(ThrottleBudget, SharedHold)>,
+}
+
+impl GmailGates {
+    pub(crate) fn new(net: &AccountNet, project: Option<&ThrottleBudget>) -> Self {
+        let key = bifrost_net::HoldKey::namespaced("google.gmail", &[&net.account().0]);
+        Self {
+            account: net.shared_hold(key),
+            project: project
+                .map(|budget| (budget.clone(), net.shared_hold(project_hold_key(budget)))),
+        }
+    }
+
+    pub(crate) fn apply(&self, builder: RequestBuilder) -> RequestBuilder {
+        // A user opening mail during a brief throttle expects the other
+        // requests to wait quietly, even without a configured project.
+        let builder = builder.absorb_short_holds_on(self.account.key());
+        match &self.project {
+            Some((_, gate)) => builder.hold_gate(gate.key()),
+            None => builder,
+        }
+    }
+
+    pub(crate) fn observe(
+        &self,
+        response: &FinalResponse,
+        headers: &mut GmailResponseHeaders,
+        wall_now: SystemTime,
+        now: tokio::time::Instant,
+    ) {
+        // The body distinguishes a project rate limit from a per-user
+        // concurrency limit even when both use the same reason.
+        let status = response.status.as_u16();
+        let envelope = crate::error::parse_gmail_envelope(&response.body);
+        let project_kind = envelope.as_ref().and_then(|env| project_kind(status, env));
+        let daily = project_kind == Some(HoldKind::QuotaExhausted);
+        if let (Some((budget, gate)), Some(kind)) = (&self.project, project_kind) {
+            let deadline = resolve_deadline(daily, headers, wall_now, now);
+            gate.record(deadline, kind);
+            headers.project = Some(ProjectObservation {
+                budget: budget.clone(),
+                deadline,
+            });
+            return;
+        }
+
+        // Even a bare 429 names at least this account. Never infer a
+        // project from an unrecognized or truncated error envelope.
+        let reason = envelope
+            .as_ref()
+            .and_then(GmailErrorEnvelope::primary_reason);
+        if status == 429 || reason == Some("userRateLimitExceeded") {
+            let kind = if daily || reason == Some("quotaExceeded") {
+                HoldKind::QuotaExhausted
+            } else {
+                HoldKind::RateLimited
+            };
+            self.account
+                .record(resolve_deadline(daily, headers, wall_now, now), kind);
+        }
+    }
+}
+
+pub(crate) fn project_kind(status: u16, envelope: &GmailErrorEnvelope) -> Option<HoldKind> {
     // A concurrent-request 429 is explicitly per user, including when the
     // envelope reuses rateLimitExceeded as its general reason code.
     let user_concurrency = envelope
@@ -61,8 +127,8 @@ pub(crate) fn project_kind(status: u16, body: &[u8]) -> Option<HoldKind> {
     }
 }
 
-pub(crate) fn resolve_deadline(
-    kind: HoldKind,
+fn resolve_deadline(
+    daily: bool,
     headers: &GmailResponseHeaders,
     wall_now: SystemTime,
     now: tokio::time::Instant,
@@ -76,12 +142,12 @@ pub(crate) fn resolve_deadline(
         Some(bifrost_types::RetryHint::At(at)) => HoldDeadline::new(at, wall_now, now),
         Some(hint) => HoldDeadline::from_instant(hint.deadline(wall_now, now), wall_now, now),
         None => {
-            let at = match kind {
-                HoldKind::QuotaExhausted => next_pacific_midnight(wall_now),
-                // The engine uses the same one-second fallback for a stamped
-                // budget without a provider hint. Resolve it here once, not
-                // at each refusal.
-                _ => wall_now + Duration::from_secs(1),
+            let at = if daily {
+                next_pacific_midnight(wall_now)
+            } else {
+                // Only an explicit daily limit implies a midnight reset.
+                // Resolve the short fallback once, never at each refusal.
+                wall_now + Duration::from_secs(1)
             };
             HoldDeadline::new(at, wall_now, now)
         }
@@ -113,6 +179,7 @@ mod tests {
         ThrottleScope,
     };
     use bytes::Bytes;
+    use futures::FutureExt;
     use http::{
         StatusCode,
         header::{HeaderMap, HeaderValue, RETRY_AFTER},
@@ -445,6 +512,100 @@ mod tests {
         };
         assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
         assert!(net.shared_hold("gmail-project|123").current().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn account_hold_absorbed_429_delays_only_sibling_gmail_until_receipt_deadline() {
+        for project in [None, Some("123")] {
+            let script = ScriptedDispatch::new([
+                quota_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "userRateLimitExceeded",
+                    Some("4"),
+                ),
+                canned(StatusCode::OK, b"{}"),
+                canned(StatusCode::OK, b"{}"),
+                canned(StatusCode::OK, b"{}"),
+                canned(StatusCode::OK, b"{}"),
+            ]);
+            let net = scripted_net(&script, NetConfig::default());
+            let first = client(&net, "a", project, RetryPolicy::default());
+            let sibling = client(&net, "a", project, RetryPolicy::disabled());
+            let other = client(&net, "b", project, RetryPolicy::disabled());
+            let start = tokio::time::Instant::now();
+            let mut retry = std::pin::pin!(first.get::<serde_json::Value>("/profile"));
+            assert!(retry.as_mut().now_or_never().is_none());
+            assert_eq!(script.requests().len(), 1);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let mut waiting = std::pin::pin!(sibling.get::<serde_json::Value>("/labels"));
+            assert!(waiting.as_mut().now_or_never().is_none());
+            other.get::<serde_json::Value>("/profile").await.unwrap();
+            sibling
+                .calendar()
+                .get::<serde_json::Value>(&format!(
+                    "{}/users/me/calendarList",
+                    sibling.calendar_base()
+                ))
+                .await
+                .unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+            assert_eq!(script.requests().len(), 3);
+            waiting.await.unwrap();
+            retry.await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(4));
+            assert_eq!(script.requests().len(), 5);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn account_hold_bare_and_concurrent_429_share_short_fallback() {
+        for body in [
+            b"".as_slice(),
+            br#"{"error":{"message":"Too many concurrent requests for user.","errors":[{"reason":"rateLimitExceeded"}]}}"#,
+        ] {
+            let script = ScriptedDispatch::new([
+                canned(StatusCode::TOO_MANY_REQUESTS, body),
+                canned(StatusCode::OK, b"{}"),
+            ]);
+            let net = scripted_net(&script, NetConfig::default());
+            let gmail = client(&net, "a", Some("123"), RetryPolicy::disabled());
+            assert!(gmail.get::<serde_json::Value>("/profile").await.is_err());
+            let start = tokio::time::Instant::now();
+            gmail.get::<serde_json::Value>("/labels").await.unwrap();
+            assert_eq!(start.elapsed(), Duration::from_secs(1));
+            assert!(net.shared_hold("gmail-project|123").current().is_none());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn account_hold_long_user_limit_refuses_without_a_project_stamp() {
+        let script = ScriptedDispatch::new([
+            quota_response(StatusCode::FORBIDDEN, "userRateLimitExceeded", Some("60")),
+            canned(StatusCode::OK, b"{}"),
+        ]);
+        let net = scripted_net(&script, NetConfig::default());
+        let gmail = client(&net, "a", Some("123"), RetryPolicy::disabled());
+        assert!(gmail.get::<serde_json::Value>("/profile").await.is_err());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let error = into_account_error(
+            gmail
+                .get::<serde_json::Value>("/labels")
+                .await
+                .err()
+                .unwrap(),
+            GmailErrorContext::inventory(),
+        );
+        assert!(error.is_local_hold());
+        assert!(error.throttle_budgets().is_empty());
+        let bifrost_types::RecoveryClass::Retry(advice) = error.recovery() else {
+            panic!("retry")
+        };
+        assert_eq!(advice.throttle_scope, Some(ThrottleScope::Account));
+        assert_eq!(
+            advice.retry_hint.unwrap().min_delay(wall()),
+            Duration::from_secs(58)
+        );
+        assert_eq!(script.requests().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -65,12 +65,14 @@ debit, outbound metering, body send, inbound metering. `Response` and
 Internally `exchange::Hop` owns the changing method, URL, payload, credential
 flags, replay declaration and resolved rate key. Its follow operation applies
 method and body rewriting, header admission, credential stripping and quota
-re-resolution together. The walker owns separate budget types for retries,
-the one 401 recovery, redirect hops and the overall deadline, so no budget
-can be reset or borrowed from another, plus one attempt ledger
-([errors.md](errors.md#attempt-ledger-and-refusal)). Every pass-through uses
-one response constructor; metering, deadlines and concurrency claims stay
-attached until the body completes or drops.
+re-resolution together.
+
+`request::Exchange` keeps one [attempt ledger](errors.md#attempt-ledger-and-refusal)
+and separate budgets for retries, 401 recovery, redirect hops and the overall
+deadline. Every admission pass owns its own claims and rate debit in
+`Capacity`. A hold ends the pass before the walker decides whether to sleep.
+Only a response that goes to the caller transfers its claims to the body,
+where metering and deadlines also apply until completion or drop.
 
 ## Statuses as data
 

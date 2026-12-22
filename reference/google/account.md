@@ -4,8 +4,9 @@ This page covers how a `GoogleAccount` is built and what it shares across its
 four Google APIs: the factory and API bases, request admission (surfaces, rate
 buckets, concurrency, execution budget, bearer origins), byte accounting,
 open, close and the shutdown adapter, capabilities, mailbox identity, and the
-caller-owned page cursor envelope. Project quota holds are on
-[errors.md](errors.md#gmail-project-quota-holds).
+caller-owned page cursor envelope. See
+[Gmail account holds](errors.md#gmail-account-holds) and
+[project quota holds](errors.md#gmail-project-quota-holds).
 
 ## Factory and API bases
 
