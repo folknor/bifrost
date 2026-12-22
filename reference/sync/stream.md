@@ -208,17 +208,18 @@ wider scope is evidence and nothing more. For a folder scope:
 
 ### Batch boundary validation
 
-Before anything else, `drive_changes_stream` and `InventoryFusion::run_stream`
-call `validate_boundary` on every batch the account yields. `Batch`'s fields
-are public, so `PageBoundary::Partial` carrying a checkpoint is constructible
-and no type can stop a protocol crate from emitting it.
+The live driver calls `validate_boundary` on each change batch. Backfill and
+fusion pass each provider event through `inventory_walk::InventoryValidator`.
+It checks batch boundaries and completion reports before either walk judges
+barriers. Public fields let a provider construct a `PageBoundary::Partial`
+batch with a checkpoint.
 
-`recovery::batch_boundary_violation` classifies a violation as
-`Internal(AccountContract)`, which derives to terminal `InternalFailure`: the
-`Account` implementation authored the boundary, and asking again does not heal
-it. The driver publishes `SyncEvent::Terminated` and returns
-`ChangesEvent::Terminated` / `FusionOutcome::Terminated`, so `plan_recovery`
-stops the scope.
+`engine_errors::batch_boundary_violation` classifies a violation as
+`Internal(AccountContract)`, which derives to terminal `InternalFailure`.
+Each path publishes `SyncEvent::Terminated`. The live driver and fusion
+return `ChangesEvent::Terminated` and `FusionOutcome::Terminated` respectively,
+so `plan_recovery` stops the scope. Backfill flushes any held page as debt
+before reporting the violation and returns `Error::Account`.
 
 More generally, `handle_drive_outcome` normalizes every `Error::Account` onto
 the same `plan_recovery` path as `ChangesEvent::Terminated`; the generic
@@ -233,8 +234,9 @@ using the exhaustive types-owned `From<ProtocolKind> for Protocol` conversion.
 from a composed cursor's origin. These checkpoint-only constructors have no
 failing-leg identity for an untagged checkpoint and use `Protocol::Unknown`.
 
-**Both inventory front ends and the live driver refuse a backfill
-checkpoint.** They register the publication and then use the unstamped change
+**Fusion and the live driver refuse a backfill checkpoint.** Backfill mints
+its own partition positions and ignores provider positions. Fusion and the
+live driver register the publication and then use the unstamped change
 delivery, and an unsent stamp is never swept, so a
 `PublicationStream::Backfill` entry minted there would hold a slot of the
 account's backfill bound until an acknowledgement, departure or reset. Fusion
@@ -757,7 +759,9 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   Users expect mail promptly when connectivity returns. A failed drive
   clears the quiet streak and resets the interval to `poll_min`. Recovery
   time counts toward that interval, so the scheduled retry waits for the
-  longer of the recovery delay and `poll_min`. Server holds still apply.
+  longer of the recovery delay and `poll_min`. Server holds and the
+  sibling head start under "Scope pacing" in [errors.md](errors.md) still
+  apply.
   Every recovery delay in the poll loop - the `Retry` and `Reconcile` arms of
   `handle_drive_outcome` - selects on the scope token and the account shutdown
   token, so a deleted scope or a detaching account leaves immediately instead
@@ -1010,7 +1014,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   Closing it needs a verdict made atomically with the deletion at the store
   or a durable format signal; a read before the asynchronous delete leaves
   the same race.
-  A deletion without an ingress op (a plain `ScopeDeleted`) attempts both
+  A deletion for which no retirement could be registered attempts both
   deletes whatever the ledger write and the other
   delete answer, then writes the ledger once more, releasing the lanes whose
   delete landed and keeping the rest owed; that write is also the second

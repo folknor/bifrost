@@ -12,9 +12,170 @@
 //! Repair is not another walk: it resolves named obligations without advancing
 //! an enumeration checkpoint, and publishes ids only (`created`).
 
-use bifrost_types::{Checkpoint, InventoryCoverageReport};
+use bifrost_types::{
+    AccountOperation, Checkpoint, CoverageDomain, CursorScope, IdentityGeneration, InventoryBatch,
+    InventoryCompletion, InventoryCoverageReport, InventoryEvent, PageCheckpoint,
+};
 
+use crate::backfill::extent::{TerminalExtent, terminal_extent};
+use crate::cursor::lineage::{LineageGate, announced_generation};
+use crate::delivery::{EventScope, PagePublisher};
+use crate::engine_errors;
 use crate::error::Error;
+
+/// The position a walk can publish determines what its provider must prove.
+/// Establishment can accept even a withheld cursor after a waiver. Backfill
+/// mints its own position and bounds the provider's evidence by the request.
+pub(crate) enum InventoryValidator<'a> {
+    Establishment {
+        scope: &'a CursorScope,
+        // None until the first page decides, including a decision to announce nothing.
+        decided: Option<&'a Option<IdentityGeneration>>,
+    },
+    Partition(&'a CoverageDomain),
+}
+
+pub(crate) enum InventoryPage {
+    Batch(InventoryBatch),
+    Done(InventoryCompletion, TerminalExtent),
+}
+
+impl InventoryPage {
+    pub(crate) fn fields(
+        &self,
+    ) -> (
+        &InventoryCoverageReport,
+        &PageCheckpoint,
+        Option<&IdentityGeneration>,
+    ) {
+        match self {
+            Self::Batch(page) => (&page.coverage, &page.checkpoint, page.identity.as_ref()),
+            Self::Done(done, _) => (&done.coverage, &done.checkpoint, done.identity.as_ref()),
+        }
+    }
+}
+
+impl InventoryValidator<'_> {
+    /// Adapt one provider event before any lineage change or barrier judgment.
+    /// The caller reports termination so backfill can first flush its held page.
+    pub(crate) fn adapt(
+        self,
+        event: InventoryEvent,
+        publisher: &PagePublisher,
+    ) -> Result<Option<InventoryPage>, Error> {
+        let scope = match &self {
+            Self::Establishment { scope, .. } => *scope,
+            Self::Partition(requested) => &requested.scope,
+        };
+        let boundary_error = |violation, offered: Option<&Checkpoint>| {
+            engine_errors::batch_boundary_violation(
+                violation,
+                offered,
+                AccountOperation::SyncInventory,
+                scope,
+            )
+        };
+        let page = match event {
+            InventoryEvent::Batch(batch) => {
+                batch
+                    .validate_boundary()
+                    .map_err(|error| boundary_error(error, batch.checkpoint.offered()))?;
+                // Projection depends only on scope. Backfill checks the first
+                // surviving removal after filtering superseded observations.
+                if matches!(self, Self::Establishment { .. }) {
+                    removals(scope, batch.removed.first())?;
+                }
+                self.check_extent(&batch.coverage, &batch.checkpoint, false)?;
+                InventoryPage::Batch(batch)
+            }
+            InventoryEvent::Done(done) => {
+                done.validate()
+                    .map_err(|error| boundary_error(error, done.checkpoint.offered()))?;
+                let extent = self.check_extent(&done.coverage, &done.checkpoint, true)?;
+                InventoryPage::Done(done, extent)
+            }
+            InventoryEvent::Terminated(error) => return Err(Error::Account(error)),
+            InventoryEvent::Warning(warning) => {
+                // A provider can consume a one-shot warning on either walk.
+                publisher
+                    .delivery
+                    .publish_warning(EventScope::Cursor(scope.clone()), warning);
+                return Ok(None);
+            }
+            InventoryEvent::Progress(_) => return Ok(None),
+            _ => return Ok(None),
+        };
+        let (_, _, identity) = page.fields();
+        match self {
+            Self::Establishment {
+                decided: Some(expected),
+                ..
+            } if &announced_generation(scope, identity) != expected => {
+                return Err(engine_errors::fresh_cursor_contract_error(
+                    None,
+                    AccountOperation::SyncInventory,
+                    scope,
+                )
+                .into());
+            }
+            // Data pages pass the lineage gate atomically at publication.
+            // An empty partition can conclude the walk on its own stamp.
+            Self::Partition(_) if matches!(page, InventoryPage::Done(..)) => {
+                LineageGate::admit(
+                    publisher.coverage.lineage(scope).as_ref(),
+                    announced_generation(scope, identity).as_ref(),
+                )
+                .map_err(|()| Error::Superseded)?;
+            }
+            Self::Establishment { .. } | Self::Partition(_) => {}
+        }
+        Ok(Some(page))
+    }
+
+    fn check_extent(
+        &self,
+        coverage: &InventoryCoverageReport,
+        checkpoint: &PageCheckpoint,
+        terminal: bool,
+    ) -> Result<TerminalExtent, bifrost_types::AccountError> {
+        let requested = match self {
+            Self::Establishment { scope, .. } => {
+                // Acknowledgements route by the checkpoint's own scope. Even a
+                // withheld position could make a foreign cursor durable.
+                let offered = checkpoint.offered();
+                if engine_errors::names_foreign_scope(offered, scope) {
+                    return Err(engine_errors::foreign_scope_checkpoint_error(
+                        offered,
+                        AccountOperation::SyncInventory,
+                        scope,
+                    ));
+                }
+                // Establishment requests the whole scope. A valid checkpoint
+                // alone does not keep debt out of another scope's ledger.
+                if &coverage.domain.scope != *scope {
+                    return Err(engine_errors::inventory_coverage_scope_contract_failure(
+                        scope,
+                    ));
+                }
+                return Ok(TerminalExtent::Proves);
+            }
+            Self::Partition(requested) => requested,
+        };
+        let extent = terminal_extent(requested, &coverage.domain);
+        // Only a completion can prove coverage. A clean batch offers no
+        // debt to attribute, but every barrier must fit the request.
+        if (extent == TerminalExtent::Unrelated && (terminal || !coverage.is_complete()))
+            || (extent == TerminalExtent::OverWide && coverage.has_barrier())
+        {
+            return Err(if terminal {
+                engine_errors::inventory_completion_extent_contract_failure(&requested.scope)
+            } else {
+                engine_errors::inventory_batch_extent_contract_failure(&requested.scope)
+            });
+        }
+        Ok(extent)
+    }
+}
 
 /// A walk page hands each listed entry to the consumer whole, as an
 /// observation (see `Change::Inventory`). The engine adds no freshness claim:

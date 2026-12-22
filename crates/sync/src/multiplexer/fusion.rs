@@ -36,7 +36,7 @@ use crate::cursor::CursorRegistry;
 use crate::delivery::InventoryPublication as Forwarded;
 use crate::delivery::PagePublish;
 use crate::error::Error;
-use crate::inventory_walk::{InventoryWalk, PageVerdict};
+use crate::inventory_walk::{InventoryPage, InventoryValidator, InventoryWalk, PageVerdict};
 
 use super::{ChangeDelivery, EventScope, MultiplexerEvent};
 
@@ -347,49 +347,6 @@ impl InventoryFusion {
         FusionOutcome::Terminated(error)
     }
 
-    /// A walk of one scope answered with a checkpoint naming another. Judged on
-    /// the OFFERED position, before the lineage decision, the barrier judgment
-    /// and any registration: registration keys by the checkpoint's own scope
-    /// and an acknowledgement routes by it, so publishing it would let this
-    /// walk make another scope's cursor durable. A withheld position is judged
-    /// too, since a waived barrier could admit it later.
-    fn foreign_scope(
-        &self,
-        scope: &CursorScope,
-        offered: Option<&Checkpoint>,
-    ) -> Option<FusionOutcome> {
-        if !crate::engine_errors::names_foreign_scope(offered, scope) {
-            return None;
-        }
-        let error = crate::engine_errors::foreign_scope_checkpoint_error(
-            offered,
-            bifrost_types::AccountOperation::SyncInventory,
-            scope,
-        );
-        self.publisher
-            .delivery
-            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-        Some(FusionOutcome::Terminated(error))
-    }
-
-    /// Keep repair debt, barriers, and completion proof attributable to the
-    /// inventory the user requested. A checkpoint can name the right scope
-    /// while its coverage would change another scope's ledger state.
-    fn foreign_coverage(
-        &self,
-        scope: &CursorScope,
-        domain: &bifrost_types::CoverageDomain,
-    ) -> Option<FusionOutcome> {
-        if &domain.scope == scope {
-            return None;
-        }
-        let error = crate::engine_errors::inventory_coverage_scope_contract_failure(scope);
-        self.publisher
-            .delivery
-            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-        Some(FusionOutcome::Terminated(error))
-    }
-
     #[cfg(test)]
     async fn run_stream_with(
         &self,
@@ -465,104 +422,82 @@ impl InventoryFusion {
                 next = stream.next() => next,
             };
             let Some(event) = next else { break };
-            match event {
-                bifrost_types::InventoryEvent::Done(completion) => {
-                    // Same contract check as every page: a withheld state that
-                    // contradicts the coverage beside it is an account breaking
-                    // its stream contract, terminated as a classified violation.
-                    if let Err(violation) = completion.validate() {
-                        let error = crate::engine_errors::batch_boundary_violation(
-                            violation,
-                            completion.checkpoint.offered(),
-                            bifrost_types::AccountOperation::SyncInventory,
-                            &scope,
-                        );
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Ok(FusionOutcome::Terminated(error));
-                    }
-                    if let Some(outcome) =
-                        self.foreign_scope(&scope, completion.checkpoint.offered())
-                    {
-                        return Ok(outcome);
-                    }
-                    if let Some(outcome) =
-                        self.foreign_coverage(&scope, &completion.coverage.domain)
-                    {
-                        return Ok(outcome);
-                    }
-                    if decided.is_none() {
-                        // The local writer can stall. Keep provider capacity available
-                        // for other sync work while it reads or begins the lineage.
-                        if let Some(admission) = &mut admission
-                            && crate::cursor::lineage::announced_membership(&scope).is_some()
-                        {
-                            drop(admission.permit.take());
-                        }
-                        match self
-                            .decide_lineage(
-                                account,
-                                &scope,
-                                resumed,
-                                completion.identity.as_ref(),
-                                &mut fence,
-                                &mut lane_generations,
-                            )
-                            .await?
-                        {
-                            Ok(generation) => decided = Some(generation),
-                            Err(outcome) => return Ok(outcome),
-                        }
-                        publisher = publisher.with_lane_generation(lane_generations.change);
-                        stamp.fence = fence;
-                        self.publisher.coverage.open_establishment(&scope);
-                    }
-                    let announced = decided.clone().flatten();
-                    if crate::cursor::lineage::announced_generation(
+            let validator = InventoryValidator::Establishment {
+                scope: &scope,
+                decided: decided.as_ref(),
+            };
+            let page = match validator.adapt(event, &publisher) {
+                Ok(Some(page)) => page,
+                Ok(None) => continue,
+                Err(Error::Account(error)) => {
+                    delivery.publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
+                    return Ok(FusionOutcome::Terminated(error));
+                }
+                Err(error) => return Err(error),
+            };
+            let (coverage, position, identity) = page.fields();
+            if decided.is_none() {
+                // Release provider capacity before waiting on the local writer.
+                if crate::cursor::lineage::announced_membership(&scope).is_some() {
+                    release_admission(&mut admission);
+                }
+                match self
+                    .decide_lineage(
+                        account,
                         &scope,
-                        completion.identity.as_ref(),
-                    ) != announced
-                    {
-                        return Ok(self.identity_contract(&scope));
-                    }
-                    // A barrier sends the judge to the local writer (waiver
-                    // check, barrier record), which can stall: hand provider
-                    // capacity back first. The next poll's resume reacquires.
-                    if completion.coverage.has_barrier() {
-                        release_admission(&mut admission);
-                    }
-                    let verdict = match walk
-                        .judge(
-                            &completion.coverage,
-                            &self.publisher,
-                            self.generation,
-                            &stamp,
-                        )
-                        .await
-                    {
-                        Ok(verdict) => verdict,
-                        Err(error) => return Self::judge_failed(&scope, delivery, error),
-                    };
+                        resumed,
+                        identity,
+                        &mut fence,
+                        &mut lane_generations,
+                    )
+                    .await?
+                {
+                    Ok(generation) => decided = Some(generation),
+                    Err(outcome) => return Ok(outcome),
+                }
+                publisher = publisher.with_lane_generation(lane_generations.change);
+                stamp.fence = fence;
+                // A begin clears any window, so open this one after the
+                // lineage decision and before the walk's first send.
+                self.publisher.coverage.open_establishment(&scope);
+            }
+            let announced = decided.clone().flatten();
+            if coverage.has_barrier() {
+                release_admission(&mut admission);
+            }
+            let verdict = match walk
+                .judge(coverage, &self.publisher, self.generation, &stamp)
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err(error) => return Self::judge_failed(&scope, delivery, error),
+            };
+            // A barrier stops the entire walk. Deliver any observations on
+            // this page, but never offer a position beyond the missing prefix.
+            let checkpoint = if verdict == PageVerdict::Stop {
+                None
+            } else {
+                position.accepted(verdict.crossed()).cloned()
+            };
+            validate_checkpoint_envelope(checkpoint.as_ref())?;
+            // Even a page position can become durable before the walk ends.
+            // A live drive repeats its input cursor's generation, so a mismatch
+            // could retire what this walk just delivered.
+            if let (Some(account), Some(Checkpoint::Change(cursor))) =
+                (account, checkpoint.as_ref())
+                && crate::cursor::lineage::announced_generation(
+                    &scope,
+                    account.cursor_identity(cursor).as_ref(),
+                ) != announced
+            {
+                return Ok(self.identity_contract(&scope));
+            }
+            match page {
+                InventoryPage::Done(completion, _) => {
+                    walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
                     if verdict == PageVerdict::Stop {
-                        walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
                         return Ok(FusionOutcome::NoCursor);
                     }
-                    let checkpoint = completion.checkpoint.accepted(verdict.crossed()).cloned();
-                    validate_checkpoint_envelope(checkpoint.as_ref())?;
-                    // The cursor this walk installs must belong to the
-                    // generation it announced: a live drive repeats its input
-                    // cursor's generation, and one that differed would sweep
-                    // what this walk delivered.
-                    if let (Some(account), Some(Checkpoint::Change(cursor))) =
-                        (account, checkpoint.as_ref())
-                        && crate::cursor::lineage::announced_generation(
-                            &scope,
-                            account.cursor_identity(cursor).as_ref(),
-                        ) != announced
-                    {
-                        return Ok(self.identity_contract(&scope));
-                    }
-                    walk.warn_coverage(delivery, &scope, &completion.coverage, verdict, true);
                     // An announcing walk always ends by announcing, so even an
                     // empty folder - which yields no page at all - tells the
                     // consumer which generation it now holds. With a terminal
@@ -740,122 +675,7 @@ impl InventoryFusion {
                     }
                     return Ok(outcome);
                 }
-                bifrost_types::InventoryEvent::Terminated(err) => {
-                    delivery.publish_terminated(EventScope::Cursor(scope.clone()), err.clone());
-                    return Ok(FusionOutcome::Terminated(err));
-                }
-                bifrost_types::InventoryEvent::Batch(batch) => {
-                    // Same reasoning as the changes driver: a bare engine
-                    // error would leave the establish path retrying an
-                    // unchanged position with nothing on the stream to tell
-                    // a consumer the walk stopped. Terminate the walk with a
-                    // classified provider-contract violation instead.
-                    if let Err(violation) = batch.validate_boundary() {
-                        let error = crate::engine_errors::batch_boundary_violation(
-                            violation,
-                            batch.checkpoint.offered(),
-                            bifrost_types::AccountOperation::SyncInventory,
-                            &scope,
-                        );
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Ok(FusionOutcome::Terminated(error));
-                    }
-                    // Validate before either recording or crossing a barrier.
-                    // Users must not be blocked on removals we cannot deliver,
-                    // nor have a waived incident crossed for a rejected page.
-                    // Projection depends only on scope, so one id suffices.
-                    if let Err(error) =
-                        crate::inventory_walk::removals(&scope, batch.removed.first())
-                    {
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Ok(FusionOutcome::Terminated(error));
-                    }
-                    if let Some(outcome) = self.foreign_scope(&scope, batch.checkpoint.offered()) {
-                        return Ok(outcome);
-                    }
-                    if let Some(outcome) = self.foreign_coverage(&scope, &batch.coverage.domain) {
-                        return Ok(outcome);
-                    }
-                    if decided.is_none() {
-                        // The local writer can stall. Keep provider capacity available
-                        // for other sync work while it reads or begins the lineage.
-                        if let Some(admission) = &mut admission
-                            && crate::cursor::lineage::announced_membership(&scope).is_some()
-                        {
-                            drop(admission.permit.take());
-                        }
-                        match self
-                            .decide_lineage(
-                                account,
-                                &scope,
-                                resumed,
-                                batch.identity.as_ref(),
-                                &mut fence,
-                                &mut lane_generations,
-                            )
-                            .await?
-                        {
-                            Ok(generation) => decided = Some(generation),
-                            Err(outcome) => return Ok(outcome),
-                        }
-                        publisher = publisher.with_lane_generation(lane_generations.change);
-                        stamp.fence = fence;
-                        // After the lineage decision (a begin moves the scope
-                        // fence, which clears any window) and before this
-                        // walk's first send: see `open_establishment`.
-                        self.publisher.coverage.open_establishment(&scope);
-                    }
-                    // One selection per walk: every later page must name the
-                    // generation the first one decided.
-                    let announced = decided.clone().flatten();
-                    if crate::cursor::lineage::announced_generation(&scope, batch.identity.as_ref())
-                        != announced
-                    {
-                        return Ok(self.identity_contract(&scope));
-                    }
-                    // A barrier TAINTS THE WALK. Refusing only this one
-                    // checkpoint is not enough: the next page's checkpoint, or
-                    // the terminal delta link, would simply leap over the same
-                    // region. So the batch's items are still delivered - they
-                    // were really seen - but its withheld checkpoint is not
-                    // taken and the walk stops here. Checkpoints already
-                    // accepted earlier in this walk stand: each of them
-                    // certifies a prefix that ends before this region begins.
-                    //
-                    // Judging a barrier waits on the local writer, which can
-                    // stall: provider capacity is handed back first, and the
-                    // next poll's resume reacquires it.
-                    if batch.coverage.has_barrier() {
-                        release_admission(&mut admission);
-                    }
-                    let verdict = match walk
-                        .judge(&batch.coverage, &self.publisher, self.generation, &stamp)
-                        .await
-                    {
-                        Ok(verdict) => verdict,
-                        Err(error) => return Self::judge_failed(&scope, delivery, error),
-                    };
-                    let checkpoint = if verdict == PageVerdict::Stop {
-                        None
-                    } else {
-                        batch.checkpoint.accepted(verdict.crossed()).cloned()
-                    };
-                    validate_checkpoint_envelope(checkpoint.as_ref())?;
-                    // A page's own position is published with the page's
-                    // lineage, and an acknowledgement can make it durable
-                    // before the walk ends, so it is held to the walk's
-                    // generation here rather than at the terminal cursor.
-                    if let (Some(account), Some(Checkpoint::Change(cursor))) =
-                        (account, checkpoint.as_ref())
-                        && crate::cursor::lineage::announced_generation(
-                            &scope,
-                            account.cursor_identity(cursor).as_ref(),
-                        ) != announced
-                    {
-                        return Ok(self.identity_contract(&scope));
-                    }
+                InventoryPage::Batch(batch) => {
                     if verdict != PageVerdict::Stop {
                         walk.accept(checkpoint.clone());
                     }
@@ -906,20 +726,6 @@ impl InventoryFusion {
                         return Ok(FusionOutcome::NoCursor);
                     }
                 }
-                // A producer-emitted warning is forwarded, not absorbed. Graph
-                // announces its public-folder over-cap degrade this way (past
-                // the cap the folder silently becomes additions-only, so
-                // deletions stop propagating), and IMAP announces a QRESYNC ->
-                // CONDSTORE strategy downgrade. Dropping them here was worse
-                // than losing a message in the IMAP case: that warning sits
-                // behind a one-shot `AtomicBool` shared with the changes path,
-                // so whichever lane reached it first consumed it, and the
-                // other could never re-emit.
-                bifrost_types::InventoryEvent::Warning(warning) => {
-                    delivery.publish_warning(EventScope::Cursor(scope.clone()), warning);
-                }
-                bifrost_types::InventoryEvent::Progress(_) => {}
-                _ => {}
             }
         }
         // The stream ended with neither `Done` nor `Terminated`: a producer

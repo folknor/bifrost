@@ -57,7 +57,7 @@ use futures::stream::StreamExt;
 
 use crate::delivery::{EventScope, InventoryPublication, PageClaim};
 use crate::error::Error;
-use crate::inventory_walk::{InventoryWalk, PageVerdict};
+use crate::inventory_walk::{InventoryPage, InventoryValidator, InventoryWalk, PageVerdict};
 
 use super::partitioner::partition_key;
 
@@ -423,49 +423,40 @@ impl BackfillRunner {
                 next = stream.next() => next,
             };
             let Some(event) = next else { break };
-            match event {
-                bifrost_types::InventoryEvent::Batch(batch) => {
-                    // A successor exists, so the held page was not the last:
-                    // it goes out debt-only, and before this page is judged,
-                    // because a barrier here records the last ACCEPTED
-                    // checkpoint as its resume point.
+            // Publish the held page before judging its successor, even
+            // when the new batch breaks the provider contract.
+            // A barrier must observe the last accepted checkpoint.
+            if matches!(event, bifrost_types::InventoryEvent::Batch(_))
+                && let Some(page) = held.take()
+            {
+                page.publish(
+                    &mint,
+                    publisher,
+                    live,
+                    &mut admission,
+                    &mut walk,
+                    PageClaim::Debt,
+                )
+                .await?;
+            }
+            let page = match InventoryValidator::Partition(&requested).adapt(event, publisher) {
+                Ok(Some(page)) => page,
+                Ok(None) => continue,
+                Err(error) => {
+                    // A rejected completion or provider termination still
+                    // owes the last data page, without proof of completion.
                     if let Some(page) = held.take() {
-                        page.publish(
-                            &mint,
-                            publisher,
-                            live,
-                            &mut admission,
-                            &mut walk,
-                            PageClaim::Debt,
-                        )
-                        .await?;
+                        flush_debt(page, &mint, publisher, live, &mut admission, &mut walk).await;
                     }
-                    if let Err(violation) = batch.validate_boundary() {
-                        let error = crate::engine_errors::batch_boundary_violation(
-                            violation,
-                            batch.checkpoint.offered(),
-                            bifrost_types::AccountOperation::SyncInventory,
-                            &scope,
-                        );
+                    if let Error::Account(error) = &error {
                         delivery
                             .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Err(Error::Account(error));
                     }
-                    // Keep repair debt tied to the inventory being walked so
-                    // users can clear it by repairing that inventory. Barriers
-                    // can block progress and must also fit the requested bounds.
-                    let extent = super::extent::terminal_extent(&requested, &batch.coverage.domain);
-                    if (extent == super::extent::TerminalExtent::Unrelated
-                        && !batch.coverage.is_complete())
-                        || (extent == super::extent::TerminalExtent::OverWide
-                            && batch.coverage.has_barrier())
-                    {
-                        let error =
-                            crate::engine_errors::inventory_batch_extent_contract_failure(&scope);
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Err(Error::Account(error));
-                    }
+                    return Err(error);
+                }
+            };
+            match page {
+                InventoryPage::Batch(batch) => {
                     let seen = u64::try_from(batch.items.len().saturating_add(batch.removed.len()))
                         .unwrap_or(u64::MAX);
                     seen_total = seen_total.saturating_add(seen);
@@ -543,81 +534,7 @@ impl BackfillRunner {
                     // so its checkpoint names this page's position.
                     held = Some(HeldPage { batch, seen_total });
                 }
-                bifrost_types::InventoryEvent::Done(completion) => {
-                    // The same contract check every page gets. The runner mints
-                    // its own positional checkpoint and never takes the
-                    // account's, but a completion whose withheld state
-                    // contradicts its coverage is an account breaking its
-                    // stream contract, and its `end` declaration is no more
-                    // trustworthy than its checkpoint.
-                    if let Err(violation) = completion.validate() {
-                        let error = crate::engine_errors::batch_boundary_violation(
-                            violation,
-                            completion.checkpoint.offered(),
-                            bifrost_types::AccountOperation::SyncInventory,
-                            &scope,
-                        );
-                        // The held page was really seen and is still owed to
-                        // the consumer; only the completion is untrustworthy.
-                        if let Some(page) = held.take() {
-                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
-                                .await;
-                        }
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Err(Error::Account(error));
-                    }
-                    // The completion's report becomes the walk's proof, so its
-                    // extent is held to the partition requested. One naming an
-                    // unrelated extent may describe another enumeration: its
-                    // `end` cannot stand for this window either, so it is
-                    // refused like a contract violation, the held page flushed
-                    // as debt. An over-wide one closes the window but proves
-                    // nothing (`TerminalExtent::OverWide`).
-                    let extent =
-                        super::extent::terminal_extent(&requested, &completion.coverage.domain);
-                    // A completion barrier must fit the same bounds as a
-                    // batch barrier. Users should only be blocked by loss
-                    // inside the partition the provider was asked to walk.
-                    if extent == super::extent::TerminalExtent::Unrelated
-                        || (extent == super::extent::TerminalExtent::OverWide
-                            && completion.coverage.has_barrier())
-                    {
-                        let error =
-                            crate::engine_errors::inventory_completion_extent_contract_failure(
-                                &scope,
-                            );
-                        if let Some(page) = held.take() {
-                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
-                                .await;
-                        }
-                        delivery
-                            .publish_terminated(EventScope::Cursor(scope.clone()), error.clone());
-                        return Err(Error::Account(error));
-                    }
-                    // A completion's `end` decides whether the scope's walk can
-                    // conclude, and an empty partition may carry its proof. Hold the
-                    // completion's own stamp to the scope's lineage here: a
-                    // walk that selected another generation proves nothing
-                    // about the current one, and must not leave a completion
-                    // marker behind it. No progress; the scope waits for the
-                    // establishment its changes drive will request.
-                    if crate::cursor::lineage::LineageGate::admit(
-                        publisher.coverage.lineage(&scope).as_ref(),
-                        crate::cursor::lineage::announced_generation(
-                            &scope,
-                            completion.identity.as_ref(),
-                        )
-                        .as_ref(),
-                    )
-                    .is_err()
-                    {
-                        if let Some(page) = held.take() {
-                            flush_debt(page, &mint, publisher, live, &mut admission, &mut walk)
-                                .await;
-                        }
-                        return Err(Error::Superseded);
-                    }
+                InventoryPage::Done(completion, extent) => {
                     end = Some(completion.end);
                     // A barrier in the completion records the last ACCEPTED
                     // checkpoint as its resume point, so the held page is
@@ -712,24 +629,6 @@ impl BackfillRunner {
                     }
                     break;
                 }
-                bifrost_types::InventoryEvent::Terminated(err) => {
-                    if let Some(page) = held.take() {
-                        flush_debt(page, &mint, publisher, live, &mut admission, &mut walk).await;
-                    }
-                    delivery.publish_terminated(EventScope::Cursor(scope.clone()), err.clone());
-                    return Err(Error::Account(err));
-                }
-                // Forwarded for the same reason the fusion walk forwards it:
-                // a producer-emitted warning is the only announcement of a
-                // degrade the consumer would otherwise have to infer (Graph's
-                // public-folder additions-only mode, IMAP's QRESYNC ->
-                // CONDSTORE downgrade), and the IMAP one is a one-shot that
-                // cannot be re-emitted once a producer has consumed it.
-                bifrost_types::InventoryEvent::Warning(warning) => {
-                    delivery.publish_warning(EventScope::Cursor(scope.clone()), warning);
-                }
-                bifrost_types::InventoryEvent::Progress(_) => {}
-                _ => {}
             }
         }
         // A stream that ended without `Done` still owes its last page.
