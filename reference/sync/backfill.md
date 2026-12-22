@@ -555,20 +555,22 @@ one entry's history without limit.
 account has one sync permit, and a backfill parked while holding it starved
 polling and push reconciliation. `wait_for_capacity_holding_admission` keeps
 the permit on the non-blocking fast path, releases it for a real park and
-re-takes it on the wake. A refused re-admission is `WaitFailed::Refused`, which
-the runner turns into a failed partition on the rescan ramp; it is never read
-as `WaitFailed::ShuttingDown`, which would retire the whole orchestrator. The
-completion marker takes no admission at all (`wait_for_capacity`): it does no
-wire work and is emitted after the partition pass has handed its permit back.
+reacquires it on wake. A full scheduler lane delays the open partition
+under the [scheduler retry rule](scheduling.md).
+The completion marker needs no admission (`wait_for_capacity`). The engine
+emits it without wire work after the partition pass releases its permit.
+
 `BackfillAdmission` owns the partition's budget permit by value. The runner
 moves that owner through each capacity wait, which returns the retained or
 reacquired permit. Dropping an unpolled or parked partition future releases
 its admission without a separate release call. The cloneable bound stores no
 permit, so keeping it alive cannot hold or release another pass's budget.
-Capacity wakeup resumes the same already-open
-stream with its original activity, account and publication fence; it does not
-start a new drive or load a replacement account. Its low-level refused
-re-admission remains a partition failure, distinct from drive-start refusal.
+
+The resumed stream keeps its original activity, account and publication fence.
+Shutdown interrupts the wait with `WaitFailed::ShuttingDown`. The bound
+reports other admission errors to the runner through `WaitFailed::Refused`.
+Standalone callers starting a new pass through `BackfillBound::admit`
+receive `WaitFailed::Refused` on a full lane.
 
 **Which receivers can still acknowledge a page is tracked per receiver.** A
 new numbered receiver starts with an empty queue, so it can receive only

@@ -224,6 +224,36 @@ impl crate::engine::context::AccountSlot {
     }
 }
 
+/// A full lane must not cost the user an entire inventory walk. The stream
+/// still owns its original activity and fence, so retry only the permit,
+/// using the account's current priority on each attempt.
+pub(super) async fn readmit_stream(
+    scheduler: &Scheduler,
+    account_id: &AccountId,
+    control: &SyncControl,
+    kind: WorkKind,
+) -> Result<BudgetPermit, Error> {
+    let mut boundary = control.drive_boundary();
+    let retry = async {
+        loop {
+            match scheduler
+                .admit(account_id.clone(), control.priority_snapshot(), kind)
+                .await
+            {
+                Err(Error::Admission(crate::AdmissionFailure::LaneFull { .. })) => {
+                    tokio::time::sleep(ADMISSION_RETRY).await;
+                }
+                result => return result,
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        error = boundary.publication_interrupted() => Err(error),
+        result = retry => result,
+    }
+}
+
 /// A stream keeps its admission while it can make progress. Queue pressure
 /// releases it, and the producer reacquires before polling the provider again.
 pub(crate) struct StreamAdmission<'a> {
@@ -240,14 +270,9 @@ pub(crate) struct StreamAdmission<'a> {
 impl StreamAdmission<'_> {
     pub async fn resume(&mut self) -> Result<(), Error> {
         if self.permit.is_none() {
-            let mut boundary = self.control.drive_boundary();
-            self.permit = Some(tokio::select! {
-                biased;
-                error = boundary.publication_interrupted() => return Err(error),
-                permit = self.scheduler.admit(
-                    self.account_id.clone(), self.control.priority_snapshot(), self.kind,
-                ) => permit?,
-            });
+            self.permit = Some(
+                readmit_stream(self.scheduler, self.account_id, self.control, self.kind).await?,
+            );
         }
         Ok(())
     }

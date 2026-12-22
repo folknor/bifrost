@@ -76,26 +76,20 @@ impl BackfillAdmission<'_> {
 
     pub(crate) async fn resume(&mut self) -> Result<(), WaitFailed> {
         if self.permit.is_none() {
-            self.permit = Some(self.bound.acquire().await?);
+            self.permit = Some(self.bound.readmit().await?);
         }
         Ok(())
     }
 }
 
 /// Why a capacity wait ended without a go-ahead.
-///
-/// The distinction is load-bearing: `Refused` is the scheduler's admission lane
-/// being momentarily full, which every repeating work path in this engine treats
-/// as transient, while `ShuttingDown` means the account is going away. Collapsing
-/// them into one "no" retired the whole backfill orchestrator on a burst of
-/// scheduler pressure, abandoning every later scope and every later rescan for
-/// the life of the attachment.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WaitFailed {
     /// The slot is shutting down. Stop.
     ShuttingDown,
-    /// The scheduler refused re-admission. Transient; retry at the next tick.
+    /// Admission failed or the control boundary interrupted the wait.
+    /// An open partition retries lane saturation internally.
     Refused(Error),
 }
 
@@ -169,19 +163,27 @@ impl BackfillBound {
         self.capacity
     }
 
-    /// Take the account's sync admission for a partition pass.
+    /// Request a new pass once. A full lane returns [`WaitFailed::Refused`].
     pub async fn admit(&self) -> Result<BackfillAdmission<'_>, WaitFailed> {
-        let permit = self.acquire().await?;
-        Ok(self.hold_admission(permit))
-    }
-
-    async fn acquire(&self) -> Result<BudgetPermit, WaitFailed> {
         tokio::select! {
             biased;
             () = self.shutdown.cancelled() => Err(WaitFailed::ShuttingDown),
             permit = self.scheduler.admit(self.account_id.clone(),
                 self.control.priority_snapshot(), WorkKind::Backfill) => {
-                permit.map_err(WaitFailed::Refused)
+                permit.map(|permit| self.hold_admission(permit)).map_err(WaitFailed::Refused)
+            }
+        }
+    }
+
+    async fn readmit(&self) -> Result<BudgetPermit, WaitFailed> {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => Err(WaitFailed::ShuttingDown),
+            permit = super::drive_start::readmit_stream(
+                &self.scheduler, &self.account_id, &self.control, WorkKind::Backfill,
+            ) => match permit {
+                Err(Error::ShuttingDown) => Err(WaitFailed::ShuttingDown),
+                result => result.map_err(WaitFailed::Refused),
             }
         }
     }
@@ -221,9 +223,8 @@ impl BackfillBound {
     /// of any actual wait.
     ///
     /// The fast path is non-blocking and keeps the permit, so an unbounded
-    /// account pays nothing. Only a genuine park hands the budget back, and the
-    /// re-acquisition after the wake reports a refusal as [`WaitFailed::Refused`]
-    /// rather than as shutdown.
+    /// account pays nothing. Only a genuine park hands the budget back.
+    /// After the wake, a full scheduler lane delays the same partition.
     pub async fn wait_for_capacity_holding_admission(
         &self,
         permit: BudgetPermit,
@@ -240,7 +241,7 @@ impl BackfillBound {
         // drive. Replacing its account here would pair an old stream with new
         // state. The runner retains the original activity and publication
         // fence; protocol pacing owns holds discovered during that drive.
-        self.acquire().await
+        self.readmit().await
     }
 
     /// Name the stall, at most once per [`PARK_WARN_INTERVAL`].
@@ -337,10 +338,13 @@ mod tests {
     }
 
     fn harness_with_budget(capacity: usize, per_account: usize, global: usize) -> Harness {
+        harness_with_scheduler(capacity, scheduler(per_account, global))
+    }
+
+    fn harness_with_scheduler(capacity: usize, scheduler: Scheduler) -> Harness {
         let coverage = Arc::new(PendingCoverage::new());
         let shutdown = CancellationToken::new();
         let account = AccountId("bound-unit".to_owned());
-        let scheduler = scheduler(per_account, global);
         scheduler.budget().register(account.clone());
         let gate = BackfillBound::new(
             Arc::clone(&coverage),
@@ -735,94 +739,90 @@ mod tests {
         assert!(matches!(wait.await, Err(WaitFailed::ShuttingDown)));
     }
 
-    /// FINDING 5, exercised through the real mid-partition wait rather than
-    /// through a bare `admit()`.
-    ///
-    /// The producer parks at the bound holding admission, gives the budget up,
-    /// the bound is then freed, and the RE-ADMISSION on the way out is refused
-    /// because the scheduler's lane is full. That refusal must be reported as
-    /// transient: the orchestrator retires itself on shutdown, so collapsing the
-    /// two abandons every later scope and every later rescan on a burst of
-    /// scheduler pressure. The runner turns `Refused` into a partition error,
-    /// which leaves the scope `Pending` for the rescan ramp.
-    ///
-    /// Deterministic throughout - every step is observed by polling the wait in
-    /// place, never by waiting out a duration.
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_readmission_is_transient_not_shutdown() {
-        // One global permit and one admission-lane slot.
-        let scheduler = Scheduler::with_lane_capacity(
-            crate::types::SchedulerConfig::default(),
-            BudgetGate::new(ConcurrencyBudget {
-                per_account: 2,
-                global: 1,
-                mutation_share_num: 1,
-                mutation_share_den: 4,
-            }),
+    fn single_slot() -> Harness {
+        harness_with_scheduler(
             1,
-        );
-        let coverage = Arc::new(PendingCoverage::new());
-        let gate_for = |name: &str, coverage: Arc<PendingCoverage>| {
-            let account = AccountId(name.to_owned());
-            scheduler.budget().register(account.clone());
-            BackfillBound::new(
-                coverage,
+            Scheduler::with_lane_capacity(
+                crate::types::SchedulerConfig::default(),
+                BudgetGate::new(ConcurrencyBudget::default()),
                 1,
-                CancellationToken::new(),
-                scheduler.clone(),
-                account.clone(),
-                control(&account),
-            )
-        };
+            ),
+        )
+    }
 
-        let producer = gate_for("producer", Arc::clone(&coverage));
-        let pass = producer
-            .admit()
-            .await
-            .expect("the first admission succeeds");
+    // Poll once without yielding to the dispatcher. The next admission in
+    // this lane sees a full queue even when the budget has spare permits.
+    fn fill_lane(h: &Harness) -> impl Future<Output = Result<BudgetPermit, Error>> + '_ {
+        use futures::FutureExt;
 
-        // Fill the bound, then park the mid-partition wait.
-        let id = coverage.register(
-            page(&scope_a(), "page:0:10", 1),
-            CoverageClaim {
-                lane_generation: None,
-                reports: Default::default(),
-                generation: crate::cursor::WalkGeneration::for_test(0),
-            },
-        );
-        coverage.mark_delivered(&id, crate::delivery::ReceiverSequence::for_test(1));
+        let mut queued = Box::pin(h.scheduler.admit(
+            h.account.clone(),
+            Priority::Normal,
+            WorkKind::Backfill,
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        queued
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_lane_after_capacity_wake_retries_the_same_partition() {
+        let h = single_slot();
+        let pass = h.gate.admit().await.expect("initial permit");
+        let id = h.publish(&page(&scope_a(), "page:0:10", 1), 1);
         let wait = pass.wait_for_capacity();
         tokio::pin!(wait);
-        assert!(still_parked(wait.as_mut()).await, "parked at the bound");
+        assert!(futures::poll!(&mut wait).is_pending());
 
-        // While it is parked, the scheduler fills up: one holder takes the only
-        // global permit and one waiter occupies the only lane slot.
-        let holder = gate_for("holder", Arc::new(PendingCoverage::new()));
-        let held = holder.admit().await.expect("the permit is free again");
-        let queued = gate_for("queued", Arc::new(PendingCoverage::new()));
-        let queued_admit = queued.admit();
-        tokio::pin!(queued_admit);
-        assert!(
-            still_parked(queued_admit.as_mut()).await,
-            "the second admission occupies the lane"
-        );
+        let queued = fill_lane(&h);
+        h.coverage.acknowledge_publication(id);
+        let start = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(queued.await.expect("older waiter keeps its place"));
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(2), wait)
+            .await
+            .expect("retry after one second")
+            .expect("capacity wait must preserve the partition");
+        assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(resumed.permit.is_some());
+    }
 
-        // Now free the bound. The producer wakes and finds no room to be
-        // re-admitted.
-        coverage.acknowledge_publication(id);
-        assert!(
-            matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(5), wait)
-                    .await
-                    .expect("the capacity wake must arrive"),
-                Err(WaitFailed::Refused(_))
-            ),
-            "a full admission lane on the way out of a park is a refusal, never a \
-             shutdown"
-        );
+    #[tokio::test(start_paused = true)]
+    async fn full_lane_backfill_resume_observes_shutdown_during_retry() {
+        let h = single_slot();
+        let mut pass = h.gate.admit().await.expect("initial permit");
+        pass.release();
+        let _queued = fill_lane(&h);
+        let resume = pass.resume();
+        tokio::pin!(resume);
+        assert!(futures::poll!(&mut resume).is_pending());
+        h.shutdown.cancel();
+        assert!(matches!(
+            futures::poll!(&mut resume),
+            std::task::Poll::Ready(Err(WaitFailed::ShuttingDown))
+        ));
+    }
 
-        drop(held);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), queued_admit).await;
+    #[tokio::test(start_paused = true)]
+    async fn full_lane_stream_resume_keeps_the_work_kind_and_retries() {
+        let h = single_slot();
+        let mut stream = crate::engine::drive_start::StreamAdmission {
+            scheduler: &h.scheduler,
+            account_id: &h.account,
+            control: &h.gate.control,
+            permit: None,
+            kind: WorkKind::Backfill,
+        };
+        let queued = fill_lane(&h);
+        let start = tokio::time::Instant::now();
+        let mut resume = Box::pin(stream.resume());
+        assert!(futures::poll!(&mut resume).is_pending());
+        drop(queued.await.expect("older admission"));
+        tokio::time::timeout(std::time::Duration::from_secs(2), resume)
+            .await
+            .expect("retry after one second")
+            .expect("resume the open stream");
+        assert!(start.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(stream.permit.is_some());
     }
 
     /// Detach must not have to wait out `detach_timeout` on a parked producer.

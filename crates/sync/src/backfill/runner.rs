@@ -822,22 +822,7 @@ impl HeldPage {
         // scheduler admission back for its duration, so a parked cold start is
         // not sitting on the permit polling needs.
         if let Some(pass) = admission.take() {
-            match pass.wait_for_capacity().await {
-                Ok(pass) => *admission = Some(pass),
-                // The account is detaching. Publishing now would broadcast
-                // into a teardown; the partition fails, the scope stays
-                // Pending, and the next attach re-walks it.
-                Err(crate::engine::backfill_bound::WaitFailed::ShuttingDown) => {
-                    return Err(Error::ShuttingDown);
-                }
-                // Transient scheduler pressure. Same treatment as any other
-                // refused admission on a repeating work path: fail the
-                // partition, leave the scope Pending, come back on the rescan
-                // ramp.
-                Err(crate::engine::backfill_bound::WaitFailed::Refused(error)) => {
-                    return Err(error);
-                }
-            }
+            *admission = Some(pass.wait_for_capacity().await.map_err(capacity_error)?);
         }
         let (kept, kept_removed) =
             filter_inventory_supersedes(&self.batch.items, &self.batch.removed, live);

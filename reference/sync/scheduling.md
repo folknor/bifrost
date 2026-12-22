@@ -116,12 +116,16 @@ scheduler permit. This keeps duplicate poll and push work from occupying scarce
 permits while unrelated scopes need to sync. The permit and lease are released
 before recovery handoff and cadence sleeps.
 
-`admit` returns `Error::Admission(AdmissionFailure::LaneFull { .. })` when its lane is at capacity - the incoming
-request is refused rather than displacing an older waiter. Repeating work paths
-use `engine/drive_start.rs::DriveStart` to retry that refusal internally after
-`ADMISSION_RETRY` (one second), releasing activity while waiting and observing
-shutdown and boundary changes. This engine pressure consumes no provider retry
-budget and does not use poll cadence or skip the push scope.
+`Scheduler::admit` returns `Error::Admission(AdmissionFailure::LaneFull { .. })`
+when its lane is full. Older waiters keep their places. The engine retries
+after `ADMISSION_RETRY` (one second) at the account's current priority.
+Scheduler pressure consumes no provider retry budget. It neither schedules a
+poll cadence delay nor skips the push scope.
+
+`DriveStart` releases activity between attempts and checks the account again
+before starting work. An open stream uses `readmit_stream` to retry only
+the permit, so a burst of local work cannot force a user to restart a long
+inventory. Pause and Stop interrupt both the retry delay and the queued wait.
 
 `Scheduler`, `BudgetGate`, and their configuration are publicly re-exported now
 that the engine uses them, and `SyncEngine::scheduler()` hands out the live
