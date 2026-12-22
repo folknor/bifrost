@@ -64,6 +64,14 @@ uses: `Protocol(ContractViolation)`, without echoing the `Location`.
 
 ## Refusal classification
 
+Chunk PUTs and cleanup DELETEs use the session URL as their credential. On
+either request, HTTP 401 or a Google reason of `authError` or
+`invalidCredentials` means `Server(Unavailable)` with
+`ErrorScope::UploadSession`. Users expect a retry to obtain a fresh URL.
+Signing in again can't replace the refused URL. Retry `host_attachment` for
+a refused chunk. A refused DELETE stays in the compensation record and
+leaves recovery to the primary failure.
+
 Only refusals raised before any request blame the caller:
 
 | Refusal | Kind | Attempt cause |

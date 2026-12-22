@@ -72,6 +72,12 @@ impl GmailResource {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RequestCredential {
+    Account,
+    UploadSession,
+}
+
 /// Per-call context for translating a Gmail error.
 ///
 /// Constructors below should be preferred over building this by hand;
@@ -80,6 +86,7 @@ impl GmailResource {
 #[derive(Clone, Debug)]
 pub(crate) struct GmailErrorContext {
     pub(crate) surface: crate::quota::ApiSurface,
+    pub(super) credential: RequestCredential,
     observed_headers: Option<crate::error::GmailResponseHeaders>,
     pub(crate) operation: AccountOperation,
     pub(crate) scope: Option<ErrorScope>,
@@ -106,6 +113,7 @@ impl GmailErrorContext {
     pub(crate) fn base(operation: AccountOperation) -> Self {
         Self {
             surface: crate::quota::ApiSurface::Gmail,
+            credential: RequestCredential::Account,
             observed_headers: None,
             operation,
             scope: None,
@@ -654,7 +662,14 @@ fn translate_net_error(net_error: bifrost_net::Error, ctx: &GmailErrorContext) -
         http_error_policy(ctx),
         |terminal| {
             let (status, headers, body, retry_after) = net_response_parts(terminal)?;
-            let envelope = parse_envelope(body)?;
+            let envelope = parse_envelope(body);
+            // Net's generic 401 assumes an account credential. A session URL
+            // can be refused without a Google error envelope.
+            if envelope.is_none()
+                && !(ctx.credential == RequestCredential::UploadSession && status == 401)
+            {
+                return None;
+            }
             let headers = ctx.observed_headers.clone().unwrap_or_else(|| {
                 crate::error::GmailResponseHeaders::from_headers(headers, retry_after)
             });
@@ -664,7 +679,7 @@ fn translate_net_error(net_error: bifrost_net::Error, ctx: &GmailErrorContext) -
                     status,
                     headers,
                     body: body.clone(),
-                    envelope: Some(envelope),
+                    envelope,
                 },
                 ctx,
             ))
@@ -780,6 +795,17 @@ fn classify_response(
     ctx: &GmailErrorContext,
     retry_hint: Option<RetryHint>,
 ) -> PrimaryCause {
+    // Users expect a retry to start a fresh upload. Signing in again cannot
+    // replace a rejected session URL, including on the cleanup DELETE.
+    if ctx.credential == RequestCredential::UploadSession
+        && (status == 401
+            || matches!(
+                signal,
+                GmailSignal::InvalidCredentials | GmailSignal::AuthError
+            ))
+    {
+        return PrimaryCause::Server(ServerCause::Unavailable { retry_hint });
+    }
     // First, dispatch on Gmail reason (most precise).
     match signal {
         GmailSignal::InvalidQuery => {

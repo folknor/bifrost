@@ -69,7 +69,7 @@ use bifrost_types::{
 };
 use bytes::Bytes;
 
-use crate::account::error::{GmailErrorContext, into_account_error};
+use crate::account::error::{GmailErrorContext, RequestCredential, into_account_error};
 use crate::client::GmailClient;
 use crate::error::{Error, GmailResponseHeaders, ProviderFault};
 use crate::quota::ApiSurface;
@@ -118,6 +118,7 @@ enum SessionState {
 #[derive(Debug)]
 struct UploadFailure {
     error: Error,
+    credential: RequestCredential,
     session: SessionState,
     file: Option<String>,
     permission_created: bool,
@@ -127,6 +128,7 @@ impl UploadFailure {
     fn before(error: Error) -> Self {
         Self {
             error,
+            credential: RequestCredential::Account,
             session: SessionState::Absent,
             file: None,
             permission_created: false,
@@ -153,6 +155,7 @@ fn file_targets(id: Option<&str>) -> StepTargets {
 fn upload_error(failure: UploadFailure) -> AccountError {
     let UploadFailure {
         error,
+        credential,
         session,
         file,
         permission_created,
@@ -167,7 +170,7 @@ fn upload_error(failure: UploadFailure) -> AccountError {
             &error,
             Error::Local(crate::error::GmailLocalError::ProviderResponse { .. })
         );
-    let leaf = into_account_error(error, ctx());
+    let leaf = into_account_error(error, ctx(credential));
     if matches!(session, SessionState::Absent) {
         return leaf;
     }
@@ -211,7 +214,10 @@ fn upload_error(failure: UploadFailure) -> AccountError {
                 vec![id],
                 match outcome {
                     Ok(()) => CompensationOutcome::Succeeded,
-                    Err(error) => CompensationOutcome::from_error(into_account_error(error, ctx())),
+                    Err(error) => CompensationOutcome::from_error(into_account_error(
+                        error,
+                        ctx(RequestCredential::UploadSession),
+                    )),
                 },
             );
         }
@@ -265,9 +271,13 @@ async fn run_with_shutdown(
         .map_err(upload_error)
 }
 
-fn ctx() -> GmailErrorContext {
+fn ctx(credential: RequestCredential) -> GmailErrorContext {
     let mut ctx = GmailErrorContext::base(AccountOperation::HostAttachment);
     ctx.surface = crate::quota::ApiSurface::Drive;
+    ctx.credential = credential;
+    if credential == RequestCredential::UploadSession {
+        ctx.scope = Some(ErrorScope::UploadSession);
+    }
     ctx
 }
 
@@ -301,6 +311,7 @@ async fn upload_and_link(
         .await
         .map_err(|error| UploadFailure {
             error,
+            credential: RequestCredential::Account,
             session: SessionState::Creating,
             file: None,
             permission_created: false,
@@ -326,6 +337,7 @@ async fn upload_and_link(
             };
             return Err(UploadFailure {
                 error,
+                credential: RequestCredential::UploadSession,
                 session: SessionState::Open { chunks, cancel },
                 file: None,
                 permission_created: false,
@@ -346,6 +358,7 @@ async fn upload_and_link(
             .await
             .map_err(|error| UploadFailure {
                 error,
+                credential: RequestCredential::Account,
                 session: SessionState::Open {
                     chunks,
                     cancel: None,
@@ -1791,7 +1804,7 @@ mod tests {
         )
         .await
         .expect_err("tiny progress exhausts the budget");
-        let error = into_account_error(error, ctx());
+        let error = into_account_error(error, ctx(RequestCredential::UploadSession));
 
         assert_client_limit(&error);
         assert_eq!(
@@ -1829,6 +1842,91 @@ mod tests {
             body: Bytes::from_static(body),
         }
     }
+
+    #[tokio::test]
+    async fn drive_auth_refusal_follows_the_request_credential() {
+        use bifrost_types::{AccountErrorKind, RecoveryClass, ServerErrorKind, TransmissionState};
+        use http::StatusCode;
+
+        fn refusal(status: StatusCode, body: &'static str) -> Canned {
+            Canned::Response {
+                status,
+                headers: http::HeaderMap::new(),
+                body: Bytes::from_static(body.as_bytes()),
+            }
+        }
+
+        let auth_error = r#"{"error":{"errors":[{"reason":"authError"}]}}"#;
+        for (status, body) in [
+            (StatusCode::UNAUTHORIZED, ""),
+            (StatusCode::UNAUTHORIZED, "expired"),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"error":{"errors":[{"reason":"forbidden"}]}}"#,
+            ),
+            (StatusCode::FORBIDDEN, auth_error),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"errors":[{"reason":"invalidCredentials"}]}}"#,
+            ),
+        ] {
+            let script = ScriptedDispatch::new([
+                session_created(),
+                refusal(status, body),
+                refusal(status, body),
+            ]);
+            let error = failed_upload(&script).await;
+            let requests = script.requests();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[0].headers.contains_key("authorization"));
+            assert!(
+                requests[1..]
+                    .iter()
+                    .all(|r| !r.headers.contains_key("authorization"))
+            );
+            let record = error.partial_commit().expect("session created");
+            let CompensationOutcome::Failed(cancel) = record.compensations()[0].outcome() else {
+                panic!("Drive refused the session DELETE");
+            };
+            for failure in [&error, cancel] {
+                assert_eq!(
+                    failure.kind(),
+                    &AccountErrorKind::Server(ServerErrorKind::Unavailable)
+                );
+                assert_eq!(failure.scope(), Some(&ErrorScope::UploadSession));
+                assert_eq!(
+                    attempt_state(failure),
+                    Some(TransmissionState::Acknowledged)
+                );
+                assert!(failure.recovery().is_retryable());
+            }
+        }
+
+        // Session creation, permission creation and link lookup use the account bearer.
+        let unauthorized = || refusal(StatusCode::UNAUTHORIZED, "");
+        let forbidden = || refusal(StatusCode::FORBIDDEN, auth_error);
+        let uploaded = || json_ok(br#"{"id":"file-1"}"#);
+        for steps in [
+            vec![unauthorized(), unauthorized()], // Net refreshes the bearer once.
+            vec![forbidden()],
+            vec![session_created(), uploaded(), forbidden()],
+            vec![session_created(), uploaded(), json_ok(b"{}"), forbidden()],
+        ] {
+            let script = ScriptedDispatch::new(steps);
+            let error = failed_upload(&script).await;
+            assert!(
+                script
+                    .requests()
+                    .last()
+                    .unwrap()
+                    .headers
+                    .contains_key("authorization")
+            );
+            assert_ne!(error.scope(), Some(&ErrorScope::UploadSession));
+            assert!(matches!(error.recovery(), RecoveryClass::AuthLost));
+        }
+    }
+
     #[tokio::test]
     async fn partial_commit_permission_failure_reports_the_uploaded_file() {
         let script = ScriptedDispatch::new([
