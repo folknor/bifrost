@@ -16,16 +16,16 @@ use crate::Error;
 /// polling to monitor the campaign. The report future drives all provider work.
 /// Dropping it cancels the campaign, even if the observer is still alive.
 #[must_use = "poll the campaign to run it"]
-pub struct MutationCampaign<'a> {
-    report: BoxFuture<'a, Result<MutationReport, Error>>,
-    receiver: Option<broadcast::Receiver<MutationProgress>>,
+pub struct MutationCampaign<'a, R = Result<MutationReport, Error>, P = MutationProgress> {
+    pub(super) report: BoxFuture<'a, R>,
+    pub(super) events: Option<BoxStream<'static, P>>,
 }
 
-impl Future for MutationCampaign<'_> {
-    type Output = Result<MutationReport, Error>;
+impl<R, P> Future for MutationCampaign<'_, R, P> {
+    type Output = R;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.receiver.take();
+        self.events.take();
         self.report.as_mut().poll(cx)
     }
 }
@@ -36,27 +36,6 @@ impl<'a> MutationCampaign<'a> {
         F: Future<Output = Result<MutationReport, Error>> + Send + 'a,
     {
         let (sender, receiver) = broadcast::channel(32);
-        Self {
-            report: Box::pin(drive(ProgressSink { sender, settled: 0 })),
-            receiver: Some(receiver),
-        }
-    }
-
-    /// Poll both halves concurrently, for example with tokio::join!. The
-    /// stream ends after the report future completes or is dropped. Dropping
-    /// the stream or falling behind never delays a write or its cleanup.
-    ///
-    /// # Panics
-    /// Panics if the campaign has already been polled.
-    pub fn with_progress(
-        self,
-    ) -> (
-        BoxFuture<'a, Result<MutationReport, Error>>,
-        BoxStream<'static, MutationProgress>,
-    ) {
-        let receiver = self
-            .receiver
-            .expect("subscribe before polling the campaign");
         let events = unfold(receiver, |mut rx| async move {
             use broadcast::error::RecvError;
             let event = match rx.recv().await {
@@ -66,7 +45,25 @@ impl<'a> MutationCampaign<'a> {
             };
             Some((event, rx))
         });
-        (self.report, Box::pin(events))
+        Self {
+            report: Box::pin(drive(ProgressSink { sender, settled: 0 })),
+            events: Some(Box::pin(events)),
+        }
+    }
+}
+
+impl<'a, R, P> MutationCampaign<'a, R, P> {
+    /// Poll both halves concurrently, for example with tokio::join!. The
+    /// stream ends after the report future completes or is dropped. Dropping
+    /// the stream or falling behind never delays a write or its cleanup.
+    ///
+    /// # Panics
+    /// Panics if the campaign has already been polled.
+    pub fn with_progress(self) -> (BoxFuture<'a, R>, BoxStream<'static, P>) {
+        (
+            self.report,
+            self.events.expect("subscribe before polling the campaign"),
+        )
     }
 }
 

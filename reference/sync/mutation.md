@@ -6,10 +6,11 @@ and recovery semantics are in [error-model.md](../error-model.md).
 
 ## Mutation pipeline
 
-All three bulk operations share `run_bulk_pipeline`. `mutation/campaign.rs`
-owns the private `Campaign` state: cohort execution identities, per-object
-outcomes and effects, retry allowance, first failure, caller conflicts and
-forwarded directives. Its synchronous transitions select ready actions, reroute
+All three bulk operations share `start_bulk` and `drive_bulk`.
+`mutation/campaign.rs` owns the private `Campaign` state: cohort execution
+identities, per-object outcomes and effects, retry allowance, first failure,
+caller conflicts and forwarded directives. Its synchronous transitions
+select ready actions, reroute
 unsent targets, finalize abort and engine-block lanes, consume read-back reports,
 and settle submissions. `Submission` owns one round's submitted and answered
 sets, retry advice and deferred directives. This keeps every selected target in
@@ -19,7 +20,7 @@ streams, readiness waits, DriveStart admission, activity lifetimes and directive
 delivery after those resources are released. The existing `CohortPhase` enum
 and shared admission primitive remain in use.
 
-Every bulk entry point returns a `mutation::MutationCampaign` future. Await
+Each single-account call returns a `mutation::MutationCampaign` future. Await
 it directly for a `MutationReport`, or call `with_progress()` before polling
 to split off a stream of `mutation::MutationProgress` events. Poll both
 halves concurrently. The report future drives the work and dropping it
@@ -374,12 +375,6 @@ Consumers must still bound campaign input when retaining every target and
 outcome is too costly. `retry_queue_cap` bounds the campaign-wide retry
 target allowance, not initial input or unresolved outcome retention.
 
-`mutation::fanout::partition_by_account` is a cross-account
-fanout helper: given an input stream of `(AccountId, T)` and a
-prebuilt `HashMap<AccountId, mpsc::Sender<T>>`, it spawns a task
-that routes each item to the matching sender, dropping items
-addressed to unattached accounts.
-
 `MutationConfig` (`fanout_buffer = 256`, `retry_queue_cap =
 4096`) lives on `EngineConfig::mutation`. `PushConfig` holds
 push-only knobs (the per-account pending invalidation capacity lives
@@ -399,6 +394,51 @@ touched, even when its teardown is unconfirmed: that is an
 aborted reopen's live handle. Without the timer, an orphan on an
 account that never reopens waited for the consumer's next
 `unsubscribe_push` or the provider's expiry.
+
+## Bulk mutations across accounts
+
+`SyncEngine::bulk_across_accounts` groups a list of
+`(AccountId, MailMutationTarget)` pairs before checking versions or removing
+duplicates. A user selecting messages from two accounts expects both to
+change even if their ids match. Each group runs one concurrent campaign
+with its own retry allowance and selection order.
+
+The engine calls your planning function once per attached account in the
+selection. Return its `mutation::BulkPipelineOp` and a reference to its
+`IdempotencyVendor`.
+Move folders belong to that account. For example, to flag a mixed selection
+without version checks, use the account id to select the vendor.
+
+```rust
+let targets = selection.into_iter()
+    .map(|(account, id)| (account, id.into()))
+    .collect();
+let campaign = engine.bulk_across_accounts(targets, |account| {
+    (BulkPipelineOp::SetFlags(op.clone()), &vendors[account])
+});
+let reports = campaign.await;
+```
+
+`CrossAccountReport` maps each addressed account to its shared report or
+preflight error. An unattached account gets `Error::AccountNotAttached`.
+A version conflict at intake rejects only that account's group. Inspect
+each successful report for partial failures as you would for a single
+account.
+
+Use `with_progress()` to receive one stream of `CrossAccountProgress`.
+`Update` tags each `MutationProgress` with its account. Track settled
+counts and lag separately for each account. After its last update,
+`Finished` gives that account's result even if another account is paused.
+Each account has its own bounded progress buffer. Completion stays outside
+that buffer so lag cannot hide a failure. Dropping the report future
+cancels unfinished campaigns without emitting completion for them.
+
+For caller-owned channels, `mutation::fanout::partition_by_account` routes
+a stream of `(AccountId, T)` pairs to bounded senders. A full channel
+delays input. Your `undelivered` callback receives the account and item
+for each missing or closed channel. `MutationConfig::fanout_buffer`
+suggests a channel capacity for this helper. The engine groups the list
+directly in memory.
 
 ## Read-back guard
 

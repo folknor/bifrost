@@ -126,34 +126,15 @@ With no receivers the repair worker skips the scope, so no replacement End
 supersedes the registration. Track actual cohort reachability and preserve
 both the outstanding repair demand and any token already read.
 
-#### AUD-47 - A refused Drive upload session can demand Google account sign-in
+#### AUD-84 - Rescheduling one JMAP occurrence can leave guests on the old time
 
-**Medium. `google`.** The chunk PUT and cleanup DELETE in
-`crates/google/src/account/cloud.rs` use `session_request` without an account
-bearer. `upload_error` passes both failures to `into_account_error` with the
-same `ctx()` as authenticated Drive calls. A bare 401 therefore maps to
-account reauthorization even though the server rejected only the session
-URL. Keep the request's credential choice through classification, including
-the compensation record, so a session refusal can retry with a fresh URL.
-
-#### AUD-29 - Reversed brackets in a scheduling URI can panic during calendar reads
-
-**High. `types`.** In `crates/types/src/calendar.rs`, `is_scheduling_uri`
-slices `rest[open + 1..close]` before checking the order of the brackets.
-For example, a CalDAV `ATTENDEE:urn:][` reaches this function through
-`cal_address` with the closing bracket first. The slice panics before the
-validator can reject the URI. Check the bounds before slicing and pin the
-malformed address as a refusal in the shared validator.
-
-#### AUD-41 - Ordinary JMAP meeting writes request no invitations or updates
-
-**Live defect. `jmap`.** In `crates/jmap/src/sync/calendar_ops.rs`, `create`
-and the non-occurrence path of `update` omit `sendSchedulingMessages` on
-`CalendarEvent/set`. Draft-26 section 5.9 defaults it to false. An organizer
-can save a meeting with guests, reschedule it or remove a guest without
-the server sending the invitations, updates or cancellations. Decide which
-organizer changes should notify guests and test the flag on the outgoing
-set, including personal edits that should stay silent.
+**Live defect. `jmap`.** In `crates/jmap/src/sync/calendar_ops.rs`,
+`update_occurrence` requests scheduling only when the participant edits
+are nonempty. An organizer changing just the time or location of a patched
+occurrence writes the override without `sendSchedulingMessages`, which
+defaults to false (draft-26 section 5.9). Check the effective occurrence
+changes before composing the override and test the outgoing set for a
+reschedule with unchanged guests and for a personal edit.
 
 #### AUD-38 - A stalled membership read blocks later reopen requests
 
@@ -167,53 +148,63 @@ until detach aborts the listener. Bound this read and restage the worker
 deadline tests in `crates/sync/tests/detach_close_clamp.rs`, which park that
 dispatch and measure its stream's destruction time.
 
-#### AUD-56 - Raw SMTP accepts transfer encodings forbidden for the media type
+#### AUD-63 - Backfill can project another folder's removals onto this folder
 
-**Live defect. `mime`, `smtp`.** In `wire::Scan::entity`, a base64 or
-quoted-printable label alone ends the walk before the scan reads Content-Type.
-For example, a `multipart/mixed` root with a boundary, a base64 label and
-ASCII base64 lines passes `validate_wire_message`. The bytes fit the 7bit
-domain, but RFC 2045 section 6.4 forbids that transform on a multipart.
-The recipient can lose the part boundaries. Check the declared encoding
-against `MediaTypeEncodings`, as the builders do, keeping legal encoded
-`message/global` bodies opaque.
+**Suspected. `sync`.** `InventoryValidator::check_extent` allows a clean
+partition batch with an unrelated coverage domain, including another scope.
+The report proves nothing, but `PagePublisher::publish_inventory` projects
+the removals against the requested scope. A clean batch naming archive in an
+inbox walk can therefore remove inbox membership. Check scope independently
+of whether the batch reports debt. Keep same-scope extent policy separate.
 
-#### AUD-48 - Graph checks the order of a patch's bounds before converting them
+#### AUD-64 - Held backfill pages consume the same suppression twice
 
-**Live defect. Small. `graph`.** In `crates/graph/src/account/calendar.rs`,
-`update` calls `reject_inverted_pair` before `plan_event_patch` converts
-both edited bounds to the requested mode. With `is_all_day: Some(true)`,
-09:00 to 17:00 UTC on the same day passes the timed check and writes two
-identical midnights. `EventTime::validate_end` would reject that empty date
-range. Check the pair in its emitted mode after copied-bound recovery and
-cover the conversion with a scripted update.
+**Latent. `sync`.** A caller of `BackfillRunner::run_partition` can supply a
+populated `LiveSupersedes`. The first `filter_inventory_supersedes` consumes
+the matching id and excludes it from the kept count. The runner holds the
+original batch. `HeldPage::publish` filters again with the id gone and sends
+the stale entry or removal. Preserve the first exclusion through publication.
+This needs no producer in the engine, which leaves the set empty.
 
-#### AUD-59 - A throttled scope can record its next hold before a sibling polls
+#### AUD-65 - Backfill can record a barrier before refusing its generation
 
-**Suspected. Small. `sync`.** Recovery waits now count toward the poll interval,
-so a throttled scope retries at the exact instant its hold expires, the same
-instant its siblings become free. In `throttle_defers_changes.rs` and
-`throttle_budget_isolation.rs` the stub answered 429 with no delay, and the next
-hold was recorded before the sibling could poll, every time. The tests now make
-the noisy scope wait for its sibling. A real server's round trip should let the
-sibling through, but nobody has tested that. Consider letting a scope that did
-not cause the hold go first when it expires.
+**Suspected. `sync`.** A folder batch can name a different identity generation
+while the walk fence still matches. `BackfillRunner::run_partition` calls
+`InventoryWalk::judge` before the publication lineage check. The writer's
+`admit_walk_request` checks the scope and walk fences, but `WalkStamp` has no
+page identity. A full-scope barrier can therefore block the folder or consume
+a waiver even when publication refuses the page. Check the batch identity
+before barrier judgment as well as at publication.
+
+#### AUD-60 - A second writer on an attachment's control can shut its retirements
+
+**Latent. Source-traced. `sync`.** `SyncEngine::attach` returns the attachment's
+`SyncControl`, and the public `WriterHandle::spawn` accepts it. `ack_writer`
+builds `SealAttempts` on that control even when `bind_exposure_writer` says
+another writer owns it. Dropping the second writer, polled or not, marks the
+shared writer state `Exited` and seals the shared retirement registry while the
+engine's writer is still running. Later provider deletions then register no
+retirement and fall back to a queued reset, topology cuts refuse, and a pause
+in that window can report the deleted folder's rows. The second writer also
+drains the shared retirements and settles the shared discard requests against
+its own store, so over a different store it can clear a request whose rows the
+attachment still holds. Decide what a writer that does not own the control may
+touch, and enforce it at construction: guarding the seal alone leaves the
+drains.
+
+#### AUD-72 - Scheduler admission documentation reverses the drive lease order
+
+**Documentation. Small. `sync`.** `Scheduler::admit` tells callers to
+acquire the permit outside any drive lease. The single-permit engine test
+in `crates/sync/tests/scheduler_admission.rs` repeats that order. Both
+the poll loop and the push reconciler enter `with_drive_entry` before
+`admit_drive`, as `reference/sync/scheduling.md` describes. Following the
+API advice would let a duplicate drive hold a permit while waiting for
+the lease. Align both comments with the actual order.
 
 ### Behaviour to build
 
 The yardstick in `AGENTS.md` settles these.
-
-#### AUD-13 - Push wake-ups for a low-priority account wait behind history
-
-**Small. `sync`, `types`, `net`.** The reconciler admits at the account's own
-priority; the plan said always `Normal`, for bounded latency. Floor it at
-`Normal`, and mirror that in net's request ranking.
-
-#### AUD-15 - Bulk operations across accounts have no engine door
-
-**Medium. `sync`.** `mutation::fanout::partition_by_account`
-routes items to channels no engine door reads, and drops unknown accounts
-silently. Finish it: one campaign per account, with merged progress.
 
 #### AUD-16 - Retirement of Graph's injected account transport
 
@@ -269,12 +260,10 @@ one. Rename `GmailSignal`, which four Google APIs share. Drop the unused
 a closed account. State newest-first on `inventory_stream`'s contract, and check
 what order Graph lists in.
 
-#### AUD-25 - Backfill and establishment validate provider pages separately
+#### AUD-25 - Consider splitting the deferred inventory walk
 
-**Medium. `sync`.** `backfill/runner.rs` and `multiplexer/fusion.rs` each repeat
-the boundary, extent, scope and identity checks. Put one validating adapter in
-front of both; do not merge the loops. `walk_deferred_item`, about 630 lines,
-could be split in the same area.
+**Refactor proposal. `sync`.** `walk_deferred_item` in
+`crates/sync/src/engine/attach.rs` spans about 630 lines. Consider splitting it.
 
 ---
 
@@ -405,7 +394,7 @@ A ruling given only in conversation would not have been found.
 |---|---|---|---|---|
 | 18 | Resume inside an interrupted partition | JMAP, Gmail and DAV start over | Agent | Worse; AUD-2 |
 | 19 | Slow down only after five quiet polls | Failures count too | Nobody | Worse; AUD-4 |
-| 20 | Push reconcile always `Normal` | The account's priority | Nobody | Worse for low priorities; AUD-13 |
+| 20 | Push reconcile always `Normal` | `Normal` except for `Foreground` accounts, which keep `Foreground` | Agent | Higher priority on `Foreground` accounts |
 | 21 | One multiplexer, most active scope first, Inbox tiebreak, five-minute cycle | One poll task per scope, starting at 60 s | Nobody | Worse when push is down; AUD-12 |
 | 22 | Speed up after two changes | After one | Nobody | Slightly better |
 | 23 | Give way at every protocol batch | A permit lasts a whole drive or partition | Agent | Worse on paper |
@@ -445,7 +434,6 @@ A ruling given only in conversation would not have been found.
 | 47 | A thin control handle | `SyncControl` does about ten jobs in 2,011 lines | Nobody | Worse to maintain |
 | 48 | The consumer owns push subscriptions | The engine tracks subscription debt across seven states | Agent | Better for users, heavy |
 | 49 | Bulk input streams | A list in | Nobody | Worse |
-| 50 | An engine door for cross-account bulk | A loose helper | Nobody | Worse; AUD-15 |
 | 51 | Read back, then mark skipped | May apply the change again | Agent | AUD-Q8 |
 | 52 | The engine never classifies | Two protocol checks | Agent | Worse; AUD-9 |
 | 53 | About ten engine errors, with `InvalidConfig` | 31, without it; control waits posing as account errors | Agent and nobody | Mixed; AUD-22 |

@@ -127,32 +127,6 @@ base64 and has no documented per-import correlation field. Message-ID can be
 absent or shared by repeated imports. A recovery design needs provider-backed
 correlation while preserving the caller's MIME bytes and existing Graph access.
 
-## BUG-1190 - Consumer-routed deletion leaves both lanes exposed before the writer reset
-
-**Reported by:** the provider lifecycle deletion fix (lateral, source-traced).
-
-An unmarked `ReopenRequest::ScopeDeleted` reaches `handle_deletion` without
-an ingress retirement. The listener moves the scope epoch and fence and
-removes the cursor before it queues `reset_scope_for_deletion`. A pause
-during that queue wait can report either lane, and a value-form
-`record_checkpoint` ahead of the reset can still announce either one. The
-reset withdraws them only when the writer handles it. This path needs its own
-cut with both-lane retirement admission while preserving the consumer route's
-purge and listener ordering semantics.
-
-## BUG-1191 - Topology absence can expose condemned checkpoints before registration
-
-**Reported by:** the provider lifecycle deletion fix (lateral, source-traced).
-
-On full reattach, `cutover_topology` raises the epoch and fence for absent
-scopes in the callback before `retire_in_cut` takes lane admission. A writer
-can announce either lane in that interval. The targeted topology cut calls
-`retire_in_cut` first and holds lane admission, but
-`post_ingress_if_open` runs the cut before it withdraws the rows. A pause
-reads its snapshot without that lock and can still report the condemned rows
-during either cut. Preserve the targeted cut's refusal semantics when
-arranging the withdrawal before any irreversible topology effect.
-
 ## BUG-396 - A copy of a proof-closed sighting still reopens it
 
 **Reported by:** the spar of the folded-acknowledgement debt fix (lateral;
@@ -329,24 +303,6 @@ every orchestrator walk discard is awaited inline before the next selection.
 Separately, a loss recorded while a consumer persist's store write is in
 flight is not seen by that persist's watermark check.
 
-## BUG-1195 - A lineage begin the store refused lets a helper permit resume past a lost page
-
-**Reported by:** BUG-736 cold review (codex), lateral; pre-existing.
-
-`open_lineage_begin` raises the scope fence before `begin_scope_lineage`'s
-store write. If the store refuses, the old backfill rows survive and the
-scope's discard request is left stale (recorded under the old fence), with
-nothing converting it into a purge mark. The orchestrator now treats any
-standing request as condemning the rows (`backfill_loss_authority`), but
-`issue_backfill_permit` refuses only on a CURRENT request
-(`backfill_loss_outstanding`) and the subscriber gate's discard service sends
-only current requests, so a checkpoint-helper consumer can read the row past
-the hole and persist from it. Fix direction: on a refused or ambiguous begin,
-carry the stale request into a durable backfill purge mark the way a
-row-preserving reset does (`carry_backfill_loss`), or have permit issue refuse
-on any standing request and let the gate service delete stale ones under the
-current fence.
-
 ## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
 
 **Reported by:** codex spar of T-calzone, proposal (not a defect in the change).
@@ -378,22 +334,6 @@ post.
 
 [FindItem operation](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
 
-
-## BUG-826 - No in-request claims-aware token refresh
-
-**Reported by:** the claims-challenge delivery fix (spar, lateral; a proposal,
-not a defect).
-
-On a 401 claims challenge bifrost-net calls the ordinary
-`TokenSource::refresh_if_unchanged`, so a source that could satisfy the claims
-silently (MSAL silent acquisition with `claims`, which covers many Continuous
-Access Evaluation events) never learns them in-request; the request ends in
-`AuthLost` carrying the challenge and the consumer recovers out of band. A
-`refresh_with_claims(used, &ClaimsChallenge)` hook, defaulting to the ordinary
-refresh and threaded through `OAuthRefresher`'s single flight, would turn
-those into a transparent retry. It needs a ruling on flight keying (waiters
-with different claims) and does not cover 403 or `$batch` challenges, which
-have no refresh path.
 
 ## BUG-995 - JMAP cannot select the legacy recurrence dialect without a stored spelling
 

@@ -1278,7 +1278,9 @@ fn route_target(
 /// call, the matching read-back target (flag judge, membership or absence)
 /// and the reassertion declaration it reads. Everything else in the
 /// idempotency / retry / recovery loop is shared.
-pub(crate) enum BulkPipelineOp {
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum BulkPipelineOp {
     /// Apply `op` through `Account::bulk_set_flags`.
     SetFlags(bifrost_types::FlagOp),
     /// Route every target into `destination` (and, when the consumer

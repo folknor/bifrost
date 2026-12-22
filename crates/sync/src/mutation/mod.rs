@@ -21,9 +21,14 @@
 //!   Moves, caller guards and consumer dedupe guidance never authorize it.
 
 pub(crate) mod campaign;
+pub mod fanout;
 pub mod idempotency;
 pub(crate) mod progress;
 pub mod readback;
+pub use campaign::BulkPipelineOp;
+pub use fanout::{
+    AccountMutationResult, CrossAccountCampaign, CrossAccountProgress, CrossAccountReport,
+};
 pub use progress::{MutationCampaign, MutationProgress, MutationUpdate};
 
 pub use idempotency::{
@@ -167,45 +172,6 @@ impl MutationReport {
         self.targets.iter().filter_map(|row| match &row.outcome {
             TargetOutcome::Downgraded(effect) => Some((&row.id, effect)),
             _ => None,
-        })
-    }
-}
-
-/// Cross-account fanout partitioner.
-///
-/// Single-pass and bounded: partitions a stream of `(AccountId, T)`
-/// pairs into per-account sub-channels of `T`. The caller pre-builds
-/// the receivers map (one `mpsc::Sender<T>` per attached account) and
-/// hands it to `partition_by_account`; items addressed to accounts
-/// not in the map are dropped silently (the consumer-facing contract
-/// is "you addressed an unattached account, that is your bug, not
-/// the engine's").
-///
-/// Returns a `JoinHandle` the caller can `await` on to know when the
-/// input stream has terminated.
-pub mod fanout {
-    use std::collections::HashMap;
-
-    use bifrost_types::AccountId;
-    use futures::stream::{Stream, StreamExt};
-    use tokio::sync::mpsc;
-
-    /// Drive `input` onto pre-built per-account receivers. Returns a
-    /// `JoinHandle<()>` that completes when `input` ends.
-    pub fn partition_by_account<S, T>(
-        mut input: S,
-        receivers: HashMap<AccountId, mpsc::Sender<T>>,
-    ) -> tokio::task::JoinHandle<()>
-    where
-        S: Stream<Item = (AccountId, T)> + Unpin + Send + 'static,
-        T: Send + 'static,
-    {
-        tokio::spawn(async move {
-            while let Some((account, item)) = input.next().await {
-                if let Some(tx) = receivers.get(&account) {
-                    let _ = tx.send(item).await;
-                }
-            }
         })
     }
 }

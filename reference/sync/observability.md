@@ -182,7 +182,7 @@ crates/sync/src/
       guard.rs            // ReattachGuard, ReattachAttempt, provisional rows
                           // and cancellation cleanup obligations
     establish.rs          // common stored/fresh cursor decision and run_establish
-    bulk.rs               // bulk entry points, run_bulk_pipeline and drive_bulk;
+    bulk.rs               // bulk entry points, start_bulk and drive_bulk;
                           // provider streams, admission, cancellation and
                           // directive delivery after resources are released
     passthrough.rs        // live_account + the read-only hydration and
@@ -245,8 +245,8 @@ crates/sync/src/
     subscription.rs       // SubscriptionRegistry (per-attachment vector)
     teardown.rs           // Shared push deletion, throttle observation and settlement
   mutation/
-    mod.rs                // MutationReport,
-                          // fanout::partition_by_account
+    mod.rs                // MutationReport and target outcomes
+    fanout.rs             // cross-account reports, progress and channel routing
     campaign.rs           // Campaign state and synchronous transitions; round accounting
     progress.rs           // MutationCampaign future and bounded progress stream
     idempotency.rs        // IdempotencyKey vending

@@ -2,9 +2,46 @@
 
 use super::*;
 use crate::mutation::campaign::*;
-use crate::mutation::{MutationCampaign, progress::ProgressSink};
+use crate::mutation::{
+    CrossAccountCampaign, IdempotencyVendor, MutationCampaign, fanout, progress::ProgressSink,
+};
+use bifrost_types::MailMutationTarget;
 
 impl SyncEngine {
+    /// Run one independent bulk campaign per account in a mixed selection.
+    /// Use `ObjectId::into()` for a target without a caller version.
+    /// `plan` selects the operation (including account-local move folders)
+    /// and bookkeeping vendor once per attached account at preflight.
+    ///
+    /// Await for a result per account, including [Error::AccountNotAttached].
+    /// A preflight failure skips only its account. Split with
+    /// [MutationCampaign::with_progress] for account-tagged progress and
+    /// completion. Dropping the report future cancels all remaining work.
+    pub fn bulk_across_accounts<'a>(
+        &'a self,
+        targets: Vec<(AccountId, MailMutationTarget)>,
+        plan: impl Fn(&AccountId) -> (BulkPipelineOp, &'a IdempotencyVendor) + Send + Sync + 'a,
+    ) -> CrossAccountCampaign<'a> {
+        // Object ids and versions are local to an account. Group before
+        // deduplication so selecting the same id in two mailboxes changes both.
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for (id, target) in targets {
+            groups.entry(id).or_default().push(target);
+        }
+        let plan = Arc::new(plan);
+        fanout::merge(groups.into_iter().map(|(id, targets)| {
+            let account_id = id.clone();
+            let plan = Arc::clone(&plan);
+            let campaign = MutationCampaign::new(move |progress| async move {
+                let slot = self.slot(&account_id)?;
+                let (op, vendor) = plan(&account_id);
+                let targets = BulkTargets::versioned(targets)?;
+                self.start_bulk(&slot, targets, op, vendor, progress).await
+            });
+            (id, campaign)
+        }))
+    }
+
     /// Drive a single-account bulk-flag campaign against an attached
     /// account, observing uncertain writes and reasserting eligible unsatisfied
     /// targets within the shared retry budget.
@@ -213,30 +250,37 @@ impl SyncEngine {
         vendor: &'a crate::mutation::IdempotencyVendor,
     ) -> MutationCampaign<'a> {
         MutationCampaign::new(move |progress| async move {
-            use tracing::Instrument as _;
             let targets = prepare()?;
-            let slot = self
-                .accounts
-                .get(account_id)
-                .map(|r| Arc::clone(r.value()))
-                .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))?;
-            let operation = match &op {
-                BulkPipelineOp::SetFlags(_) => "set_flags",
-                BulkPipelineOp::Move { .. } => "move",
-                BulkPipelineOp::Destroy => "destroy",
-            };
-            let span = tracing::info_span!(
-                target: "bifrost.sync.campaign",
-                "bifrost.sync.campaign",
-                account_id = %account_id.0,
-                attachment = slot.attachment,
-                operation,
-            );
-            span.follows_from(&slot.span);
-            self.drive_bulk(&slot, targets, op, vendor, progress)
-                .instrument(span)
-                .await
+            let slot = self.slot(account_id)?;
+            self.start_bulk(&slot, targets, op, vendor, progress).await
         })
+    }
+
+    async fn start_bulk(
+        &self,
+        slot: &AccountSlot,
+        targets: BulkTargets,
+        op: BulkPipelineOp,
+        vendor: &IdempotencyVendor,
+        progress: ProgressSink,
+    ) -> Result<crate::mutation::MutationReport, Error> {
+        use tracing::Instrument as _;
+        let operation = match &op {
+            BulkPipelineOp::SetFlags(_) => "set_flags",
+            BulkPipelineOp::Move { .. } => "move",
+            BulkPipelineOp::Destroy => "destroy",
+        };
+        let span = tracing::info_span!(
+            target: "bifrost.sync.campaign",
+            "bifrost.sync.campaign",
+            account_id = %slot.account_id.0,
+            attachment = slot.attachment,
+            operation,
+        );
+        span.follows_from(&slot.span);
+        self.drive_bulk(slot, targets, op, vendor, progress)
+            .instrument(span)
+            .await
     }
 
     async fn drive_bulk(
@@ -679,6 +723,177 @@ impl DirectiveForwarder {
 mod tests {
     use super::*;
     use bifrost_types::ObjectId;
+
+    #[tokio::test(start_paused = true)]
+    async fn cross_account_router_merges_active_campaigns_and_preflight_errors() {
+        use crate::mutation::{CrossAccountProgress, MutationProgress};
+        use crate::test_common::{StubAccount, StubFactory};
+        use bifrost_types::{
+            Batch, BatchSuccess, BulkMutationOutcome, FlagOp, FlagSet, MailboxId, MutationSuccess,
+            Progress, ProtocolKind, ServerVersion,
+        };
+
+        let engine = SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+            .build()
+            .unwrap();
+        let slow = AccountId("move".into());
+        let fast = AccountId("flags".into());
+        let missing = AccountId("missing".into());
+        let release = Arc::new(Notify::new());
+        let mut moves = StubAccount::new(vec![]);
+        moves.lanes.mutation.bulk_move = Some(Arc::new({
+            let release = Arc::clone(&release);
+            move |mut targets, _| {
+                let release = Arc::clone(&release);
+                Box::pin(async_stream::stream! {
+                    let id = targets.next().await.unwrap();
+                    assert!(targets.next().await.is_none());
+                    yield SyncEvent::Progress(Progress { items_done: 1, ..Default::default() });
+                    release.notified().await;
+                    yield SyncEvent::Batch(Batch {
+                        items: vec![BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(
+                            BatchSuccess::new(id, MutationSuccess::Moved { replacement: None })
+                        ))],
+                        page_boundary: PageBoundary::Final,
+                        server_latency: Duration::ZERO,
+                        bytes_in: 0,
+                        checkpoint: None,
+                    });
+                    yield SyncEvent::Done(None);
+                })
+            }
+        }));
+        let flags = StubAccount::new(vec![]);
+        let seen = Arc::clone(&flags.versioned_flags_seen);
+        for (account, stub) in [(&slow, moves), (&fast, flags)] {
+            engine
+                .attach(
+                    account.clone(),
+                    Arc::new(StubFactory::queue(vec![Arc::new(stub)])),
+                )
+                .await
+                .unwrap();
+        }
+        let vendor = IdempotencyVendor::fresh(ProtocolKind::Graph, Box::new(|_| String::new()));
+        let imap = vendor.for_protocol(ProtocolKind::Imap);
+        let id = ObjectId("same".into());
+        let guarded = MailMutationTarget {
+            id: id.clone(),
+            expected_version: Some(ServerVersion::ModSeq(42)),
+        };
+        let (mut report, mut events) = engine
+            .bulk_across_accounts(
+                vec![
+                    (slow.clone(), id.clone().into()),
+                    (fast.clone(), guarded.clone()),
+                    (missing.clone(), id.clone().into()),
+                    (slow.clone(), id.clone().into()),
+                ],
+                |account| {
+                    if account == &slow {
+                        (
+                            BulkPipelineOp::Move {
+                                destination: MembershipScope::Mailbox(MailboxId("dest".into())),
+                                source: None,
+                            },
+                            &vendor,
+                        )
+                    } else {
+                        assert_eq!(account, &fast);
+                        (
+                            BulkPipelineOp::SetFlags(FlagOp::Add(FlagSet::from(["$seen".into()]))),
+                            &imap,
+                        )
+                    }
+                },
+            )
+            .with_progress();
+        let observe = async {
+            let mut batch = false;
+            let mut moving = false;
+            let mut finished = HashSet::new();
+            while !moving || finished.len() < 2 {
+                match events.next().await.unwrap() {
+                    CrossAccountProgress::Update {
+                        account_id,
+                        progress: MutationProgress::Provider { .. },
+                    } => {
+                        assert_eq!(account_id, slow);
+                        moving = true;
+                    }
+                    CrossAccountProgress::Update {
+                        account_id,
+                        progress:
+                            MutationProgress::Batch {
+                                settled: 1,
+                                total: 1,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(account_id, fast);
+                        batch = true;
+                    }
+                    CrossAccountProgress::Finished { account_id, result } => {
+                        if account_id == fast {
+                            assert!(batch);
+                            assert_eq!(result.unwrap().failed_terminal(), 1);
+                        } else {
+                            assert_eq!(account_id, missing);
+                            assert!(
+                                matches!(&*result.unwrap_err(), Error::AccountNotAttached(a) if a == &missing)
+                            );
+                        }
+                        assert!(finished.insert(account_id));
+                    }
+                    other => panic!("unexpected progress {other:?}"),
+                }
+            }
+        };
+        tokio::select! {
+            _ = &mut report => panic!("move still waiting"),
+            result = tokio::time::timeout(Duration::from_secs(30), observe) => result.unwrap(),
+        }
+        release.notify_one();
+        let results = report.await;
+        assert_eq!(results.len(), 3);
+        assert!(results[&missing].is_err());
+        let moved = results[&slow].as_ref().unwrap();
+        let refused = results[&fast].as_ref().unwrap();
+        assert_eq!(moved.applied(), 1);
+        assert_eq!(moved.cohort_keys.len(), 1);
+        assert_eq!(
+            refused.cohort_keys[0].protocol_salt.protocol(),
+            ProtocolKind::Imap
+        );
+        assert_ne!(
+            refused.cohort_keys[0].sequence,
+            moved.cohort_keys[0].sequence
+        );
+        assert_eq!(
+            seen.lock().unwrap()[0].expected_version,
+            guarded.expected_version
+        );
+        assert!(
+            matches!(events.next().await, Some(CrossAccountProgress::Update { account_id, progress: MutationProgress::Batch { total: 1, .. } }) if account_id == slow)
+        );
+        assert!(
+            matches!(events.next().await, Some(CrossAccountProgress::Finished { account_id, result: Ok(result) }) if account_id == slow && Arc::ptr_eq(&result, moved))
+        );
+        assert!(events.next().await.is_none());
+
+        let conflicts = engine
+            .bulk_across_accounts(
+                vec![(fast.clone(), guarded), (fast.clone(), id.into())],
+                |_| (BulkPipelineOp::Destroy, &imap),
+            )
+            .await;
+        assert!(matches!(
+            &**conflicts[&fast].as_ref().unwrap_err(),
+            Error::ConflictingCallerVersions(_)
+        ));
+        engine.detach(&slow).await.unwrap();
+        engine.detach(&fast).await.unwrap();
+    }
 
     #[tokio::test(start_paused = true)]
     async fn bulk_progress_precedes_completion_and_tracks_readback() {
