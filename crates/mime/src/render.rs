@@ -1286,6 +1286,15 @@ mod tests {
                 "application/octet-stream",
                 "base64",
             ),
+            // Only the DATA gate's decoded boundary reading sees the
+            // base64 multipart in the conforming reading's preamble.
+            (
+                "multipart/mixed; boundary=\"=?UTF-8?B?Yg==?=\"",
+                &b"--b\r\nContent-Type: multipart/mixed; boundary=c\r\nContent-Transfer-Encoding: base64\r\n\r\neA==\r\n--b--\r\n\
+                   --=?UTF-8?B?Yg==?=\r\n\r\nx\r\n--=?UTF-8?B?Yg==?=--\r\n"[..],
+                "application/octet-stream",
+                "base64",
+            ),
             (
                 "application/",
                 &b"x"[..],

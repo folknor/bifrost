@@ -272,10 +272,11 @@ every exposed multipart opens at least one part, closes, and has no line in a
 part that starts with its delimiter; a `multipart/signed` has two parts, a
 `micalg` and a second part typed as its `protocol`, a `multipart/encrypted`
 two parts with the first typed as its `protocol` (RFC 1847); and the DATA
-gate's own union scan finds no `binary`, no raw UTF-8 header and no exceeded
-bound. The promise is structural, not cryptographic. The entity bound is per
-attachment, so many attachments that each pass can still exceed the message
-bound, and that message is refused at DATA. A recipient keeps a natively
+gate's [wire validation](#wire-requirements) accepts every reading without
+requiring BINARYMIME or SMTPUTF8. The promise is structural, not cryptographic.
+The entity bound applies per attachment. Attachments that pass individually
+can together exceed the message bound and cause a refusal at DATA.
+A recipient keeps a natively
 readable forward or a verifiable attached signature when the bytes support
 one, and the file otherwise.
 Otherwise, and whenever the declared type does not parse, lacks that framing,
@@ -451,6 +452,13 @@ that scan and checks exposed headers for UTF-8 and text framing. Text
 framing excludes NUL, bare CR or LF and lines over 998 octets. It applies
 to the whole message unless a declaration or transport option selects
 BINARYMIME. See [SMTP message requirements](smtp/protocol.md#requirements-read-off-the-message-bytes).
+
+For each exposed entity, `validate_wire_message` checks every recognized
+transfer label or MIME default against each Content-Type reading. It uses
+the builders' `MediaTypeEncodings` table before treating an encoded body as
+opaque. A base64 multipart hides its delimiters and fails with
+`ForbiddenTransferEncoding`. A base64 or quoted-printable `message/global`
+stays opaque.
 
 Even on BINARYMIME, each exposed body must fit its transfer domain (RFC
 2045 sections 6.1, 6.2 and 6.4). The `8bit` domain requires text framing.

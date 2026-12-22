@@ -569,6 +569,13 @@ mod tests {
         rejects(
             &info,
             &options,
+            b"Content-Type: multipart/mixed; boundary=b\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+              LS1iLS0NCg==\r\n",
+            "media type",
+        );
+        rejects(
+            &info,
+            &options,
             b"Content-Transfer-Encoding: 7bit\r\n\r\ncaf\xe9",
             "7bit",
         );
