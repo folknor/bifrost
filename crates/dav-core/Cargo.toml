@@ -22,7 +22,7 @@ bifrost-types = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time"] }
 url = { workspace = true }

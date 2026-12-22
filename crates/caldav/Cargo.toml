@@ -29,7 +29,7 @@ jiff = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 percent-encoding = { workspace = true }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 tracing = { workspace = true }
 uuid = { workspace = true }
 

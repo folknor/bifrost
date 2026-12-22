@@ -27,7 +27,7 @@ bytes = { workspace = true }
 caldata = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 url = { workspace = true }
 uuid = { workspace = true }
 

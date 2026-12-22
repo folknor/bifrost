@@ -30,7 +30,7 @@ flate2 = "1.1.11"
 futures = { workspace = true }
 getrandom = { workspace = true }
 http = { workspace = true }
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
