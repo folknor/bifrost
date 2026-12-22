@@ -1675,8 +1675,15 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
         format!("CalendarEvent/set must use the state of the origin read: {seen:?}"),
     );
 
-    wire.arm(vec![forbidden("CalendarEvent/set", CALENDARS)]);
-    report.judge(
+    wire.arm(vec![
+        ok(
+            "CalendarEvent/get",
+            CALENDARS,
+            json!({"list": [{"id": "e1", "isOrigin": true}], "notFound": []}),
+        ),
+        forbidden("CalendarEvent/set", CALENDARS),
+    ]);
+    let seen = report.judge(
         "event_delete",
         wire,
         account
@@ -1684,6 +1691,15 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
                 CALENDARS, "e1",
             )))
             .await,
+    );
+
+    report.check(
+        "event_delete",
+        last(&seen, "CalendarEvent/set").is_some_and(|call| {
+            call.args["ifInState"] == json!("CalendarEvent/get-state")
+                && call.args["sendSchedulingMessages"] == true
+        }),
+        format!("CalendarEvent/set must cancel on the origin read: {seen:?}"),
     );
 
     // RSVP reads the event to find the user's participant, then writes that

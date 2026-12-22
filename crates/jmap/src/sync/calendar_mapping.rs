@@ -1318,6 +1318,68 @@ fn validate_partial_recurrence<'a>(
     Ok(rule)
 }
 
+/// Diff the reconciled occurrence against its effective participants. Only
+/// additions and removals replace a participant. In particular, renaming a
+/// guest must leave their answer following later RSVPs to the series.
+pub(super) fn occurrence_participant_edits(
+    master: &JmapCalendarEvent,
+    effective: &JmapCalendarEvent,
+    attendees: &[EventAttendee],
+) -> Result<Map<String, Value>, &'static str> {
+    let stored = effective.participants();
+    let participants = reconcile_with_reserved_ids(stored, attendees, master.participants())?;
+    let mut edits = Map::new();
+    let Some(stored) = stored else {
+        // A pointer cannot create its missing parent. There are no
+        // inherited participants to pin on this occurrence.
+        if !participants.is_empty() {
+            edits.insert("participants".into(), Value::Object(participants));
+        }
+        return Ok(edits);
+    };
+    let path = |id: &str| {
+        format!(
+            "participants/{}",
+            crate::core::set::escape_json_pointer_token(id)
+        )
+    };
+    for id in stored.keys() {
+        if !participants.contains_key(id) {
+            edits.insert(path(id), Value::Null);
+        }
+    }
+    for (id, participant) in participants {
+        let Some(previous) = stored.get(&id) else {
+            edits.insert(path(&id), participant);
+            continue;
+        };
+        if previous == &participant {
+            continue;
+        }
+        let (Some(before), Value::Object(after)) = (previous.as_object(), participant) else {
+            return Err("JMAP attendee edit requires a participant object");
+        };
+        let property = |field: &str| {
+            format!(
+                "{}/{}",
+                path(&id),
+                crate::core::set::escape_json_pointer_token(field)
+            )
+        };
+        for field in before.keys() {
+            if !after.contains_key(field) {
+                edits.insert(property(field), Value::Null);
+            }
+        }
+        for (field, value) in after {
+            if before.get(&field) != Some(&value) {
+                edits.insert(property(&field), value);
+            }
+        }
+    }
+    Ok(edits)
+}
+
 /// Keep scheduling identities and provider fields when an Outlook user
 /// edits the attendee list. The list controls every participant with a
 /// projected scheduling address (mailbox or other URI), matched by that
@@ -1326,6 +1388,14 @@ fn validate_partial_recurrence<'a>(
 pub(super) fn reconcile_participants(
     stored: Option<&Map<String, Value>>,
     attendees: &[EventAttendee],
+) -> Result<Map<String, Value>, &'static str> {
+    reconcile_with_reserved_ids(stored, attendees, None)
+}
+
+fn reconcile_with_reserved_ids(
+    stored: Option<&Map<String, Value>>,
+    attendees: &[EventAttendee],
+    master: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, &'static str> {
     let empty = Map::new();
     let stored = stored.unwrap_or(&empty);
@@ -1355,9 +1425,7 @@ pub(super) fn reconcile_participants(
             }
             // An Outlook user editing the invitees expects an unanswered status
             // field on a retained participant to stay as the server stored it.
-            if rsvp_status(entry.get("participationStatus").and_then(Value::as_str))
-                != Ok(attendee.status)
-            {
+            if rsvp_status(entry.get("participationStatus")) != Ok(attendee.status) {
                 if attendee.status == RsvpStatus::Unknown {
                     return Err("JMAP cannot serialize an unknown participation status");
                 }
@@ -1366,16 +1434,14 @@ pub(super) fn reconcile_participants(
                     json!(rsvp_value(attendee.status)),
                 );
             }
-            if !is_owner(stored_entry)
-                && role_changed
-                && let Some(mut roles) = roles_from_attendee(attendee.role)
-            {
+            if role_changed && let Some(mut roles) = roles_from_attendee(attendee.role) {
                 if let Some(stored_roles) = entry.get("roles").and_then(Value::as_object) {
                     roles.extend(
                         stored_roles
                             .iter()
                             .filter(|(role, _)| {
-                                !PROJECTED_PARTICIPANT_ROLES.contains(&role.as_str())
+                                *role == "owner"
+                                    || !PROJECTED_PARTICIPANT_ROLES.contains(&role.as_str())
                             })
                             .map(|(role, value)| (role.clone(), value.clone())),
                     );
@@ -1404,7 +1470,9 @@ pub(super) fn reconcile_participants(
             let key = loop {
                 let key = format!("p{next_key}");
                 next_key += 1;
-                if !stored.contains_key(&key) {
+                // A participant excluded on this occurrence still owns
+                // their id on the series.
+                if !stored.contains_key(&key) && !master.is_some_and(|map| map.contains_key(&key)) {
                     break key;
                 }
             };
@@ -2605,8 +2673,7 @@ fn projected_attendee(object: &Map<String, Value>) -> Result<Option<EventAttende
         return Ok(None);
     };
     let fields = attendee_role(object.get("roles")).and_then(|role| {
-        rsvp_status(object.get("participationStatus").and_then(Value::as_str))
-            .map(|status| (role, status))
+        rsvp_status(object.get("participationStatus")).map(|status| (role, status))
     });
     let (role, status) = match (fields, &address) {
         (Ok(fields), _) => fields,
@@ -2659,23 +2726,25 @@ pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'sta
     }) {
         return Err("JMAP participant has an unsupported role");
     }
-    Ok(
-        if role_enabled(roles, "chair") || role_enabled(roles, "owner") {
-            AttendeeRole::Chair
-        } else if role_enabled(roles, "required") {
-            AttendeeRole::Required
-        } else if role_enabled(roles, "optional") {
-            AttendeeRole::Optional
-        } else if role_enabled(roles, "resource") {
-            AttendeeRole::Resource
-        } else if role_enabled(roles, "attendee") {
-            AttendeeRole::Required
-        } else if role_enabled(roles, "informational") {
-            AttendeeRole::Informational
-        } else {
-            AttendeeRole::Unknown
-        },
-    )
+    Ok(if role_enabled(roles, "chair") {
+        AttendeeRole::Chair
+    } else if role_enabled(roles, "required") {
+        AttendeeRole::Required
+    } else if role_enabled(roles, "optional") {
+        AttendeeRole::Optional
+    } else if role_enabled(roles, "resource") {
+        AttendeeRole::Resource
+    } else if role_enabled(roles, "attendee") {
+        AttendeeRole::Required
+    } else if role_enabled(roles, "informational") {
+        AttendeeRole::Informational
+    } else if role_enabled(roles, "owner") {
+        // Ownership grants editing rights independently of attendance.
+        // Keep the legacy Chair projection only without a meeting role.
+        AttendeeRole::Chair
+    } else {
+        AttendeeRole::Unknown
+    })
 }
 
 pub(super) fn role_enabled(roles: &Map<String, Value>, role: &str) -> bool {
@@ -3569,8 +3638,13 @@ pub(super) fn rsvp_value(value: RsvpStatus) -> &'static str {
     }
 }
 
-pub(super) fn rsvp_status(value: Option<&str>) -> Result<RsvpStatus, &'static str> {
-    match value {
+fn rsvp_status(value: Option<&Value>) -> Result<RsvpStatus, &'static str> {
+    // JSCalendarbis-10 section 4.4.5 defaults only an omitted response.
+    // Copying an unanswered invitation must not require a fresh RSVP.
+    let Some(value) = value else {
+        return Ok(RsvpStatus::NeedsAction);
+    };
+    match value.as_str() {
         Some("accepted") => Ok(RsvpStatus::Accepted),
         Some("declined") => Ok(RsvpStatus::Declined),
         Some("tentative") => Ok(RsvpStatus::Tentative),

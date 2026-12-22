@@ -426,20 +426,17 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
                     .map(str::to_owned)
             })
             .collect();
-        // Update and RSVP pin their snapshot. Delete sends the caller's
-        // version directly, including a stale version for the server to reject.
-        let caller = state.map(str::to_owned);
+        // All three decisions depend on the event we read.
         let expected_guards = if stale {
-            vec![caller]
+            vec![]
         } else {
-            vec![Some("s1".to_owned()), caller, Some("s1".to_owned())]
+            vec![Some("s1".to_owned()); 3]
         };
         assert_eq!(guards, expected_guards, "caller state {state:?}");
     }
 }
 
-/// The scripted server answers `CalendarEvent/set` for "one" only, so a
-/// write to "two" comes back omitted from every map. The omission does
+/// The scripted server omits "two" from every answer map. The omission does
 /// not prove the write failed: update, RSVP and delete must report the
 /// partial response (which reconciles or retries), never the terminal
 /// `MissingField` a bare `IdNotFound` classified as.
@@ -1930,9 +1927,22 @@ impl crate::test_wire::ServerDouble for ScriptedQueryTransport {
                         .to_string(),
                     ));
                 }
+                let updated: Map<_, _> = call[1]["update"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(Map::keys)
+                    .filter(|id| *id != "two")
+                    .map(|id| (id.clone(), Value::Null))
+                    .collect();
+                let destroyed: Vec<_> = call[1]["destroy"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| *id != "two")
+                    .collect();
                 let mut answer = json!({
                     "accountId": "primary", "oldState": "s1", "newState": "s2",
-                    "updated": {"one": null}, "destroyed": ["one"]
+                    "updated": updated, "destroyed": destroyed
                 });
                 if let Some(created) = &self.created {
                     answer["created"] = created.clone();
@@ -3328,7 +3338,7 @@ async fn an_occurrence_update_rewrites_its_override_entry() {
         .with_overrides(json!({
             "2026-06-08T09:00:00": {"title": "Swapped", "locations": {"l1": {"name": "A"}}}
         }));
-    let _ = update(
+    update(
         transport.account(),
         EventId("e1#2026-06-08T09:00:00".into()),
         EventPatch {
@@ -3338,7 +3348,8 @@ async fn an_occurrence_update_rewrites_its_override_entry() {
             ..Default::default()
         },
     )
-    .await;
+    .await
+    .expect("occurrence updated");
     let set = sent_set(&transport).expect("written");
     assert_eq!(set["ifInState"], "s1");
     let patch = set["update"]["e1"]
@@ -3370,7 +3381,7 @@ async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     let id = || EventId("e1#2026-06-08T09:00:00".into());
     let read = get(transport.account(), id()).await.expect("reads");
-    let _ = update(
+    update(
         transport.account(),
         id(),
         EventPatch {
@@ -3381,7 +3392,8 @@ async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
             ..Default::default()
         },
     )
-    .await;
+    .await
+    .expect("title updated");
     let set = sent_set(&transport).expect("written");
     let entry = &set["update"]["e1"]["recurrenceOverrides/2026-06-08T09:00:00"];
     assert_eq!(entry, &json!({"title": "Retitled"}));
@@ -3441,12 +3453,165 @@ async fn scheduling_identity_occurrence_echo() {
         },
     )
     .await
-    .expect_err("real attendee edit is refused");
+    .expect_err("an invitee cannot change the organizer's attendee list");
     assert_eq!(
         *error.kind(),
         AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
     );
     assert!(sent_set(&transport).is_none());
+}
+
+#[tokio::test]
+async fn calendar_edit_deletes_request_cancellation_only_on_the_origin() {
+    let key = "2026-06-08T09:00:00";
+    for (origin, draft, send) in [
+        (true, false, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
+        for id in ["e1", "e1#2026-06-08T09:00:00"] {
+            let mut transport = ScriptedQueryTransport::new(Vec::new())
+                .with_overrides(json!({key: {"title": "Moved"}}));
+            transport.is_origin = origin;
+            transport
+                .event_properties
+                .insert("isDraft".into(), json!(draft));
+            delete(transport.account(), EventId(id.into()))
+                .await
+                .unwrap();
+            let set = sent_set(&transport).unwrap();
+            assert_eq!(set["sendSchedulingMessages"], send, "{id}");
+            assert_eq!(set["ifInState"], "s1");
+            if id == "e1" {
+                assert_eq!(set["destroy"], json!(["e1"]));
+            } else {
+                assert_eq!(
+                    set["update"]["e1"][format!("recurrenceOverrides/{key}")],
+                    json!({"excluded": true})
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn calendar_edit_occurrence_attendees_keep_inheriting_series_answers() {
+    let key = "2026-06-08T09:00:00";
+    let mut transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
+        .with_overrides(json!({key: {
+            "participants/p0": null,
+            "participants/drop/name": "Only here",
+            "participants/a~1~0/name": "Guest",
+            "participants/local": {"email": "local@example.test", "roles": {"optional": true}}
+        }}));
+    transport.event_properties.insert("participants".into(), json!({
+        "p0": {"email": "absent@example.test"},
+        "a/~": {"calendarAddress": "mailto:guest@example.test", "roles": {"required": true}, "participationStatus": "accepted"},
+        "drop": {"email": "drop@example.test"},
+        "owner": {"roles": {"owner": true}, "email": "owner@example.test"}
+    }));
+    let id = EventId(format!("e1#{key}"));
+    let mut list = get(transport.account(), id.clone())
+        .await
+        .unwrap()
+        .attendees;
+    list.retain(|a| {
+        matches!(
+            a.address.email(),
+            Some("guest@example.test" | "local@example.test")
+        )
+    });
+    for attendee in &mut list {
+        if attendee.address.email() == Some("guest@example.test") {
+            attendee.name = None;
+            attendee.role = AttendeeRole::Informational;
+        } else {
+            attendee.status = RsvpStatus::Tentative;
+        }
+    }
+    list.push(EventAttendee {
+        address: CalendarAddress::Email("new@example.test".into()),
+        name: None,
+        role: AttendeeRole::Required,
+        status: RsvpStatus::NeedsAction,
+    });
+    update(
+        transport.account(),
+        id.clone(),
+        EventPatch {
+            attendees: Some(list),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("organizer edits one meeting");
+    let set = sent_set(&transport).unwrap();
+    assert_eq!(set["ifInState"], "s1");
+    assert_eq!(set["sendSchedulingMessages"], true);
+    let entry = &set["update"]["e1"][format!("recurrenceOverrides/{key}")];
+    assert_eq!(
+        entry["participants/p1"]["calendarAddress"],
+        "mailto:new@example.test"
+    );
+    assert_eq!(
+        entry["participants/local"]["participationStatus"],
+        "tentative"
+    );
+    assert_eq!(
+        entry["participants/a~1~0/roles"],
+        json!({"informational": true})
+    );
+    assert_eq!(entry["participants/a~1~0/expectReply"], false);
+    for pointer in [
+        "participants/p0",
+        "participants/drop",
+        "participants/a~1~0/name",
+    ] {
+        assert_eq!(entry.get(pointer), Some(&Value::Null));
+    }
+
+    // Read the actual outgoing override after the series RSVP changes.
+    transport.overrides = Some(json!({key: entry}));
+    transport.event_properties["participants"]["a/~"]["participationStatus"] = json!("declined");
+    let read = get(transport.account(), id).await.unwrap();
+    assert_eq!(read.attendees.len(), 4);
+    let guest = read
+        .attendees
+        .iter()
+        .find(|a| a.address.email() == Some("guest@example.test"))
+        .unwrap();
+    assert_eq!(guest.status, RsvpStatus::Declined);
+    assert_eq!(guest.name, None);
+}
+
+#[tokio::test]
+async fn calendar_edit_first_occurrence_attendee_creates_the_missing_parent() {
+    let key = "2026-06-08T09:00:00";
+    let mut transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
+        .with_overrides(json!({key: {"title": "Extra"}}));
+    transport
+        .event_properties
+        .insert("participants".into(), Value::Null);
+    update(
+        transport.account(),
+        EventId(format!("e1#{key}")),
+        EventPatch {
+            attendees: Some(vec![EventAttendee {
+                address: CalendarAddress::Email("first@example.test".into()),
+                name: None,
+                role: AttendeeRole::Optional,
+                status: RsvpStatus::NeedsAction,
+            }]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let set = sent_set(&transport).unwrap();
+    let entry = &set["update"]["e1"][format!("recurrenceOverrides/{key}")];
+    assert_eq!(entry["participants"]["p0"]["email"], "first@example.test");
 }
 
 /// Deleting an occurrence excludes its key on the master; answering one
@@ -3456,7 +3621,9 @@ async fn an_occurrence_delete_excludes_and_an_answer_patches_its_entry() {
     let transport = ScriptedQueryTransport::new(Vec::new())
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
     let id = || EventId("e1#2026-06-08T09:00:00".into());
-    let _ = delete(transport.account(), id()).await;
+    delete(transport.account(), id())
+        .await
+        .expect("occurrence deleted");
     let set = sent_set(&transport).expect("written");
     assert_eq!(set["ifInState"], "s1");
     assert!(set.get("destroy").is_none_or(Value::is_null));
@@ -3467,7 +3634,9 @@ async fn an_occurrence_delete_excludes_and_an_answer_patches_its_entry() {
 
     let transport = ScriptedQueryTransport::new(Vec::new())
         .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
-    let _ = rsvp(transport.account(), id(), RsvpStatus::Declined).await;
+    rsvp(transport.account(), id(), RsvpStatus::Declined)
+        .await
+        .expect("answered");
     let set = sent_set(&transport).expect("written");
     assert_eq!(set["sendSchedulingMessages"], true);
     assert_eq!(
@@ -3975,7 +4144,7 @@ fn an_attendee_patch_preserves_the_owner_participant() {
     );
 }
 
-/// The read path surfaces an owner as a `Chair` attendee, so a
+/// The read path surfaces an owner without attendance roles as a `Chair`, so a
 /// read-modify-write of the attendee list includes the organizer's
 /// email. That entry must update the kept owner participant in place -
 /// keeping its owner role and key - rather than duplicating it or
@@ -4084,7 +4253,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
                 address: CalendarAddress::Uri("urn:example:delegate".into()),
                 name: None,
                 role: AttendeeRole::Unknown,
-                status: RsvpStatus::Unknown,
+                status: RsvpStatus::NeedsAction,
             },
         ]),
         ..Default::default()
@@ -4141,7 +4310,7 @@ async fn series_attendee_edit_preserves_missing_status() {
         .await
         .unwrap()
         .attendees;
-    assert_eq!(projected[0].status, RsvpStatus::Unknown);
+    assert_eq!(projected[0].status, RsvpStatus::NeedsAction);
     projected[1].name = Some("Guest".into());
     update(
         transport.account(),
@@ -4166,6 +4335,7 @@ async fn series_attendee_edit_preserves_missing_status() {
 
     let mut new_attendee = projected[0].clone();
     new_attendee.address = CalendarAddress::Email("new@example.test".into());
+    new_attendee.status = RsvpStatus::Unknown;
     let mut changed_status = projected[1].clone();
     changed_status.status = RsvpStatus::Unknown;
     for attendee in [new_attendee, changed_status] {
@@ -4655,21 +4825,48 @@ fn scheduling_regression_attendee_edit_preserves_uri_and_roles() {
     assert_eq!(edited["observer"]["participationStatus"], "accepted");
 }
 
-#[test]
-fn informational_recipient_copies_without_requesting_a_reply() {
+#[tokio::test]
+async fn calendar_edit_informational_recipient_copies_without_requesting_a_reply() {
     let stored = json!({
         "p0": {
             "calendarAddress": "mailto:fyi@example.test",
             "roles": {"informational": true},
-            "participationStatus": "needs-action",
             "expectReply": false
         }
     });
     let projected = attendees(stored.as_object()).unwrap();
     assert_eq!(projected[0].role, AttendeeRole::Informational);
-    let copied = participants_from_attendees(&projected).unwrap();
+    let transport =
+        ScriptedQueryTransport::new(Vec::new()).with_created(json!({"c0":{"id":"copy"}}));
+    let mut copy = create_with("2026-06-02T12:00:00Z", "2026-06-02T13:00:00Z");
+    copy.attendees = projected;
+    let created = create(transport.account(), copy).await.expect("copy");
+    assert_eq!(created.id(), Some(&EventId(pq("copy"))));
+    let set = sent_set(&transport).unwrap();
+    let copied = &set["create"]["c0"]["participants"];
+    assert_eq!(copied["p0"]["participationStatus"], "needs-action");
     assert_eq!(copied["p0"]["roles"], json!({"informational": true}));
     assert_eq!(copied["p0"]["expectReply"], false);
+}
+
+#[test]
+fn calendar_edit_owner_retains_ownership_across_attendance_changes() {
+    let stored = json!({"o": {
+        "email": "owner@example.test",
+        "roles": {"owner": true, "informational": true},
+        "expectReply": false
+    }});
+    let mut list = attendees(stored.as_object()).unwrap();
+    assert_eq!(list[0].role, AttendeeRole::Informational);
+    list[0].role = AttendeeRole::Optional;
+    let edited = reconcile_participants(stored.as_object(), &list).unwrap();
+    assert_eq!(edited["o"]["roles"], json!({"owner":true, "optional":true}));
+    assert_eq!(edited["o"]["expectReply"], true);
+    let mut list = attendees(Some(&edited)).unwrap();
+    assert_eq!(list[0].role, AttendeeRole::Optional);
+    list[0].role = AttendeeRole::Informational;
+    let restored = reconcile_participants(Some(&edited), &list).unwrap();
+    assert_eq!(Value::Object(restored), stored);
 }
 
 #[test]

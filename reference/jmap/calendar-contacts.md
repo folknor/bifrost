@@ -157,7 +157,7 @@ vanished card surfaces through `notUpdated` as `NotFound(Contact)`.
 
 ## Calendar reads
 
-A raw single-event read (including the update and RSVP pre-reads)
+A raw single-event read (including the update, delete and RSVP pre-reads)
 correlates the requested id like a contact read, with `NotFound(Event)`.
 
 ### Range queries
@@ -546,18 +546,21 @@ ignored stored pointers and refuses edits at ignored pointers.
 - **Update** encodes the shared patch against the occurrence's effective
   object. It refuses before I/O a recurrence change, and after the read a
   calendar move, a visibility change (RFC 8984 has the server ignore
-  `privacy` in an override) and a changed attendee list (the whole-map
-  encoder would pin a participant map on the occurrence and stop later series
-  answers reaching it). Each of those equal to the occurrence's own is an
-  echo and dropped, as are a location equal to the projected one and an
-  unrequested `showWithoutTime` equal to the effective one. An attendee echo
-  compares addresses by the RSVP identity rules and requires the same order,
-  names, roles and statuses. Saving an occurrence with equivalent address
-  spellings keeps its attendees following the series, as an Outlook user
-  expects. An edit with nothing left writes nothing.
+  `privacy` in an override). It drops echoes of the calendar, visibility,
+  location and unrequested `showWithoutTime`. An edit with nothing left
+  writes nothing.
+- **Attendee edits** use the [attendee matching rules](#attendees) on the
+  effective occurrence. The writer changes only the fields that differ on
+  retained participants. Renaming a guest leaves their answer following
+  series RSVPs, as an Outlook user expects. Removals write a null at the
+  participant id. Additions use ids free on both the series and occurrence.
+  Only a missing participant map requires creating the map itself. The
+  organizer's changes request scheduling messages for a non-draft meeting,
+  so new guests get invitations and removed guests get cancellations.
+  Equivalent addresses and reordered lists alone trigger no write.
 - **Delete** writes `{"excluded": true}`: RFC 8984 section 4.3.5 removes an
   excluded override whether the rule generates its key or the override added
-  it. Like a series delete it sends no scheduling message.
+  it. The [cancellation policy](#event-updates) also applies here.
 - **RSVP** chooses the participant from the occurrence's effective
   participants and writes its status into the entry even when it equals the
   inherited one, since the user answered this occurrence and a later series
@@ -573,13 +576,20 @@ occurrence write.
 
 ## Event updates
 
-Calendar updates read the stored event or occurrence master and pin the
-write with `ifInState`; a differing caller version conflicts before the
-write. With `isOrigin` false or absent, draft-26 sections 5.4 and 5.9 allow
-personal edits such as availability, and a patch with an organizer-only field
-is event-scoped `Unsupported`: Outlook attendees adjust their own availability
-and answer through RSVP. Create payloads stamp `@type: Event` and the nested
+Calendar updates and deletes read the stored event or occurrence master.
+They pin the write with `ifInState`. A differing caller version conflicts
+before the write. With `isOrigin` false or absent, draft-26 sections 5.4 and
+5.9 allow personal edits such as availability. A patch with an organizer-only
+field returns event-scoped `Unsupported`. Outlook attendees adjust their own
+availability and answer through RSVP. Create payloads stamp `@type: Event` and the nested
 `@type`s (Participant, Location, RecurrenceRule, NDay).
+
+On delete, the organizer expects guests to receive a cancellation.
+Series destruction and occurrence exclusion set `sendSchedulingMessages`
+when `isOrigin` is true and the event is not a draft (draft-26 section
+5.9.2). An attendee can remove a calendar copy silently. Use
+[RSVP](#rsvp) to tell the organizer you decline. Server delivery of a
+cancellation for an excluded additional occurrence is unverified.
 
 ## Attendees
 
@@ -621,17 +631,24 @@ the organizer who receives scheduling replies even when another participant
 owns the event. Without a usable event-level address, legacy events use an
 enabled `owner` with a usable participant address.
 
-An attendee patch reads the stored map before replacing `participants`. It
-matches by scheduling identity: a stored `calendarAddress` equivalent under
+A series attendee patch reads the stored map before replacing `participants`.
+It matches by scheduling identity: a stored `calendarAddress` equivalent under
 RSVP's comparison (or carrying the same `mailto:` mailbox), and the stored
 `email` only for a participant with no `calendarAddress`. Ambiguous matches
 are refused. A match keeps its participant id, `calendarAddress`, `email`
 and fields outside the shared model, so editing the list does not break later
 replies. Omitted projected attendees, URI attendees included, are removed;
 the organizer and participants with no projected address stay, and each new
-attendee gets an unused key. A matched attendee keeps an unknown role or participation status
-when the stored field also projects as unknown; create, new attendees and a
-changed role or status need known values. New attendees write
+attendee gets an unused key.
+
+An absent `participationStatus` means `NeedsAction` (JSCalendarbis-10
+section 4.4.5). Copying a meeting keeps explicit answers and leaves
+unanswered guests unanswered. An edit that keeps the default leaves the
+stored field absent. A matched attendee can keep an unknown role or a
+malformed non-string status that reads as unknown. Create, new attendees
+and role or status changes require known values.
+
+New attendees write
 `expectReply: true`, except Informational ones, which write `false`; a role
 edit into or out of Informational rewrites `expectReply` to match, and any
 other edit keeps the stored value. `ROLE` / `CUTYPE` map through JSCalendar
@@ -640,6 +657,9 @@ roles. The standard `required` role maps to Required, as does legacy
 for `chair`, `required`, `optional` and `informational`. A participant whose
 strongest role is `informational` projects as `AttendeeRole::Informational`,
 so a copy of the event keeps them an information-only recipient.
+Ownership and attendance are independent. An explicit attendance role
+takes precedence over the legacy `Chair` fallback for an owner, and a role
+edit preserves `owner` on that row.
 
 ## RSVP
 

@@ -395,16 +395,19 @@ pub(crate) fn delete_if_version(
         if let (native, Some(key)) = split_occurrence_id(&event.0) {
             return delete_occurrence(&calendars, native, key, &event.0, expected_version).await;
         }
-        let expected = super::mutation::caller_state(
+        let (current, read_state) = read_event_for_write(
+            &calendars,
+            &event.0,
+            &event.0,
             expected_version.as_ref(),
             AccountOperation::EventDelete,
-            calendars.id().as_str(),
-        )?;
+        )
+        .await?;
         let id = CalendarEventId::new(event.0);
-        let mut set = CalendarEventSet::new().destroy([id.clone()]);
-        if let Some(state) = expected {
-            set = set.if_in_state(state);
-        }
+        let set = CalendarEventSet::new()
+            .if_in_state(read_state)
+            .send_scheduling_messages(organizer_scheduling(&current))
+            .destroy([id.clone()]);
         let mut response = calendars
             .call(set)
             .await
@@ -418,6 +421,14 @@ pub(crate) fn delete_if_version(
             AccountOperation::EventDelete,
         ))
     })
+}
+
+// An organizer deleting a meeting expects it cancelled for the guests.
+// On a received invitation, removing the calendar copy is not a decision
+// to decline. Keep both delete paths silent there and leave replies to
+// RSVP (draft-26 section 5.9.2). The read state pins that distinction.
+fn organizer_scheduling(event: &JmapCalendarEvent) -> bool {
+    event.is_origin() && !event.is_draft().unwrap_or(false)
 }
 
 // Writes to one patched occurrence (`{native}#{key}`, minted by the listing
@@ -545,8 +556,8 @@ async fn write_occurrence_entry(
         entry,
     );
     let mut set = CalendarEventSet::new().if_in_state(read_state);
-    if let Some(reply) = scheduling {
-        set = set.send_scheduling_messages(reply);
+    if let Some(send) = scheduling {
+        set = set.send_scheduling_messages(send);
     }
     set.update_item(id.clone(), patch);
     let mut response = calendars.call(set).await.map_err(to_acct_err(operation))?;
@@ -561,15 +572,9 @@ async fn write_occurrence_entry(
 /// Edit one patched occurrence: the shared patch is encoded against the
 /// occurrence's effective object, then folded into its stored override.
 ///
-/// Refused before any I/O: a repeat-pattern change (an Outlook user cannot
-/// change the pattern of one occurrence either), a move to another calendar,
-/// and a visibility change (RFC 8984 s4.3.5 has the server ignore `privacy`
-/// in an override, so it would silently not apply). A calendar or visibility
-/// equal to the occurrence's own is an echo and dropped. An attendee list
-/// equal to the occurrence's is an echo and dropped too; a changed one is
-/// refused, because the attendee encoder rebuilds the participant map, and a
-/// whole map stored on one occurrence would stop every later answer to the
-/// series from reaching it.
+/// Refuse repeat-pattern changes before I/O, and calendar moves and
+/// visibility changes after dropping echoes. RFC 8984 s4.3.5 has the
+/// server ignore `privacy` in an override.
 async fn update_occurrence(
     calendars: &CalendarRoute,
     native: &str,
@@ -627,13 +632,21 @@ async fn update_occurrence(
     }) {
         patch.attendees = None;
     }
-    if patch.attendees.is_some() {
-        return Err(refuse(
-            "JMAP cannot change the attendees of one occurrence of a series here",
-        ));
-    }
+    // Keep the series encoder from replacing the whole participant map.
+    let attendees = patch.attendees.take();
     let context = event_context_from_patch(&patch, Some(&occurrence.effective));
     let mut edits = jmap_patch_from_event_patch(&patch, &context, operation)?.properties;
+    let mut scheduling = None;
+    if let Some(attendees) = attendees {
+        let changes = occurrence_participant_edits(&master, &occurrence.effective, &attendees)
+            .map_err(refuse)?;
+        // Guests added to or removed from one meeting expect invitations
+        // or cancellations for that meeting. An echo owes no notification.
+        if !changes.is_empty() {
+            scheduling = Some(organizer_scheduling(&master));
+            edits.extend(changes);
+        }
+    }
     // The encoder writes the all-day flag beside any time bounds, even an
     // echo of them. Unrequested and equal, it would only pin the flag on this
     // occurrence and stop it following the series.
@@ -653,7 +666,7 @@ async fn update_occurrence(
         (native, key, consumer),
         read_state,
         serde_json::Value::Object(entry),
-        None,
+        scheduling,
         operation,
     )
     .await
@@ -662,8 +675,7 @@ async fn update_occurrence(
 /// Delete one patched occurrence by excluding it. RFC 8984 s4.3.5 removes
 /// an excluded override from the recurrence set whether the rule generates
 /// its key or the override added it, so no rule expansion is needed to
-/// choose; the entry's edits go with it. No scheduling message is sent, as
-/// for a series delete, which destroys without one.
+/// choose. The cancellation policy is the same as for a series delete.
 async fn delete_occurrence(
     calendars: &CalendarRoute,
     native: &str,
@@ -688,7 +700,7 @@ async fn delete_occurrence(
         (native, key, consumer),
         read_state,
         serde_json::json!({"excluded": true}),
-        None,
+        Some(organizer_scheduling(&master)),
         operation,
     )
     .await
