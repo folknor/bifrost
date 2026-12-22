@@ -5,17 +5,16 @@
 //! survivor, and every page's receipt freezes the claim it was published with.
 //! Stored flat, page k's receipt held its own copy of every report folded into
 //! it, so a partition whose pages each carry debt retained a quadratic number
-//! of reports while the consumer read without acknowledging (every superseded
-//! page's receipt stays retained for the departure sweep). Here the survivor's
+//! of reports if the consumer kept all the tokens. The departure sweep stores
+//! only the page number, stamp and readers for a folded page. The survivor's
 //! list is a new segment whose parent IS the folded live list, so a receipt
 //! costs only the reports its own publication added and retained evidence is
 //! linear in the partition's pages.
 //!
 //! Only memory is shared. Each saved token still encodes its whole cumulative
-//! claim, because any saved page may be acknowledged alone after a restart:
-//! that standalone restart contract is what makes the serialized size
-//! cumulative, and bounding it would need a durable evidence owner or a new
-//! acknowledgement contract (see `reference/sync/backfill.md`).
+//! claim. During the issuing attachment, acknowledging a superseded page
+//! commits its prefix debt even if the consumer never acknowledges its
+//! successor. A new attachment withholds the entire backfill receipt.
 
 use std::sync::Arc;
 

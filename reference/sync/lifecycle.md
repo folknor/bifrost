@@ -831,6 +831,10 @@ one of them:
   unchanged and [live delivery gaps](rebaseline.md#live-delivery-gaps)
   still trigger repair for lost changes.
 
+  For a complete rebaseline End, only the cohort members whose queues
+  accepted the End can read it. When the last leaves without a read,
+  pause stops waiting for that token. The repair demand remains open.
+
   Once any numbered receiver reads the live token, you can acknowledge it
   after dropping the stream. Departure then leaves the registration in place
   so a pause still waits for that acknowledgement.

@@ -1,14 +1,18 @@
-//! Live delivery gaps: live change data that no committing consumer can ever
-//! take, while the scope's installed cursor and a later acknowledgement step
-//! past it.
+//! Live delivery gaps: changes the consumer can miss even when it commits
+//! every available page through a later checkpoint.
 //!
-//! Two doors lead there. A numbered receiver departs holding live data it never
+//! A numbered receiver departs holding live data it never
 //! committed, and every receiver still live subscribed after that data was sent
 //! (it starts with an empty queue, so it never sees it); a successor's
 //! acknowledgement of a later position then certifies a prefix that misses the
 //! data. Or a live batch carrying changes is sent while no numbered receiver is
 //! live at all. Either way a deletion (or any change) the user expects to see is
 //! silently skipped.
+//!
+//! A drive can also deliver changes and end before its next checkpoint.
+//! The consumer can keep an arrival deleted before the next drive, since
+//! neither snapshot includes it. A later acknowledgement proves delivery
+//! of that arrival but cannot prove the consumer saw the deletion.
 //!
 //! Neither restarting the scope (a provider whose fresh establishment is `Ready`
 //! samples a head past the lost data) nor replaying from the last durable row
@@ -52,7 +56,8 @@
 //! # Gaps
 //!
 //! When a departure leaves the front entries beyond every live receiver, or a
-//! send carrying changes reaches no numbered receiver, the scope gets a gap
+//! send carrying changes reaches no numbered receiver, or a drive leaves
+//! checkpoint-free changes behind, the scope gets a gap
 //! record with a fresh revision. The writer reads `(scope, revision)` pairs,
 //! makes the demand durable, and then removes only the revision it wrote, so a
 //! gap raised while the write was in flight survives it.
@@ -182,6 +187,21 @@ impl DeliveryGaps {
                 entry.certifier = Some(number);
             }
         }
+    }
+
+    /// The drive still owns its lease. No successor checkpoint or sweep
+    /// End can have certified this suffix. Use the original send sequence
+    /// so a topology removal that raced cancellation still covers the gap.
+    pub(super) fn interrupt(&mut self, scope: &CursorScope) -> bool {
+        let Some(last) = self.exposure.get(scope).and_then(|entries| entries.back()) else {
+            // A departure already raised the gap or an absence proof retired it.
+            return false;
+        };
+        if last.certifier.is_some() {
+            return false;
+        }
+        self.raise(scope, last.seq);
+        true
     }
 
     /// The consumer submitted an acknowledgement of change publication

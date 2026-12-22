@@ -1816,7 +1816,7 @@ impl ChangeDelivery {
             reached
         };
         coverage
-            .with_rebaseline_unit(scope, fence, unit, send)
+            .with_rebaseline_unit(scope, fence, unit, event.publication.as_ref(), send)
             .map(|reached| {
                 if !reached.is_empty() {
                     use crate::cursor::coverage::RebaselineUnit;

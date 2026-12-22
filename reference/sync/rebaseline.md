@@ -341,8 +341,8 @@ replacement, including when the old primary is now a share.
   asks for as soon as the End is out.
 - **Budget.** At most two attempts of an account walk at once, the scope that
   waited longest first, and no more than `Account::establishment_concurrency`:
-  an IMAP walk keeps a session for its length, and at the default pool size a
-  second one would leave none to poll with. A walk that is done gives its slot
+  an IMAP walk can keep a session for its length, and at the default pool size
+  a second one could leave none to poll with. A walk that is done gives its slot
   up before it waits for the drive lease. Each holds one sync permit while it walks, as a
   backfill walk does, and gives it up only while delivery is full. An account
   configured with a single sync permit, or two while two sweeps run, may get
@@ -515,15 +515,16 @@ later would correct it.
 
 ### Live delivery gaps
 
-Live change data no committing consumer can hold any more, while the scope's
-installed cursor and a later acknowledgement step past it, is a LIVE DELIVERY
-GAP (`cursor/delivery_gap.rs`). Two doors: a numbered receiver departs holding
-live data it never committed and every receiver still live subscribed after
-that data was sent; or a live batch carrying changes is sent while no numbered
-receiver is live. A user who deleted a message elsewhere expects it gone, so
-the gap becomes a scope rebaseline demand, reason `DeliveryGap`, and the sweep
-above shows the consumer what it missed (its complete End deletes every edge
-the enumeration lacks).
+A live delivery gap means the consumer can miss a change even if it commits
+every available page through a later checkpoint (`cursor/delivery_gap.rs`).
+A user who deleted a message elsewhere expects it gone. The writer records
+a scope demand with reason `DeliveryGap` so the consumer can remove every
+edge missing from the sweep.
+
+An interrupted drive can leave the consumer with an arrival that the next
+drive never sees. If the message disappears before retry, neither snapshot
+includes it, so the provider can omit the deletion. Acknowledging the retry
+certifies receipt of the earlier pages and leaves the repair owed.
 
 - **Exposure.** Every admitted live-drive send (poll or push,
   `DeliveryAdmission::publish_live_if_fence`) is recorded under the delivery
@@ -543,9 +544,14 @@ the enumeration lacks).
   A complete rebaseline End, when minted, certifies every live send before
   it: the End replaces what they wrote, and the continuation from R reports
   again what the stage lacks.
-- **Gaps** are raised at a departure (front exposure beyond every live
-  receiver) and at a readerless send of changes. A departure during detach
-  teardown raises none, for the same reason the departure sweep is inert then
+- **Gaps** arise when no numbered receiver takes a change or the last
+  eligible receiver departs before acknowledgement. A drive also raises a
+  gap if it ends after delivering changes without publishing a checkpoint
+  covering them in that drive. On any exit, including cancellation, the
+  driver checks before releasing the scope lease. The gap uses the last
+  change's send sequence so a later absence proof still covers it.
+  A departure during detach raises none, for the same reason the departure
+  sweep is inert then
   (see "Completion integrity across consumer replacement" in
   [backfill.md](backfill.md)). Exposure and gaps survive scope and account fences: a fence revokes a
   producer's authority, it does not relieve the obligation to the consumer.

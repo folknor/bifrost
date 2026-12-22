@@ -143,6 +143,7 @@ pub(crate) struct WriterInbox {
     pub(super) registry: Option<Arc<crate::cursor::CursorRegistry>>,
 }
 
+#[cfg(test)]
 impl From<mpsc::Receiver<WriterRequest>> for WriterInbox {
     fn from(rx: mpsc::Receiver<WriterRequest>) -> Self {
         Self {
@@ -195,20 +196,32 @@ impl WriterHandle {
         if let Some(coverage) = &self.coverage {
             coverage.certify_live_submission(&token);
         }
-        self.request(|done| {
-            WriterRequest::Ack(AckRequest {
+        let (done, reply) = oneshot::channel();
+        self.within(Box::pin(async {
+            // Cancellation before queue admission must leave the departure
+            // sweep armed. After certification the send cannot suspend.
+            let permit = self.tx.reserve().await.map_err(|_| Error::ShuttingDown)?;
+            if matches!(checkpoint, Checkpoint::Backfill(_))
+                && let Some(coverage) = &self.coverage
+            {
+                coverage.certify_backfill_submission(&token);
+            }
+            permit.send(WriterRequest::Ack(AckRequest {
                 scope,
                 checkpoint,
                 publication: token,
                 admitted_whole,
                 complete: Some(done),
-            })
-        })
+            }));
+            reply.await.map_err(|_| Error::ShuttingDown)
+        }))
         .await?
     }
 
     /// Start a standalone account writer for inventory and repair producers.
     /// Engine attachments create the same writer as a slot-owned worker.
+    /// Use a fresh control. Reuse returns a closed handle that answers
+    /// `Error::ShuttingDown`, as for a refused store claim.
     /// Await a successful `get_ledger` before issuing walk generations against
     /// a restored store. The first successful writer load seeds proof order.
     /// Drop every handle to drain the task, then await its join handle.
@@ -221,15 +234,19 @@ impl WriterHandle {
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let coverage = control.publication_ledger();
         let (tx, rx) = mpsc::channel(capacity.max(1));
-        let handle = Self::new(tx).with_coverage(Arc::clone(&coverage));
-        let task = tokio::spawn(ack_writer(
+        let handle = Self::new(tx);
+        let Some(writer) = try_ack_writer(
             account_id,
             store,
             control,
-            coverage,
+            Arc::clone(&coverage),
             handle.inbox(rx),
-        ));
-        (handle, task)
+        ) else {
+            // The inbox has already closed. Keep the ledger off this handle
+            // so even submission cannot certify the owner's publications.
+            return (handle, tokio::spawn(std::future::ready(())));
+        };
+        (handle.with_coverage(coverage), tokio::spawn(writer))
     }
 
     async fn request<T: Send>(

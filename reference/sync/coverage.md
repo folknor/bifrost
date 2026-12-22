@@ -291,7 +291,7 @@ promised to identify a publication:
 - a later walk can produce the same cursor bytes as an earlier one while proving
   different coverage.
 
-`MultiplexerEvent::ack_token()` therefore exposes a restart-safe token to the consumer.
+`MultiplexerEvent::ack_token()` identifies the publication.
 The token contains the immutable checkpoint lane and coverage receipt as well as
 its compact numeric identity. A consumer persists the whole token beside the
 batch. If the writer restarts before the acknowledgement of a change
@@ -1009,9 +1009,10 @@ acknowledges a page whose reading no longer matches, it writes no row and admits
 no proof; the claim's debt is kept, and the consumer is answered
 `Withheld(WalkNotWhole)`. This covers every lookup arm, the receipt replay
 included. Registration folding on the backfill lane keeps a predecessor's
-proof only when its receipt carries the survivor's reading. A page evicted at
-the registration cap is counted as lost, because the departure sweep can no
-longer see it. A loss recorded between selection and the next walk is settled
+proof only when its receipt carries the survivor's reading. Evicting an
+unsent backfill registration counts as a loss. Delivered pages stay
+registered under the [backfill flow control rules](backfill.md#backfill-flow-control).
+A loss recorded between selection and the next walk is settled
 by that walk's lane read, before the walk takes a position from the store. A
 loss recorded while the writer awaits the store, after its check, still
 condemns the row if the row stands past the lost page, because the writer notes

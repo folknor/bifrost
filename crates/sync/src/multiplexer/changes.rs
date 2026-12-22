@@ -47,6 +47,25 @@ use crate::error::Error;
 
 use super::{ChangeDelivery, EventScope, MultiplexerEvent};
 
+/// A pause, provider failure or cancellation can leave a consumer with mail
+/// the installed snapshot never contained. If it disappears before retry,
+/// only a sweep can tell the consumer to remove it. Record the gap on drop
+/// while the drive still owns the lease, before another poll or push can
+/// publish a checkpoint over the same scope.
+struct LiveSuffix<'a> {
+    coverage: &'a crate::cursor::PendingCoverage,
+    scope: &'a CursorScope,
+    pending: bool,
+}
+
+impl Drop for LiveSuffix<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.coverage.interrupt_live_drive(self.scope);
+        }
+    }
+}
+
 /// Per-batch driver outcome. Workers consult this between batches to
 /// decide whether to keep pulling.
 #[derive(Debug, Clone)]
@@ -279,11 +298,16 @@ pub(crate) async fn drive_changes_stream_admitted(
     let lineage = crate::cursor::coverage::LineageClaim::Announcing(announced.clone());
     // A page of changes this drive sent to no numbered receiver, not yet
     // stepped past by an installed position. Only an install steps past it: a
-    // drive that stops first leaves the cursor where it was, and the next
-    // drive offers the page again.
+    // drive that stops first leaves the cursor where it was. The readerless
+    // send already raised a gap in case the next diff omits the change.
     let mut unseen_changes = false;
     let mut delivery_gap = false;
     let mut exposure_armed = false;
+    let mut suffix = LiveSuffix {
+        coverage: &coverage,
+        scope: &scope,
+        pending: false,
+    };
     let mut stream = account.changes_stream(cursor);
     loop {
         if let Some(admission) = &mut admission {
@@ -715,6 +739,11 @@ pub(crate) async fn drive_changes_stream_admitted(
             return Ok(ChangesEvent::Terminated(error));
         };
         delivery_gap |= !reached && carries_changes;
+        if checkpoint.is_some() {
+            suffix.pending = false;
+        } else if reached && carries_changes {
+            suffix.pending = true;
+        }
         // The installed entry is the published position; the next publication
         // of this drive extends it. An install that steps past changes no
         // numbered receiver took (on its own page, or a checkpoint-free page
@@ -787,7 +816,7 @@ pub(crate) async fn drive_changes_stream_admitted(
         }
         if is_done {
             return Ok(match frontier {
-                Some(frontier) if reached && !delivery_gap => {
+                Some(frontier) if reached && !delivery_gap && !suffix.pending => {
                     // Recorded against the exact entry this drive installed,
                     // under its own generation and fence: anything that moved
                     // the entry since refuses it (`cursor::continuation`).

@@ -134,12 +134,12 @@ impl SyncControl {
         &self.inner.retirements
     }
 
-    pub(crate) fn bind_exposure_writer(
+    pub(crate) fn bind_writer(
         &self,
         writer: tokio::sync::mpsc::WeakSender<crate::engine::writer::WriterRequest>,
     ) -> bool {
-        // A standalone backfill helper can reuse an attachment's control.
-        // Its writer never takes over the live drive's exposure epoch.
+        // The binding also owns the retirement queue and loss ledger.
+        // A retained control stays bound after its writer exits.
         self.inner.exposure_writer.set(writer).is_ok()
     }
 

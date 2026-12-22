@@ -102,12 +102,16 @@ needed. The format otherwise follows
 #### Fixed
 
 - Attendee search matches on the decoded address.
+- Calendar sync rechecks events seen during a partial report or a change
+  of sync token so a later deletion can remove them from the calendar.
 
 ### bifrost-carddav
 
 #### Fixed
 
 - Quoted-printable text in legacy vCards is decoded.
+- A matching address book tag no longer hides deletions of contacts first
+  seen in a partial listing or after the initial tag read.
 - Bare `PHOTO` URIs are read as links, media type parameters are kept
   (including non-image types on vCard 3.0 writes), and URI schemes match
   case-insensitively.
@@ -124,6 +128,8 @@ needed. The format otherwise follows
 #### Fixed
 
 - Required Gmail labels are sent through `labelIds`.
+- Gmail history reports flag changes as object updates and looks up missing
+  labels before announcing new mail.
 - Gmail system labels are searched with Gmail's native query operators.
 - Gmail search and saved rules resolve user label ids to display names in
   query text and refuse ambiguous matches. Listed rules recognize both
@@ -155,8 +161,7 @@ needed. The format otherwise follows
 - IMAP enables SMTP submission tracing for account sends.
 - A folder whose server stops keeping mod-sequences reports every message as
   updated once, so flag changes missed in the switch are read.
-- A changes pass gives its session back before its pages go out, except in a
-  retained selection.
+- A changes pass gives its session or retained lease back before sending pages.
 - Reads and writes `References` through the shared contract.
 - `with_tls_connector` on the IMAP, ManageSieve and submission configs takes
   `bifrost_imap::tls::TlsConnector`.
@@ -169,6 +174,10 @@ needed. The format otherwise follows
   asking again, so a leftover reply cannot hide a failed login.
 - Message search is bounded to UID windows.
 - An ESEARCH answer that may omit matches on the search page says so.
+- Folder repair can continue after yielding the session to an open or a slow
+  consumer, with membership still checked against the first selection.
+- A retained poll withholds its checkpoint if the selection expires while the
+  consumer drains the stream.
 
 ### bifrost-jmap
 
@@ -224,8 +233,17 @@ needed. The format otherwise follows
 
 #### Fixed
 
+- Pause and checkpoint requests stop waiting for an unread rebaseline End
+  when the last receiver that could read it leaves.
+- A second writer on the same control returns a closed handle and leaves
+  the first writer's store and retirements alone.
+- Backfill keeps queued acknowledgements when a reader leaves and permits
+  end-of-walk acknowledgements across more than 1,024 partitions.
 - Checks stored payload versions before a purge, selection check or lineage
   restart can discard evidence of an account reset.
+- Sync schedules a sweep of the affected scope when a live drive ends with
+  changes beyond its last checkpoint. This removes mail that arrived before
+  a pause and disappeared before the next poll.
 - Backfill rejects pages for another scope and checks the folder generation
   before recording or waiving a barrier.
 - Held backfill pages preserve `LiveSupersedes` exclusions through delivery.

@@ -649,6 +649,45 @@ async fn a_standalone_writer_aborted_mid_claim_cannot_fence_its_successor() {
 }
 
 #[tokio::test]
+async fn a_second_writer_cannot_claim_or_seal_the_owners_control() {
+    let account = AccountId("acct".into());
+    let (boundary, _) = crate::cancel::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let control = SyncControl::new(account.clone(), boundary, priority, bandwidth);
+    let store = seeded_store().await;
+    let spawn =
+        || WriterHandle::spawn(account.clone(), Arc::clone(&store) as _, control.clone(), 1);
+    let (owner, task) = spawn();
+    owner.get_ledger().await.expect("owner claimed");
+
+    let (other, unstarted) = spawn();
+    unstarted.abort();
+    let _ = unstarted.await;
+    drop(other);
+    assert_eq!(
+        *control.writer_state().borrow(),
+        crate::control::WriterState::Idle
+    );
+
+    let (other, second) = spawn();
+    assert!(matches!(other.get_ledger().await, Err(Error::ShuttingDown)));
+    assert!(other.publication_ledger().is_none());
+    drop(other);
+    second.await.unwrap();
+    owner
+        .persist_established(change_cursor(b"still owned"))
+        .await
+        .unwrap();
+    drop(owner);
+    task.await.unwrap();
+    let (late, third) = spawn();
+    assert!(matches!(late.get_ledger().await, Err(Error::ShuttingDown)));
+    drop(late);
+    third.await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_writer_seeds_generation_on_ledger_load() {
     let account = AccountId("acct".into());
     let (boundary, _view) = crate::cancel::Boundary::new();

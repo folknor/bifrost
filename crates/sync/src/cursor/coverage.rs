@@ -44,14 +44,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bifrost_types::{Checkpoint, CursorScope, InventoryCoverageReport};
 
+use crate::delivery::ReceiverSequence;
+
 mod reports;
 pub(crate) use reports::ReportList;
 
 /// Engine-issued identity for one checkpoint publication.
 ///
-/// Monotonic identity plus the immutable receipt needed to acknowledge after
-/// the issuing writer has restarted. Consumers persist the whole value beside
-/// the batch using `encode_ack_token`, not only its numeric identity.
+/// Monotonic identity plus the immutable receipt needed for acknowledgement.
+/// Save the whole token with `encode_ack_token`. Only change receipts can
+/// recover a position during a subsequent attach.
 #[derive(Debug, Clone)]
 pub struct PublicationReceipt {
     pub(crate) account: Option<bifrost_types::AccountId>,
@@ -303,13 +305,9 @@ impl std::fmt::Display for PublicationNumber {
 /// Engine-issued acknowledgement token.
 ///
 /// `number()` exposes the compact identity consumers may log and key on.
-/// The receipt is the durable meaning of that identity and must be retained
-/// with it across writer restarts.
-///
-/// This type is `Clone` and NOT `Copy`, which it once was. The ergonomic cost
-/// is real and was judged unavoidable: carrying the receipt behind an `Arc` is
-/// what lets an acknowledgement replay after the issuing writer restarts, and
-/// a bare `u64` cannot. Accepted residual, not a regression to undo.
+/// Acknowledgement requires the whole receipt. A saved backfill token can
+/// be retried only within its issuing attachment. A saved change receipt
+/// can also recover an ordered position during a later attach.
 ///
 /// The id's high 32 bits are a segment drawn from a process-wide allocator
 /// (a fresh one each time a ledger's counter runs out), so the numbers one
@@ -718,13 +716,9 @@ struct BoundaryEntry {
     /// the growth is over the whole scope's backfill. Each record is a number, a
     /// stamp and the readers. The pages' evidence lives in the survivor's claim,
     /// which shares its storage with the claims it folded (`ReportList`), and in
-    /// the tokens the consumer holds. Those stay whole and cumulative on
-    /// purpose: an application can save any page token and retry its
-    /// acknowledgement after a crash. A hard bound was refused: a durable
-    /// evidence row would need a store write before every page is handed out, a
-    /// lifetime for rows a consumer's saved tokens may name forever, and a
-    /// missing-row outcome that cannot certify past unknown debt; encoding only
-    /// a delta would end "acknowledge only the last page".
+    /// the tokens the consumer holds. Within this attachment a decoded
+    /// superseded token can still commit its prefix debt on its own
+    /// (`ClaimLookup::Folded`). A later attachment imports none of it.
     ///
     /// Each carries its OWN `delivered_at`, not the survivor's. A page and the
     /// page that superseded it can have entirely different readers - send P to A,
@@ -732,6 +726,12 @@ struct BoundaryEntry {
     /// stamp says B could have read P when B joined the ring after it. The sweep
     /// has to ask the question once per page.
     subsumed: Vec<SubsumedPage>,
+    /// Queues that took this complete End, until its first numbered read.
+    /// A later subscriber may be live but missed Begin.
+    unread_end: Vec<ReceiverSequence>,
+    /// The consumer certified this backfill prefix, but pause must still
+    /// wait for the writer's reply. Departure cannot lose it in between.
+    submitted: bool,
     /// The subscriber sequence at the moment this batch was broadcast, i.e. the
     /// number of receivers the account had ever handed out by then.
     ///
@@ -912,6 +912,26 @@ struct RingCharge {
 }
 
 impl RingCharge {
+    /// Find the oldest registration subject to the cap, if the next
+    /// registration would exceed it. Only registration adds to this set.
+    fn eviction_index(&self) -> Option<usize> {
+        if self.boundaries.len() < PENDING_BOUNDARY_CAP {
+            return None;
+        }
+        self.boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                !matches!(entry.stream, PublicationStream::Backfill(..))
+                    || (entry.delivered_at.is_none()
+                        && entry.readers.is_empty()
+                        && !entry.submitted
+                        && entry.subsumed.is_empty())
+            })
+            .nth_back(PENDING_BOUNDARY_CAP - 1)
+            .map(|(index, _)| index)
+    }
+
     fn set_delivery_stamp(
         &mut self,
         id: &AckToken,
@@ -919,6 +939,9 @@ impl RingCharge {
     ) {
         if let Some(entry) = self.boundaries.iter_mut().find(|entry| entry.id == *id) {
             entry.delivered_at = stamp;
+            if stamp.is_none() {
+                entry.unread_end.clear();
+            }
         }
     }
 
@@ -1206,9 +1229,8 @@ impl PublicationMint {
     }
 }
 
-/// Hard ceiling on outstanding boundary registrations. Reachable only through a
-/// `Checkpoint` variant this revision does not key; keyed streams are already
-/// bounded by the account's scope count.
+/// Backstop for non-backfill boundaries and unsent registrations. The
+/// backfill lane and numbered queues bound unread deliveries separately.
 pub(crate) const PENDING_BOUNDARY_CAP: usize = 1024;
 
 /// Per-account publication registry.
@@ -2105,7 +2127,7 @@ impl PendingCoverage {
         {
             let previous = ledger.ring.boundaries.remove(index);
             let superseded = previous.id;
-            if charged {
+            if charged && !previous.submitted {
                 subsumed = previous.subsumed;
                 // Its own stamp and its own receipt travel with it. The
                 // survivor's say nothing about who could read, or did read, the
@@ -2141,39 +2163,29 @@ impl PendingCoverage {
             }
         }
 
-        // Backstop for more outstanding lanes than the cap: an unkeyed
-        // `Checkpoint` variant, which never supersedes, or enough distinct
-        // scopes and partitions publishing unacknowledged at once. The debt
-        // still carries forward; only the boundary registration goes.
+        // Retain delivered backfill history across partitions just as we
+        // retain folded pages within one partition. Eviction loses the
+        // departure check, and waiting for an ack here deadlocks consumers
+        // that batch their acknowledgements at the completion marker.
         let mut freed_capacity = false;
-        if ledger.ring.boundaries.len() >= PENDING_BOUNDARY_CAP {
-            let evicted = ledger.ring.boundaries.remove(0);
+        if let Some(index) = ledger.ring.eviction_index() {
+            let evicted = ledger.ring.boundaries.remove(index);
             // Evicting a charged entry FREES backfill capacity, and anything
             // parked on the bound has to be told. Every other path that lightens
             // the ledger pulses the notify; this one is a rarely-walked arm,
             // exactly where a missing wake sits undiscovered.
             freed_capacity = matches!(evicted.stream, PublicationStream::Backfill(..));
-            // An evicted backfill page, and every page it subsumed, leaves the
-            // ledger before anyone can say whether a consumer persisted it:
-            // the departure sweep that would have counted it as lost can no
-            // longer see it. Count it lost now, so its walk's later pages are
-            // not acknowledged as a whole walk (row and proof) over it. The
+            // An evicted unsent backfill page leaves the ledger before its
+            // producer can deliver it. Count that as a loss now because
+            // the departure sweep can no longer see it. The
             // fence check mirrors `note_undelivered_publication`: a page a
             // reset already revoked is not the current walk's loss.
             if let PublicationStream::Backfill(scope, _) = &evicted.stream {
                 let fence = ledger.fences.scope_fence(scope);
                 if !fence.excludes(&evicted.id) {
-                    let lowest = evicted
-                        .subsumed
-                        .iter()
-                        .map(|page| page.number)
-                        .fold(evicted.id.0, std::cmp::Ord::min);
-                    self.loss.record(
-                        scope,
-                        1 + evicted.subsumed.len(),
-                        LostFrom::Publication(lowest),
-                        fence,
-                    );
+                    debug_assert!(evicted.subsumed.is_empty());
+                    self.loss
+                        .record(scope, 1, LostFrom::Publication(evicted.id.0), fence);
                 }
             }
             tracing::warn!(
@@ -2182,13 +2194,12 @@ impl PendingCoverage {
                 dropped = ?evicted.checkpoint,
                 "boundary registrations at capacity; dropping the oldest outstanding broadcast"
             );
-            // The subsumed pages' claims were folded into this one.
             if let Some(old) = ledger.claims.pending.remove(&evicted.id) {
                 carry_forward(&mut ledger.claims.carried, old.claim.debt_only());
             }
         }
 
-        // The restart receipt must include carried and superseded evidence,
+        // The receipt must include carried and superseded evidence,
         // exactly like the live claim. Freeze it only after folding, before
         // any consumer can receive this publication.
         std::sync::Arc::make_mut(&mut id.1).claim = claim.clone();
@@ -2204,6 +2215,8 @@ impl PendingCoverage {
             stream,
             checkpoint,
             subsumed,
+            unread_end: Vec::new(),
+            submitted: false,
             delivered_at: None,
             readers: Vec::new(),
         });
@@ -3126,6 +3139,12 @@ impl PendingCoverage {
         }
     }
 
+    pub(crate) fn interrupt_live_drive(&self, scope: &CursorScope) {
+        if self.guard().delivery_gaps.interrupt(scope) {
+            self.gap_raised.notify_one();
+        }
+    }
+
     /// The consumer submitted an acknowledgement of `id`: if it is one of this
     /// ledger's change publications, the shared consumer store holds the
     /// scope's live data through it. Judged at submission, as the
@@ -3445,9 +3464,12 @@ impl PendingCoverage {
                 }
             }
             // Then whole entries whose own send is beyond every live reader.
+            let live = &ledger.ring.live;
             ledger.ring.boundaries.retain(|entry| {
                 if matches!(entry.stream, PublicationStream::Change(_))
-                    && entry.undeliverable(min_live)
+                    && (entry.undeliverable(min_live)
+                        || (!entry.unread_end.is_empty()
+                            && entry.unread_end.iter().all(|seq| !live.contains(seq))))
                 {
                     // Pause must not wait for a token nobody could take.
                     // Delivery gaps already account for lost live data.
@@ -3456,6 +3478,7 @@ impl PendingCoverage {
                     return false;
                 }
                 if matches!(entry.stream, PublicationStream::Backfill(..))
+                    && !entry.submitted
                     && entry.undeliverable(min_live)
                 {
                     retired.push(entry.id.clone());
@@ -3785,13 +3808,14 @@ impl PendingCoverage {
     /// must not take delivery, coverage or writer locks. A panic inside `send`
     /// between two receivers' channel sends is not recovered: that part of the
     /// cohort may hold the unit and the terminal is left as it was.
-    pub(crate) fn with_rebaseline_unit<R>(
+    pub(crate) fn with_rebaseline_unit(
         &self,
         scope: &CursorScope,
         fence: Option<ScopeFence>,
         unit: RebaselineUnit,
-        send: impl FnOnce() -> Vec<R>,
-    ) -> Option<Vec<R>> {
+        publication: Option<&AckToken>,
+        send: impl FnOnce() -> Vec<ReceiverSequence>,
+    ) -> Option<Vec<ReceiverSequence>> {
         let mut ledger = self.guard();
         if let Some(expected) = fence {
             if ledger.fences.scope_fence(scope) != expected {
@@ -3826,6 +3850,17 @@ impl PendingCoverage {
                     && let Some(open) = ledger.fences.terminals.get_mut(scope)
                 {
                     open.completing = true;
+                    // Stamp under the send lock so a racing first read can
+                    // only clear the cohort after we record it.
+                    if let Some(id) = publication
+                        && let Some(entry) = ledger
+                            .ring
+                            .boundaries
+                            .iter_mut()
+                            .find(|entry| entry.id == *id)
+                    {
+                        entry.unread_end.clone_from(&reached);
+                    }
                 }
             }
         }
@@ -4023,6 +4058,30 @@ impl PendingCoverage {
     /// Wake anything parked on backfill capacity.
     pub(crate) fn wake_capacity(&self) {
         self.capacity.notify_waiters();
+    }
+
+    /// Called with a reserved writer queue slot. The caller has committed
+    /// the data, so departure no longer strands these pages. A folded token
+    /// certifies only its own prefix under the same delivery stamp, exactly
+    /// as at dispatch. A survivor keeps its boundary until the write ends.
+    pub(crate) fn certify_backfill_submission(&self, id: &AckToken) {
+        let Some(number) = self.own_number(id) else {
+            return;
+        };
+        let mut ledger = self.guard();
+        if let Some(entry) = ledger
+            .ring
+            .boundaries
+            .iter_mut()
+            .find(|entry| entry.id == *id)
+        {
+            entry.submitted = true;
+            entry.subsumed.clear();
+        } else {
+            ledger.ring.acknowledge(id, Some(number));
+        }
+        drop(ledger);
+        self.wake_capacity();
     }
 
     /// Release the boundary registration of an acknowledged publication.
@@ -4342,23 +4401,15 @@ impl PendingCoverage {
     /// Folds only within one publication stream at one lane generation, the
     /// rule registration's own fold applies; any other pair is left as it was.
     ///
-    /// Live evidence only: this cannot revise a survivor receipt already
-    /// handed to a consumer, so acknowledging the survivor after a restart
-    /// replays the receipt as published, without this later fold. Durable
-    /// supersession must use `register`'s fold, which happens before the
-    /// survivor's receipt is frozen.
+    /// Live evidence only. A retry from a saved receipt sees only what
+    /// registration folded before the consumer received it.
     ///
     /// Nor does it record the fold the way registration does (no folded
     /// watermark), so the superseded id is answered differently afterwards:
     /// [`PendingCoverage::claim`] reports it `Unknown`, while the engine's
     /// typed acknowledgement path falls back to its own receipt and applies
-    /// that claim again, in this process as after a restart. Ingesting the
-    /// same reports twice is redundant rather than lossy.
-    // A receipt already saved in an external transaction cannot be changed by
-    // this registry; mutating shared memory would only fix same-process
-    // clones, not saved bytes. Making this fold durable would need a durable
-    // evidence owner and a new acknowledgement contract, which were refused
-    // (see `BoundaryEntry::subsumed`).
+    /// that claim again within the issuing attachment. A subsequent
+    /// attachment withholds backfill receipts before lookup.
     pub fn supersede(&self, superseded: AckToken, survivor: AckToken) {
         if superseded.1.account != self.account || survivor.1.account != self.account {
             return;
@@ -4963,8 +5014,14 @@ mod tests {
         use super::RebaselineUnit::{Begin, End};
         let pending = PendingCoverage::new();
         let scope = scope();
-        let send = |unit, reach: &[u32]| {
-            pending.with_rebaseline_unit(&scope, None, unit, || reach.to_vec())
+        let send = |unit, reach: &[u64]| {
+            pending.with_rebaseline_unit(&scope, None, unit, None, || {
+                reach
+                    .iter()
+                    .copied()
+                    .map(crate::delivery::ReceiverSequence::for_test)
+                    .collect()
+            })
         };
         let complete = |attempt| End {
             attempt,
@@ -4996,7 +5053,10 @@ mod tests {
         // and so is the attempt's release, until the writer installs R.
         assert!(pending.close_observation(&scope, [1; 16]));
         assert!(send(Begin([1; 16]), &[7]).is_some());
-        assert_eq!(send(complete([1; 16]), &[7]), Some(vec![7]));
+        assert_eq!(
+            send(complete([1; 16]), &[7]),
+            Some(vec![crate::delivery::ReceiverSequence::for_test(7)])
+        );
         assert!(send(incomplete([1; 16]), &[7]).is_none());
         assert!(!pending.release_rebaseline_attempt(&scope, [1; 16]));
         assert!(!gate_open(), "the gate stays closed through the install");

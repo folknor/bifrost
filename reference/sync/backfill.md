@@ -522,22 +522,32 @@ proof-free prefix, so repeated demotions do not copy the chain again.
 reports over an identical domain and generation to one, an invariant every
 `ReportList` construction keeps.
 
-Only memory is shared. Each ENCODED token is standalone and cumulative, so a
-consumer that saves every page's token without acknowledging stores bytes that
-grow with the square of the pages carrying debt. That is the price of the
-restart contract - any saved page token acknowledges alone after a crash - and a
-hard bound was refused. A durable evidence row referenced by tokens needs a
-store write before each page is handed out, a lifetime for rows that saved
-tokens may name indefinitely, and a missing-row outcome that cannot certify a
-position past unknown debt; a token encoding only its delta ends "acknowledge
-only the last page". A consumer-side evidence journal that reconstructs a
-standalone token on demand is the candidate if the byte cost ever matters.
+Each encoded token includes its cumulative claim. Within the issuing
+attachment you can decode a superseded page's token and acknowledge that
+page alone. The writer needs the debt through that position even if you
+never acknowledge the successor. A retry after a failed write can also
+need the receipt once the writer has consumed the live claim.
+
+Saving every token can take space quadratic in the number of pages with
+debt in a partition. A new attachment withholds backfill receipts and
+imports no debt from them. See
+[Completion integrity across consumer replacement](#completion-integrity-across-consumer-replacement).
+
 Marking is keyed on the numbering: a reader the delivery gate never handed out
 is not the acknowledger, and letting its read free the producer would let a walk
 run a whole ring ahead of whoever answers for the pages.
 
-The completion guarantee deliberately does not consult the receipt: a receiver that departs holding pages it read but never acknowledged
-still strands them, and the departure sweep still records the loss.
+The departure sweep still records a loss when the last eligible receiver
+leaves with pages it read but never acknowledged. A backfill acknowledgement
+protects its pages from that sweep once it reserves a writer queue slot and
+certifies them under the coverage lock. Cancelling while waiting for a slot
+protects nothing. Pause still waits for the writer to resolve the boundary.
+
+The ledger keeps one boundary per outstanding backfill partition and lane
+generation, plus the folded page history. Delivered pages stay visible to
+the departure sweep even across more than 1,024 partitions. You can wait for
+the completion marker before acknowledging them. Applying the registration
+cap to those pages would force a replay on every such walk.
 
 Backfill does not use a bounded `mpsc`, for the same contract: it is
 single-consumer, so pages would reach one receiver and vanish
@@ -591,7 +601,8 @@ doing, pulsing one `Notify`:
   removes the scope's entries, subsumed pages included, and also extracts that
   scope's share of the carry-forward slot, so debt rescued by a sweep reaches
   the reset instead of dying with the attachment;
-- a `PENDING_BOUNDARY_CAP` eviction of a charged entry;
+- a `PENDING_BOUNDARY_CAP` eviction of an unsent backfill registration
+  without folded pages;
 - a receiver departure, which both recomputes the departing sequence's charge
   and sweeps what no remaining receiver can reach - below;
 - `detach` cancels the slot token and pulses the wake, so a parked producer
@@ -646,8 +657,8 @@ unacknowledged pages that departs while a replacement is already subscribed
 leaves pages nobody can answer for, and a subscriber count never sees it. So
 `ChangeDelivery` numbers every receiver it hands out, stamps each backfill
 publication with the numbering at send time (`delivered_at`), and on a
-receiver's drop retires every entry, and every subsumed page, whose stamp is at
-or below the lowest live number (`PendingCoverage::receiver_departed`, which
+receiver's drop retires each uncertified page whose stamp is at or below
+the lowest live number (`PendingCoverage::receiver_departed`, which
 removes the departing number and sweeps against the ledger's own live set in
 one ledger transition). The retirement
 carries the pages' debt forward in the same ledger transition that removes
@@ -668,10 +679,8 @@ The receiver holds a weak handle to the gate, so it can drain buffered events
 and reach `Closed` after the last gate owner drops. With the gate gone, sends
 and subscriptions have ended, and the receiver unregisters and sweeps under
 the retained ledger's lock alone. A standalone consumer that drops its reader
-still leaves unreachable pages recorded for retry. The acknowledgeability
-question cannot be answered by the ledger alone, because `claim_checkpoint`
-falls back to the publication receipt by design so acknowledgements can replay
-after a writer restart.
+still leaves unreachable pages recorded for retry. Within the same attachment,
+`claim_checkpoint` can retry an acknowledgement from the receipt alone.
 
 **A producer registers under the fence its walk began with.** A parked page
 has no publication id yet, so acknowledgement fences alone cannot revoke it.
@@ -1179,9 +1188,13 @@ retain the opaque token through its codec rather than constructing receipts.
 `BackfillConfig::lane_capacity` bounds unread pages.
 `engine::writer::WriterHandle` is the public opaque endpoint passed to
 `PagePublisher` and `run_repair_pass`. Standalone producers can start the same
-single writer with `WriterHandle::spawn`; engine attachments own its worker
-and hand typed endpoints to their lanes. The writer's first successful
-ledger load raises the shared generation allocator above restored debt.
+single writer with `WriterHandle::spawn`. Supply a fresh `SyncControl`.
+Only the first writer can claim the store and manage the control's
+retirements and losses. Reusing a control returns a closed handle whose
+requests fail with `Error::ShuttingDown`, even after the first writer exits.
+Engine attachments own their writer and hand typed endpoints to their lanes.
+The first successful ledger load raises the shared generation allocator
+above restored debt.
 Standalone producers should await a successful `get_ledger` before issuing
 walk generations against a restored store. Standalone consumers acknowledge
 through `WriterHandle::ack`, inspect authoritative debt through `get_ledger`,

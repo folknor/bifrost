@@ -1011,10 +1011,10 @@ pub enum RebaselineReason {
     /// An installed baseline lost continuity, or a repaired child of an
     /// account demand can no longer prove descent from its settled sweep.
     UnprovenContinuation,
-    /// Live change data of the scope was lost before any consumer committed
-    /// it: the last receiver that could hold it departed, or it was sent
-    /// while no numbered receiver was live. A later acknowledgement can
-    /// commit past it, so only a sweep shows the consumer what it missed.
+    /// Live changes may be missing from the consumer's projection. A page
+    /// lost all eligible receivers, a drive delivered changes without a
+    /// covering checkpoint, or an attachment ended with live exposure.
+    /// A later acknowledgement cannot repair a missing deletion.
     DeliveryGap,
     /// Ordinary backfill may expose objects absent from the live baseline.
     InventorySighting,

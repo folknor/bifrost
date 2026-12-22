@@ -1907,6 +1907,64 @@ async fn a_readerless_live_batch_is_a_gap_and_teardown_departures_are_not() {
 }
 
 #[test]
+fn only_an_unread_rebaseline_end_loses_its_boundary_with_the_cohort() {
+    use crate::cursor::coverage::RebaselineUnit;
+
+    for read in [false, true] {
+        let h = delivery_harness(8);
+        let first = h.subscribe();
+        let mut last = h.subscribe();
+        let scope = CursorScope::Account;
+        let attempt = [3; 16];
+        let (_, cohort) = h
+            .delivery
+            .send_rebaseline_unit(
+                || Some(warning_event("begin")),
+                None,
+                false,
+                &h.coverage,
+                &scope,
+                None,
+                RebaselineUnit::Begin(attempt),
+            )
+            .unwrap();
+        last.try_recv().expect("begin");
+        let _late = h.subscribe();
+        h.delivery
+            .send_rebaseline_unit(
+                || {
+                    let checkpoint = account_change_checkpoint(b"rebased");
+                    let token = h
+                        .coverage
+                        .register(checkpoint.clone(), full_account_claim(&h.coverage));
+                    Some(MultiplexerEvent {
+                        checkpoint: Some(checkpoint),
+                        publication: Some(token),
+                        ..warning_event("end")
+                    })
+                },
+                Some(&cohort),
+                false,
+                &h.coverage,
+                &scope,
+                None,
+                RebaselineUnit::End {
+                    attempt,
+                    complete: true,
+                },
+            )
+            .unwrap();
+        drop(first);
+        assert_eq!(h.coverage.pending_checkpoints(), 1);
+        if read {
+            assert!(last.try_recv().unwrap().ack_token().is_some());
+        }
+        drop(last);
+        assert_eq!(h.coverage.pending_checkpoints(), usize::from(read));
+    }
+}
+
+#[test]
 fn a_rebaseline_page_is_refused_after_its_attempt_is_voided() {
     use crate::cursor::coverage::RebaselineUnit;
     use bifrost_types::{Batch, Change, ObjectType, PageBoundary, Rebaseline, RebaselineDomain};

@@ -130,6 +130,84 @@ async fn a_walk_that_lost_a_page_neither_writes_its_row_nor_proves() {
     );
 }
 
+/// Stop between submission and dispatch on the real writer channel.
+#[tokio::test]
+async fn backfill_submission_survives_departure_before_dispatch() {
+    use crate::delivery::ReceiverSequence;
+    let account = AccountId("acct".into());
+    let store = Arc::new(
+        FencedStore::claim(Arc::new(crate::InMemoryCheckpointStore::new()), &account)
+            .await
+            .unwrap(),
+    );
+    let generation = store
+        .read_backfill_lane(&account, &scope())
+        .await
+        .unwrap()
+        .generation;
+    let coverage = Arc::new(PendingCoverage::new());
+    let reader = ReceiverSequence::for_test(0);
+    coverage.receiver_joined(reader);
+    let at_start = coverage.undelivered_watermark(&scope());
+    let publish = |reader, issued| {
+        let token = coverage.register_walk_marker(
+            page(true),
+            CoverageClaim::new(
+                InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+                WalkGeneration::for_test(1),
+            )
+            .with_test_generation(generation),
+            at_start,
+        );
+        coverage.mark_delivered(&token, ReceiverSequence::for_test(issued));
+        coverage.mark_received(&token, reader);
+        token
+    };
+    let _prefix = publish(reader, 1);
+    let token = publish(reader, 1);
+    let (tx, mut rx) = mpsc::channel(1);
+    let handle = WriterHandle::new(tx).with_coverage(Arc::clone(&coverage));
+    let mut ack = std::pin::pin!(handle.ack(token));
+    assert!(futures::poll!(&mut ack).is_pending());
+    let WriterRequest::Ack(request) = rx.try_recv().unwrap() else {
+        panic!("expected ack")
+    };
+    coverage.receiver_departed(reader);
+    assert_eq!(
+        coverage.pending_checkpoints(),
+        1,
+        "pause still awaits the write"
+    );
+    assert_eq!(coverage.undelivered_watermark(&scope()), at_start);
+    let outcome = persist_ack_request(
+        &account,
+        &store,
+        &coverage,
+        &mut DebtLedger::default(),
+        &request,
+        &mut HashMap::new(),
+        &mut BackfillPermits::default(),
+        &mut HashMap::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, AckPersistOutcome::Committed { .. }));
+    coverage.acknowledge_publication(request.publication);
+    assert_eq!(coverage.pending_checkpoints(), 0);
+
+    // A cancelled wait for a queue slot certified nothing.
+    let reader = ReceiverSequence::for_test(1);
+    coverage.receiver_joined(reader);
+    let reserved = handle.tx.reserve().await.unwrap();
+    {
+        let mut waiting = std::pin::pin!(handle.ack(publish(reader, 2)));
+        assert!(futures::poll!(&mut waiting).is_pending());
+    }
+    drop(reserved);
+    assert_eq!(coverage.receiver_departed(reader), 1);
+    assert_ne!(coverage.undelivered_watermark(&scope()), at_start);
+}
+
 /// The same acknowledgement with no loss recorded commits both, so the test
 /// above refuses for the loss and not for its setup.
 #[tokio::test]
@@ -211,15 +289,59 @@ async fn a_whole_walk_writes_its_row_and_proves() {
     );
 }
 
-/// A backfill page evicted at the registration cap leaves the ledger before
-/// anyone can say whether a consumer persisted it, so the departure sweep can
-/// no longer count it lost. The eviction counts it instead, or the walk's later
-/// pages would be acknowledged as a whole walk over it.
+/// A receiver can read the whole plan before submitting any acknowledgement.
+/// Losing the receiver at that point still strands every unanswered page.
+#[test]
+fn a_backfill_can_wait_for_the_marker_across_more_partitions_than_the_cap() {
+    use crate::backfill::marker::BackfillKey;
+    use crate::delivery::ReceiverSequence;
+    let coverage = PendingCoverage::new();
+    let reader = ReceiverSequence::for_test(0);
+    coverage.receiver_joined(reader);
+    let before = coverage.undelivered_watermark(&scope());
+    let publish = |key: BackfillKey| {
+        let Checkpoint::Backfill(mut row) = page(true) else {
+            unreachable!()
+        };
+        row.partition = key.encode();
+        let token = coverage.register_walk_marker(
+            Checkpoint::Backfill(row),
+            CoverageClaim::new(
+                InventoryCoverageReport::complete(CoverageDomain::full(scope())),
+                WalkGeneration::for_test(1),
+            ),
+            before,
+        );
+        coverage.mark_delivered(&token, ReceiverSequence::for_test(1));
+        coverage.mark_received(&token, reader);
+        token
+    };
+    let count = crate::cursor::coverage::PENDING_BOUNDARY_CAP + 1;
+    let mut pages = Vec::new();
+    for from in 0..u32::try_from(count).unwrap() {
+        pages.push(publish(BackfillKey::Page { from, to: from + 1 }));
+    }
+    assert_eq!(coverage.undelivered_watermark(&scope()), before);
+    let marker = publish(BackfillKey::Complete);
+    assert_eq!(coverage.undelivered_watermark(&scope()), before);
+    assert_eq!(coverage.pending_checkpoints(), count + 1);
+    assert_eq!(coverage.backfill_in_flight(), 0);
+    // Keep the oldest outstanding to check that the sweep can still see it.
+    for token in pages.into_iter().skip(1) {
+        coverage.acknowledge_publication(token);
+    }
+    coverage.acknowledge_publication(marker);
+    assert_eq!(coverage.receiver_departed(reader), 1);
+    assert_ne!(coverage.undelivered_watermark(&scope()), before);
+}
+
+/// Evicting an unsent registration prevents its delivery. The departure
+/// sweep can no longer see the page, so eviction records the loss.
 ///
 /// Ablation: removing the loss record from the eviction leaves the watermark
 /// unchanged.
 #[test]
-fn an_evicted_backfill_page_counts_as_lost() {
+fn an_evicted_unsent_backfill_page_counts_as_lost() {
     let coverage = PendingCoverage::new();
     let before = coverage.undelivered_watermark(&scope());
     coverage.register(

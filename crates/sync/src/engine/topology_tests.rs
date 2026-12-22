@@ -576,7 +576,8 @@ fn a_cut_voids_open_rebaseline_attempts() {
             &folder("inbox"),
             None,
             RebaselineUnit::Begin(attempt),
-            || vec![()],
+            None,
+            Vec::new,
         )
         .expect("begin");
     assert!(coverage.rebaseline_attempt_open(&folder("inbox"), attempt));

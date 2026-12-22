@@ -136,15 +136,29 @@ pub(crate) fn ack_writer(
     coverage: Arc<PendingCoverage>,
     inbox: impl Into<WriterInbox>,
 ) -> impl Future<Output = ()> {
-    let mut inbox = inbox.into();
-    let owns_live_exposure = inbox
-        .exposure_writer
-        .take()
-        .is_some_and(|writer| control.bind_exposure_writer(writer));
+    try_ack_writer(account_id, store, control, coverage, inbox.into())
+        .expect("the engine starts its writer on a fresh control")
+}
+
+fn try_ack_writer(
+    account_id: AccountId,
+    store: impl Into<WriterStore>,
+    control: SyncControl,
+    coverage: Arc<PendingCoverage>,
+    mut inbox: WriterInbox,
+) -> Option<impl Future<Output = ()>> {
+    // A second writer must never claim the store, take a loss, drain a
+    // retirement or seal the owner's control, even if never polled.
+    let owns_live_exposure = inbox.exposure_writer.is_some();
+    if let Some(writer) = inbox.exposure_writer.take()
+        && !control.bind_writer(writer)
+    {
+        return None;
+    }
     // Arm before polling, so even dropping an unstarted writer seals
     // ingress attempts started through the already-bound control.
     let seal = SealAttempts(control.clone());
-    STORE_PROGRESS.scope(
+    Some(STORE_PROGRESS.scope(
         (control.writer_state(), std::cell::Cell::new(0)),
         run_ack_writer(
             account_id,
@@ -155,7 +169,7 @@ pub(crate) fn ack_writer(
             seal,
             owns_live_exposure,
         ),
-    )
+    ))
 }
 
 async fn run_ack_writer(

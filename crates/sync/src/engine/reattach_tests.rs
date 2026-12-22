@@ -2227,10 +2227,25 @@ async fn a_standalone_backfill_helper_does_not_keep_its_writer_alive() {
         account(),
     )])))
     .await;
-    let (handle, task) = WriterHandle::spawn(
+    let (rejected, drained) = WriterHandle::spawn(
         fixture.id.clone(),
         Arc::clone(&fixture.engine.checkpoints),
         fixture.slot.control.clone(),
+        8,
+    );
+    assert!(matches!(
+        rejected.get_ledger().await,
+        Err(Error::ShuttingDown)
+    ));
+    drop(rejected);
+    drained.await.unwrap();
+    let (boundary, _) = crate::Boundary::new();
+    let (priority, _) = tokio::sync::watch::channel(bifrost_types::Priority::Normal);
+    let (bandwidth, _) = tokio::sync::watch::channel(None);
+    let (handle, task) = WriterHandle::spawn(
+        fixture.id.clone(),
+        Arc::new(crate::InMemoryCheckpointStore::new()),
+        crate::SyncControl::new(fixture.id.clone(), boundary, priority, bandwidth),
         8,
     );
     let (helper, _) = handle

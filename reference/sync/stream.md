@@ -414,12 +414,12 @@ ancestry** (`cursor::chain`), never cursor bytes, which a snapshot can repeat:
   A public replacement advances that fence and cancels the leased drive.
   A batch of changes that reached no numbered receiver ends the chain:
   its installed entry starts a new rootless one, so no later receipt is
-  adopted past changes no consumer committed (resuming from the older row
-  offers them again). A checkpoint-free page of changes that reached nobody
-  ends the chain at the next position the same drive installs past it; a
-  drive that stops first leaves the cursor where it was, and the next drive
-  offers the page again. A checkpoint-only `Done` that reached nobody carries
-  no changes and breaks nothing.
+  adopted past changes no consumer committed. A checkpoint-free page of
+  changes that reached nobody ends the chain at the next position the same
+  drive installs past it. A drive that stops first leaves the cursor where
+  it was. The next diff can omit changes, so the scope still needs
+  [a sweep](rebaseline.md#live-delivery-gaps). A checkpoint-only `Done`
+  that reached nobody carries no changes and breaks nothing.
 - The position rides the receipt (ack token version 7). A live acknowledgement
   writes its row under the position's tag (a chain tag: high bit of `epoch`
   set, so it never equals a minted tag).
@@ -575,15 +575,12 @@ rejection.
   stream at one lane generation, the rule registration's fold applies; a
   pair from sibling backfill partitions, or any other mismatch, is left
   untouched. It changes live claims only. It cannot
-  update token bytes already stored by a consumer. Restart-safe supersession
-  uses registration's fold before the survivor is published. It records no
-  folded watermark either, so the engine's acknowledgement of the superseded id
-  falls back to that id's own receipt and re-applies its claim (redundant, not
-  lossy), while `PendingCoverage::claim` reports it unknown. Each token encodes
-  its cumulative evidence so any saved page can still be acknowledged after
-  restart, less the adjacent duplicate proofs (equal domain and generation)
-  `absorb` collapses. In memory, receipts share that evidence; why the encoded
-  size is not bounded further is in `backfill.md`.
+  update token bytes already stored by a consumer. Registration folds
+  evidence before publication. Standalone supersession records no folded
+  watermark, so within the same attachment the writer can apply the
+  superseded token's own receipt again. `PendingCoverage::claim` reports
+  that token as unknown. For cumulative evidence and the limits on saved
+  tokens, see [Backfill flow control](backfill.md#backfill-flow-control).
 
 ### Receiver membership
 

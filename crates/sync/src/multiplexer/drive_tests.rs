@@ -10,7 +10,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bifrost_types::{Account, Batch, Checkpoint, CursorScope, PageBoundary, SyncEvent};
+use bifrost_types::{
+    Account, Batch, Change, Checkpoint, CursorScope, ObjectChange, ObjectChangeKind, ObjectId,
+    PageBoundary, SyncEvent,
+};
 
 use crate::cancel::{Boundary, BoundaryRequest, BoundaryView};
 use crate::control::SyncControl;
@@ -346,25 +349,135 @@ async fn a_published_change_checkpoint_always_carries_its_publication_id() {
     );
 }
 
+fn live_page(kind: ObjectChangeKind, checkpoint: Option<Checkpoint>) -> SyncEvent<Change> {
+    SyncEvent::Batch(Batch {
+        items: vec![Change::ObjectChange(ObjectChange {
+            id: ObjectId("gone".into()),
+            kind,
+        })],
+        page_boundary: PageBoundary::Page,
+        server_latency: Duration::ZERO,
+        bytes_in: 0,
+        checkpoint,
+    })
+}
+
+fn stalled_after_arrival() -> StubAccount {
+    let mut account = StubAccount::new(vec![CursorScope::Account]);
+    account.changes_stall = Some(Arc::new(tokio::sync::Notify::new()));
+    account.changes_hook = Some(Arc::new(|_| {
+        vec![live_page(ObjectChangeKind::Created, None)]
+    }));
+    account
+}
+
+#[tokio::test]
+async fn a_live_arrival_after_the_last_checkpoint_prevents_frontier_certification() {
+    let mut account = StubAccount::new(vec![CursorScope::Account]);
+    account.changes_hook = Some(Arc::new(|cursor| {
+        vec![
+            live_page(
+                ObjectChangeKind::Destroyed,
+                Some(Checkpoint::Change(cursor_for(&cursor.scope, b"middle"))),
+            ),
+            live_page(ObjectChangeKind::Created, None),
+            SyncEvent::CaughtUp {
+                checkpoint: None,
+                frontier: bifrost_types::LiveFrontier::new(tokio::time::Instant::now()),
+            },
+        ]
+    }));
+    let h = Harness::new(account);
+    let _receiver = h.delivery.subscribe(h.control.clone());
+    assert!(matches!(h.drive().await.unwrap(), ChangesEvent::Done));
+    assert!(h.control.publication_ledger().has_delivery_gaps());
+}
+
+#[tokio::test]
+async fn cancelling_a_live_arrival_uses_the_send_before_the_absence_marker() {
+    let h = Harness::new(stalled_after_arrival());
+    let coverage = h.control.publication_ledger();
+    let mut receiver = h.delivery.subscribe(h.control.clone());
+    let mut drive = Box::pin(h.drive());
+    assert!(futures::poll!(&mut drive).is_pending());
+    receiver.try_recv().expect("live arrival");
+    assert!(!coverage.has_delivery_gaps());
+    let stamp = coverage.absence_stamp();
+    drop(drive);
+    assert!(coverage.delivery_gap(&CursorScope::Account).is_some());
+    coverage.absence_proved(&[(CursorScope::Account, stamp)]);
+    assert!(!coverage.has_delivery_gaps());
+}
+
+#[tokio::test]
+async fn a_paused_live_arrival_still_needs_a_sweep_after_an_empty_retry() {
+    use crate::cursor::{CheckpointStore, InMemoryCheckpointStore};
+    use crate::engine::writer::WriterHandle;
+    use bifrost_types::AccountId;
+
+    let scope = CursorScope::Account;
+    let mut h = Harness::new(stalled_after_arrival());
+    let baseline = cursor_for(&scope, b"live");
+    assert!(
+        h.cursors
+            .put_with_generation(baseline.clone(), Default::default())
+    );
+    let id = AccountId("drive".into());
+    let store = Arc::new(InMemoryCheckpointStore::new());
+    let (writer, task) =
+        WriterHandle::spawn(id.clone(), Arc::clone(&store) as _, h.control.clone(), 4);
+    let mut receiver = h.delivery.subscribe(h.control.clone());
+    let drive = tokio::spawn(h.drive());
+    let arrival = receiver.recv().await.expect("live arrival");
+    assert!(matches!(arrival.event.as_ref(), SyncEvent::Batch(batch)
+        if !batch.items.is_empty() && batch.checkpoint.is_none()));
+    h.boundary.set(BoundaryRequest::Pause);
+    assert!(matches!(
+        drive.await.unwrap().unwrap(),
+        ChangesEvent::Paused
+    ));
+    assert_eq!(h.cursors.snapshot(&scope), Some(baseline));
+
+    // The consumer applied the arrival. It vanished before the retry and
+    // neither snapshot holds it, so the provider has no deletion to send.
+    let mut retry = StubAccount::new(vec![scope.clone()]);
+    retry.changes_hook = Some(Arc::new(|cursor| {
+        vec![SyncEvent::Done(Some(Checkpoint::Change(cursor_for(
+            &cursor.scope,
+            b"next",
+        ))))]
+    }));
+    h.account = Arc::new(retry);
+    h.boundary.set(BoundaryRequest::Run);
+    h.drive().await.expect("empty retry");
+    let done = receiver.try_recv().expect("retry checkpoint");
+    let token = done.ack_token().expect("retry token").clone();
+    assert_eq!(writer.ack(token).await.unwrap(), crate::AckOutcome::Durable);
+    let ledger = store.get_ledger(&id).await.expect("persisted ledger");
+    assert!(matches!(
+        ledger.rebaseline_demands(),
+        [demand] if demand.target == crate::RebaselineTarget::Scope(scope)
+            && demand.reason == crate::RebaselineReason::DeliveryGap
+    ));
+    drop(writer);
+    task.await.expect("writer drained");
+}
+
 #[tokio::test]
 async fn live_exposure_survives_writer_abort_before_any_gap_is_raised() {
     use crate::cursor::{CheckpointStore, InMemoryCheckpointStore};
     use crate::engine::writer::WriterHandle;
-    use bifrost_types::{AccountId, Change, ObjectChange, ObjectChangeKind, ObjectId};
+    use bifrost_types::AccountId;
 
     let scope = CursorScope::Account;
     let mut account = StubAccount::new(vec![scope.clone()]);
-    account.changes_hook = Some(Arc::new(|_| {
-        vec![SyncEvent::Batch(Batch {
-            items: vec![Change::ObjectChange(ObjectChange {
-                id: ObjectId("deleted".into()),
-                kind: ObjectChangeKind::Destroyed,
-            })],
-            page_boundary: PageBoundary::Page,
-            server_latency: Duration::ZERO,
-            bytes_in: 0,
-            checkpoint: None,
-        })]
+    account.changes_hook = Some(Arc::new(|cursor| {
+        vec![
+            live_page(ObjectChangeKind::Destroyed, None),
+            // A checkpoint in this drive covers the page. Until its ack,
+            // a crash must still turn the exposure into a durable demand.
+            SyncEvent::Done(Some(Checkpoint::Change(cursor_for(&cursor.scope, b"next")))),
+        ]
     }));
     let h = Harness::new(account);
     let id = AccountId("drive".into());

@@ -567,16 +567,20 @@ mod tests {
     }
 
     impl Harness {
-        /// Register and mark delivered, the order a producer uses.
-        fn publish(&self, checkpoint: &Checkpoint, seq: u64) -> crate::cursor::AckToken {
-            let id = self.coverage.register(
+        fn register(&self, checkpoint: &Checkpoint) -> crate::cursor::AckToken {
+            self.coverage.register(
                 checkpoint.clone(),
                 CoverageClaim {
                     lane_generation: None,
                     reports: Default::default(),
                     generation: crate::cursor::WalkGeneration::for_test(0),
                 },
-            );
+            )
+        }
+
+        /// Register and mark delivered, the order a producer uses.
+        fn publish(&self, checkpoint: &Checkpoint, seq: u64) -> crate::cursor::AckToken {
+            let id = self.register(checkpoint);
             self.coverage
                 .mark_delivered(&id, crate::delivery::ReceiverSequence::for_test(seq));
             id
@@ -844,23 +848,20 @@ mod tests {
         ));
     }
 
-    /// FINDING 5. The boundary-registration cap can evict a CHARGED backfill
-    /// entry, which frees capacity - and anything parked on the bound has to be
-    /// woken, exactly as every other lightening path wakes it. Reached only
-    /// through an unkeyed `Checkpoint` variant, which is the sort of rarely-taken
-    /// arm where a missing wake sits undiscovered.
+    /// An unsent page already charges the lane. Its eviction must wake
+    /// the producer. A delivered page remains charged until read.
     #[tokio::test(start_paused = true)]
     async fn a_capacity_freeing_eviction_wakes_a_parked_producer() {
-        let h = harness(1);
-        h.publish(&page(&scope_a(), "page:0:10", 1), 1);
+        let h = harness(2);
+        let delivered = h.publish(&page(&scope_a(), "page:0:10", 1), 1);
+        h.register(&page(&scope_a(), "page:10:20", 2));
 
         let wait = h.gate.wait_for_capacity();
         tokio::pin!(wait);
         assert!(still_parked(wait.as_mut()).await, "parked at the bound");
 
-        // Fill the boundary registry past its cap with publications on DISTINCT
-        // change lanes - so none of them supersedes another, none of them is
-        // charged, and the entry the cap evicts is the oldest: the backfill page.
+        // Distinct change lanes fill the registry without supersession.
+        // The unsent registration is the oldest eligible for eviction.
         for round in 0..=crate::cursor::coverage::PENDING_BOUNDARY_CAP {
             let scope = CursorScope::Folder(bifrost_types::FolderId(format!("f{round}")));
             h.coverage.register(
@@ -884,8 +885,8 @@ mod tests {
 
         assert_eq!(
             h.coverage.backfill_in_flight(),
-            0,
-            "the charged entry was evicted, so the capacity is back"
+            1,
+            "only the delivered page still charges the bound"
         );
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(5), wait)
@@ -893,6 +894,9 @@ mod tests {
                 .expect("the eviction must wake the producer parked on the bound")
                 .is_ok()
         );
+        h.coverage
+            .mark_received(&delivered, crate::delivery::ReceiverSequence::for_test(0));
+        assert_eq!(h.coverage.backfill_in_flight(), 0);
     }
 
     /// FINDING 5. A page that parks on the bound and resumes AFTER its scope was

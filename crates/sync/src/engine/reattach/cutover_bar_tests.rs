@@ -266,7 +266,7 @@ fn a_cutover_refuses_an_open_attempts_end_after_its_marker() {
     let _receiver = delivery.subscribe(control.clone());
     let attempt = [5; 16];
     coverage
-        .with_rebaseline_unit(&inbox, None, RebaselineUnit::Begin(attempt), || vec![()])
+        .with_rebaseline_unit(&inbox, None, RebaselineUnit::Begin(attempt), None, Vec::new)
         .expect("begin");
 
     let mut handed = Vec::new();
