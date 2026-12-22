@@ -42,7 +42,7 @@ The crate's modules:
 - `account.rs`: the calendar-only `Account` impl.
 - `client.rs`: `CalDavClient`, a newtype over `DavDispatch` with CalDAV
   bodies: discovery, PROPFIND, REPORT, GET, PUT, DELETE, MOVE and the schedule
-  outbox POST.
+  outbox POST. OPTIONS checks automatic scheduling on the event.
 - `parse.rs`: the `PropSet`s `CalendarCollectionProps` (`<calendar/>`,
   privilege markers, `displayname`, `calendar-color`, `sync-token`) and
   `EventProps` (`<collection/>`, `getetag`, `getcontenttype`,

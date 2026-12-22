@@ -49,7 +49,7 @@ Single-resource failures, dropped creates included, use `ErrorScope::Event`
 with the event URL, so reconciliation names the resource to probe. The
 resource kind on a 403 or 404 follows what the request addressed:
 
-- **One event** (event GET and PUT, conditional and unconditional DELETE,
+- **One event** (event GET, OPTIONS and PUT, conditional and unconditional DELETE,
   MOVE, the no-VEVENT `not_found_error`): `item_status_error` and
   `DavProtocol::item_resource`, naming `ResourceKind::Event`.
 - **A collection** (PROPFIND, REPORT, sync, multiget and inventory member
@@ -232,9 +232,7 @@ body that is replaced.
 
 `event_rsvp` selects the one invited attendee whose address matches the
 principal's `calendar-user-address-set`. An email-like Basic username
-supplies the address when discovery yields no usable identities. The
-method posts an iTIP `METHOD:REPLY` with the selected attendee's address as
-`Originator` and the organizer's address as `Recipient`. See
+supplies the address when discovery yields no usable identities. See
 [Replies](icalendar.md#replies) for address matching and serialization.
 If zero or several rows match, the method returns `Unsupported`. An Outlook
 user expects to answer for the identity the organizer invited.
@@ -243,6 +241,23 @@ user expects to answer for the identity the organizer invited.
 non-blank `schedule-outbox-URL`. A plain RFC 4791 store advertises `false`.
 The method checks the same prerequisites before fetching the event.
 
+An Outlook user expects each RSVP to send one answer. The organizer's
+`SCHEDULE-AGENT` determines who sends it (RFC 6638 sections 3.2.2.3 and
+7.1). The attendee's agent doesn't control replies.
+
+- **SERVER or absent**. The client sends OPTIONS to the event URL. With
+  `calendar-auto-schedule` in the DAV response header, the client only
+  PUTs the updated event. The server sends the reply when `PARTSTAT`
+  changes. A failed PUT has no prior submission to record. With
+  `calendar-access` or `calendar-schedule` alone, the client uses the
+  explicit outbox. A failed or inconclusive probe stops before any write.
+- **CLIENT**. The client uses the explicit outbox.
+- **NONE, unknown or conflicting agents**. The client returns
+  `Unsupported` without writing. A local edit alone would suggest the
+  organizer received an answer.
+
+For explicit delivery, the client posts an iTIP `METHOD:REPLY` with the
+invited address as `Originator` and the organizer as `Recipient`.
 The outbox POST and the local PUT are separate operations. The PUT requires
 HTTP 200, 201 or 204 from the outbox. When a schedule-response body is
 present, the organizer's entry must report successful submission. See

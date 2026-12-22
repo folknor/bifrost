@@ -7,20 +7,14 @@ use bifrost_types::{
 /// True when the server advertises enough RFC 6638 scheduling for the
 /// account's `event_rsvp` path to work at all.
 ///
-/// Posting an iTIP REPLY needs two discovered facts and fails without
-/// either:
-///
-/// - a `CALDAV:schedule-outbox-URL` on the current-user-principal, which
-///   is the collection the REPLY is POSTed to, and
-/// - a calendar-user-address for this user (from
-///   `CALDAV:calendar-user-address-set`, or configured explicitly),
-///   which is the `Originator` of that POST and the `ATTENDEE` the
-///   REPLY is written as.
+/// The outbox URL signals scheduling support for both automatic and
+/// explicit delivery. The calendar-user-address identifies the invited
+/// attendee. Only explicit delivery posts a reply to the outbox.
 ///
 /// A server offering neither is a plain RFC 4791 store: it can hold
 /// events but cannot transmit a response to the organizer. Reporting
 /// `event_rsvp = true` there passes a consumer's capability gate and
-/// then fails at the POST, which is a much worse failure mode than
+/// then fails at RSVP time, which is a much worse failure mode than
 /// telling the consumer up front that RSVP is unavailable.
 ///
 /// Empty or whitespace-only values count as absent; a PROPFIND that

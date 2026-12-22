@@ -33,9 +33,9 @@ use crate::client::{
     missing_event_error, unsupported_error,
 };
 use crate::ical::{
-    EventProjectionError, PatchError, ReplyError, WriteError, create_to_ical, event_from_ical,
-    events_from_ical, new_uid, patch_to_ical, refuse_partial_recurrence, rsvp_attendee, rsvp_patch,
-    rsvp_reply_ical, split_event_id,
+    EventProjectionError, PatchError, ReplyError, ScheduleAgent, WriteError, create_to_ical,
+    event_from_ical, events_from_ical, new_uid, patch_to_ical, refuse_partial_recurrence,
+    rsvp_agent, rsvp_attendee, rsvp_patch, rsvp_reply_ical, split_event_id,
 };
 use crate::parse::CalendarCollection;
 use crate::{CalDavConfig, CalDavCredentials};
@@ -1018,41 +1018,55 @@ impl Account for CalDavAccount {
                 .organizer
                 .as_ref()
                 .ok_or_else(|| unsupported_error(AccountOperation::EventRsvp))?;
-            let reply =
-                rsvp_reply_ical(&current, status, attendee_index, organizer).map_err(|error| {
-                    match error {
+            let url = client.resolve_url(&event.0);
+            let scoped = |error: AccountError| {
+                error
+                    .into_builder()
+                    .scope(event_scope(event.0.clone()))
+                    .try_build()
+                    .expect("valid RSVP event scope")
+            };
+            // An Outlook user expects one answer. On an auto-scheduling
+            // resource the PARTSTAT change itself sends it, unless the
+            // organizer delegates to the client (RFC 6638 section 3.2.2.3).
+            let explicit = match rsvp_agent(&current) {
+                Some(ScheduleAgent::Server) => {
+                    !client.auto_schedules(&url).await.map_err(scoped)?
+                }
+                Some(ScheduleAgent::Client) => true,
+                None => return Err(unsupported_error(AccountOperation::EventRsvp)),
+            };
+            if explicit {
+                let reply = rsvp_reply_ical(&current, status, attendee_index, organizer).map_err(
+                    |error| match error {
                         ReplyError::Missing(_) => unsupported_error(AccountOperation::EventRsvp),
                         ReplyError::Write(error) => write_error(AccountOperation::EventRsvp, error),
-                    }
-                })?;
-            client
-                .post_schedule_reply(
-                    &schedule_outbox_url,
-                    &current.attendees[attendee_index].address,
-                    &organizer.address,
-                    reply,
-                )
-                .await
-                .map_err(|error| {
+                    },
+                )?;
+                client
+                    .post_schedule_reply(
+                        &schedule_outbox_url,
+                        &current.attendees[attendee_index].address,
+                        &organizer.address,
+                        reply,
+                    )
+                    .await
+                    .map_err(scoped)?;
+            }
+            // Only a confirmed outbox POST is a separate committed effect.
+            let failure = |error, write| {
+                if explicit {
+                    rsvp_error(error, &event, write)
+                } else if error.scope().is_some() {
+                    // An uncertain PUT may name a redirected target for read-back.
                     error
-                        .into_builder()
-                        .scope(event_scope(event.0.clone()))
-                        .try_build()
-                        .expect("valid RSVP event scope")
-                })?;
-            // Everything from here on runs after the organizer has already
-            // been told. Every failure from here on carries the committed
-            // reply: a local encoding failure as an effectless leg, a failed
-            // PUT as the update leg.
+                } else {
+                    scoped(error)
+                }
+            };
             let patch = rsvp_patch(&current, status, attendee_index);
-            let body = patch_to_ical(&current, &patch).map_err(|error| {
-                rsvp_error(
-                    patch_error(AccountOperation::EventRsvp, error),
-                    &event,
-                    false,
-                )
-            })?;
-            let url = client.resolve_url(&event.0);
+            let body = patch_to_ical(&current, &patch)
+                .map_err(|error| failure(patch_error(AccountOperation::EventRsvp, error), false))?;
             client
                 .put_event(
                     &url,
@@ -1066,7 +1080,7 @@ impl Account for CalDavAccount {
                     AccountOperation::EventRsvp,
                 )
                 .await
-                .map_err(|error| rsvp_error(error, &event, true))?;
+                .map_err(|error| failure(error, true))?;
             Ok(())
         })
     }
@@ -1488,7 +1502,7 @@ fn write_error(operation: AccountOperation, error: WriteError) -> AccountError {
 
 /// Attach the accepted scheduling reply to a failure after the outbox POST.
 ///
-/// RSVP is non-atomic by nature: iTIP delivers the reply to the organizer
+/// Explicit RSVP is non-atomic: iTIP delivers the reply to the organizer
 /// through the scheduling outbox, and the attendee's own copy is a separate
 /// resource only a second write can update. Nothing un-sends a reply, so the
 /// committed `Submitted` step is `Blocking` (a replay re-sends it) and no
@@ -1590,7 +1604,7 @@ type EventSnapshotEntry = SnapshotEntry;
 /// (`split_event_id` peels the fragment off the wire address and the
 /// `RECURRENCE-ID` selects the VEVENT). `event_delete` and `event_rsvp` do not:
 /// a DELETE removes the whole `.ics`, so deleting one occurrence would destroy
-/// every occurrence, and an RSVP answers for the series through the outbox.
+/// every occurrence, and an RSVP answers for the series.
 /// Both would act on more than the id names, so they refuse before any I/O with
 /// `Request(Malformed)` -> `ClientBug`, which no retry or reopen can heal.
 ///
@@ -2200,7 +2214,7 @@ mod tests {
                 concat!(
                     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n",
                     "UID:reply-test\r\nDTSTART:20260601T120000Z\r\n",
-                    "ORGANIZER:mailto:organizer@example.test\r\n",
+                    "ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:organizer@example.test\r\n",
                     "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.test\r\n",
                     "END:VEVENT\r\nEND:VCALENDAR\r\n",
                 ),
@@ -2229,6 +2243,103 @@ mod tests {
             error.recovery(),
             bifrost_types::RecoveryClass::Reconcile(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn rsvp_uses_one_delivery_path_for_the_organizer() {
+        use http::Method;
+        let url = "https://dav.example.test/cal/event.ics";
+        let response = |status, body: String| DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body,
+            url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+        };
+        let auto = "calendar-auto-schedule";
+        let ok = StatusCode::NO_CONTENT;
+        let stale = StatusCode::PRECONDITION_FAILED;
+        let denied = StatusCode::FORBIDDEN;
+        const PROBE: Method = Method::OPTIONS;
+        const POST: Method = Method::POST;
+        const PUT: Method = Method::PUT;
+        for (agent, feature, outcome, expected) in [
+            ("", auto, ok, vec![PROBE, PUT]),
+            (";SCHEDULE-AGENT=server", auto, stale, vec![PROBE, PUT]),
+            ("", "calendar-schedule", ok, vec![PROBE, POST, PUT]),
+            (";SCHEDULE-AGENT=Client", "", stale, vec![POST, PUT]),
+            (";SCHEDULE-AGENT=NONE", "", denied, vec![]),
+            (";SCHEDULE-AGENT=X-OTHER", "", denied, vec![]),
+            ("", "", denied, vec![PROBE]),
+        ] {
+            let mut get = response(
+                StatusCode::OK,
+                format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                     UID:rsvp\r\nDTSTART:20260601T120000Z\r\n\
+                     ORGANIZER{agent}:mailto:boss@example.test\r\n\
+                     ATTENDEE;SCHEDULE-AGENT=CLIENT;PARTSTAT=NEEDS-ACTION:mailto:me@example.test\r\n\
+                     END:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            );
+            get.headers.insert("etag", "\"v1\"".parse().unwrap());
+            let mut steps = vec![get];
+            if expected.contains(&PROBE) {
+                let mut options = response(
+                    if feature.is_empty() {
+                        outcome
+                    } else {
+                        StatusCode::OK
+                    },
+                    String::new(),
+                );
+                if !feature.is_empty() {
+                    options
+                        .headers
+                        .append("dav", "1, calendar-access".parse().unwrap());
+                    options.headers.append(
+                        "dav",
+                        format!("2, {feature}, extended-mkcol").parse().unwrap(),
+                    );
+                }
+                steps.push(options);
+            }
+            if expected.contains(&POST) {
+                steps.push(response(StatusCode::NO_CONTENT, String::new()));
+            }
+            if expected.contains(&PUT) {
+                steps.push(response(outcome, String::new()));
+            }
+            let script = dav_script(steps);
+            let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
+            let mut account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
+            account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+            let result = account
+                .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
+                .await;
+            let requests = transcripts(&script);
+            assert_eq!(requests[0].method, Method::GET);
+            let methods: Vec<_> = requests[1..].iter().map(|r| r.method.clone()).collect();
+            assert_eq!(methods, expected, "{agent} {feature}");
+            if expected.contains(&PROBE) {
+                assert_eq!(requests[1].url, url);
+            }
+            if expected.contains(&PUT) {
+                let put = requests.last().unwrap();
+                assert_eq!(put.headers["If-Match"], "\"v1\"");
+                let body = put.body.replace("\r\n ", "");
+                assert!(body.contains("PARTSTAT=ACCEPTED:mailto:me@example.test"));
+                assert!(body.contains(&format!("ORGANIZER{agent}:mailto:boss@example.test")));
+            }
+            if outcome.is_success() {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.partial_commit().is_some(), expected.contains(&POST));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2261,7 +2372,7 @@ mod tests {
                 false,
             ),
             (
-                "https://dav.example.test/principals/organizer",
+                "https://DAV.example.test/principals/%6Frganizer",
                 "https://dav.example.test/principals/organizer",
                 "2.0",
                 true,
@@ -2289,8 +2400,8 @@ mod tests {
                         concat!(
                             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n",
                             "UID:reply-test\r\nDTSTART:20260601T120000Z\r\n",
-                            "ORGANIZER:{}\r\n",
-                            "ATTENDEE;PARTSTAT=NEEDS-ACTION:urn:uuid:me\r\n",
+                            "ORGANIZER;SCHEDULE-AGENT=CLIENT:{}\r\n",
+                            "ATTENDEE;PARTSTAT=NEEDS-ACTION:https://DAV.example.test/%6De\r\n",
                             "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:guest@example.test\r\n",
                             "END:VEVENT\r\nEND:VCALENDAR\r\n",
                         ),
@@ -2305,7 +2416,7 @@ mod tests {
                 CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
             account.rsvp_addresses = vec![
                 CalendarAddress::Email("me@example.test".into()),
-                CalendarAddress::Uri("urn:uuid:me".into()),
+                CalendarAddress::Uri("https://dav.example.test/me".into()),
             ];
             account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
 
@@ -2315,7 +2426,10 @@ mod tests {
             let requests = transcripts(&script);
             assert_eq!(requests.len(), if updates { 3 } else { 2 }, "{code}");
             assert_eq!(requests[1].method, http::Method::POST);
-            assert_eq!(requests[1].headers["Originator"], "urn:uuid:me");
+            assert_eq!(
+                requests[1].headers["Originator"],
+                "https://DAV.example.test/%6De"
+            );
             let expected_recipient = if updates {
                 organizer
             } else {
@@ -2324,12 +2438,18 @@ mod tests {
             assert_eq!(requests[1].headers["Recipient"], expected_recipient);
             let reply = requests[1].body.replace("\r\n ", "");
             assert!(reply.contains(&format!("ORGANIZER:{expected_recipient}")));
-            assert!(reply.contains("PARTSTAT=ACCEPTED:urn:uuid:me"));
+            assert!(reply.contains("PARTSTAT=ACCEPTED:https://DAV.example.test/%6De"));
+            assert!(!reply.contains("SCHEDULE-AGENT"));
             assert!(!reply.contains("guest@example.test"));
             if updates {
                 result.expect("successful organizer delivery");
                 assert_eq!(requests[2].method, http::Method::PUT);
-                assert!(requests[2].body.contains("PARTSTAT=ACCEPTED:urn:uuid:me"));
+                assert!(
+                    requests[2]
+                        .body
+                        .replace("\r\n ", "")
+                        .contains("PARTSTAT=ACCEPTED:https://DAV.example.test/%6De")
+                );
                 assert!(
                     requests[2]
                         .body

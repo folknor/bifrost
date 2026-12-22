@@ -21,6 +21,7 @@ use jiff::{Timestamp, civil};
 use uuid::Uuid;
 
 mod recurrence_dates;
+mod scheduling_uri;
 mod vtimezone;
 
 /// Projection failed because the resource body could not be tokenized into
@@ -1590,6 +1591,41 @@ pub(crate) fn rsvp_attendee(
         return Err("authenticated attendee is ambiguous");
     }
     Ok(index)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduleAgent {
+    Server,
+    Client,
+}
+
+/// RFC 6638 section 7.1 requires one agent across all ORGANIZER properties.
+/// NONE and unrecognized agents forbid sending. An Outlook user asking to
+/// answer an invitation should see a refusal if we cannot send the reply.
+pub(crate) fn rsvp_agent(current: &CalendarEvent) -> Option<ScheduleAgent> {
+    let blocks = parse_vevents(current.raw_ical.as_deref()?).ok()?;
+    let mut agent = None;
+    for organizer in blocks
+        .iter()
+        .flat_map(|block| &block.props)
+        .filter(|prop| prop.name == "ORGANIZER")
+    {
+        if organizer.param_conflicts(&["SCHEDULE-AGENT"]) {
+            return None;
+        }
+        let value = organizer.param("SCHEDULE-AGENT").unwrap_or("SERVER");
+        let next = if value.eq_ignore_ascii_case("SERVER") {
+            ScheduleAgent::Server
+        } else if value.eq_ignore_ascii_case("CLIENT") {
+            ScheduleAgent::Client
+        } else {
+            return None;
+        };
+        if agent.replace(next).is_some_and(|previous| previous != next) {
+            return None;
+        }
+    }
+    agent
 }
 
 pub(crate) fn rsvp_patch(
@@ -3242,12 +3278,7 @@ pub(crate) fn same_cal_address(a: &CalendarAddress, b: &CalendarAddress) -> bool
                 .zip(bifrost_mime::parse_addr_spec(b))
                 .is_some_and(|(a, b)| a.same_mailbox(&b))
         }
-        (CalendarAddress::Uri(a), CalendarAddress::Uri(b)) => a
-            .split_once(':')
-            .zip(b.split_once(':'))
-            .is_some_and(|((a_scheme, a_rest), (b_scheme, b_rest))| {
-                a_scheme.eq_ignore_ascii_case(b_scheme) && a_rest == b_rest
-            }),
+        (CalendarAddress::Uri(a), CalendarAddress::Uri(b)) => scheduling_uri::equivalent(a, b),
         _ => false,
     }
 }
@@ -7625,6 +7656,31 @@ mod tests {
         assert_eq!(rsvp_attendee(&current, &addresses[..1]), Ok(0));
         assert_eq!(rsvp_attendee(&current, &addresses[1..]), Ok(1));
         assert!(rsvp_attendee(&current, &addresses).is_err());
+    }
+
+    #[test]
+    fn rsvp_uri_equivalence_keeps_distinct_principals_apart() {
+        let address = |uri: &str| cal_address(uri).unwrap();
+        let invited = address("HTTPS://Ada@DAV.test:443/a/b/%7Eme%2f?team=Ops#here");
+        assert!(same_cal_address(
+            &invited,
+            &address("https://Ada@dav.test:443/a/./old/%2e%2e/b/~me%2F?team=%4Fps#here")
+        ));
+        for other in [
+            "https://ada@dav.test:443/a/b/~me%2F?team=Ops#here",
+            "https://Ada@dav.test/a/b/~me%2F?team=Ops#here",
+            "https://Ada@dav.test:443/a/B/~me%2F?team=Ops#here",
+            "https://Ada@dav.test:443/a//b/~me%2F?team=Ops#here",
+            "https://Ada@dav.test:443/a/b/~me/?team=Ops#here",
+            "https://Ada@dav.test:443/a/b/~me%2F?team=ops#here",
+            "https://Ada@dav.test:443/a/b/~me%2F?team=Ops#Here",
+        ] {
+            assert!(!same_cal_address(&invited, &address(other)), "{other}");
+        }
+        assert!(!same_cal_address(
+            &address("urn:uuid:A"),
+            &address("URN:uuid:a")
+        ));
     }
 
     #[test]

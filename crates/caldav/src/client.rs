@@ -543,6 +543,44 @@ impl CalDavClient {
         }
     }
 
+    /// RFC 6638 section 2 advertises automatic scheduling on the resource
+    /// itself. The outbox URL alone is common to both scheduling modes.
+    pub(crate) async fn auto_schedules(&self, url: &str) -> Result<bool, AccountError> {
+        let operation = AccountOperation::EventRsvp;
+        let request = self
+            .dav
+            .request(Method::OPTIONS, url)
+            .replay(bifrost_net::ReplayPolicy::Idempotent);
+        let response = self.dav.send_raw_request(request, operation).await?;
+        if !matches!(response.status, StatusCode::OK | StatusCode::NO_CONTENT) {
+            return Err(item_status_error(
+                response.retry_after,
+                operation,
+                response.status,
+                response.body,
+            ));
+        }
+        // A missing or unreadable DAV header cannot establish that a PUT
+        // is safe after a POST. Never guess after a failed probe.
+        let mut calendar = false;
+        for header in response.headers.get_all("dav") {
+            let value = header
+                .to_str()
+                .map_err(|_| parse_error(operation, "invalid DAV header"))?;
+            for token in value.split(',').map(str::trim) {
+                if token.eq_ignore_ascii_case("calendar-auto-schedule") {
+                    return Ok(true);
+                }
+                calendar |= token.eq_ignore_ascii_case("calendar-access")
+                    || token.eq_ignore_ascii_case("calendar-schedule");
+            }
+        }
+        if !calendar {
+            return Err(unsupported_error(operation));
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn post_schedule_reply(
         &self,
         outbox_url: &str,
@@ -789,7 +827,6 @@ pub(crate) fn missing_event_error(operation: AccountOperation, id: String) -> Ac
 
 /// [`status_error`] for a request addressing one event resource: a 403 / 404
 /// names `ResourceKind::Event`, where a collection request names the calendar.
-#[cfg(test)]
 pub(crate) fn item_status_error(
     retry_hint: Option<bifrost_types::RetryHint>,
     operation: AccountOperation,

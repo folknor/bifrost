@@ -568,13 +568,19 @@ its own clock and instant.
 ## Replies
 
 `event_rsvp` rewrites the matching attendee's participation status through
-the same splice. The iTIP `METHOD:REPLY` it posts carries `PRODID`, `UID`, any
+the same splice. For [explicit delivery](account.md#scheduling-replies),
+the iTIP `METHOD:REPLY` includes `PRODID`, `UID`, any
 nonzero `SEQUENCE`, `DTSTAMP`, `ORGANIZER` and the answering `ATTENDEE`, and
 no `DTSTART`, `DTEND` or `DURATION`: RFC 5546 section 3.2.3 makes them optional
 and any included must match the request, so the reply needs no VTIMEZONE.
 The reply and local patch use the same attendee row. Mailbox matching keeps
-local-part case and folds domain case. URI matching folds scheme case and
-compares the remaining spelling. The reply writer accepts a mailbox or URI
+local-part case and folds domain case.
+
+Attendee selection and outbox recipient matching compare other URIs under
+RFC 3986 section 6.2.2. Both fold scheme and host case, normalize percent
+escapes, decode unreserved octets and remove path dot segments. Userinfo,
+path, query and fragment keep their case. The client routes the reply
+with the original event URIs. The reply writer accepts a mailbox or URI
 for both the attendee and organizer. The outbox uses the same address
 encoding and refuses a raw comma in `Recipient` because that header is a
 list. Fragments are outside the routing headers' absolute-URI grammar.
