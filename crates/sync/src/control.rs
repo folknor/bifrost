@@ -1864,6 +1864,120 @@ mod tests {
         );
     }
 
+    fn send_live_checkpoint(
+        control: &SyncControl,
+        delivery: &Arc<crate::delivery::ChangeDelivery>,
+        data: bool,
+    ) {
+        use crate::cursor::coverage::LineageClaim;
+        use crate::delivery::{EventScope, FencedSend, MultiplexerEvent};
+        use bifrost_types::{
+            Batch, Change, ObjectChange, ObjectChangeKind, ObjectId, PageBoundary, SyncEvent,
+        };
+
+        let coverage = control.publication_ledger();
+        let scope = CursorScope::Account;
+        let fence = coverage.scope_fence(&scope);
+        let checkpoint = checkpoint(b"live");
+        let event = if data {
+            SyncEvent::Batch(Batch {
+                items: vec![Change::ObjectChange(ObjectChange {
+                    id: ObjectId("deleted".into()),
+                    kind: ObjectChangeKind::Destroyed,
+                })],
+                page_boundary: PageBoundary::Page,
+                server_latency: std::time::Duration::ZERO,
+                bytes_in: 0,
+                checkpoint: Some(checkpoint.clone()),
+            })
+        } else {
+            SyncEvent::Done(Some(checkpoint.clone()))
+        };
+        let sent = delivery.try_reserve().unwrap().admit(|admission| {
+            let token = control
+                .publish_live_checkpoint(
+                    checkpoint.clone(),
+                    fence,
+                    &LineageClaim::Current,
+                    None,
+                    None,
+                )
+                .expect("live registration");
+            admission.publish_live_if_fence(
+                MultiplexerEvent {
+                    scope: EventScope::Cursor(scope.clone()),
+                    event: Arc::new(event),
+                    checkpoint: Some(checkpoint),
+                    publication: Some(token),
+                },
+                &coverage,
+                &scope,
+                fence,
+                &LineageClaim::Current,
+                None,
+                data,
+            )
+        });
+        assert_eq!(sent, Some(FencedSend::Sent(true)));
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unread_live_batch_allows_pause_without_advancing_the_checkpoint() {
+        let control = control();
+        let previous = checkpoint(b"committed");
+        control.record_checkpoint(previous.clone(), None).await;
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let receiver = delivery.subscribe(control.clone());
+        send_live_checkpoint(&control, &delivery, true);
+        let _successor = delivery.subscribe(control.clone());
+        assert_eq!(pending_len(&control), 1);
+        drop(receiver);
+
+        let coverage = control.publication_ledger();
+        assert!(coverage.delivery_gap(&CursorScope::Account).is_some());
+        assert!(coverage.outstanding_backfill_discards().is_empty());
+        let mut pause = control.pause();
+        let std::task::Poll::Ready(result) = futures::poll!(&mut pause) else {
+            panic!("no receiver can obtain the unread live token");
+        };
+        assert_eq!(result.unwrap(), durable(previous));
+    }
+
+    #[tokio::test]
+    async fn only_the_last_eligible_departure_releases_an_unread_live_done() {
+        let control = control();
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let first = delivery.subscribe(control.clone());
+        let second = delivery.subscribe(control.clone());
+        send_live_checkpoint(&control, &delivery, false);
+        let mut checkpoint = control.checkpoint_now();
+        assert!(futures::poll!(&mut checkpoint).is_pending());
+        drop(first);
+        assert_eq!(pending_len(&control), 1);
+        drop(second);
+        assert!(!control.publication_ledger().has_delivery_gaps());
+        let std::task::Poll::Ready(result) = futures::poll!(&mut checkpoint) else {
+            panic!("departure must wake an existing checkpoint waiter");
+        };
+        assert_eq!(result.unwrap(), crate::DurableCheckpointSet::default());
+    }
+
+    #[tokio::test]
+    async fn a_read_live_token_still_gates_pause_after_departure() {
+        let control = control();
+        let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(4));
+        let mut receiver = delivery.subscribe(control.clone());
+        send_live_checkpoint(&control, &delivery, true);
+        let event = receiver.try_recv().unwrap();
+        // Forwarding a copy must not make the original token unread again.
+        assert!(delivery.publish_backfill(event.clone(), &control.publication_ledger()));
+        drop(receiver);
+        let mut pause = control.pause();
+        assert!(futures::poll!(&mut pause).is_pending());
+        control.release_acknowledged(event.ack_token().unwrap().clone());
+        assert!(futures::poll!(&mut pause).is_ready());
+    }
+
     /// A batch that reached only the slot's sentinel receiver gets its
     /// registration retracted, so an account with no live consumer
     /// still pauses.

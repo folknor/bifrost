@@ -746,13 +746,11 @@ struct BoundaryEntry {
     /// The subscriber sequence at the moment this batch was broadcast, i.e. the
     /// number of receivers the account had ever handed out by then.
     ///
-    /// Only receivers created BEFORE that point can have received this batch: a
-    /// numbered receiver starts with an empty queue. If every live
-    /// receiver was created at or after this sequence, nothing can ever
-    /// acknowledge this publication and its capacity must come back. `None`
-    /// until the send has actually happened, which is what stops a receiver that
-    /// subscribes between the registration and the send from being judged unable
-    /// to acknowledge a batch it is in fact about to receive.
+    /// Only receivers created before that point can receive this batch.
+    /// Leave it unset until the send so a departure cannot retire an unsent
+    /// batch. For live changes the first numbered read clears the stamp.
+    /// The consumer can then acknowledge the token even after dropping its
+    /// stream. Backfill keeps the stamp through reads for walk integrity.
     delivered_at: Option<crate::delivery::ReceiverSequence>,
 }
 
@@ -935,6 +933,16 @@ struct RingCharge {
 }
 
 impl RingCharge {
+    fn set_delivery_stamp(
+        &mut self,
+        id: &AckToken,
+        stamp: Option<crate::delivery::ReceiverSequence>,
+    ) {
+        if let Some(entry) = self.boundaries.iter_mut().find(|entry| entry.id == *id) {
+            entry.delivered_at = stamp;
+        }
+    }
+
     fn acknowledge(&mut self, id: &AckToken) {
         if let Some(index) = self.boundaries.iter().position(|entry| entry.id == *id) {
             self.boundaries.remove(index);
@@ -2786,7 +2794,7 @@ impl PendingCoverage {
         ceiling.number
     }
 
-    /// Record that a publication's batch has actually been BROADCAST, and how
+    /// Record that a backfill batch has actually been BROADCAST, and how
     /// many receivers the account had ever handed out by then.
     ///
     /// Only receivers created before that point can hold the batch, so this is
@@ -2801,21 +2809,20 @@ impl PendingCoverage {
         id: &AckToken,
         subscriber_seq: crate::delivery::ReceiverSequence,
     ) {
-        let mut ledger = self.guard();
-        if let Some(entry) = ledger
-            .ring
-            .boundaries
-            .iter_mut()
-            .find(|entry| entry.id == *id)
-        {
-            entry.delivered_at = Some(subscriber_seq);
+        // A caller can forward a read live event through publish_backfill.
+        // Only the original live send may mark that token unread.
+        if matches!(id.checkpoint(), Some(Checkpoint::Backfill(_))) {
+            self.guard()
+                .ring
+                .set_delivery_stamp(id, Some(subscriber_seq));
         }
     }
 
     /// Record that the numbered receiver `receiver_seq` has READ the
     /// publication's batch.
     ///
-    /// This returns backfill stream capacity while the publication remains
+    /// For live changes a read takes the token out of the departure sweep.
+    /// For backfill this returns stream capacity while the publication remains
     /// registered, following the slowest eligible numbered consumer's reads.
     /// Removing the registration also removes any remaining reader charge.
     /// Idempotent per receiver, and per receiver rather than per page because a
@@ -2838,12 +2845,14 @@ impl PendingCoverage {
     ) {
         let freed = {
             let mut ledger = self.guard();
+            if matches!(id.checkpoint(), Some(Checkpoint::Change(_))) {
+                // A read preserves the boundary until acknowledgement. Only
+                // submission certifies the data for delivery-gap tracking.
+                ledger.ring.set_delivery_stamp(id, None);
+                return;
+            }
             let mut freed = false;
             for entry in &mut ledger.ring.boundaries {
-                // Only the backfill stream has a bound to keep honest, and only it
-                // inherits a charge on supersession. Marking a live-stream entry
-                // would leave state nothing ever reads, which is the sort of
-                // thing a later reader has to prove is dead.
                 if !matches!(entry.stream, PublicationStream::Backfill(..)) {
                     continue;
                 }
@@ -2962,13 +2971,18 @@ impl PendingCoverage {
         data: bool,
         reached: bool,
     ) {
-        let number = publication
-            .filter(|id| self.minted_here(id))
-            .map(|id| id.0.0);
-        let gap = self
-            .guard()
+        let publication = publication.filter(|id| self.minted_here(id));
+        let mut ledger = self.guard();
+        // Even a checkpoint-only Done can strand a boundary. Stamp the
+        // exact token independently of the scope's coalesced data exposure.
+        if reached && let Some(id) = publication {
+            ledger.ring.set_delivery_stamp(id, Some(issued));
+        }
+        let number = publication.map(|id| id.0.0);
+        let gap = ledger
             .delivery_gaps
             .sent(scope, issued, number, data, reached);
+        drop(ledger);
         if gap {
             self.gap_raised.notify_one();
         }
@@ -3191,8 +3205,8 @@ impl PendingCoverage {
         count
     }
 
-    /// Retire every published backfill boundary that no live receiver can still
-    /// acknowledge, carrying its debt forward.
+    /// Retire unreachable backfill boundaries and unread live checkpoints,
+    /// carrying their debt forward.
     ///
     /// `min_live` is the lowest subscriber sequence still holding a receiver, or
     /// `None` when the account has no numbered subscriber. A new queue starts
@@ -3283,6 +3297,15 @@ impl PendingCoverage {
             }
             // Then whole entries whose own send is beyond every live reader.
             ledger.ring.boundaries.retain(|entry| {
+                if matches!(entry.stream, PublicationStream::Change(_))
+                    && entry.undeliverable(min_live)
+                {
+                    // Pause must not wait for a token nobody could take.
+                    // Delivery gaps already account for lost live data.
+                    // Only backfill loss calls for a walk discard.
+                    retired.push(entry.id.clone());
+                    return false;
+                }
                 if matches!(entry.stream, PublicationStream::Backfill(..))
                     && entry.undeliverable(min_live)
                 {

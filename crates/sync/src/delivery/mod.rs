@@ -1471,8 +1471,8 @@ impl ChangeDelivery {
         }
     }
 
-    /// A receiver is gone: destroy it, unregister it, and retire every published
-    /// backfill batch no remaining receiver can reach - all under one lock.
+    /// Destroy and unregister the receiver under one lock, retiring backfill
+    /// batches and unread live checkpoints that no remaining receiver can reach.
     ///
     /// Drop the transport here, before the sweep decides. This returns any
     /// unread queue permits and prevents a publication from counting a departing
@@ -2202,8 +2202,8 @@ impl ChangesReceiver {
         event
     }
 
-    /// Record this receiver's read of the batch, so its backfill lane capacity
-    /// comes back once every reader that could still be holding it has read it.
+    /// Record a live token leaving the queue or a backfill read returning
+    /// capacity once all eligible readers have read the batch.
     ///
     /// This is separate from releasing the numbered queue slot. The ledger
     /// charges a backfill page while any eligible numbered receiver still
@@ -2212,7 +2212,10 @@ impl ChangesReceiver {
         let Some((_, seq)) = &self.subscription else {
             return;
         };
-        if !matches!(event.checkpoint, Some(Checkpoint::Backfill(_))) {
+        if !matches!(
+            event.checkpoint,
+            Some(Checkpoint::Backfill(_) | Checkpoint::Change(_))
+        ) {
             return;
         }
         if let (Some(coverage), Some(publication)) = (&self.coverage, &event.publication) {
