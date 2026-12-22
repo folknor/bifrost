@@ -89,6 +89,7 @@ impl PropSet for AddressBookProps {
 #[derive(Default)]
 struct ContactProps {
     is_collection: bool,
+    ctag: Option<String>,
     etag: Option<String>,
     content_type: Option<String>,
     address_data: Option<String>,
@@ -97,6 +98,7 @@ struct ContactProps {
 impl PropSet for ContactProps {
     fn commit_from(&mut self, staged: Self) {
         self.is_collection |= staged.is_collection;
+        commit_if_present(&mut self.ctag, staged.ctag);
         commit_if_present(&mut self.etag, staged.etag);
         commit_if_present(&mut self.content_type, staged.content_type);
         commit_if_present(&mut self.address_data, staged.address_data);
@@ -121,6 +123,12 @@ fn mark_collection(name: &XmlName, stack: &[XmlName], parts: &mut ResponseParts<
     {
         parts.marker_mut().is_collection = true;
     }
+}
+
+fn selected_collection(href: &str, (requested, effective): (&str, &str)) -> bool {
+    let resolved = resolve_href(effective, href);
+    bifrost_dav_core::same_dav_url(&resolved, requested)
+        || bifrost_dav_core::same_dav_url(&resolved, effective)
 }
 
 #[derive(Default)]
@@ -211,15 +219,11 @@ impl MultiStatusSink for AddressBookSink<'_> {
             return;
         };
         // A short-circuit needs the selected collection's own validator.
-        if let Some((requested, effective)) = self.selected
+        if let Some(selected) = self.selected
             && let Some(ctag) = &props.ctag
+            && selected_collection(href, selected)
         {
-            let resolved = resolve_href(effective, href);
-            if bifrost_dav_core::same_dav_url(&resolved, requested)
-                || bifrost_dav_core::same_dav_url(&resolved, effective)
-            {
-                self.selected_ctag = Some(ctag.clone());
-            }
+            self.selected_ctag = Some(ctag.clone());
         }
         if !props.is_addressbook && !props.is_directory {
             return;
@@ -253,15 +257,17 @@ pub(crate) fn parse_addressbook_discovery(
 }
 
 #[derive(Default)]
-struct ContactListingSink {
+struct ContactListingSink<'a> {
     listing: CardDavContactListing,
+    selected: Option<(&'a str, &'a str)>,
+    selected_ctag: Option<String>,
     /// Set only for a filtered REPORT's 207, where the request URI's own
     /// result-limit marker is read; `None` for a PROPFIND.
     query_request_url: Option<String>,
     match_limited: bool,
 }
 
-impl MultiStatusSink for ContactListingSink {
+impl MultiStatusSink for ContactListingSink<'_> {
     type Props = ContactProps;
 
     fn element(
@@ -288,6 +294,10 @@ impl MultiStatusSink for ContactListingSink {
             && name.is(DAV_NAMESPACE, "getcontenttype")
         {
             parts.staged_mut().content_type = trimmed(text);
+        } else if parent.is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
+            && name.is(CALENDAR_SERVER_NAMESPACE, "getctag")
+        {
+            parts.staged_mut().ctag = trimmed(text);
         }
     }
 
@@ -298,6 +308,15 @@ impl MultiStatusSink for ContactListingSink {
             .is_some_and(|url| parts.is_result_limit_marker(url, resolve_href))
         {
             self.match_limited = true;
+            return;
+        }
+        if let Some(selected) = self.selected
+            && let Some(href) = parts.href()
+            && let Some(ctag) = &parts.props().ctag
+            && !parts.response_refused()
+            && selected_collection(href, selected)
+        {
+            self.selected_ctag = Some(ctag.clone());
             return;
         }
         if let Some(href) = parts.entry_href() {
@@ -314,9 +333,19 @@ impl MultiStatusSink for ContactListingSink {
 pub(crate) fn parse_propfind_contacts(
     xml: &str,
 ) -> Result<CardDavContactListing, MultistatusError> {
-    let mut sink = ContactListingSink::default();
+    parse_contact_listing(xml, None).map(|(listing, _)| listing)
+}
+
+pub(crate) fn parse_contact_listing(
+    xml: &str,
+    selected: Option<(&str, &str)>,
+) -> Result<(CardDavContactListing, Option<String>), MultistatusError> {
+    let mut sink = ContactListingSink {
+        selected,
+        ..ContactListingSink::default()
+    };
     parse_multistatus(xml, &mut sink)?;
-    Ok(sink.listing)
+    Ok((sink.listing, sink.selected_ctag))
 }
 
 /// A filtered `addressbook-query` 207, reading the request URI's result-limit

@@ -338,11 +338,13 @@ meeting reported deleted.
 
 ### Establishment and polling
 
-`establish_initial_cursor` reads the collection `sync-token` with a depth-0
-PROPFIND and builds a hybrid cursor from that token and a sorted href and etag
-snapshot of the filtered listing. Inventory and tokenless polling use the same
-collection-scoped read, never a home listing. Overlapping establishments use
-the shared seeds
+`establish_initial_cursor`, inventory and tokenless polling read the collection
+`sync-token` with a depth-0 PROPFIND before listing event hrefs and etags.
+When a complete listing has a candidate token, a second depth-0 read must
+confirm it. If the token changes or disappears, the cursor keeps the sorted
+snapshot without a token and the next poll lists again. Otherwise an event
+added after the first read and deleted before the next poll could stay on the
+calendar indefinitely. Overlapping establishments use the shared seeds
 ([dav-core/collection.md](../dav-core/collection.md#establishment-seeds)).
 
 `changes_stream` uses `sync-collection` when the cursor has a token, with
@@ -369,11 +371,14 @@ says the server returned part of the change set and the accompanying token
 records that progress, a valid continuation point. `changes_stream` drains a
 truncated result by re-issuing with each returned token until one comes back
 untruncated, bounded by `SYNC_TRUNCATION_ROUNDS` and stopped early if the
-token repeats; the last valid token is kept either way. A report with refused
-members keeps the last token before the refusal and stops draining, so the
-next poll retries the missing ground. A successful report omitting its
-required token emits a warning and keeps the previous token (replay and
-dedupe stay correct).
+token repeats. At the cap the next poll resumes from the last confirmed token.
+
+An incomplete REPORT, a refused member or a missing token stops the drain.
+A missing token also triggers a warning. If that round changed the snapshot,
+the cursor keeps the changes and drops the token so the next poll compares
+a full listing. The same rule applies if the server repeats the input token
+despite reporting changes. A round that changed nothing can retry from its
+input token.
 
 An expired token, reported as 403 whose `DAV:error` document names
 `DAV:valid-sync-token` (read structurally, see
@@ -388,8 +393,9 @@ Without a token, polling diffs snapshots under the shared observation
 decisions, refreshing the token with a depth-0 `sync-token` PROPFIND. A live
 poll certifies a checkpoint-bearing `CaughtUp` after a successful,
 untruncated sync REPORT with a usable token (quiet responses included) or a
-complete tokenless listing; refusals, missing tokens and an unfinished drain
-yield no frontier. A rebaseline requires the VEVENT-filtered listing; when the
+complete tokenless listing. Refusals, a token change during the listing, a
+missing REPORT token and an unfinished drain yield no frontier.
+A rebaseline requires the VEVENT-filtered listing; when the
 collection has a token, reads before and after the listing must agree, so
 continuation from the earlier token covers every repair sighting. A refused
 filter or a moving token terminates the attempt. Without a token the

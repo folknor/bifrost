@@ -34,7 +34,7 @@ The crate's modules:
   bodies, and the directory guard it installs.
 - `parse.rs`: the `PropSet`s `AddressBookProps` (`<addressbook/>`,
   `<directory/>`, privilege markers, `displayname`, `getctag`) and
-  `ContactProps` (`<collection/>`, `getetag`, `getcontenttype`,
+  `ContactProps` (`<collection/>`, `getetag`, `getctag`, `getcontenttype`,
   `address-data`). `CardDavFailedResource` and `MultigetOutcome` alias the
   shared types. An `<addressbook/>` counts only inside `<resourcetype>`, as
   CalDAV's `<calendar/>` does, so one named inside `<D:owner>` or an extension
@@ -406,7 +406,7 @@ an advertised directory used as the home is also incomplete, because personal
 enumeration is skipped.
 
 `establish_initial_cursor` builds a hybrid cursor from the book URL, the
-collection `getctag` when present, and a sorted href and etag snapshot.
+confirmed collection `getctag` when available, and a sorted href and etag snapshot.
 `contact_snapshot` takes a `CtagSource`: `Collection` reads the selected
 collection at depth 0, asking for `getctag` and `resourcetype` so a directory
 marker reaches the guard before the listing is sent, and `Known` spends no
@@ -415,14 +415,16 @@ with one book, not the home. Overlapping establishments use the shared seeds.
 
 `changes_stream` first runs a ctag short-circuit: a depth-0 `getctag`
 PROPFIND (`collection_ctag`), issued whether or not the prior cursor had a
-ctag. A match emits an empty batch and carries the cursor; otherwise the
-known ctag goes to the snapshot as `CtagSource::Known` (the poll resolves the
-ctag at most once, so a changed-ctag poll costs two round trips), and the poll
-diffs hrefs and etags under the shared observation decisions. A server that
-omits the tag leaves `None` and falls through to the listing. An initial
-snapshot with refused members has no ctag, so polls repeat the listing rather
-than short-circuiting; an incomplete poll keeps its prior ctag and retries
-while the remote ctag differs. CardDAV has no `sync-collection` lane.
+ctag. A match emits an empty batch and keeps the cursor. Otherwise the poll
+passes the probe result as `CtagSource::Known` and compares hrefs and etags
+under the [shared observation rules](dav-core/collection.md#observation-decisions).
+CardDAV has no `sync-collection` lane.
+
+When the probe returns a ctag, the depth-1 listing also requests `getctag`.
+Only a matching value on the book itself confirms the tag. A missing or
+different value leaves the complete snapshot without a ctag. This keeps a
+changed-book poll at two round trips and prevents a later matching probe
+from hiding the deletion of a contact first seen after the earlier probe.
 
 A live poll certifies a checkpoint-bearing `CaughtUp` after a fresh matching
 ctag or a complete listing and diff; refusals and empty listings the diff

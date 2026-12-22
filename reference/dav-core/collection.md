@@ -282,9 +282,11 @@ only a complete observation advances the token:
   user from losing a collection after a transient empty answer. A genuine
   delete-all is therefore never reported on this polling lane: it is
   indistinguishable on the wire.
-- **Refused members**: a failed href is preserved, never destroyed. An
-  initial snapshot with refused members carries no token, so the next poll
-  repeats the listing.
+- **Refused members**: the diff preserves failed hrefs. An initial partial
+  snapshot has no token. A later partial listing can keep the previous token
+  only if the preserved snapshot still matches the previous entries.
+  Otherwise the next poll must list again to catch changes to members first
+  seen beside a refusal.
 - **Unreadable refusals**: reported per resource as not fetched, never as an
   empty success, with the local copy kept.
 - **Spelling changes**: the diff and failed-href guard index `DavHrefKey`, so

@@ -20,7 +20,7 @@ use http::header::ETAG;
 use crate::CardDavConfig;
 use crate::parse::{
     AddressBookCollection, CardDavContactListing, CardDavFetchedVCard, CardDavMultigetReport,
-    parse_addressbook_discovery, parse_collection_metadata, parse_propfind_contacts, resolve_href,
+    parse_addressbook_discovery, parse_collection_metadata, parse_contact_listing, resolve_href,
 };
 
 #[derive(Debug)]
@@ -348,31 +348,44 @@ impl CardDavClient {
         Ok(ctag)
     }
 
-    /// Depth-1 contact PROPFIND returning both the committed entries and
-    /// the hrefs the server reported *failed* within the 207, so the
-    /// snapshot diff can preserve transiently-failed resources rather
-    /// than destroying them (brick 7).
-    pub(crate) async fn list_contacts_listing(
+    /// Depth-1 contact PROPFIND with refused hrefs for snapshot preservation.
+    /// A sync probe's ctag comes back only if the listing confirms it.
+    pub(crate) async fn contact_listing(
         &self,
         addressbook_url: &str,
         operation: AccountOperation,
-    ) -> Result<CardDavContactListing, AccountError> {
+        ctag: Option<String>,
+    ) -> Result<(CardDavContactListing, Option<String>), AccountError> {
+        let body = if ctag.is_some() {
+            PROPFIND_SNAPSHOT
+        } else {
+            PROPFIND_CONTACTS
+        };
         let response = self
             .dav
             .propfind_raw(
                 addressbook_url,
                 bifrost_dav_core::Depth::One,
-                PROPFIND_CONTACTS,
+                body,
                 operation,
             )
             .await?;
-        let mut listing = parse_propfind_contacts(&response.text)
+        let selected = ctag
+            .as_ref()
+            .map(|_| (addressbook_url, response.url.as_str()));
+        let (mut listing, listed_ctag) = parse_contact_listing(&response.text, selected)
             .map_err(|error| parse_error(operation, format!("contact list: {error}")))?;
         listing.resolve_hrefs_with(&response.url, CardDavDialect::resolve_href);
         if let Some(error) = listing.failure::<CardDavDialect>(operation) {
             return Err(error);
         }
-        Ok(listing)
+        // A contact can appear after the probe and disappear before the
+        // next one, restoring the original ctag. Only the collection's
+        // own property in the member listing can confirm that tag.
+        Ok((
+            listing,
+            ctag.filter(|tag| Some(tag) == listed_ctag.as_ref()),
+        ))
     }
 
     pub(crate) async fn fetch_vcards(
@@ -722,6 +735,16 @@ const PROPFIND_CTAG: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <D:propfind xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\" xmlns:CS=\"http://calendarserver.org/ns/\">\n\
   <D:prop>\n\
     <D:resourcetype/>\n\
+    <CS:getctag/>\n\
+  </D:prop>\n\
+</D:propfind>";
+
+const PROPFIND_SNAPSHOT: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<D:propfind xmlns:D=\"DAV:\" xmlns:CS=\"http://calendarserver.org/ns/\">\n\
+  <D:prop>\n\
+    <D:resourcetype/>\n\
+    <D:getetag/>\n\
+    <D:getcontenttype/>\n\
     <CS:getctag/>\n\
   </D:prop>\n\
 </D:propfind>";
@@ -1565,17 +1588,7 @@ mod tests {
         );
     }
 
-    /// A poll-path snapshot spends the depth-0 ctag request and the depth-1
-    /// contact listing, and never re-lists the address book home.
-    ///
-    /// `CtagSource::Known` is what makes that true: the poll already asked the
-    /// collection for its ctag in order to decide whether to short-circuit, so
-    /// re-deriving the same value from a depth-1 PROPFIND over the home cost a
-    /// third round trip - one that grows with the number of address books
-    /// rather than staying a single collection wide. CalDAV's `event_snapshot`
-    /// has taken the cheap path for a while; this is the CardDAV twin catching
-    /// up, and the assertion is written against the transcript so the two
-    /// cannot drift back apart silently.
+    /// The depth-1 listing confirms the depth-0 probe without a home request.
     #[tokio::test]
     async fn poll_snapshot_never_relists_the_address_book_home() {
         let multistatus = |body: &str| DavResponse {
@@ -1613,7 +1626,14 @@ mod tests {
         assert_eq!(ctag.as_deref(), Some("ctag-7"));
 
         let script = dav_script([multistatus(
-            r#"<D:multistatus xmlns:D="DAV:">
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:CS="http://calendarserver.org/ns/">
+  <D:response>
+    <D:href>/books/ada/personal/</D:href>
+    <D:propstat>
+      <D:prop><D:resourcetype><D:collection/></D:resourcetype><CS:getctag>ctag-7</CS:getctag></D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
   <D:response>
     <D:href>/books/ada/personal/one.vcf</D:href>
     <D:propstat>
@@ -1635,10 +1655,10 @@ mod tests {
         .await
         .expect("snapshot");
 
-        // The known ctag survived into the snapshot without being refetched.
         assert_eq!(snapshot.token.as_deref(), Some("ctag-7"));
 
         let requests = transcripts(&script);
+        assert!(requests[0].body.contains("<CS:getctag/>"));
         assert_eq!(
             requests.len(),
             1,
@@ -2276,10 +2296,11 @@ mod tests {
         let client =
             CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
 
-        let listing = client
-            .list_contacts_listing(
+        let (listing, _) = client
+            .contact_listing(
                 "https://dav.example.test/addressbook",
                 AccountOperation::ContactsList,
+                None,
             )
             .await
             .expect("redirected listing succeeds");

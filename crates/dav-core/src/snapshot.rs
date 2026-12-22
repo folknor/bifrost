@@ -214,14 +214,22 @@ impl Observed {
 pub struct Observation {
     pub complete: bool,
     pub pending: Vec<String>,
+    retry_from_previous: bool,
 }
 
 impl Observation {
-    /// An incomplete observation must be retried from the prior token. With no
-    /// prior token, keep snapshot polling until the missing ground is observed.
+    /// Retry an incomplete listing from the prior token only if the snapshot
+    /// stayed unchanged. Otherwise a matching ctag can hide the deletion
+    /// of a contact the user first saw beside a refused member.
     #[must_use]
     pub fn advance_token(&self, previous: Option<String>, next: Option<String>) -> Option<String> {
-        if self.complete { next } else { previous }
+        if self.complete {
+            next
+        } else if self.retry_from_previous {
+            previous
+        } else {
+            None
+        }
     }
 }
 
@@ -244,9 +252,10 @@ pub fn preserve_unobserved_entries(
     current_failed: &[String],
 ) -> Observation {
     let observed = Observed::new(previous, current, current_failed);
-    let observation = Observation {
+    let mut observation = Observation {
         complete: observed.complete,
         pending: current_failed.to_vec(),
+        retry_from_previous: observed.empty,
     };
     if observed.empty {
         current.clear();
@@ -292,6 +301,7 @@ pub fn preserve_unobserved_entries(
     // an enterprise user's calendar event or contact.
     let mut seen = HashSet::new();
     current.retain(|entry| seen.insert(dav_href_key(&entry.uri)));
+    observation.retry_from_previous = !observation.complete && current == previous;
     observation
 }
 
@@ -762,16 +772,20 @@ mod tests {
     #[test]
     fn only_complete_observations_advance_tokens() {
         let previous = vec![entry("/c/a", Some("old"))];
-        for (mut current, failed) in [
-            (Vec::new(), Vec::new()),
-            (vec![entry("/c/b", Some("new"))], vec!["/c/a".to_string()]),
+        for (mut current, failed, retained) in [
+            (Vec::new(), Vec::new(), Some("old".into())),
+            (
+                vec![entry("/c/b", Some("new"))],
+                vec!["/c/a".to_string()],
+                None,
+            ),
         ] {
             let observation = preserve_unobserved_entries(&previous, &mut current, &failed);
             assert!(!observation.complete);
             assert_eq!(observation.pending, failed);
             assert_eq!(
                 observation.advance_token(Some("old".into()), Some("new".into())),
-                Some("old".into())
+                retained
             );
             assert_eq!(observation.advance_token(None, Some("new".into())), None);
         }

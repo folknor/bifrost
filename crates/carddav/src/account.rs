@@ -418,7 +418,7 @@ impl CardDavAccount {
         addressbook: &str,
         operation: AccountOperation,
     ) -> Result<HrefQuery, AccountError> {
-        let listing = client.list_contacts_listing(addressbook, operation).await?;
+        let (listing, _) = client.contact_listing(addressbook, operation, None).await?;
         let mut candidates = HrefQuery::default();
         extend_candidates(&mut candidates, listing);
         Ok(candidates)
@@ -512,8 +512,8 @@ impl CardDavAccount {
             CtagSource::Collection => client.collection_ctag(addressbook, operation).await?,
             CtagSource::Known(ctag) => ctag,
         };
-        let listing = client.list_contacts_listing(addressbook, operation).await?;
-        Kernel::snapshot_from_listing(addressbook, ctag, listing, operation)
+        let (listing, confirmed) = client.contact_listing(addressbook, operation, ctag).await?;
+        Kernel::snapshot_from_listing(addressbook, confirmed, listing, operation)
     }
 }
 
@@ -1662,7 +1662,7 @@ fn contains(value: &str, needle: &str) -> bool {
 }
 
 /// Poll the collection token once. An unchanged ctag needs no member listing;
-/// an incomplete observation retains the old token for a later retry.
+/// a changed snapshot needs a ctag confirmed by a complete listing.
 async fn changes_from_cursor(
     client: &CardDavClient,
     previous: &ContactSnapshot,
@@ -1767,6 +1767,77 @@ mod tests {
 <D:getetag>\"{name}\"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status>\
 </D:propstat></D:response>"
         )
+    }
+
+    fn book_ctag(value: &str) -> String {
+        format!(
+            r#"<D:response xmlns:CS="http://calendarserver.org/ns/">
+            <D:href>/books/</D:href><D:propstat><D:prop>
+            <D:resourcetype><D:collection/></D:resourcetype><CS:getctag>{value}</CS:getctag>
+            </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#
+        )
+    }
+
+    async fn check_transient_contact(partial: bool) {
+        let response = |members: &[String]| book_multistatus(book_document(members));
+        let a = "https://dav.example.test/books/a.vcf";
+        let b = "https://dav.example.test/books/b.vcf";
+        let previous = ContactSnapshot {
+            collection_url: "https://dav.example.test/books/".into(),
+            token: partial.then(|| "old".into()),
+            entries: vec![SnapshotEntry {
+                uri: a.into(),
+                etag: Some("a".into()),
+            }],
+            failed_hrefs: Vec::new(),
+        };
+        let script = dav_script([
+            response(&[book_ctag(if partial { "new" } else { "old" })]),
+            response(&[
+                book_ctag("new"),
+                if partial {
+                    refused_vcard("a")
+                } else {
+                    listed_vcard("a")
+                },
+                listed_vcard("b"),
+            ]),
+        ]);
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let (current, changes, complete) = changes_from_cursor(&client, &previous).await.unwrap();
+        assert!(matches!(changes.as_slice(), [Change::ObjectChange(change)]
+            if change.id.0 == b && change.kind == ObjectChangeKind::Created));
+        let cursor = Kernel::cursor_from_snapshot(CursorScope::Type(ObjectType::Contact), &current);
+        let saved = Kernel::decode_snapshot(&cursor).unwrap();
+
+        // A content-derived ctag can match again after b disappears.
+        let script = dav_script([
+            response(&[book_ctag("old")]),
+            response(&[book_ctag("old"), listed_vcard("a")]),
+        ]);
+        let client =
+            CardDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let (next, changes, caught_up) = changes_from_cursor(&client, &saved).await.unwrap();
+        assert!(
+            matches!(changes.as_slice(), [Change::ObjectChange(change)]
+            if change.id.0 == b && change.kind == ObjectChangeKind::Destroyed),
+            "{changes:?}"
+        );
+        assert_eq!(complete, !partial);
+        assert!(saved.token.is_none());
+        assert!(caught_up);
+        assert_eq!(next.token.as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn transient_contact_beside_a_refusal_is_reconciled() {
+        check_transient_contact(true).await;
+    }
+
+    #[tokio::test]
+    async fn transient_contact_during_ctag_acquisition_is_reconciled() {
+        check_transient_contact(false).await;
     }
 
     #[tokio::test]
@@ -3281,6 +3352,7 @@ mod tests {
     #[tokio::test]
     async fn an_initial_partial_snapshot_does_not_seed_a_ctag() {
         let script = dav_script([book_multistatus(book_document(&[
+            book_ctag("new"),
             listed_vcard("a"),
             refused_vcard("b"),
         ]))]);

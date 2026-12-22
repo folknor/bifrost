@@ -382,11 +382,13 @@ impl CalDavAccount {
         })
     }
 
+    /// The second result tells the live poll whether the token stayed
+    /// stable. A listing without a token still qualifies for snapshot sync.
     async fn event_snapshot(
         client: &CalDavClient,
         calendar: &str,
         operation: AccountOperation,
-    ) -> Result<EventSnapshot, AccountError> {
+    ) -> Result<(EventSnapshot, bool), AccountError> {
         let sync_token = client.collection_sync_token(calendar, operation).await?;
         // VEVENT-filtered, not the bare depth-1 PROPFIND: a VTODO or VJOURNAL
         // sharing the collection would otherwise enter the event snapshot and be
@@ -395,7 +397,16 @@ impl CalDavAccount {
         let listing = client
             .list_event_hrefs_filtered(calendar, operation)
             .await?;
-        Kernel::snapshot_from_listing(calendar, sync_token, listing, operation)
+        let mut snapshot = Kernel::snapshot_from_listing(calendar, sync_token, listing, operation)?;
+        // A meeting added after the first read and deleted before the next
+        // poll can be absent from both ends of a delta. Keep the sighting
+        // but require a listing to reconcile it if the token moved.
+        let stable = snapshot.token.is_none()
+            || client.collection_sync_token(calendar, operation).await? == snapshot.token;
+        if !stable {
+            snapshot.token = None;
+        }
+        Ok((snapshot, stable))
     }
 }
 
@@ -464,7 +475,9 @@ impl Account for CalDavAccount {
         let fetch: SnapshotFetch = Arc::new(move |collection: String| {
             let client = Arc::clone(&client);
             Box::pin(async move {
-                Self::event_snapshot(&client, &collection, AccountOperation::EstablishCursor).await
+                Self::event_snapshot(&client, &collection, AccountOperation::EstablishCursor)
+                    .await
+                    .map(|(snapshot, _)| snapshot)
             })
         });
         let seeds = Arc::clone(&self.seeds);
@@ -484,7 +497,9 @@ impl Account for CalDavAccount {
             self.calendar_urls.clone(),
             tally,
             move |collection| async move {
-                Self::event_snapshot(&client, &collection, AccountOperation::SyncInventory).await
+                Self::event_snapshot(&client, &collection, AccountOperation::SyncInventory)
+                    .await
+                    .map(|(snapshot, _)| snapshot)
             },
         )
     }
@@ -1672,16 +1687,6 @@ fn default_collection_url(collections: &[crate::parse::CalendarCollection]) -> O
 
 /// Poll for changes, preferring the RFC 6578 `sync-collection` REPORT and
 /// falling back to a full listing plus snapshot diff when no token is held.
-///
-/// Two accepted gaps, recorded so neither is re-filed as untouched work. The
-/// token-RETENTION path below - a response that omits the required `sync-token`,
-/// where the previous token is kept so the next poll re-asks from the same
-/// point rather than silently restarting coverage - has no direct test; it is
-/// covered only incidentally through the drain tests. And the omission itself
-/// is reported LOG-ONLY: a server violating the RFC this way is not surfaced to
-/// the consumer as an error, because retaining the token is the correct and
-/// lossless response and there is nothing for a caller to do about it. Raising
-/// it would fail a poll that in fact lost nothing.
 async fn changes_from_cursor(
     client: &CalDavClient,
     previous: &EventSnapshot,
@@ -1696,13 +1701,21 @@ async fn changes_from_cursor(
         // itself and a token that represents that partial progress. The token
         // is still a valid continuation point, so stopping here would leave
         // changes for the next poll rather than lose them. Drain now to reduce
-        // that latency; the round cap and same-token stop remain safe because
-        // either leaves the last valid token available for the next poll.
+        // that latency. At the cap the next poll resumes at the last
+        // confirmed token.
         for _ in 0..SYNC_TRUNCATION_ROUNDS {
             let report = client.sync_events(&previous.collection_url, &token).await?;
             let truncated = report.truncated;
             let next_token = report.sync_token;
-            changes.extend(apply_sync_report(&mut current, report.entries));
+            let round = apply_sync_report(&mut current, report.entries);
+            // Only this round's successor can cover its changes. Otherwise
+            // a delta from the old token can omit a newly seen meeting that
+            // disappears, leaving it on the user's calendar indefinitely.
+            let changed = !round.is_empty();
+            if changed {
+                current.token = None;
+                changes.extend(round);
+            }
             if report.incomplete {
                 break;
             }
@@ -1710,17 +1723,16 @@ async fn changes_from_cursor(
                 tracing::warn!(
                     target: "bifrost_caldav::sync",
                     calendar = %previous.collection_url,
-                    "sync-collection response omitted the required sync-token; retaining the previous token"
+                    "sync-collection response omitted the required sync-token"
                 );
                 break;
             };
             let observation =
                 preserve_unobserved_entries(&[], &mut current.entries, &current.failed_hrefs);
-            current.token =
-                observation.advance_token(current.token.take(), Some(next_token.clone()));
-            if !observation.complete {
+            if !observation.complete || (changed && next_token == token) {
                 break;
             }
+            current.token = Some(next_token.clone());
             if !truncated {
                 return Ok((current, changes, true));
             }
@@ -1739,13 +1751,13 @@ async fn changes_from_cursor(
         }
         return Ok((current, changes, false));
     }
-    let mut current = CalDavAccount::event_snapshot(
+    let (mut current, stable) = CalDavAccount::event_snapshot(
         client,
         &previous.collection_url,
         AccountOperation::SyncChanges,
     )
     .await?;
-    let complete = current.preserve_unobserved(previous);
+    let complete = current.preserve_unobserved(previous) && stable;
     let changes = current.changes_from(previous);
     Ok((current, changes, complete))
 }
@@ -2913,13 +2925,9 @@ mod tests {
                     body: "<D:error xmlns:D=\"DAV:\"><D:valid-sync-token/></D:error>".into(),
                     ..cal_multistatus(String::new())
                 },
-                cal_multistatus(wrap(&[concat!(
-                    "<D:response><D:href>/cal/</D:href><D:propstat><D:prop>",
-                    "<D:sync-token>fresh</D:sync-token></D:prop>",
-                    "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",
-                )
-                .into()])),
+                calendar_token("fresh"),
                 cal_multistatus(wrap(&[queried("one")])),
+                calendar_token("fresh"),
             ]);
             let client = CalDavClient::with_account_net(
                 "https://dav.example.test",
@@ -2973,7 +2981,7 @@ mod tests {
                 Kernel::decode_snapshot(&fresh).unwrap().token.as_deref(),
                 Some("fresh")
             );
-            assert_eq!(transcripts(&script).len(), 3);
+            assert_eq!(transcripts(&script).len(), 4);
         }
     }
 
@@ -5349,7 +5357,7 @@ mod tests {
         let script = dav_script([home, cal_multistatus(wrap(&[queried("a"), refused("b")]))]);
         let client =
             CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
-        let snapshot = CalDavAccount::event_snapshot(
+        let (snapshot, _) = CalDavAccount::event_snapshot(
             &client,
             "https://dav.example.test/cal/",
             AccountOperation::SyncChanges,
@@ -5363,12 +5371,85 @@ mod tests {
         assert_eq!(requests[0].headers["Depth"], "0");
     }
 
-    fn repair_sync_token(value: &str) -> DavResponse {
+    fn calendar_token(value: &str) -> DavResponse {
         cal_multistatus(wrap(&[format!(
             "<D:response><D:href>/cal/</D:href><D:propstat><D:prop>\
 <D:sync-token>{value}</D:sync-token></D:prop><D:status>HTTP/1.1 200 OK</D:status>\
 </D:propstat></D:response>"
         )]))
+    }
+
+    async fn check_transient_event(token: Option<&str>, responses: Vec<DavResponse>) {
+        let calendar = "https://dav.example.test/cal/";
+        let b = "https://dav.example.test/cal/b.ics";
+        let mut previous = event_snapshot_with(&["https://dav.example.test/cal/a.ics"]);
+        previous.collection_url = calendar.into();
+        previous.entries[0].etag = Some("a".into());
+        previous.token = token.map(str::to_owned);
+        let script = dav_script(responses);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let (current, changes, complete) = changes_from_cursor(&client, &previous).await.unwrap();
+        assert!(matches!(changes.as_slice(), [Change::ObjectChange(change)]
+            if change.id.0 == b && change.kind == ObjectChangeKind::Created));
+        let cursor = Kernel::cursor_from_snapshot(folder_scope(), &current);
+        let saved = Kernel::decode_snapshot(&cursor).unwrap();
+
+        // The event was absent both at the old token and now. A delta
+        // from that token can be empty even though the listing lost b.
+        let script = if saved.token.is_some() {
+            dav_script([cal_multistatus(wrap(&[
+                "<D:sync-token>final</D:sync-token>".into(),
+            ]))])
+        } else {
+            dav_script([
+                calendar_token("final"),
+                cal_multistatus(wrap(&[queried("a")])),
+                calendar_token("final"),
+            ])
+        };
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let (next, changes, caught_up) = changes_from_cursor(&client, &saved).await.unwrap();
+        assert!(
+            matches!(changes.as_slice(), [Change::ObjectChange(change)]
+            if change.id.0 == b && change.kind == ObjectChangeKind::Destroyed),
+            "{changes:?}"
+        );
+        assert!(!complete);
+        assert!(caught_up);
+        assert_eq!(next.token.as_deref(), Some("final"));
+    }
+
+    #[tokio::test]
+    async fn transient_event_beside_a_refusal_is_reconciled() {
+        check_transient_event(
+            Some("old"),
+            vec![cal_multistatus(wrap(&[
+                queried("b"),
+                refused("a"),
+                "<D:sync-token>new</D:sync-token>".into(),
+            ]))],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn transient_event_during_token_acquisition_is_reconciled() {
+        check_transient_event(
+            None,
+            vec![
+                calendar_token("old"),
+                cal_multistatus(wrap(&[queried("a"), queried("b")])),
+                calendar_token("new"),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn transient_event_without_a_successor_token_is_reconciled() {
+        check_transient_event(Some("old"), vec![cal_multistatus(wrap(&[queried("b")]))]).await;
     }
 
     #[tokio::test]
@@ -5378,7 +5459,7 @@ mod tests {
         let b = "https://dav.example.test/cal/b.ics";
         for with_token in [false, true] {
             let token = if with_token {
-                repair_sync_token("repair")
+                calendar_token("repair")
             } else {
                 home_listing()
             };
@@ -5466,9 +5547,9 @@ mod tests {
     async fn rebaseline_terminates_when_the_token_moves_during_listing() {
         let calendar = "https://dav.example.test/cal/";
         let script = dav_script([
-            repair_sync_token("before-add"),
+            calendar_token("before-add"),
             cal_multistatus(wrap(&[queried("b")])),
-            repair_sync_token("after-add"),
+            calendar_token("after-add"),
         ]);
         let client = Arc::new(CalDavClient::with_account_net(
             "https://dav.example.test",
