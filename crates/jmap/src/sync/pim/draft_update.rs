@@ -103,7 +103,7 @@ pub(crate) fn draft_update(
         let mut added_parts = None;
         let mut spliced_blob = None;
         let mut attempt = 0;
-        let written = loop {
+        let (written, stamp) = loop {
             attempt += 1;
             let stored = read_stored(&mail, &source, header_only).await?;
             check_editable(&mail, &stored.email, &source, submission.as_ref(), OP).await?;
@@ -205,7 +205,7 @@ pub(crate) fn draft_update(
                 (None, None) => unreachable!("a nonempty edit has a writer"),
             };
             match outcome {
-                Ok(written) => break written,
+                Ok(written) => break (written, stamp),
                 Err(Write::Moved(error)) if attempt >= ATTEMPTS => {
                     return Err(to_acct_err(OP)(*error));
                 }
@@ -217,6 +217,12 @@ pub(crate) fn draft_update(
         // of the original and whether the replacement was named.
         let verified = written.verified;
         let mut updated = retire(&mail, &source, written).await;
+        // An acknowledged save can lose both its usable id and its original
+        // Message-ID. Offer the keyword after retire rejects a reused id too,
+        // so the user can find the saved copy without repeating the edit.
+        if updated.draft.id().is_none() {
+            updated.recovery_keyword = Some(stamp.keyword.as_str().to_owned());
+        }
         // Every replacement reports the Message-ID it was written with.
         if let Some(message_id) = spliced_blob.map(|splice| splice.message_id).or(message_id) {
             updated = updated.written_with(message_id);

@@ -191,8 +191,8 @@ impl crate::test_wire::ServerDouble for DraftServer {
                         .as_str()
                         .is_some_and(|keyword| keyword.starts_with(REPLACEMENT_KEYWORD_PREFIX)) =>
                 {
-                    // Model a committed replacement whose Message-ID the
-                    // provider repaired before it lost or omitted the answer.
+                    // The provider repaired the Message-ID and kept the
+                    // keyword, whether or not the answer reached the client.
                     let create = self
                         .args("Email/import")
                         .into_iter()
@@ -683,6 +683,7 @@ async fn an_empty_patch_proves_the_draft_editable_and_writes_nothing() {
     let updated = update(&server, DraftPatch::default()).await.unwrap();
     assert_eq!(updated.draft.id(), Some(&handle("d1")));
     assert!(matches!(updated.original, OriginalDraft::EditedInPlace));
+    assert!(updated.recovery_keyword.is_none());
     assert_eq!(
         server.methods(),
         ["Email/get", "EmailSubmission/query", "Email/query"]
@@ -700,6 +701,17 @@ async fn a_replacement_answered_with_the_originals_id_is_not_adopted() {
     server.created_id = "d1";
     let updated = update(&server, subject_only()).await.unwrap();
     assert!(updated.draft.id().is_none(), "{updated:?}");
+    let imports = server.args("Email/import");
+    let entry = imports[0]["emails"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert_eq!(
+        updated.recovery_keyword.as_deref(),
+        Some(replacement_keyword(entry))
+    );
     assert!(matches!(
         updated.original,
         OriginalDraft::Retained { error: Some(_) }
@@ -830,6 +842,7 @@ async fn an_unverified_or_unnamed_replacement_keeps_the_original() {
         OriginalDraft::Retained { error: None }
     ));
     assert!(!updated.stored_as_written, "a repair is reported");
+    assert!(updated.recovery_keyword.is_none());
     assert!(server.args("Email/set").is_empty());
 
     // The verdict stands even when the repaired replacement is unnamed.
@@ -839,6 +852,12 @@ async fn an_unverified_or_unnamed_replacement_keeps_the_original() {
     let updated = update(&server, subject_only()).await.unwrap();
     assert!(updated.draft.id().is_none());
     assert!(!updated.stored_as_written, "{updated:?}");
+    assert!(matches!(
+        updated.original,
+        OriginalDraft::Retained { error: None }
+    ));
+    assert!(server.args("Email/set").is_empty());
+    assert_replacement_lookup(&server, updated.recovery_keyword.as_deref().unwrap()).await;
 
     server = DraftServer::new(stored_with_body());
     server.write = "unidentified";
@@ -851,6 +870,7 @@ async fn an_unverified_or_unnamed_replacement_keeps_the_original() {
         OriginalDraft::Retained { error: None }
     ));
     assert_eq!(server.args("Email/set").len(), 1, "no destroy");
+    assert_replacement_lookup(&server, updated.recovery_keyword.as_deref().unwrap()).await;
 }
 
 #[tokio::test]
@@ -943,9 +963,18 @@ fn uncertain_create_keyword(error: &AccountError) -> &str {
     keyword
 }
 
+async fn assert_replacement_lookup(server: &DraftServer, marker: &str) {
+    use bifrost_types::{LabelId, SearchFilter, SearchRequest};
+    let registry = Arc::new(crate::sync::registry::Registry::new(test_mail(server)));
+    let request = SearchRequest::filter(SearchFilter::Labeled(LabelId(marker.into())));
+    let page = super::super::search::search_messages(registry, request)
+        .await
+        .unwrap();
+    assert_eq!(page.items, [ObjectId(handle("d2").0)]);
+}
+
 #[tokio::test]
 async fn uncertain_replacement_lookup_survives_a_rewritten_message_id() {
-    use bifrost_types::{LabelId, SearchFilter, SearchRequest};
     for (method, key) in [("Email/import", "emails"), ("Email/set", "create")] {
         for write in ["lost", "omitted"] {
             let mut stored = stored_with_body();
@@ -967,12 +996,7 @@ async fn uncertain_replacement_lookup_survives_a_rewritten_message_id() {
             );
             assert_ne!(marker, old);
 
-            let registry = Arc::new(crate::sync::registry::Registry::new(test_mail(&server)));
-            let request = SearchRequest::filter(SearchFilter::Labeled(LabelId(marker.into())));
-            let page = super::super::search::search_messages(registry, request)
-                .await
-                .unwrap();
-            assert_eq!(page.items, [ObjectId(handle("d2").0)]);
+            assert_replacement_lookup(&server, marker).await;
         }
     }
 }

@@ -305,9 +305,8 @@ Gmail and Graph refuse a non-empty removal list with
 removes an inline image expects the saved draft to omit it. See
 [JMAP's draft edit rules](../jmap/send.md#attachment-and-inline-part-rules).
 
-`DraftUpdated::written_message_id` records the bare Message-ID used to write
-a replacement draft; in-place edits leave it unset. When a provider
-acknowledges the replacement without identifying it, use the Message-ID to
-look for a candidate. A search hit alone gives no authority to remove the
-original draft. See
+`DraftUpdated::written_message_id` records the bare Message-ID of a
+replacement draft. If JMAP acknowledges the save without a usable handle,
+`DraftUpdated::recovery_keyword` gives you a search key independent of that
+header. In-place edits leave both fields unset. See
 [JMAP's replacement rules](../jmap/send.md#retire-the-original).

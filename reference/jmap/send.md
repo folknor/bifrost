@@ -568,24 +568,27 @@ produced and never retried: a mismatch reads whether the original survives and
 reports it, because a stale copy in Drafts is better than deleting what
 another client just saved.
 
-A replacement write that may have landed has a `Blocking` uncertain `Created`
-record with the original draft as `Source` and a `TargetCorrelation::JmapKeyword`.
 Both writers add a fresh reserved keyword to the replacement in the create
-request. It persists on the Email, stays hidden from public flags, and is
-excluded when a later edit creates a new replacement. An Outlook user whose
-save went unanswered expects to recover the copy even if the server repaired
-its Message-ID.
+request. JMAP hides it from public flags and omits it from later
+replacements. An Outlook user expects to find the saved copy even if the
+server rewrote the Message-ID. Where you find the keyword depends on the
+save outcome.
+
+- If the write may have succeeded, the error has a `Blocking` uncertain
+  `Created` record with the original draft as `Source` and the keyword in
+  `TargetCorrelation::JmapKeyword`.
+- If the server acknowledged the save without a usable replacement id,
+  `DraftUpdated::recovery_keyword` contains the keyword. This includes an
+  answer that repeats the original id. Keep the original and never replay
+  the edit, even if the search finds nothing.
 
 Search for the keyword with `search_messages` and `SearchFilter::Labeled`.
 For a shared account, combine it with an `In` filter naming an owner-qualified
 mailbox that contains the draft. JMAP translates the label to the exact
-`hasKeyword` filter (RFC 8621 section 4.4.1). Treat a match as a candidate.
-A miss leaves the replay gate in force. Keyword retention through server
-repair is unverified against a live server.
-
-An acknowledged replacement still reports the Message-ID it was written with
-in `DraftUpdated::written_message_id`. If the replacement comes back unnamed
-and the server rewrote that header, a search using the written value can miss.
+`hasKeyword` filter (RFC 8621 section 4.4.1). A match identifies a candidate
+only and never authorizes deleting the original. A miss leaves the replay
+gate for an uncertain write in force. Keyword retention through server repair
+is unverified against a live server.
 
 Both write legs narrow their errors to
 non-idempotent, while `DraftUpdate` stays idempotent in the operation table

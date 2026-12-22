@@ -735,13 +735,16 @@ pub struct DraftUpdated {
     /// user the stored draft before sending it.
     pub stored_as_written: bool,
     /// The Message-ID (bare, no angle brackets) a replacement was written
-    /// with, set on every replacement and absent for an in-place edit. When
-    /// [`Self::draft`] is unidentified it is the one way to look the
-    /// replacement up. Positive lookup evidence only: a header search is a
-    /// text match, a server may rewrite the field (see
-    /// [`Self::stored_as_written`]), and a hit does not authorize removing
-    /// the original.
+    /// with, set on every replacement and absent for an in-place edit.
+    /// A header search can find candidates, but the server may rewrite
+    /// the field. Prefer [`Self::recovery_keyword`] when available.
     pub written_message_id: Option<String>,
+    /// The exact keyword JMAP wrote on a replacement it acknowledged
+    /// without a usable handle. Pass it as a [`crate::LabelId`] to
+    /// [`crate::SearchFilter::Labeled`] to look for the saved copy even
+    /// after a Message-ID rewrite. Neither lookup authorizes deleting the
+    /// original, and a miss never means the edit should be replayed.
+    pub recovery_keyword: Option<String>,
 }
 
 impl DraftUpdated {
@@ -752,6 +755,7 @@ impl DraftUpdated {
             original: OriginalDraft::EditedInPlace,
             stored_as_written: true,
             written_message_id: None,
+            recovery_keyword: None,
         }
     }
 
@@ -763,6 +767,7 @@ impl DraftUpdated {
             original,
             stored_as_written: true,
             written_message_id: None,
+            recovery_keyword: None,
         }
     }
 
