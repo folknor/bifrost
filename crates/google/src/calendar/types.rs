@@ -42,6 +42,9 @@ pub(crate) struct GoogleEvent {
     pub(crate) visibility: Option<String>,
     pub(crate) organizer: Option<GoogleOrganizer>,
     pub(crate) attendees: Option<Vec<GoogleAttendee>>,
+    // Only for write checks. Keep the serialized search cursor fingerprint stable.
+    #[serde(skip_serializing)]
+    pub(crate) attendees_omitted: Option<bool>,
     pub(crate) recurrence: Option<Vec<String>>,
     pub(crate) original_start_time: Option<GoogleEventTime>,
     /// The series an instance belongs to; absent on a one-off and a master.

@@ -389,7 +389,15 @@ inventing a mailbox would change the guest list.
 Google maps `optional` independently of `resource`. Both Location and
 Resource set the resource flag, which reads back as Resource. Google
 [only accepts that flag when adding the guest](https://developers.google.com/workspace/calendar/api/v3/reference/events).
-An update to an existing guest cannot change their booking kind.
+An organizer expects a saved booking to take effect, so `event_update`
+checks a nonempty guest list against the stored event before any move.
+
+The check matches mailboxes without regard to ASCII case and treats a
+missing `resource` flag as false. Conflicting flags for the same mailbox,
+`attendeesOmitted: true` or a guest without a usable mailbox cause
+`Unsupported(EventUpdate)`. You can add guests, change optional attendance
+or clear the list. After a move the client repeats the check on the move
+response and reports the committed move if the check fails.
 
 ### Moving an event between calendars
 
@@ -525,8 +533,8 @@ relocations and empty versioned patches are refused before I/O, and a rejected
 token is not refreshed and retried. `event_rsvp_if_version` reads the
 attendees but sends the caller's ETag, even if the GET returned a newer one,
 so a stale caller conflicts. Ordinary `event_rsvp` is unconditional and
-keeps that lost-update window; unversioned updates that read a snapshot (mode
-checks, start moves, recurrence writes) still send its etag as `If-Match`.
+keeps that lost-update window. Unversioned updates that read a snapshot
+send its ETag as `If-Match`, including updates with a nonempty guest list.
 
 ### Entity tags
 

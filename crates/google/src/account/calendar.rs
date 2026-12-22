@@ -12,7 +12,7 @@ use bifrost_types::{
     Application, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets,
     TargetRef, TargetRole,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -329,6 +329,10 @@ pub(crate) fn update(
         // `prepare_snapshot_patch`), which only the snapshot holds.
         let needs_snapshot = patch.changes_recurrence()
             || partial_mode.is_some()
+            || patch
+                .attendees
+                .as_ref()
+                .is_some_and(|guests| !guests.is_empty())
             || (has_field_patch && patch.start.is_some());
         let mut if_match = expected.clone();
         if needs_snapshot {
@@ -735,6 +739,11 @@ fn write_snapshot(
         && current.etag.as_deref() != Some(caller)
     {
         return Err(stale_caller_version(operation));
+    }
+    if let Some(guests) = checks.patch.attendees.as_deref()
+        && !guests.is_empty()
+    {
+        check_guest_resources(current, guests)?;
     }
     if let Some(requested) = checks.mode {
         match stored_all_day(current) {
@@ -1802,6 +1811,39 @@ fn google_event_from_patch(
             .availability
             .map(|availability| transparency(availability).to_string()),
     })
+}
+
+// Google ignores changes to `resource` after the first invitation. An
+// organizer expects a saved booking to take effect. Compare the wire flags
+// by mailbox as in RSVP, independent of guest order and optional attendance.
+fn check_guest_resources(
+    current: &GoogleEvent,
+    guests: &[GoogleAttendee],
+) -> Result<(), AccountError> {
+    if current.attendees_omitted == Some(true) {
+        return Err(unsupported_event_update(
+            "Google Calendar omitted guests needed to check their resource flags",
+        ));
+    }
+    let mut resources = HashMap::new();
+    for guest in current.attendees.iter().flatten().chain(guests) {
+        let email = guest.email.as_deref().unwrap_or_default().trim();
+        if email.is_empty() {
+            return Err(unsupported_event_update(
+                "Google Calendar guest has no mailbox to check the resource flag against",
+            ));
+        }
+        let resource = guest.resource.unwrap_or(false);
+        if resources
+            .insert(email.to_ascii_lowercase(), resource)
+            .is_some_and(|previous| previous != resource)
+        {
+            return Err(unsupported_event_update(
+                "Google Calendar cannot change an existing guest's resource flag",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn attendee_from_google(attendee: GoogleAttendee) -> Option<EventAttendee> {
@@ -5069,6 +5111,137 @@ mod tests {
             title: Some(Some("Planning".to_string())),
             ..EventPatch::default()
         }));
+    }
+
+    fn optional_guest(email: &str, kind: AttendeeKind) -> EventAttendee {
+        EventAttendee {
+            address: CalendarAddress::Email(email.into()),
+            name: None,
+            kind,
+            role: AttendeeRole::Optional,
+            status: RsvpStatus::NeedsAction,
+        }
+    }
+
+    #[tokio::test]
+    async fn attendee_edit_refuses_resource_changes_before_move_or_patch() {
+        for (mut snapshot, kind, destination) in [
+            (
+                json!({"attendees": [{"email": "Guest@example.test"}]}),
+                AttendeeKind::Location,
+                Some("other"),
+            ),
+            (
+                json!({"attendees": [{"email": "guest@example.test", "resource": true}]}),
+                AttendeeKind::Unknown,
+                None,
+            ),
+            (
+                json!({"attendeesOmitted": true}),
+                AttendeeKind::Resource,
+                None,
+            ),
+            (
+                json!({"attendees": [{"id": "hidden"}]}),
+                AttendeeKind::Resource,
+                None,
+            ),
+        ] {
+            snapshot["etag"] = json!("\"v1\"");
+            let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, snapshot)]);
+            let patch = EventPatch {
+                calendar_id: destination.map(|id| CalendarId(id.into())),
+                attendees: Some(vec![optional_guest("guest@example.test", kind)]),
+                ..Default::default()
+            };
+            let error = update(client, EventId("source::e1".into()), patch)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+            );
+            assert!(error.partial_commit().is_none());
+            let requests = script.requests();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, http::Method::GET);
+        }
+    }
+
+    #[tokio::test]
+    async fn attendee_edit_allows_additions_and_optional_changes_under_the_read_etag() {
+        let (client, script) = scripted_client(vec![
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "etag": "\"v1\"",
+                    "attendees": [
+                        {"email": "room@example.test", "resource": true},
+                        {"email": "guest@example.test", "resource": false}
+                    ]
+                }),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let patch = EventPatch {
+            attendees: Some(vec![
+                optional_guest("guest@example.test", AttendeeKind::Unknown),
+                optional_guest("room@example.test", AttendeeKind::Location),
+                optional_guest("new@example.test", AttendeeKind::Resource),
+            ]),
+            ..Default::default()
+        };
+        let _ = update(client, EventId("source::e1".into()), patch)
+            .await
+            .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(requests[1].method, http::Method::PATCH);
+        assert_eq!(requests[1].headers.get("If-Match").unwrap(), "\"v1\"");
+        let body: Value = serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        let guests = body["attendees"].as_array().unwrap();
+        assert_eq!(guests.len(), 3);
+        assert!(guests.iter().all(|guest| guest["optional"] == true));
+        assert!(guests[0].get("resource").is_none());
+        assert_eq!(guests[1]["resource"], true);
+        assert_eq!(guests[2]["resource"], true);
+    }
+
+    #[tokio::test]
+    async fn attendee_edit_rechecks_the_move_response_before_patching() {
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, json!({"etag": "\"v1\""})),
+            canned_json(
+                StatusCode::OK,
+                json!({
+                    "id": "e2", "etag": "\"v2\"",
+                    "attendees": [{"email": "guest@example.test"}]
+                }),
+            ),
+        ]);
+        let patch = EventPatch {
+            calendar_id: Some(CalendarId("other".into())),
+            attendees: Some(vec![optional_guest(
+                "guest@example.test",
+                AttendeeKind::Resource,
+            )]),
+            ..Default::default()
+        };
+        let error = update(client, EventId("source::e1".into()), patch)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::EventUpdate)
+        );
+        assert_eq!(
+            error.partial_commit().unwrap().steps()[0].effect(),
+            Some(StepEffect::Moved)
+        );
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].method, http::Method::POST);
     }
 
     #[test]
