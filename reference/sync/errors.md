@@ -263,7 +263,18 @@ scope and its timer and readiness scan include it, so a fresh push hint a second
 later re-defers rather than driving before the server asked. Scope deletion
 drops the pace; a topology replacement that retains the scope keeps it. A
 retryable or reconcilable failure with no hint, or a zero or elapsed one, paces
-the scope for `HINTLESS_RETRY_WAIT`, so neither producer re-drives it hot.
+the scope for at least `HINTLESS_RETRY_WAIT`, so neither producer re-drives it hot.
+
+Users expect healthy folders to refresh when a shared hold expires. An
+immediate 429 on retry can renew the hold before siblings finish admission.
+For a shared hold, `pace_failed_drive` gives siblings a 100 ms head start at
+expiry by delaying only the failing scope. Poll and push both honor that
+deadline. The head start gives siblings time to enter admission without
+requiring another scope to run. It can't guarantee admission under load.
+
+The head start overlaps any remaining local retry wait. A longer hold on
+another error leg can add at most 100 ms to local pacing. Each drive still
+checks the shared bucket for the full wait on the keys it uses.
 
 Keys reach the work they hold two ways. A key LIFTED from a
 `ThrottleScope` (see below) is the account's own `Account` key or one of its

@@ -25,8 +25,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bifrost_sync::{EngineConfig, MultiplexerConfig, SyncEngine};
@@ -68,31 +68,24 @@ fn throttled(scope: ThrottleScope, after: Duration) -> AccountError {
 struct PollCounts {
     noisy: AtomicUsize,
     quiet: AtomicUsize,
-    /// `quiet` as of the noisy scope's last failure.
-    quiet_at_failure: AtomicUsize,
+    last_failure: Mutex<Option<tokio::time::Instant>>,
 }
 
 /// Build a stub whose NOISY scope terminates every drive with `error` and
 /// whose QUIET scope yields an empty (immediately complete) change stream.
 ///
-/// The noisy scope fails only once the quiet one has polled since the last
-/// failure. Every wait site re-checks the bucket after scheduler admission, so
-/// a deadline recorded while the quiet scope's poll was still being admitted
-/// (correctly) holds that poll too. Both scopes become due the instant a
-/// deadline expires and this stub answers with no latency, so an ungated retry
-/// could record the next deadline first every time, and both preconditions and
-/// resumption would rest on winning that race instead of on staging.
+/// Stage only the first failure so the quiet scope has a baseline. Every
+/// retry answers immediately, even if the sibling has yet to resume.
 fn stub(counts: &Arc<PollCounts>, error: AccountError) -> Arc<common::StubAccount> {
     let mut account =
         common::StubAccount::new(vec![CursorScope::Type(NOISY), CursorScope::Type(QUIET)]);
     let counts = Arc::clone(counts);
     account.changes_hook = Some(Arc::new(move |cursor: &ChangeCursor| match &cursor.scope {
         CursorScope::Type(t) if *t == NOISY => {
-            let quiet = counts.quiet.load(Ordering::SeqCst);
-            if quiet == counts.quiet_at_failure.load(Ordering::SeqCst) {
+            if counts.quiet.load(Ordering::SeqCst) == 0 {
                 return Vec::<SyncEvent<Change>>::new();
             }
-            counts.quiet_at_failure.store(quiet, Ordering::SeqCst);
+            *counts.last_failure.lock().unwrap() = Some(tokio::time::Instant::now());
             counts.noisy.fetch_add(1, Ordering::SeqCst);
             vec![SyncEvent::Terminated(error.clone())]
         }
@@ -188,14 +181,20 @@ async fn a_recorded_deadline_defers_a_sibling_scopes_changes_stream() {
         "a 120-cadence window produced polls, so the recorded deadline deferred nothing"
     );
 
-    // Past the deadline the scope must come BACK. Flat forever would also be
-    // a deadlock; only resumption proves this was a timed deferral.
-    tokio::time::sleep(RETRY_AFTER).await;
-    assert!(
-        counts.quiet.load(Ordering::SeqCst) > base,
-        "polling never resumed after the Retry-After elapsed: the wait is not a \
-         deadline, it is a stall"
-    );
+    // Check inside the sibling's head start so scheduler order alone
+    // cannot make a simultaneous retry look fair.
+    let mut previous = base;
+    for failures in 1..=3 {
+        let expiry = counts.last_failure.lock().unwrap().unwrap() + RETRY_AFTER;
+        tokio::time::sleep_until(expiry + Duration::from_millis(50)).await;
+        let quiet = counts.quiet.load(Ordering::SeqCst);
+        assert!(quiet > previous, "sibling starved after failure {failures}");
+        previous = quiet;
+        assert_eq!(counts.noisy.load(Ordering::SeqCst), failures);
+
+        tokio::time::sleep(POLL).await;
+        assert_eq!(counts.noisy.load(Ordering::SeqCst), failures + 1);
+    }
 
     engine.detach(&account_id).await.expect("detach succeeds");
 }

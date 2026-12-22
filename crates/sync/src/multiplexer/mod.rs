@@ -870,9 +870,29 @@ pub(crate) fn pace_failed_drive(
         Ok(ChangesEvent::Terminated(error)) | Err(Error::Account(error)) => error,
         _ => return,
     };
-    if let Some(until) = crate::recovery::scope_retry_deadline(error) {
-        cursors.pace_scope_for_drive(scope, generation, until);
+    let Some(mut until) = crate::recovery::scope_retry_deadline(error) else {
+        return;
+    };
+    // Users expect healthy folders to refresh when a shared hold expires.
+    // An immediate 429 can renew it before siblings finish admission on
+    // every retry. Give them time to enter admission before either poll or
+    // push can retry this scope, without waiting for a sibling to exist.
+    let head_start = Duration::from_millis(100);
+    let now = tokio::time::Instant::now();
+    let wall = std::time::SystemTime::now();
+    if let Some(shared) = error
+        .throttle_holds()
+        .into_iter()
+        .filter(|(target, _)| !matches!(target, bifrost_types::HoldTarget::CurrentOperation))
+        .map(|(_, hint)| hint.deadline(wall, now))
+        .max()
+    {
+        // A longer cleanup hold may belong to a different budget. Leave
+        // enforcement of that wait to the declared keys at admission.
+        let expiry = shared.min(until);
+        until = until.max(expiry.checked_add(head_start).unwrap_or(expiry));
     }
+    cursors.pace_scope_for_drive(scope, generation, until);
 }
 
 async fn wait_for_poll(

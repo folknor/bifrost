@@ -23,8 +23,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bifrost_sync::{EngineConfig, MultiplexerConfig, SyncEngine};
@@ -73,8 +73,7 @@ struct Counts {
     noisy: AtomicUsize,
     same: AtomicUsize,
     other: AtomicUsize,
-    /// `same` as of the noisy scope's last failure.
-    same_at_failure: AtomicUsize,
+    last_failure: Mutex<Option<tokio::time::Instant>>,
 }
 
 fn keys_for(scope: &CursorScope) -> Vec<ThrottleKey> {
@@ -96,19 +95,13 @@ fn stub(counts: &Arc<Counts>, throttles: bool) -> Arc<common::StubAccount> {
     let counts = Arc::clone(counts);
     account.changes_hook = Some(Arc::new(move |cursor: &ChangeCursor| match &cursor.scope {
         CursorScope::Type(t) if *t == NOISY => {
-            // Throttle only once the observed scopes have polled, the held
-            // one since the last failure. All of them become due the instant
-            // a deadline expires and this stub answers with no latency, so an
-            // ungated retry could record the next deadline first every time;
-            // the preconditions and resumption must rest on staging rather
-            // than on winning that race.
-            let same = counts.same.load(Ordering::SeqCst);
-            let ready = same > counts.same_at_failure.load(Ordering::SeqCst)
-                && counts.other.load(Ordering::SeqCst) > 0;
+            // Establish a baseline once. Every retry returns a 429 immediately.
+            let ready =
+                counts.same.load(Ordering::SeqCst) > 0 && counts.other.load(Ordering::SeqCst) > 0;
             if !throttles || !ready {
                 return Vec::<SyncEvent<Change>>::new();
             }
-            counts.same_at_failure.store(same, Ordering::SeqCst);
+            *counts.last_failure.lock().unwrap() = Some(tokio::time::Instant::now());
             counts.noisy.fetch_add(1, Ordering::SeqCst);
             vec![SyncEvent::Terminated(stamped_throttle())]
         }
@@ -220,11 +213,26 @@ async fn a_stamped_budget_holds_exactly_the_work_that_declares_it() {
         "the sibling's scope on another budget was held"
     );
 
-    tokio::time::sleep(RETRY_AFTER).await;
-    assert!(
-        sibling.same.load(Ordering::SeqCst) > sibling_base,
-        "a shared budget deadline must expire, not stall"
-    );
+    let mut previous = (loud_base, sibling_base);
+    for failures in 1..=3 {
+        let expiry = loud.last_failure.lock().unwrap().unwrap() + RETRY_AFTER;
+        tokio::time::sleep_until(expiry + Duration::from_millis(50)).await;
+        let same = loud.same.load(Ordering::SeqCst);
+        let remote = sibling.same.load(Ordering::SeqCst);
+        assert!(
+            same > previous.0,
+            "local sibling starved after failure {failures}"
+        );
+        assert!(
+            remote > previous.1,
+            "remote sibling starved after failure {failures}"
+        );
+        previous = (same, remote);
+        assert_eq!(loud.noisy.load(Ordering::SeqCst), failures);
+
+        tokio::time::sleep(POLL).await;
+        assert_eq!(loud.noisy.load(Ordering::SeqCst), failures + 1);
+    }
 
     engine.detach(&loud_id).await.expect("detach succeeds");
     engine.detach(&sibling_id).await.expect("detach succeeds");
