@@ -806,6 +806,9 @@ async fn a_committed_replay_settles_the_request_its_failed_delete_left() {
     let scope = email_scope();
 
     coverage.note_undelivered(&scope, 1);
+    // The request was recorded under a fence raised since, as a refused
+    // lineage begin leaves it; the replay runs under the new one.
+    coverage.raise_scope_fence(&scope);
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::DiscardBackfillProgress {
         request: coverage.backfill_discard_for_walk(&scope, coverage.scope_fence(&scope)),

@@ -399,6 +399,29 @@ async fn parking_resume_preserves_the_original_fence() {
     h.stop().await;
 }
 
+/// A discard that lands while a walk is parked (the subscriber gate acting on
+/// a request an earlier failed delete left) replaces the attempt without
+/// moving the loss watermark or the scope fence. The walk must start over, not
+/// go on publishing under the lane generation the discard retired.
+///
+/// Ablation: dropping the `walk_is_current` check resumes at the second page.
+#[tokio::test(start_paused = true)]
+async fn parking_resume_replans_a_walk_a_discard_replaced() {
+    let h = Harness::new().await;
+    assert_eq!(h.state(), Some(BackfillState::Throttled));
+    let _ = h.ctx.coverage.finish_backfill_discard(&scope(), None, true);
+    h.advance(60).await;
+    h.advance(1).await;
+    assert_eq!(
+        h.partitions().get(1),
+        Some(&InventoryPartition::Page(
+            bifrost_types::PageWindow::new(0, 1).expect("ordered window")
+        )),
+        "the replaced walk starts from its beginning, with no backoff"
+    );
+    h.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn parking_resume_rechecks_a_longer_hold() {
     let h = Harness::new().await;

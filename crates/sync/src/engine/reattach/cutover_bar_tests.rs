@@ -212,6 +212,35 @@ async fn a_barred_return_read_unclassified_stays_owed() {
     engine.detach(&id).await.expect("detach");
 }
 
+/// Gate-level: the cutover's cut runs whether or not anything is proved
+/// absent, and with the gate closed. The reattach raises the fences of the
+/// scopes its discovery merely omits there, so a skipped cut would let the
+/// retired connection keep publishing for them.
+///
+/// Ablation: running the cut only for a nonempty absent set.
+#[test]
+fn a_cutover_runs_its_cut_with_nothing_absent() {
+    let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
+    let calls = std::cell::RefCell::new(Vec::new());
+    let cut = |absent: &[CursorScope]| {
+        calls.borrow_mut().push(absent.to_vec());
+        true
+    };
+    let evidence = bifrost_types::TopologyEvidence {
+        namespaces: vec![],
+        authoritative_families: vec![],
+        families_complete: false,
+    };
+    // No ledger bound yet.
+    let unbound = delivery.cutover_topology(evidence.clone(), cut);
+    let control = crate::delivery::tests::lag_test_control();
+    let _receiver = delivery.subscribe(control);
+    let none_absent = delivery.cutover_topology(evidence, cut);
+    assert_eq!(unbound, (vec![], false));
+    assert_eq!(none_absent, (vec![], false), "nothing was retired");
+    assert_eq!(*calls.borrow(), vec![Vec::<CursorScope>::new(); 2]);
+}
+
 /// Gate-level: a cutover's install voids every open, non-completing
 /// rebaseline attempt, so the attempt's late incomplete End (sent by its
 /// guard after the marker) is refused, and a fresh attempt may begin.

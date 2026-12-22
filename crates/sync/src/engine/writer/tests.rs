@@ -2016,6 +2016,44 @@ async fn a_stalled_ingress_invalidation_does_not_hold_its_caller() {
     ));
 }
 
+/// A topology cut's retirement withdraws the scopes' lanes from the pause
+/// snapshot before the cut's effects, and a sealed attachment refuses it with
+/// neither. Bites: running the cut before the registration leaves the row in
+/// the snapshot the cut observes.
+#[tokio::test]
+async fn a_topology_cut_withdraws_its_lanes_first_and_a_sealed_one_refuses() {
+    let account = AccountId("acct".into());
+    let scope = email_scope();
+    let store = seeded_store().await;
+    let (_fenced, control, _writer, _task) = value_record_writer(&store, &account).await;
+    let row = Checkpoint::Change(change_cursor(b"announced"));
+    assert!(control.announce_durable(row.clone()));
+
+    let mut ran = false;
+    let op = control.retire_in_cut(std::slice::from_ref(&scope), || {
+        ran = true;
+        assert_eq!(
+            control.durable_snapshot(),
+            crate::DurableCheckpointSet::default()
+        );
+    });
+    assert!(ran && matches!(op, Ok(Some(_))));
+
+    assert!(control.announce_durable(row.clone()));
+    control.lane_retirements().stop_admission();
+    assert_eq!(
+        control.retire_in_cut(std::slice::from_ref(&scope), || {
+            panic!("a refused cut must not run")
+        }),
+        Err(())
+    );
+    assert_eq!(
+        control.durable_snapshot(),
+        crate::DurableCheckpointSet::new(vec![row]),
+        "a refused cut changes nothing"
+    );
+}
+
 /// A control bound to an attachment's store and served by its writer, for
 /// the value form of `record_checkpoint`.
 async fn value_record_writer(

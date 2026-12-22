@@ -2060,8 +2060,8 @@ async fn queued_schema_directives_share_one_account_reset() {
 }
 
 #[tokio::test]
-// The reset does not settle the old request; its pre-reset stamp is what makes
-// the detach drain's delivery of it a no-op against the new walk's rows.
+// The account clear takes the old request in the cut that raises its fence, so
+// detach finds nothing to delete the new walk's rows for.
 async fn account_reset_makes_old_discard_requests_harmless_at_detach() {
     let fixture = Fixture::with_long_detach(Arc::new(common::StubFactory::queue(vec![Arc::new(
         account(),

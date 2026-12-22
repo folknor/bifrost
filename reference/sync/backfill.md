@@ -819,15 +819,19 @@ after the furthest acknowledged window, which sits past the hole. So
 `walk_from_scratch`; and because that note dies with the attachment while the
 rows do not, the scope's backfill rows are also dropped
 (`WriterRequest::DiscardBackfillProgress`, rows only: no cursor, no ledger).
-Detach carries a copy of each outstanding loss request, with its
-recording-time scope fence and coverage instance segment, through asynchronous
-writer queue admission, and leaves the request in the map. The scope fence
-includes account-wide resets. Before changing completion state, retiring
-publications or deleting rows, the writer drops requests superseded by a reset
-or issued by another attachment, and drops a detach copy whose request the map
-no longer holds (settled by an earlier discard, or taken by a reset). Copying
-never refreshes the stamp: a reset between loss recording and the copy's turn
-must also protect the replacement walk.
+A recorded request condemns the scope's backfill rows until something settles
+or takes it, whatever raises the scope fence meanwhile: a raise deletes
+nothing. A lineage begin the store refused, or a reattach's selection reset
+still waiting for its restart, leaves both the rows and the hole they point
+past. Detach sends a copy of each outstanding request through asynchronous
+writer queue admission, and leaves the request in the map. The copy carries the
+coverage instance segment, the scope fence as it stands at the copy (account-wide
+resets included), and the exact map entry it answers for. Before changing
+completion state, retiring publications or deleting rows, the writer drops a
+copy whose fence moved after it was made, one issued by another attachment, and
+one whose entry the map no longer holds (settled by an earlier discard, taken by
+a reset, or replaced by a newer loss). A reset takes or settles the entry in its
+own turn, so a copy queued behind it cannot touch the replacement walk.
 A recorded request carries a revision as well: the scope's loss watermark the
 loss raised (`LossStamp`). Two losses under one fence are therefore two
 requests, and a copy of the first is refused once the second replaced it, or
@@ -845,21 +849,22 @@ progress earned since, cannot be undone by an older decision. At new walk
 entry the fence is read before revalidating the registry incarnation, closing
 the gap where an old scan entry could borrow a replacement's fence. Queue
 admission never adopts a replacement fence.
-The writer settles a request two ways: when a CURRENT request's unbounded
-delete succeeds (`discard_backfill`), and when it freshly commits the proven
+The writer settles a request two ways: when an unbounded delete bound to it
+succeeds (`discard_backfill`), and when it freshly commits the proven
 completion marker of a replay that began with the request standing
 (`settle_backfill_discard_by_proof`, see "Loss attribution and discard
-settlement" in [page-loss.md](page-loss.md)). The orchestrator never settles. A reset moves the fence, turning every earlier
-request stale, and removes the scope's request in its own writer turn: a
+settlement" in [page-loss.md](page-loss.md)). The orchestrator never settles. A reset moves the fence and removes the
+scope's request in its own writer turn: a
 restart, disable or account clear takes it and owes a backfill purge mark in
 its place (the account clear only while its clear failed, and only the
 requests its raise outdated: it takes them under the lock that raises the
 account fence, so a request recorded after either pass's raise stays current),
 and a scope deletion, which owes its own backfill purge, settles it
-under the lock that raises the fence. A stale success reply therefore cannot
+under a lock that raises the fence, whether the deletion is a writer reset or an
+ingress retirement the writer resolves (`retire_lane_publications`). A stale
+success reply therefore cannot
 remove a replacement walk's newly recorded loss request.
-A current request still deletes resume rows; a sibling scope reset leaves it
-current. The lifecycle reservation keeps the old writer's drain, or its abort
+A sibling scope's reset leaves a request untouched. The lifecycle reservation keeps the old writer's drain, or its abort
 and observed exit, ahead of a same-account attach, and the instance check independently rejects foreign
 requests. A user refreshing or reattaching a mailbox expects its newly earned
 progress to survive an earlier walk's delayed loss cleanup.
@@ -908,12 +913,12 @@ check, so the delete can land under it. That is safe because resume validity is
 decided at the walk, not here: `BackfillScan::begin_walk` reads the scope's
 watermark, then asks `PendingCoverage::backfill_loss_outstanding` (under the
 primary ledger lock, so a loss the baseline counts cannot hide its request) and
-restarts from scratch while a current request is unsettled, whichever
-incarnation's walk lost the page. A loss recorded after the baseline poisons the
+restarts from scratch while a request is unsettled, whichever
+incarnation's walk lost the page and whatever fence it was recorded under. A loss recorded after the baseline poisons the
 walk through the watermark: no row, no proof, a withheld marker and a fresh
 retry. Either way the delete costs re-work, never a resume past the hole. A
 consumer backfill permit is held to the same rule at issue and at `persist`
-(see "Lifecycle" ([lifecycle.md](lifecycle.md))). A request a reset outdated does not count, because a reset does not leave one
+(see "Lifecycle" ([lifecycle.md](lifecycle.md))). A reset leaves no request
 behind: a restart or disable, which keeps the backfill rows, takes the scope's
 request right after each of its fence raises and turns it into a durable
 backfill purge mark (`carry_backfill_loss` in the writer's reset), revoking the
@@ -940,12 +945,14 @@ rescan's reopen and its pre-retry discard are what settle that one.
 **The subscriber gate services discards while it waits.** The walk waits for a
 numbered subscriber, because pages published to nobody are lost; a discard
 publishes nothing and need not wait. `wait_for_subscriber_servicing_discards`
-sends a copy of each CURRENT request (`current_backfill_discards`) on that
-request's own authority while no subscriber exists, one awaited writer turn at
-a time, so a consumer driving only the backfill checkpoint helper is not
+sends the same bound copy of each outstanding request detach sends
+(`outstanding_backfill_discards`) while no subscriber exists, one awaited writer
+turn at a time, so a consumer driving only the backfill checkpoint helper is not
 answered `Superseded` until a stream subscriber returns. While the orchestrator
-is in the gate it runs no walk and holds no marker of its own, so the
-unbounded delete has nothing newer to protect. A delete that fails backs off
+is in the gate it runs no walk. One it had parked is replaced by the delete:
+when the orchestrator takes a parked walk up again it checks that no discard
+moved the walk's backfill floor (`walk_is_current`), and otherwise plans the
+scope again from its beginning, without charging an attempt. A delete that fails backs off
 per scope on the backfill retry ramp; losses recorded during the wait are seen
 on the next poll. Fusion-owned scopes are left to the fusion path. An
 enterprise user whose client keeps its own backfill going expects it to carry

@@ -284,28 +284,25 @@ impl SyncControl {
     }
 
     /// Register the retirement of `scopes` (every lane) atomically with
-    /// `cut`, refusing before `cut` runs once detach has sealed retirement
-    /// admission. `Err` when refused or when `cut` declined; `Ok(None)` for a
-    /// standalone control with no ingress store, whose `cut` still ran.
+    /// `cut`, withdrawing the scopes' lanes from the pause snapshot before
+    /// `cut` runs. `Err`, with `cut` not run, once detach has sealed
+    /// retirement admission or the attachment's store is gone: no writer is
+    /// left to own the purge. `Ok(None)` for a standalone control, never
+    /// bound to an ingress store, whose `cut` still ran.
     pub(crate) fn retire_in_cut(
         &self,
         scopes: &[bifrost_types::CursorScope],
-        cut: impl FnOnce() -> bool,
+        cut: impl FnOnce(),
     ) -> Result<Option<crate::RetirementOp>, ()> {
-        let lanes = &crate::PurgeLane::ALL;
-        match self
-            .inner
-            .retirement_store
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            Some(store) => self
-                .lane_retirements()
-                .post_ingress_if_open(self, store.fence(), scopes, lanes, cut)
-                .map(Some)
-                .ok_or(()),
-            None => cut().then_some(None).ok_or(()),
-        }
+        let Some(bound) = self.inner.retirement_store.get() else {
+            cut();
+            return Ok(None);
+        };
+        let store = bound.upgrade().ok_or(())?;
+        self.lane_retirements()
+            .post_ingress_if_open(self, store.fence(), scopes, &crate::PurgeLane::ALL, cut)
+            .map(Some)
+            .ok_or(())
     }
 
     pub(crate) fn start_retirement(
@@ -529,7 +526,7 @@ impl SyncControl {
     /// row: for a backfill lane the row the store selects, so a surviving
     /// sibling partition the store does not select is refused, an
     /// under-report. A backfill row is refused, too, while any discard request
-    /// for its scope stands, current or stale. A change row is refused while
+    /// for its scope stands. A change row is refused while
     /// its scope is out of service (`Self::condemn_change_exposure`), until an
     /// establishment installs it again. A retired lane, one being
     /// retired, a store that cannot answer, a writer that cannot load its
@@ -587,10 +584,7 @@ impl SyncControl {
             let Ok(_admitted) = self.lane_retirements().validate(scope, admission) else {
                 return false;
             };
-            if !self.announce_durable_admitted(
-                checkpoint.clone(),
-                crate::cursor::coverage::BackfillAnnounce::Unproven,
-            ) {
+            if !self.announce_durable(checkpoint.clone()) {
                 return false;
             }
         }
@@ -631,43 +625,18 @@ impl SyncControl {
     /// Only the checkpoints field is written, so this never races a
     /// quiescence publication into an older generation or flag.
     ///
-    /// A backfill row is refused while a current discard request condemns
-    /// its scope's rows (`PendingCoverage::admit_backfill_announce`): the
+    /// A backfill row is refused while any discard request condemns its
+    /// scope's rows (`PendingCoverage::admit_backfill_announce`): the
     /// engine has already decided to delete them, and `pause` withholds a row
     /// condemned to a later delete as it withholds one already gone. Answers
     /// whether the row was announced.
     pub(crate) fn announce_durable(&self, checkpoint: Checkpoint) -> bool {
-        self.announce_durable_admitted(
-            checkpoint,
-            crate::cursor::coverage::BackfillAnnounce::Earned(None),
-        )
-    }
-
-    /// [`Self::announce_durable`] for a committed acknowledgement of
-    /// `publication`: a backfill row of a walk a scope fence raised since has
-    /// outdated is refused while that raise's stale discard request stands.
-    pub(crate) fn announce_acknowledged(
-        &self,
-        checkpoint: Checkpoint,
-        publication: &crate::cursor::AckToken,
-    ) -> bool {
-        self.announce_durable_admitted(
-            checkpoint,
-            crate::cursor::coverage::BackfillAnnounce::Earned(Some(publication)),
-        )
-    }
-
-    fn announce_durable_admitted(
-        &self,
-        checkpoint: Checkpoint,
-        rule: crate::cursor::coverage::BackfillAnnounce<'_>,
-    ) -> bool {
         if let Checkpoint::Backfill(row) = &checkpoint {
             let scope = row.scope.clone();
             return self
                 .inner
                 .publications
-                .admit_backfill_announce(&scope, rule, || {
+                .admit_backfill_announce(&scope, || {
                     self.insert_durable(checkpoint);
                 })
                 .is_some();

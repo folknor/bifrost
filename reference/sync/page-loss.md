@@ -237,7 +237,8 @@ Every other writer wait made under the reopen lock is deliberately awaited
 inline under the current settlement contracts: `run_establish`'s requests
 for the scoped repairs and discovery revalidation, the scoped
 repairs' own reads and resets, schema recovery's account reset,
-and `handle_deletion`'s two-lane reset. For a provider deletion's in-place
+and the two-lane reset `handle_deletion` falls back to when no retirement can be
+registered. For a provider deletion's in-place
 topology cut (`commit_topology_cut`), an over-budget prepare leaves the cut
 uncommitted and defers the discovery batch to the capacity recheck, paced
 from the failure. An over-budget activation keeps the committed topology and
@@ -592,14 +593,11 @@ added on resume: the cursor carries the only identity a provider exposes
 never reuse a folder id, and a DAV server rejects a sync token it did not
 issue for the collection), so a recreated scope's resume from the orphaned
 row is rejected and restarted, and a lost restart is decided again the same
-way. A plain deletion request from a consumer-built reader still depends on
-delivery to the supervisor. The establishment rejects a stale caller epoch
+way. A consumer-built reader's deletions go to the consumer's own receiver and
+never reach the engine's supervisor. The establishment rejects a stale caller epoch
 even when the retirement has yet to raise the fence and took no pending mark.
 It also declines fresh live persistence while a deletion is pending, so a
 folder already known to be deleted cannot acquire a fresh durable cursor.
-Without a durable ingress ordering point, a consumer-built deletion can still
-race a write already inside the store and leave an unmarked row if the
-process exits before the queued purge.
 
 An aborted swap (store failure or old-handle teardown
 failure) compensates by deleting exactly those freshly created rows, so a
@@ -961,7 +959,8 @@ carries a recorded backfill loss into a purge mark.
 A lost page condemns the rows past it before anything has deleted them, so the
 permit is also bound to the scope's undelivered-page watermark, validated the
 way a walk validates its resume position. Issue samples the watermark first,
-and while the scope holds a current discard request it answers
+and while the scope holds a discard request, whatever fence it was recorded
+under, it answers
 `Error::Superseded` (retry once the loss is settled) rather than a position
 past the lost page. The backfill orchestrator settles it while it waits for a
 stream subscriber (see "The subscriber gate services discards while it waits"
@@ -1029,11 +1028,11 @@ and reset fences. A refused send records loss only if its publication was minted
 by this coverage owner and remains above the account, scope and backfill discard
 fences. Receiver retirement records loss before releasing that same lock.
 A delayed report from a pre-reset publication therefore cannot request deletion
-of the replacement walk's resume rows. A reset moves the fence, which makes every
-earlier request stale, and the writer refuses a stale request by its stamp
-wherever it is delivered; the reset also removes the scope's request in its own
-writer turn (see [backfill.md](backfill.md): a restart, disable or account clear
-takes it and owes a backfill purge mark, a scope deletion settles it). Users
+of the replacement walk's resume rows. A reset removes the scope's request in its
+own writer turn (see [backfill.md](backfill.md): a restart, disable or account
+clear takes it and owes a backfill purge mark, a scope deletion settles it), and
+the writer refuses any copy bound to it. A fence raise that is no reset leaves
+the request standing with its full force. Users
 expect a refreshed folder's new progress to survive stale delivery
 notifications.
 
@@ -1048,7 +1047,8 @@ refused.
 
 A committed replay settles it too. When the writer freshly commits a proven
 completion marker whose receipt watermark still equals the scope's watermark,
-it takes the scope's current request under the coverage lock
+it takes the scope's request under the coverage lock, provided no fence raised
+since excludes the marker
 (`PendingCoverage::settle_backfill_discard_by_proof`). The equality means every
 loss behind the request is counted in the walk's baseline, so the request stood
 when the walk asked `backfill_loss_authority` (after `begin_walk` took that

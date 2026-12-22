@@ -200,6 +200,24 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     scan.record_attempt(incarnation_key, false);
                     continue;
                 }
+                // A discard can replace the attempt while it is parked: the
+                // gate's service acts on a request a failed pre-retry delete
+                // left standing, which moves no watermark. Resumed anyway, the
+                // walk would publish pages under a lane generation the store
+                // refuses, and could settle on a marker that never commits.
+                // Not an attempt, so the scope plans again with no backoff. Asked
+                // under the scope fence read above, so it answers for a discard
+                // alone: a reset is refused at partition admission, by the
+                // walk's own fence.
+                if !coverage.walk_is_current(&crate::cursor::coverage::WalkStamp {
+                    scope: scope.clone(),
+                    fence: fence_at_entry,
+                    backfill_floor: Some(parked.backfill_floor),
+                    lane_generation: Some(parked.lane_generation),
+                }) {
+                    scan.abandon(&incarnation_key);
+                    continue;
+                }
                 (
                     parked.lane_generation,
                     parked.driver,
@@ -634,11 +652,11 @@ const DISCARD_SERVICE_POLL: std::time::Duration = crate::backfill::scan::BACKFIL
 /// enterprise user whose client keeps its own backfill going expects it to
 /// carry on, not to stall on bookkeeping for a stream nobody is reading.
 ///
-/// Each delete is a copy of a CURRENT request on that request's own authority,
-/// so the writer refuses it if the request was settled, taken by a reset, or
-/// replaced by a newer loss. While the orchestrator is here it runs no walk and
-/// holds no unacknowledged marker of its own, so an unbounded delete has
-/// nothing newer to protect; the turn is awaited before any walk starts.
+/// Each delete is a copy bound to the exact request, whatever fence it was
+/// recorded under, so the writer refuses it if the request was settled, taken
+/// by a reset, or replaced by a newer loss. While the orchestrator is here it
+/// runs no walk; one it parked is replaced by the delete, and replans when it
+/// is taken up again. The turn is awaited before any walk starts.
 /// Fusion-owned scopes are left to the fusion path. A delete that fails backs
 /// off per scope on the backfill retry ramp. Losses recorded during the wait
 /// are seen on the next poll.
@@ -664,7 +682,7 @@ async fn wait_for_subscriber_servicing_discards(
         }
         let now = tokio::time::Instant::now();
         let due = coverage
-            .current_backfill_discards()
+            .outstanding_backfill_discards()
             .into_iter()
             .find(|request| {
                 !fusion_owned.contains(&request.scope)
@@ -760,7 +778,7 @@ pub(super) fn next_backfill_scope(
 /// committing the replay and the teardown delete fails too, the stored row past
 /// the hole survives while the in-memory note does not, and the next attachment
 /// can resume past it.
-/// The writer alone settles a current request after a successful delete. A stale
+/// The writer alone settles a request after a successful delete. A stale
 /// no-op reply must never remove a replacement walk's outstanding loss request.
 ///
 /// Not "the writer accepted the send": a store error leaves the rows exactly

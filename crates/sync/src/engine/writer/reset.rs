@@ -60,8 +60,9 @@ impl Writer {
     /// (`BackfillScan::begin_walk`): stored rows are not a valid resume
     /// position while a loss recorded against the scope is unrepaired. A user
     /// whose backfill lost a page expects the missing mail replayed, not
-    /// resumed past, so while the scope holds a current discard request the
-    /// issue answers `Superseded`: retry once the loss is settled.
+    /// resumed past, so while the scope holds a discard request, recorded
+    /// under this fence or an older one, the issue answers `Superseded`:
+    /// retry once the loss is settled.
     ///
     /// Refused rather than repaired here. Running the orchestrator's unbounded
     /// discard in this turn was weighed and refused: an engine walk publishes
@@ -639,10 +640,10 @@ impl Writer {
 ///
 /// A restart or disable keeps the scope's backfill rows (re-walking a
 /// completed scope on every cursor invalidation would re-hydrate it for
-/// nothing) but raises the scope fence, and that makes an outstanding discard
-/// request stale: the writer refuses it by its stamp, `begin_walk` ignores it,
-/// and the walk on the next incarnation resumes from the rows that point past
-/// the lost page, or a `Fixed` plan skips on its completion marker. A user
+/// nothing). An outstanding discard request keeps condemning them, but only in
+/// memory and only until this attachment ends, so an exit before anything acts
+/// on it would hand the next attachment rows that point past the lost page, or
+/// a completion marker a `Fixed` plan skips on. A user
 /// whose folder restarted after a page was lost expects the missing mail
 /// replayed, so a request taken here becomes a durable backfill purge mark:
 /// every read, consumer persist and acknowledgement of the lane settles it

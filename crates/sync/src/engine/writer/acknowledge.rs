@@ -308,7 +308,7 @@ impl Writer {
                         if matches!(&req.checkpoint, Checkpoint::Change(_)) {
                             provisional.remove(&req.scope);
                         }
-                        control.announce_acknowledged(req.checkpoint, &req.publication);
+                        control.announce_durable(req.checkpoint);
                     }
                     true
                 } else {

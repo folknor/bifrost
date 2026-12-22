@@ -412,7 +412,7 @@ fn a_stale_request_still_condemns_its_rows() {
     let old = coverage.scope_fence(&scope);
     coverage.note_undelivered(&scope, 1);
     let _ = coverage.invalidate_scope(&scope);
-    assert!(!coverage.backfill_loss_outstanding(&scope));
+    assert!(coverage.backfill_loss_outstanding(&scope));
     let current = coverage.scope_fence(&scope);
     assert!(matches!(
         coverage.backfill_loss_authority(&scope, current),

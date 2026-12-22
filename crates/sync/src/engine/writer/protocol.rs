@@ -8,8 +8,9 @@ use super::*;
 pub(crate) enum DiscardReply {
     /// The request was current: the rows are gone and the request settled.
     Deleted(crate::cursor::ScopeFence),
-    /// The request was stamped before a reset (or a reattach) replaced the
-    /// walk it spoke for. Nothing was deleted and nothing settled; the
+    /// This copy lost its authority before its turn: the scope fence it
+    /// carries has moved, or the entry it is bound to was settled, taken or
+    /// replaced. Nothing was deleted and nothing settled; the
     /// replacement's progress and any loss it recorded stand. A later discard
     /// under the same reset fence does not make a request stale.
     Stale(crate::cursor::ScopeFence),
@@ -165,8 +166,7 @@ impl ReattachClaim {
 /// fence raise lags past the write is caught by the producer instead: it
 /// declines while the scope's deletion is marked pending (`run_establish`).
 /// Not closed: a retirement landing while the write is in the store (no
-/// durable ordering point exists for it), and the lagging-fence case for a
-/// deletion that took no pending mark (a consumer-built `ReopenSender`).
+/// durable ordering point exists for it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EstablishedStamp {
     pub(crate) fence: crate::cursor::ScopeFence,

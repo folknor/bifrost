@@ -697,18 +697,17 @@ handed it would hold progress that is about to vanish. A recorded page loss
 condemns its scope's backfill rows: the loss recording drops them from the
 snapshot before inserting its discard request, under the coverage ledger guard,
 and a backfill announcement holds the same guard while it checks the request
-map and is refused while a current request for its scope stands, or a stale
-one whose fence raise excludes the acknowledged publication (an old walk's
-acknowledgement landing after the reset that will take the request and owe a
-purge) (`PendingCoverage::admit_backfill_announce`), so no announcement slips
-between the two. A fusion change acknowledgement that will write a completion marker
+map and is refused while any request for its scope stands
+(`PendingCoverage::admit_backfill_announce`), so no announcement slips
+between the two. That includes a row a scratch replay earned under a request
+whose delete failed, since the next delete takes it too. A fusion change acknowledgement that will write a completion marker
 drops the rows that marker compacts before releasing its publication, decided
 by the same eligibility check the marker write repeats. The value form
 `SyncControl::record_checkpoint`, on an attached control, runs as one writer
 turn, so no writer row mutation lands between its read and its announcement,
 and announces only the exact row the store answers for the lane at the named
 generation, with no owed purge or retirement, no provisional change row, and no
-discard request (current or stale) for a backfill scope; anything else is
+discard request for a backfill scope; anything else is
 refused. A scope taken out of service (a quarantine, or a scope a reattach
 swap drops into its tail disable) is condemned at its cut, which runs under
 the registry write lock with the cursor delete: the cut raises the fence,
@@ -721,7 +720,9 @@ into the live registry again (`CursorRegistry::put_if`, or a reattach swap
 that admits it), because a user expects a folder that stopped syncing to
 report no resume position until it is back in service with one the engine
 accepted. Resets do not clear it. Provider lifecycle deletion withdraws
-both lanes through its ingress retirement. A failed write or a retirement
+both lanes through its ingress retirement, and a topology cut (targeted, or a
+reattach cutover) withdraws both lanes of every scope it proves absent before
+it moves their epochs or fences (`SyncControl::retire_in_cut`). A failed write or a retirement
 that matched nothing leaves a surviving row omitted until the lane's next committed
 acknowledgement: the safe direction. `DurableCheckpointSet::new`
 normalizes to one entry per lane, keeping the last, so a repeated lane is not

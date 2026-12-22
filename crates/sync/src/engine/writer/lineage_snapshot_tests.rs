@@ -122,6 +122,85 @@ async fn a_lineage_begin_settles_only_the_backfill_mark_of_its_scope() {
     assert_eq!(resume.generation, authority.backfill);
 }
 
+/// A begin the store refuses raises the scope's fence and deletes nothing, so
+/// a loss recorded before it still condemns the rows: no consumer permit reads
+/// past the lost page, no door announces the row, and the outstanding copy
+/// (what the subscriber gate, detach and the writer's exit send) deletes it.
+///
+/// Ablation: comparing the request's fence in `backfill_loss_outstanding`
+/// issues the permit over the row; stamping the copies with the recorded fence
+/// answers the discard `Stale` and leaves the row.
+#[tokio::test]
+async fn a_refused_begin_leaves_a_recorded_loss_condemning_the_rows() {
+    let account = bifrost_types::AccountId("lineage-refused".into());
+    let inbox = folder("inbox");
+    let store: Arc<crate::cursor::DynCheckpointStore> = Arc::new(InMemoryCheckpointStore::new());
+    let seed = store.claim_attachment(&account).await.unwrap();
+    let row = backfill_row(inbox.clone(), b"past-the-hole");
+    store
+        .apply_transition(
+            &account,
+            seed,
+            crate::cursor::CheckpointTransition {
+                row_tag: None,
+                checkpoint: row.clone(),
+                expected_generation: None,
+                ledger: crate::cursor::DebtLedger::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut generations = store
+        .read_change_lane(&account, &inbox)
+        .await
+        .unwrap()
+        .generations();
+    generations.backfill.lane += 1;
+    let h = harness_with_store(account.clone(), Arc::clone(&store));
+    h.coverage.note_undelivered(&inbox, 1);
+    let recorded_at = h.coverage.scope_fence(&inbox);
+
+    h.writer
+        .begin_lineage(
+            inbox.clone(),
+            IdentityGeneration(vec![b'H']),
+            false,
+            recorded_at,
+            Some(super::LineageAuthority {
+                generations,
+                change_row: None,
+            }),
+        )
+        .await
+        .expect_err("the store refuses other generations");
+    assert_ne!(h.coverage.scope_fence(&inbox), recorded_at);
+    assert!(
+        store
+            .get_backfill(&account, &inbox)
+            .await
+            .unwrap()
+            .is_some(),
+        "a refused begin deletes nothing"
+    );
+    assert!(matches!(
+        h.writer.issue_backfill_permit(inbox.clone()).await,
+        Err(crate::Error::Superseded)
+    ));
+    assert!(!h.control.announce_durable(row));
+
+    let copy = h.coverage.outstanding_backfill_discards().remove(0);
+    assert!(matches!(
+        h.writer.discard_backfill_progress(copy).await,
+        Ok(Ok(super::DiscardReply::Deleted(_)))
+    ));
+    let (_, resume) = h
+        .writer
+        .issue_backfill_permit(inbox)
+        .await
+        .expect("the loss is settled");
+    assert_eq!(resume, None);
+}
+
 fn lanes(control: &SyncControl) -> Vec<Checkpoint> {
     let mut lanes: Vec<_> = control.durable_snapshot().checkpoints().to_vec();
     lanes.sort_by_key(|checkpoint| format!("{checkpoint:?}"));

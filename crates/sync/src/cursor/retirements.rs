@@ -251,51 +251,57 @@ impl LaneRetirements {
             cut();
             return None;
         }
-        let op = state.next_op(fence);
-        let retirement = Retirement {
-            scopes: scopes.to_vec(),
-            lanes: lanes.to_vec(),
-        };
-        Self::register_locked(&mut state, control, op, scopes, lanes);
-        // Pause reads the snapshot without lane admission. Withdraw the
-        // condemned rows before the cut moves a fence or drops a cursor.
-        cut();
-        for (scope, lane) in retirement.pairs() {
-            state.attempts.insert((op, scope.clone(), lane), None);
-        }
-        state.work.insert(op, retirement);
-        self.posted.notify_one();
-        Some(op)
+        Some(self.post_locked(&mut state, control, fence, scopes, lanes, cut))
     }
 
     /// [`Self::post_ingress`] for a cut that must not happen without its
     /// retirement: a sealed (detaching) attachment refuses BEFORE `cut`
-    /// runs, so nothing is retired that no purge will follow. `cut`
-    /// answering `false` registers nothing either.
+    /// runs, so nothing is retired that no purge will follow. Every other
+    /// check is the caller's to make first: an admitted `cut` cannot refuse,
+    /// because the lanes are withdrawn before it runs.
     pub(crate) fn post_ingress_if_open(
         &self,
         control: &SyncControl,
         fence: crate::AttachmentFence,
         scopes: &[CursorScope],
         lanes: &[PurgeLane],
-        cut: impl FnOnce() -> bool,
+        cut: impl FnOnce(),
     ) -> Option<RetirementOp> {
         let mut state = self.lock();
-        if state.sealed || !cut() {
+        if state.sealed {
             return None;
         }
+        Some(self.post_locked(&mut state, control, fence, scopes, lanes, cut))
+    }
+
+    /// Register the retirement, then run `cut`, all under the admission lock.
+    ///
+    /// Pause reads the snapshot without lane admission, so the condemned rows
+    /// are withdrawn before the cut moves a fence or drops a cursor. The work
+    /// is recorded before it too: a cut that unwinds leaves its closed lanes
+    /// to the writer's retry rather than to nobody.
+    fn post_locked(
+        &self,
+        state: &mut State,
+        control: &SyncControl,
+        fence: crate::AttachmentFence,
+        scopes: &[CursorScope],
+        lanes: &[PurgeLane],
+        cut: impl FnOnce(),
+    ) -> RetirementOp {
         let op = state.next_op(fence);
         let retirement = Retirement {
             scopes: scopes.to_vec(),
             lanes: lanes.to_vec(),
         };
-        Self::register_locked(&mut state, control, op, scopes, lanes);
+        Self::register_locked(state, control, op, scopes, lanes);
         for (scope, lane) in retirement.pairs() {
             state.attempts.insert((op, scope.clone(), lane), None);
         }
         state.work.insert(op, retirement);
         self.posted.notify_one();
-        Some(op)
+        cut();
+        op
     }
 
     #[cfg(test)]

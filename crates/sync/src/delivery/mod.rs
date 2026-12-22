@@ -1607,9 +1607,11 @@ impl ChangeDelivery {
     /// `CursorRegistry::replace_topology_committing`.
     ///
     /// Every scope an earlier discovery bound that `evidence` makes
-    /// authoritatively absent is handed to `retire` first, under this lock;
-    /// it revokes the scope's work (epoch, fence) unconditionally and
-    /// answers whether its both-lane retirement was registered. Then every
+    /// authoritatively absent is handed to `cut` first, under this lock;
+    /// it revokes the scopes' work (epoch, fence) unconditionally and
+    /// answers whether their both-lane retirement was registered. It runs on
+    /// every path, with an empty set where nothing is proved absent, so the
+    /// caller can revoke there whatever else must not follow the marker. Then every
     /// open non-completing rebaseline terminal is voided (the consumer
     /// discards every staged attempt at a new discovery, so neither End of
     /// those attempts goes out after the marker), each absent scope is
@@ -1621,19 +1623,21 @@ impl ChangeDelivery {
     pub(crate) fn cutover_topology(
         &self,
         evidence: bifrost_types::TopologyEvidence,
-        retire: impl FnOnce(&[CursorScope]) -> bool,
+        cut: impl FnOnce(&[CursorScope]) -> bool,
     ) -> (Vec<CursorScope>, bool) {
         let mut state = self.guard();
         if state.tx.is_none() {
+            cut(&[]);
             return (Vec::new(), false);
         }
         let Some(coverage) = state.coverage.clone() else {
+            cut(&[]);
             let marker = state.topology.install(evidence);
             state.send_marker(&self.queues, &marker, None);
             return (Vec::new(), false);
         };
         let absent = state.topology.absent_under(&evidence);
-        let retired = !absent.is_empty() && retire(&absent);
+        let retired = cut(&absent) && !absent.is_empty();
         coverage.void_open_rebaseline_terminals();
         let stamp = retired.then(|| coverage.absence_stamp());
         let proofs: Vec<_> = absent.iter().map(|scope| (scope.clone(), stamp)).collect();

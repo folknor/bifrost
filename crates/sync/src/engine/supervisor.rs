@@ -915,6 +915,10 @@ pub(super) async fn dispatch(
             };
             establish_obligation(reopen_ctx, scope, epoch, Some(generation), repair).await;
         }
+        // No engine producer sends this: the attached reader sends
+        // `Deletion`, and a consumer-built multiplexer sends to its own
+        // receiver, with no public door back into this queue. Handled as a
+        // deletion whose ingress took neither mark nor retirement.
         SupervisorRequest::Worker(ReopenRequest::ScopeDeleted { scope }) => {
             handle_deletion(reopen_ctx, scope, None, None).await;
         }
@@ -931,6 +935,13 @@ pub(super) async fn dispatch(
 /// Retire and purge a provider-deleted scope, then release the deletion's
 /// pending `mark` while still holding the reopen lock, so no establishment
 /// dispatched after this one can precede the deletion it marks.
+///
+/// A deletion that carries no ingress retirement registers one here, so both
+/// lanes are withdrawn from the pause snapshot and gated before the epoch and
+/// fence move, and the writer owns the purge as it does for an ingress one.
+/// Registration is ordered by the reopen lock; the purge settles after it,
+/// gating the lanes until then. Only when nothing can register (retirement
+/// admission sealed, no bound store) does the writer purge inline.
 async fn handle_deletion(
     reopen_ctx: &SlotContext,
     scope: CursorScope,
@@ -947,8 +958,7 @@ async fn handle_deletion(
     // gone.
     reopen_ctx.deferred_repairs.unpark(&scope);
     reopen_ctx.deferred_schema_reset.unpark_scope(&scope);
-    // A cursor here was established after the deletion was raised:
-    // by a consumer-assembled reader's unmarked deletion, or by an
+    // A cursor here was established after the deletion was raised, by an
     // establishment that passed its last mark check just before the
     // mark was taken. Retire it
     // exactly as the multiplexer retires a
@@ -962,13 +972,26 @@ async fn handle_deletion(
     // revokes an establishment still in flight
     // for the scope.
     let registered = reopen_ctx.cursors.snapshot(&scope).is_some();
-    crate::multiplexer::retire_deleted_scope(&reopen_ctx.cursors, &reopen_ctx.control, &scope);
+    let control = &reopen_ctx.control;
+    let registered_here = if retirement.is_some() {
+        crate::multiplexer::retire_deleted_scope(&reopen_ctx.cursors, control, &scope);
+        None
+    } else {
+        reopen_ctx.cursors.cut_topology(|registry| {
+            control.reserve_provider_deletion(std::slice::from_ref(&scope), || {
+                registry.retire_deleted(control, &scope);
+            })
+        })
+    };
     if registered {
         crate::multiplexer::cancel_scope_token(&reopen_ctx.scope_tokens, &scope);
     }
-    // Lifecycle ingress already registered the durable obligation. Running
-    // the legacy unconditional purge here could retire a replacement lane.
-    if retirement.is_none() {
+    if let Some(op) = registered_here {
+        control.start_retirement(op, std::slice::from_ref(&scope), &crate::PurgeLane::ALL);
+    }
+    // A registered retirement owns the durable obligation. Running the
+    // unconditional purge beside it could retire a replacement lane.
+    if retirement.or(registered_here).is_none() {
         let writer = reopen_ctx.writer();
         if let Err(error) = writer.reset_scope_for_deletion(scope.clone()).await {
             tracing::warn!(
@@ -1320,8 +1343,9 @@ fn wake_at(reopen_ctx: &SlotContext, at: tokio::time::Instant) {
 /// held deletion state: the transition is still this one, the incarnation is
 /// the one read, no deletion of a scope whose admission changes was raised
 /// since the pre-read snapshot; then every scope the evidence proves absent
-/// is retired (fence, epoch, registry) with its both-lane purge registered
-/// atomically (refused before anything moves once detach sealed retirement),
+/// is retired (epoch, registry, fence) with its both-lane purge registered
+/// and its rows withdrawn from the pause snapshot first, atomically (refused
+/// before anything moves once detach sealed retirement),
 /// every open non-completing rebaseline terminal is voided, the absences are
 /// stamped and barred, and the marker goes out.
 async fn commit_topology_cut(
@@ -1386,7 +1410,6 @@ async fn commit_topology_cut(
                     registry.retire(scope);
                     reopen_ctx.control.raise_scope_fence(scope);
                 }
-                true
             });
             match admitted {
                 Ok(op) => {

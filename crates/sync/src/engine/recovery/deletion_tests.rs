@@ -99,12 +99,79 @@ async fn a_create_queued_between_two_deletions_establishes_nothing() {
     engine.detach(&id).await.expect("detach");
 }
 
+struct EmptySnapshotAtCancellation(crate::SyncControl, std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for EmptySnapshotAtCancellation {
+    fn wake(self: Arc<Self>) {
+        assert_eq!(
+            self.0.durable_snapshot(),
+            crate::DurableCheckpointSet::default(),
+            "pause must omit both lanes before the cut drops the cursor"
+        );
+        self.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A deletion that reaches the listener with no ingress retirement withdraws
+/// both lanes from the pause snapshot, and closes them to later
+/// announcements, before it moves the scope's fence or drops its cursor.
+///
+/// Ablation: cutting with a bare `retire_deleted_scope` and leaving the
+/// withdrawal to the writer's reset fails inside the cancellation wake.
+#[tokio::test(start_paused = true)]
+async fn an_unregistered_deletion_withdraws_both_lanes_before_its_cut() {
+    let gone = folder("exposed");
+    let (engine, slot, id, _rx) = attach("deletion-exposure", vec![gone.clone()]).await;
+    let change = Checkpoint::Change(common::cursor_for(&gone, b"announced"));
+    let backfill = Checkpoint::Backfill(bifrost_types::BackfillCheckpoint {
+        scope: gone.clone(),
+        partition: bifrost_types::Partition(b"partition".to_vec()),
+        progress_marker: None,
+        progress: Default::default(),
+        envelope_version: bifrost_types::TraitEnvelopeVersion::new(crate::cursor::ENGINE_VERSION),
+    });
+    assert!(slot.control.announce_durable(change));
+    assert!(slot.control.announce_durable(backfill));
+    let cancel = slot.cursors.scope_cancel(&gone).expect("registered");
+    let cancelled = cancel.cancelled();
+    tokio::pin!(cancelled);
+    let observer = Arc::new(EmptySnapshotAtCancellation(
+        slot.control.clone(),
+        Default::default(),
+    ));
+    let waker = std::task::Waker::from(Arc::clone(&observer));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(std::future::Future::poll(cancelled.as_mut(), &mut cx).is_pending());
+
+    dispatch(
+        &slot,
+        SupervisorRequest::from(ReopenRequest::ScopeDeleted {
+            scope: gone.clone(),
+        }),
+    )
+    .await;
+    assert!(observer.1.load(std::sync::atomic::Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine
+            .checkpoints
+            .get_change_cursor(&id, &gone)
+            .await
+            .expect("read")
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the registered retirement purges the row");
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A deletion that finds a cursor established after it was raised (one the
-/// pending mark does not cover: an unmarked deletion from a consumer-built
-/// reader, reattach discovery) retires that cursor before purging its rows,
+/// pending mark does not cover) retires that cursor before purging its rows,
 /// rather than leaving a live cursor for a deleted folder.
 ///
-/// Ablation: dropping the listener arm's `retire_deleted_scope` leaves the
+/// Ablation: dropping the listener arm's `retire_deleted` cut leaves the
 /// cursor registered.
 #[tokio::test(start_paused = true)]
 async fn an_unmarked_deletion_retires_a_cursor_established_since() {

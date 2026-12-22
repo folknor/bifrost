@@ -1574,7 +1574,11 @@ async fn reattach_phased(
                         ctx.coverage.mark_rebaseline_cut(attempt);
                         #[cfg(test)]
                         tests::panic_after_swap_if_armed();
-                        for scope in omitted.iter().chain(selection_resets.keys()) {
+                        // The omitted scopes' fences are raised in the
+                        // delivery cut below, behind the withdrawal of the
+                        // absent ones. No staged fence captured here is
+                        // theirs: every scope below was discovered.
+                        for scope in selection_resets.keys() {
                             ctx.control.raise_scope_fence(scope);
                         }
                         for (scope, epoch) in &selection_resets {
@@ -1607,11 +1611,14 @@ async fn reattach_phased(
                         }
                         // Every scope an earlier discovery bound that this
                         // one makes authoritatively absent is gone exactly as
-                        // a targeted cut makes it gone: epoch (revoking an
-                        // establishment or deferred work in flight, cursorless
-                        // ones included) and fence first, unconditionally;
-                        // then its both-lane purge registered in the same
-                        // critical section, and the scope barred. A
+                        // a targeted cut makes it gone: its both-lane purge
+                        // registered and its rows withdrawn from the pause
+                        // snapshot, then epoch (revoking an establishment or
+                        // deferred work in flight, cursorless ones included)
+                        // and fence, in one critical section, and the scope
+                        // barred. Withdrawn first, so no acknowledgement is
+                        // refused as fenced while its row can still be
+                        // announced. The revocation is unconditional. A
                         // `reset_scope_for_disable` would keep its backfill
                         // and completion marker, so a creation after the
                         // marker could resume a walk the consumer's projection
@@ -1620,23 +1627,38 @@ async fn reattach_phased(
                         let (absent, retired) =
                             ctx.delivery
                                 .cutover_topology(evidence.clone(), |absent| {
-                                    for scope in absent {
-                                        ctx.cursors.bump_lifecycle_epoch(scope);
-                                        ctx.control.raise_scope_fence(scope);
-                                    }
+                                    let revoke = || {
+                                        for scope in absent {
+                                            ctx.cursors.bump_lifecycle_epoch(scope);
+                                            ctx.control.raise_scope_fence(scope);
+                                        }
+                                    };
                                     // Refused only once the writer sealed
                                     // retirement admission on its way out;
                                     // a sealed writer accepts no new
                                     // topology acknowledgement, so the bar
                                     // goes unstamped and no verdict on this
                                     // marker can record the removal.
-                                    match ctx.control.retire_in_cut(absent, || true) {
-                                        Ok(op) => {
-                                            cutover_retirement = op;
-                                            true
+                                    let retired = !absent.is_empty()
+                                        && match ctx.control.retire_in_cut(absent, revoke) {
+                                            Ok(op) => {
+                                                cutover_retirement = op;
+                                                true
+                                            }
+                                            Err(()) => {
+                                                revoke();
+                                                false
+                                            }
+                                        };
+                                    // Scopes this discovery omits without
+                                    // proving them absent (it was incomplete)
+                                    // still produce nothing past the marker.
+                                    for scope in &omitted {
+                                        if !absent.contains(scope) {
+                                            ctx.control.raise_scope_fence(scope);
                                         }
-                                        Err(()) => false,
                                     }
+                                    retired
                                 });
                         if retired {
                             cutover_absent = absent;
