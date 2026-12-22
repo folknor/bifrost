@@ -317,10 +317,14 @@ on `start`; an empty `end` on a create is `Unsupported` (no end is invented);
 an empty `end` on a patch is dropped before it can feed the all-day inference,
 leaving the stored end alone.
 
-Malformed bounds and incompatible or reversed pairs are refused through
-shared validation, each bound resolved in its zone (floating in UTC) so the
-pair orders by instant. A timed bound whose instant its wall clock does not
-resolve to in the zone it goes out in (the Windows name read through its
+Graph refuses malformed bounds. On update it recovers copied bounds, then
+refuses any pair that still mixes a date and a time. It converts the pair
+to the requested mode before checking order with `EventTime::validate_end`.
+An all-day end must fall on a later date, even if the supplied times differ.
+Timed bounds compare by instant in their own zones (floating in UTC).
+
+A timed bound whose instant its wall clock does not resolve to in the zone
+it goes out in (the Windows name read through its
 canonical IANA row), such as the second pass of a fall-back hour, is
 `Unsupported`: a Graph `dateTime` names that wall clock's earlier hour.
 

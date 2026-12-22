@@ -690,7 +690,7 @@ pub fn is_scheduling_uri(value: &str) -> bool {
     }
     match (rest.find('['), rest.find(']')) {
         (None, None) => true,
-        (Some(open), Some(close)) => {
+        (Some(open), Some(close)) if close > open + 1 => {
             // `//` then optional `userinfo@`, then the IP-literal host, which
             // must end the authority (a port, path, query or fragment after).
             let before = &rest[..open];
@@ -701,7 +701,6 @@ pub fn is_scheduling_uri(value: &str) -> bool {
             let literal = &rest[open + 1..close];
             let after = &rest[close + 1..];
             authority_start
-                && close > open + 1
                 && rest.matches('[').count() == 1
                 && rest.matches(']').count() == 1
                 && (literal
@@ -1112,6 +1111,7 @@ mod tests {
             "sip:bad address",
             "urn:x%ZZ",
             "urn:x%4",
+            "urn:][",
             "https://[broken",
             "https://[broken]/u",
             "https://[::1]x/u",

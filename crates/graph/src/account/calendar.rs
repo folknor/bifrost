@@ -404,10 +404,9 @@ fn reject_unusable_write_times(
             })?;
         }
     }
-    // An update orders its pair after the fetch (see `reject_inverted_pair`
-    // in `update`), once it knows which bounds go on the wire and as which
-    // dates: a copied all-day bound is written as the civil date Graph holds,
-    // which can make valid a pair that the UTC-projected copy made empty.
+    // `plan_event_patch` orders the pair after the fetch and mode conversion.
+    // A copied all-day bound uses the civil date Graph holds, which can
+    // make valid a pair that the UTC-projected copy made empty.
     if operation == AccountOperation::EventCreate {
         reject_inverted_pair(operation, start, end)?;
     }
@@ -736,13 +735,6 @@ pub(crate) async fn update(
         restore_copied_all_day_bound(own_clock.as_ref().map_err(|why| *why), &mut patch, copied)?;
         clock = Some(own_clock);
     }
-    reject_inverted_pair(operation, patch.start.as_ref(), patch.end.as_ref())?;
-    reject_lost_pass(
-        operation,
-        patch.start.as_ref(),
-        patch.end.as_ref(),
-        patch.is_all_day == Some(true),
-    )?;
     let civil_start = |clock: &Option<Result<AllDayClock, &str>>| match clock {
         _ if !stored_all_day => CivilStart::Unavailable,
         None => CivilStart::Unread,
@@ -2677,13 +2669,26 @@ fn plan_event_patch(
         )
         .into());
     }
-    // The recurrence is anchored on the start as it is sent, after the
-    // all-day conversion: a date sent as a timed midnight, or a timed value
-    // sent as a date, sits on the date it is emitted with.
-    let emitted_start = patch
-        .start
-        .as_ref()
-        .map(|time| time.converted(effective_all_day));
+    // A conversion must not silently discard a clock in a mixed pair.
+    // Copied all-day bounds already match the edit after civil recovery.
+    if let (Some(start), Some(end)) = (patch.start.as_ref(), end)
+        && start.is_all_day() != end.is_all_day()
+    {
+        return Err(graph_error::invalid_argument_account_error(
+            AccountOperation::EventUpdate,
+            "end",
+            "Graph event start and end must both be dates or both be timed",
+        )
+        .into());
+    }
+    // Order, recurrence and the PATCH must use the same bounds. Two
+    // distinct times can become the same midnight, an empty all-day span.
+    let emit = |time: &EventTime| time.converted(effective_all_day);
+    let emitted_start = patch.start.as_ref().map(emit);
+    let emitted_end = end.map(emit);
+    let (start, end) = (emitted_start.as_ref(), emitted_end.as_ref());
+    reject_inverted_pair(AccountOperation::EventUpdate, start, end)?;
+    reject_lost_pass(AccountOperation::EventUpdate, start, end, effective_all_day)?;
     // A start equal to the one the read shows, written in the stored mode, is
     // a copied read (see `patch_recurrence`). Equality is on the shown value,
     // zone and attached instant included, so a start restated in another zone
@@ -2692,18 +2697,18 @@ fn plan_event_patch(
         && patch.start.is_some()
         && patch.start.as_ref() == series.shown_start;
     let (moved_start, echoed_start) = if start_echoed {
-        (None, emitted_start.as_ref())
+        (None, start)
     } else if patch.start.is_none() {
         (None, series.unsent_copy)
     } else {
-        (emitted_start.as_ref(), None)
+        (start, None)
     };
     // `isAllDay` goes out only beside both bounds. A partial patch has been
     // checked to keep the stored mode, so restating the flag would only let a
     // conversion made between the fetch and this write be undone by a flag
     // alone; a metadata-only patch never flips the mode as a side effect.
     let is_all_day_out = both_bounds.then_some(effective_all_day);
-    let (start_out, end_out) = graph_bounds(patch.start.as_ref(), end, effective_all_day);
+    let (start_out, end_out) = graph_bounds(start, end, effective_all_day);
     if let Some(stored) = series.stored_bounds {
         reject_inverted_one_bound(start_out.as_ref(), end_out.as_ref(), stored)?;
     }
@@ -2968,14 +2973,13 @@ fn graph_bounds(
     is_all_day: bool,
 ) -> (Option<GraphDateTime>, Option<GraphDateTime>) {
     let bound = |time: &EventTime| {
-        let converted = time.converted(is_all_day);
         let (date_time, zone) = if is_all_day {
             (
-                format!("{}T00:00:00.0000000", converted.value()),
+                format!("{}T00:00:00.0000000", time.value()),
                 start.and_then(EventTime::timezone),
             )
         } else {
-            (converted.value().to_owned(), time.timezone())
+            (time.value().to_owned(), time.timezone())
         };
         GraphDateTime {
             date_time: Some(date_time),
@@ -7316,6 +7320,55 @@ mod tests {
                 .expect("patch body is json");
         assert_eq!(body["start"]["dateTime"], "2026-06-02T12:00:00");
         assert!(body.get("end").is_none());
+    }
+
+    #[tokio::test]
+    async fn update_orders_converted_bounds_as_dates_for_all_day() {
+        let fetched = json!({"id": "e1", "changeKey": "ck1", "isAllDay": false});
+        let (account, script) = scripted_search_account_pages(vec![fetched, json!({})]);
+        let patch = EventPatch {
+            start: Some(timed("2026-07-01T09:00:00")),
+            end: Some(timed("2026-07-01T17:00:00")),
+            is_all_day: Some(true),
+            ..EventPatch::default()
+        };
+
+        let error = update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect_err("both bounds would be the same midnight");
+        assert!(matches!(
+            error.kind(),
+            bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+        ));
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_orders_converted_bounds_as_instants_for_timed() {
+        // The same date twice is a valid timed span when midnight in
+        // Oslo precedes midnight in New York.
+        let fetched = json!({"id": "e1", "changeKey": "ck1", "isAllDay": true});
+        let (account, script) = scripted_search_account_pages(vec![fetched, json!({})]);
+        let patch = EventPatch {
+            start: Some(EventTime::from_observed(
+                "2026-07-01",
+                Some("Europe/Oslo".into()),
+            )),
+            end: Some(EventTime::from_observed(
+                "2026-07-01",
+                Some("America/New_York".into()),
+            )),
+            is_all_day: Some(false),
+            ..EventPatch::default()
+        };
+        update(account, EventId("calendar::e1".to_string()), patch)
+            .await
+            .expect("ordered midnights");
+        let body: Value = serde_json::from_slice(script.requests()[1].body.as_ref().expect("body"))
+            .expect("json");
+        assert_eq!(body["isAllDay"], false);
+        assert_eq!(body["start"]["timeZone"], "W. Europe Standard Time");
+        assert_eq!(body["end"]["timeZone"], "Eastern Standard Time");
     }
 
     /// An end-only patch is ordered against the fetched start only when the
