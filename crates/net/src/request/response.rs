@@ -172,27 +172,9 @@ impl Exchange<'_> {
             .map(|claims| (claims, evidence.clone()));
         self.history.attempts.push(status_evidence(evidence));
         capacity.refund();
-        let refresh = source.refresh_if_unchanged(rejected_token);
-        let replacement = match deadline.bound(refresh).await? {
-            Ok(replacement) => replacement,
-            // The issuer refused for good after a claims
-            // challenge: the user must sign in, and that sign-in
-            // must still request the claims. A transient issuer
-            // failure stays the refresh failure it is.
-            // A coordinating source bypasses the refresher and
-            // can hand the issuer's 401 or 403 back directly.
-            Err(error)
-                if self.hop_claims.is_some() && crate::auth::is_terminal_auth_error(&error) =>
-            {
-                let (claims, first) = self.hop_claims.take().expect("checked");
-                return Err(Error::AuthLost {
-                    transmission_state: Some(TransmissionState::Acknowledged),
-                    final_response: Some(first),
-                    claims: Some(claims),
-                });
-            }
-            Err(error) => return Err(error),
-        };
+        let replacement = self
+            .refresh_replacement(source.as_ref(), rejected_token)
+            .await?;
         crate::telemetry::retrying(
             RetryReason::AuthRefresh,
             self.attempts.used,
@@ -203,6 +185,39 @@ impl Exchange<'_> {
         self.attempts.discard_current();
 
         Ok(())
+    }
+
+    // A replacement can expire in admission before the retry goes out.
+    // Renew it with the same claims or the user can get a sign-in prompt
+    // even though silent acquisition succeeded.
+    pub(super) async fn refresh_replacement(
+        &mut self,
+        source: &dyn crate::TokenSource,
+        used: crate::AccessToken,
+    ) -> Result<crate::AccessToken, Error> {
+        let refresh = match &self.hop_claims {
+            Some((challenge, _)) => source.refresh_with_claims(used, challenge),
+            None => source.refresh_if_unchanged(used),
+        };
+        match self.clock.deadline().bound(refresh).await? {
+            // The issuer refused for good after a claims
+            // challenge: the user must sign in, and that sign-in
+            // must still request the claims. A transient issuer
+            // failure stays the refresh failure it is.
+            // A coordinating source bypasses the refresher and
+            // can hand the issuer's 401 or 403 back directly.
+            Err(error)
+                if self.hop_claims.is_some() && crate::auth::is_terminal_auth_error(&error) =>
+            {
+                let (claims, first) = self.hop_claims.take().expect("checked");
+                Err(Error::AuthLost {
+                    transmission_state: Some(TransmissionState::Acknowledged),
+                    final_response: Some(first),
+                    claims: Some(claims),
+                })
+            }
+            result => result,
+        }
     }
 
     async fn retry_status(

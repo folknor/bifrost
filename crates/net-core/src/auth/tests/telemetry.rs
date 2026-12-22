@@ -94,6 +94,7 @@ async fn token_refresh_telemetry_counts_flights_and_keeps_them_at_the_root() {
                 Some(Instant::now() + Duration::from_secs(30)),
             ),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
         assert_eq!(fallback.token().await.unwrap().as_str(), "private-fallback");

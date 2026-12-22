@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use bifrost_types::{AccountFuture, RetryHint};
+use bifrost_types::{AccountFuture, ClaimsChallenge, RetryHint};
 use tokio::sync::{Mutex, oneshot};
 use zeroize::Zeroizing;
 
@@ -145,10 +145,8 @@ pub trait TokenSource: Send + Sync + 'static {
     /// 401-retry path. Implementations must not coalesce internally;
     /// the refresher handles single-flighting.
     ///
-    /// After a 401 claims challenge the 401 path still calls this once, so a
-    /// source that has meanwhile obtained a token satisfying the claims (the
-    /// consumer signed in with them) should return that token rather than
-    /// mint an ordinary one.
+    /// The default claims path can also reach this method. Return a token
+    /// obtained by a concurrent sign-in if it satisfies the challenge.
     fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>>;
 
     /// Refresh only if `used` is still the token this source exposes.
@@ -162,6 +160,22 @@ pub trait TokenSource: Send + Sync + 'static {
         _used: AccessToken,
     ) -> AccountFuture<Result<AccessToken, Error>> {
         self.refresh()
+    }
+
+    /// Silently acquire a replacement for `used` after a Bearer
+    /// `insufficient_claims` challenge. Pass the decoded request from
+    /// [`ClaimsChallenge::claims`] to the issuer if supported. A defect
+    /// means the resource asked for claims but supplied no usable value.
+    /// Keep tenant policy out of logs. Return [`Error::AuthLost`] if the
+    /// user must sign in interactively.
+    ///
+    /// Sources without claims support keep their ordinary 401 handling.
+    fn refresh_with_claims(
+        &self,
+        used: AccessToken,
+        _challenge: &ClaimsChallenge,
+    ) -> AccountFuture<Result<AccessToken, Error>> {
+        self.refresh_if_unchanged(used)
     }
 }
 
@@ -432,7 +446,7 @@ impl OAuthRefresher {
     /// refresh driver. Concurrent callers register a oneshot receiver
     /// and await.
     pub async fn token(&self) -> Result<AccessToken, Error> {
-        self.token_inner(false, None).await
+        self.token_inner(false, None, None).await
     }
 
     /// Force a fresh token, bypassing the proactive-refresh window.
@@ -441,7 +455,7 @@ impl OAuthRefresher {
     /// flight registers as a waiter on the existing refresh rather
     /// than launching a second network round-trip.
     pub async fn force_refresh(&self) -> Result<AccessToken, Error> {
-        self.token_inner(true, None).await
+        self.token_inner(true, None, None).await
     }
 
     /// Refresh after a target 401 only while the rejected token is still
@@ -451,37 +465,53 @@ impl OAuthRefresher {
         &self,
         used: &AccessToken,
     ) -> Result<AccessToken, Error> {
-        self.token_inner(true, Some(used)).await
+        self.token_inner(true, Some(used), None).await
     }
 
-    /// Shared engine driving both `token()` and `force_refresh()`.
-    /// The only difference between the two flows is whether a `Fresh`
-    /// token within its proactive-refresh window short-circuits;
-    /// everything else is identical.
+    // Serialize issuer calls even for distinct challenges. Spending the
+    // only 401 retry on an unrelated flight's token could force an avoidable
+    // sign-in. After that flight succeeds, compete for the next flight under
+    // the same lock. Errors and explicit installs still answer every waiter.
     async fn token_inner(
         &self,
         force: bool,
         rejected: Option<&AccessToken>,
+        claims: Option<Arc<ClaimsChallenge>>,
     ) -> Result<AccessToken, Error> {
+        loop {
+            if let Some(token) = self.refresh_once(force, rejected, claims.as_ref()).await? {
+                return Ok(token);
+            }
+        }
+    }
+
+    async fn refresh_once(
+        &self,
+        force: bool,
+        rejected: Option<&AccessToken>,
+        claims: Option<&Arc<ClaimsChallenge>>,
+    ) -> Result<Option<AccessToken>, Error> {
         // Lifetime block: snapshot the state, decide the path, drop
         // the guard before any `.await`.
-        let role = {
+        let (rx, generation) = {
             let mut state = self.state.lock().await;
-            match &mut *state {
+            let fallback = match &mut *state {
                 RefreshState::Fresh {
                     token,
                     refreshed_at,
                     refresh_not_before,
+                    ..
                 } if !force
                     && (!needs_refresh(token, *refreshed_at, self.max_age)
                         || refresh_is_deferred(token, *refresh_not_before)) =>
                 {
                     // Steady state: cached token is fresh enough.
-                    return Ok(token.clone());
+                    return Ok(Some(token.clone()));
                 }
                 RefreshState::Fresh {
                     token,
                     refreshed_at,
+                    claims: cached,
                     ..
                 } => {
                     let rejected_cached = rejected.is_some_and(|r| r.secret == token.secret);
@@ -491,49 +521,28 @@ impl OAuthRefresher {
                     // report a false AuthLost - otherwise refresh.
                     if rejected.is_some()
                         && !rejected_cached
+                        && (claims.is_none() || claims == cached.as_ref())
                         && token_is_usable(token, *refreshed_at, self.max_age)
                     {
-                        return Ok(token.clone());
+                        return Ok(Some(token.clone()));
                     }
-                    // This caller is responsible for spawning the
-                    // refresh driver. Register it as the first waiter
-                    // before dropping the lock so cancellation of this
-                    // future cannot leave the state stuck in
-                    // `Refreshing`.
-                    let (tx, rx) = oneshot::channel();
                     // Only a target 401 for exactly this token proves it
                     // unusable. A bare forced refresh keeps it as the
                     // fallback for ordinary callers; the forcing caller
                     // itself is answered with the failure (see `Waiter`).
-                    let fallback = (!rejected_cached).then(|| (token.clone(), *refreshed_at));
-                    *state = RefreshState::Refreshing {
-                        waiters: vec![Waiter::new(tx, force, rejected)],
-                        fallback,
-                    };
-                    DriverRole::Driver(rx, self.generation.load(Ordering::Relaxed))
-                }
-                RefreshState::Empty => {
-                    let (tx, rx) = oneshot::channel();
-                    *state = RefreshState::Refreshing {
-                        waiters: vec![Waiter::new(tx, force, rejected)],
-                        fallback: None,
-                    };
-                    DriverRole::Driver(rx, self.generation.load(Ordering::Relaxed))
+                    (!rejected_cached).then(|| (token.clone(), *refreshed_at, cached.clone()))
                 }
                 RefreshState::Backoff { error, retry_at }
                     if tokio::time::Instant::now() < *retry_at =>
                 {
                     return Err(arc_err_to_error(Arc::clone(error)));
                 }
-                RefreshState::Backoff { .. } => {
-                    let (tx, rx) = oneshot::channel();
-                    *state = RefreshState::Refreshing {
-                        waiters: vec![Waiter::new(tx, force, rejected)],
-                        fallback: None,
-                    };
-                    DriverRole::Driver(rx, self.generation.load(Ordering::Relaxed))
-                }
-                RefreshState::Refreshing { waiters, fallback } => {
+                RefreshState::Empty | RefreshState::Backoff { .. } => None,
+                RefreshState::Refreshing {
+                    waiters,
+                    fallback,
+                    claims: active,
+                } => {
                     // A request whose 401 rejected the very token this flight
                     // would restore on failure proves that fallback unusable
                     // for every waiter: drop it, so a failing issuer call
@@ -545,68 +554,89 @@ impl OAuthRefresher {
                     // older token takes a usable fallback at once, as the
                     // `Fresh` arm does.
                     if let Some(rejected) = rejected
-                        && let Some((token, refreshed_at)) = fallback
+                        && let Some((token, refreshed_at, cached)) = fallback
                     {
                         if rejected.secret == token.secret {
                             *fallback = None;
-                        } else if token_is_usable(token, *refreshed_at, self.max_age) {
-                            return Ok(token.clone());
+                        } else if (claims.is_none() || claims == cached.as_ref())
+                            && token_is_usable(token, *refreshed_at, self.max_age)
+                        {
+                            return Ok(Some(token.clone()));
                         }
                     }
                     let (tx, rx) = oneshot::channel();
-                    waiters.push(Waiter::new(tx, force, rejected));
-                    DriverRole::Waiter(rx)
+                    waiters.push(Waiter {
+                        tx,
+                        wants_new_token: force,
+                        recheck: claims.is_some() && claims != active.as_ref(),
+                    });
+                    drop(state);
+                    tracing::debug!(
+                        target: "bifrost.net.auth",
+                        forced = force,
+                        after_rejection = rejected.is_some(),
+                        "joined an in-flight token refresh"
+                    );
+                    return wait_for_refresh(rx).await;
                 }
-            }
+            };
+            let (tx, rx) = oneshot::channel();
+            *state = RefreshState::Refreshing {
+                waiters: vec![Waiter {
+                    tx,
+                    wants_new_token: force,
+                    recheck: false,
+                }],
+                fallback,
+                claims: claims.cloned(),
+            };
+            (rx, self.generation.load(Ordering::Relaxed))
         };
 
-        match role {
-            DriverRole::Driver(rx, generation) => {
-                use tracing::Instrument as _;
-                let driver = self.clone_handle();
-                // The flight serves every waiter that joins it, whatever
-                // trace each came from, so its span is a root of its own and
-                // never a child of the request that happened to start it.
-                let span = tracing::info_span!(
-                    target: "bifrost.net.auth",
-                    parent: None,
-                    "bifrost.net.token_refresh",
-                    forced = force,
-                    after_rejection = rejected.is_some(),
-                    outcome = tracing::field::Empty,
-                );
-                tracing::debug!(
-                    target: "bifrost.net.auth",
-                    forced = force,
-                    after_rejection = rejected.is_some(),
-                    "starting a token refresh"
-                );
-                tokio::spawn(
-                    async move {
-                        let _ = driver.drive_refresh(generation).await;
-                    }
-                    .instrument(span),
-                );
-                wait_for_refresh(rx).await
+        let request = rejected
+            .zip(claims)
+            .map(|(used, challenge)| (used.clone(), Arc::clone(challenge)));
+        use tracing::Instrument as _;
+        let driver = self.clone_handle();
+        // The flight serves every waiter that joins it, whatever
+        // trace each came from, so its span is a root of its own and
+        // never a child of the request that happened to start it.
+        let span = tracing::info_span!(
+            target: "bifrost.net.auth",
+            parent: None,
+            "bifrost.net.token_refresh",
+            forced = force,
+            after_rejection = rejected.is_some(),
+            outcome = tracing::field::Empty,
+        );
+        tracing::debug!(
+            target: "bifrost.net.auth",
+            forced = force,
+            after_rejection = rejected.is_some(),
+            "starting a token refresh"
+        );
+        tokio::spawn(
+            async move {
+                let _ = driver.drive_refresh(generation, request).await;
             }
-            DriverRole::Waiter(rx) => {
-                tracing::debug!(
-                    target: "bifrost.net.auth",
-                    forced = force,
-                    after_rejection = rejected.is_some(),
-                    "joined an in-flight token refresh"
-                );
-                wait_for_refresh(rx).await
-            }
-        }
+            .instrument(span),
+        );
+        wait_for_refresh(rx).await
     }
 
     /// Run the refresh future and fan the result out. Re-acquires
     /// the state lock once the network call completes to install the
     /// new `Fresh` entry and drain any waiters that joined while we
     /// were off the lock.
-    async fn drive_refresh(&self, generation: u64) -> Result<AccessToken, Error> {
-        let result = self.source.refresh().await;
+    async fn drive_refresh(
+        &self,
+        generation: u64,
+        request: Option<(AccessToken, Arc<ClaimsChallenge>)>,
+    ) -> Result<AccessToken, Error> {
+        let result = match request {
+            Some((used, challenge)) => self.source.refresh_with_claims(used, &challenge).await,
+            None => self.source.refresh().await,
+        };
         let mut state = self.state.lock().await;
         // A token installed while this flight was out supersedes it: its
         // waiters were answered with the installed token, and its result -
@@ -619,12 +649,17 @@ impl OAuthRefresher {
         // `Refreshing` must be replaced; pull the waiters out before
         // installing the new `Fresh` or rolling back to `Empty`.
         self.proxy_deferred.store(false, Ordering::Relaxed);
-        let (waiters, fallback) = match std::mem::replace(&mut *state, RefreshState::Empty) {
-            RefreshState::Refreshing { waiters, fallback } => (waiters, fallback),
+        let (waiters, fallback, claims) = match std::mem::replace(&mut *state, RefreshState::Empty)
+        {
+            RefreshState::Refreshing {
+                waiters,
+                fallback,
+                claims,
+            } => (waiters, fallback, claims),
             // The only way this can happen is if a second driver
             // claimed the role concurrently, which the single-flight
             // protocol forbids. Defensive.
-            _ => (Vec::new(), None),
+            _ => (Vec::new(), None, None),
         };
 
         match result {
@@ -633,12 +668,13 @@ impl OAuthRefresher {
                 self.consecutive_failures.store(0, Ordering::Relaxed);
                 *state = RefreshState::Fresh {
                     token: token.clone(),
+                    claims,
                     refreshed_at: tokio::time::Instant::now(),
                     refresh_not_before: None,
                 };
                 drop(state);
                 for waiter in waiters {
-                    let _ = waiter.tx.send(Ok(token.clone()));
+                    let _ = waiter.tx.send(Ok((!waiter.recheck).then(|| token.clone())));
                 }
                 Ok(token)
             }
@@ -654,14 +690,16 @@ impl OAuthRefresher {
                 let can_fallback = !terminal
                     && fallback
                         .as_ref()
-                        .and_then(|(token, _)| token_expiry(token))
+                        .and_then(|(token, _, _)| token_expiry(token))
                         .is_some_and(|expires_at| tokio::time::Instant::now() < expires_at);
                 if can_fallback {
                     refresh_ended("failed_kept_token", Some(&err), 0);
                     self.proxy_deferred.store(proxy_rejected, Ordering::Relaxed);
-                    let (token, refreshed_at) = fallback.expect("fallback was checked as present");
+                    let (token, refreshed_at, claims) =
+                        fallback.expect("fallback was checked as present");
                     *state = RefreshState::Fresh {
                         token: token.clone(),
+                        claims,
                         refreshed_at,
                         refresh_not_before: Some(
                             tokio::time::Instant::now()
@@ -681,7 +719,7 @@ impl OAuthRefresher {
                         let answer = if waiter.wants_new_token {
                             Err(Arc::clone(&shared))
                         } else {
-                            Ok(token.clone())
+                            Ok(Some(token.clone()))
                         };
                         let _ = waiter.tx.send(answer);
                     }
@@ -778,6 +816,7 @@ impl OAuthRefresher {
             &mut *state,
             RefreshState::Fresh {
                 token: token.clone(),
+                claims: None,
                 refreshed_at: tokio::time::Instant::now(),
                 refresh_not_before: None,
             },
@@ -785,7 +824,7 @@ impl OAuthRefresher {
         drop(state);
         if let RefreshState::Refreshing { waiters, .. } = previous {
             for waiter in waiters {
-                let _ = waiter.tx.send(Ok(token.clone()));
+                let _ = waiter.tx.send(Ok(Some(token.clone())));
             }
         }
     }
@@ -815,6 +854,7 @@ impl TokenSource for OAuthRefresher {
                 token,
                 refreshed_at,
                 refresh_not_before,
+                ..
             } if !needs_refresh(token, *refreshed_at, self.max_age)
                 || refresh_is_deferred(token, *refresh_not_before) =>
             {
@@ -834,7 +874,7 @@ impl TokenSource for OAuthRefresher {
         // `'static`. The trait return is `Pin<Box<...>>` for dyn
         // safety; we don't capture `&self`.
         let me = self.clone_handle();
-        Box::pin(async move { me.token_inner(false, None).await })
+        Box::pin(async move { me.token().await })
     }
 
     fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
@@ -846,22 +886,20 @@ impl TokenSource for OAuthRefresher {
         let me = self.clone_handle();
         Box::pin(async move { me.force_refresh_if_unchanged(&used).await })
     }
+
+    fn refresh_with_claims(
+        &self,
+        used: AccessToken,
+        challenge: &ClaimsChallenge,
+    ) -> AccountFuture<Result<AccessToken, Error>> {
+        let me = self.clone_handle();
+        let challenge = Arc::new(challenge.clone());
+        Box::pin(async move { me.token_inner(true, Some(&used), Some(challenge)).await })
+    }
 }
 
-/// Outcome of the lock-held inspection inside `token_inner`. Captures
-/// whether this caller is the refresh driver or one of the parked
-/// waiters; carried out of the `Mutex` guard so we can `await` outside
-/// the lock.
-enum DriverRole {
-    /// This caller transitioned the state to `Refreshing` and must
-    /// spawn the refresh driver, then await the same waiter path as
-    /// every other caller.
-    /// The `u64` is the install generation the flight belongs to.
-    Driver(oneshot::Receiver<Result<AccessToken, Arc<Error>>>, u64),
-    /// Another task is already driving the refresh; this caller is
-    /// parked on a oneshot until the driver finishes.
-    Waiter(oneshot::Receiver<Result<AccessToken, Arc<Error>>>),
-}
+// None wakes a waiter whose claims still require a separate issuer call.
+type FlightResult = Result<Option<AccessToken>, Arc<Error>>;
 
 /// Record how one issuer refresh ended, once per flight, on the flight's
 /// `bifrost.net.token_refresh` span (current while the driver runs). The
@@ -883,8 +921,8 @@ fn refresh_ended(outcome: &'static str, error: Option<&Error>, consecutive_failu
 }
 
 async fn wait_for_refresh(
-    rx: oneshot::Receiver<Result<AccessToken, Arc<Error>>>,
-) -> Result<AccessToken, Error> {
+    rx: oneshot::Receiver<FlightResult>,
+) -> Result<Option<AccessToken>, Error> {
     match rx.await {
         Ok(Ok(t)) => Ok(t),
         Ok(Err(e)) => Err(arc_err_to_error(e)),
@@ -1095,9 +1133,7 @@ fn retry_after_hint(err: &Error) -> Option<RetryHint> {
 #[non_exhaustive]
 pub enum RefreshState {
     /// Initial state: no cached token, no in-flight refresh. The
-    /// first `token()` call transitions to `Refreshing` with the
-    /// refreshing role implicitly claimed (`waiters` empty); it
-    /// drives the network round-trip itself.
+    /// first `token()` call registers a waiter and starts the driver.
     Empty,
     /// A refresh failed without a usable fallback. Calls fail fast
     /// with the shared error until one short retry interval elapses,
@@ -1113,6 +1149,8 @@ pub enum RefreshState {
     Fresh {
         /// Currently cached token.
         token: AccessToken,
+        /// Challenge passed to the source when acquiring this token.
+        claims: Option<Arc<ClaimsChallenge>>,
         /// Instant at which the cached token was minted, on the tokio
         /// clock so a paused-time test can drive the max-age window the
         /// same way it drives `Backoff::retry_at`.
@@ -1125,8 +1163,7 @@ pub enum RefreshState {
     /// A refresh is in flight. The task that transitioned the state
     /// to `Refreshing` is driving the network call; concurrent
     /// callers append a oneshot sender to `waiters` and await. On
-    /// completion the driving task fans the result out to every
-    /// waiter.
+    /// success a waiter with different claims checks the cache again.
     ///
     /// Errors fan out via `Arc<Error>` because `crate::error::Error`
     /// is not `Clone` (it carries `Box<dyn std::error::Error>` and
@@ -1137,37 +1174,29 @@ pub enum RefreshState {
         /// driving task is NOT in this list - it owns the refresh
         /// future directly.
         waiters: Vec<Waiter>,
+        /// Challenge this issuer call is attempting to satisfy.
+        claims: Option<Arc<ClaimsChallenge>>,
         /// Still-valid cached token displaced by the refresh. A transient
         /// refresh failure restores this entry so ordinary callers can use
         /// the remaining token lifetime. Absent once any caller of the
         /// flight reported a target 401 for exactly this token - that is
         /// evidence the cached credential is unusable - and never offered
         /// to a caller that forced a refresh.
-        fallback: Option<(AccessToken, tokio::time::Instant)>,
+        fallback: Option<(
+            AccessToken,
+            tokio::time::Instant,
+            Option<Arc<ClaimsChallenge>>,
+        )>,
     },
 }
 
 /// One caller parked on a refresh flight.
 pub struct Waiter {
-    tx: oneshot::Sender<Result<AccessToken, Arc<Error>>>,
-    /// The caller forced a refresh without naming a rejected token: it asked
-    /// for a new token, so a fallback restore answers it with the failure.
-    /// A caller that named the rejected token needs no flag: it removed the
-    /// matching fallback when it joined.
+    tx: oneshot::Sender<FlightResult>,
+    /// A forced caller cannot use a fallback that failed its cache check.
     wants_new_token: bool,
-}
-
-impl Waiter {
-    fn new(
-        tx: oneshot::Sender<Result<AccessToken, Arc<Error>>>,
-        force: bool,
-        rejected: Option<&AccessToken>,
-    ) -> Self {
-        Self {
-            tx,
-            wants_new_token: force && rejected.is_none(),
-        }
-    }
+    /// The active flight did not request this waiter's claims.
+    recheck: bool,
 }
 
 #[cfg(test)]
@@ -1191,6 +1220,7 @@ mod tests {
         *state = RefreshState::Fresh {
             token: AccessToken::new("cached", None),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
         assert!(matches!(
@@ -1206,6 +1236,7 @@ mod tests {
         *state = RefreshState::Fresh {
             token: AccessToken::new("expired", Some(Instant::now())),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
         drop(state);
@@ -1252,6 +1283,82 @@ mod tests {
             source.snapshot().unwrap(),
             TokenSnapshot::RefreshRequired
         ));
+    }
+
+    #[derive(Default)]
+    struct ClaimsSource {
+        calls: AtomicUsize,
+    }
+
+    impl TokenSource for ClaimsSource {
+        fn current(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.refresh()
+        }
+
+        fn refresh(&self) -> AccountFuture<Result<AccessToken, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(AccessToken::new("ordinary", None)) })
+        }
+
+        fn refresh_with_claims(
+            &self,
+            used: AccessToken,
+            challenge: &ClaimsChallenge,
+        ) -> AccountFuture<Result<AccessToken, Error>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let token = match (used.as_str(), challenge.claims()) {
+                ("old", Ok("a")) => "for-a",
+                ("old", Ok("b")) => "for-b",
+                _ => "wrong-input",
+            };
+            Box::pin(async move { Ok(AccessToken::new(token, None)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn claims_refresh_shares_only_matching_results_in_flight_and_cached() {
+        let source = Arc::new(ClaimsSource::default());
+        let cache = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+        let old = AccessToken::new("old", None);
+        cache.install(old.clone()).await;
+        let a = ClaimsChallenge::new("a");
+        let b = ClaimsChallenge::new("b");
+        // On this runtime all four callers register before the driver runs.
+        let (first, other, same, ordinary) = tokio::join!(
+            biased;
+            cache.refresh_with_claims(old.clone(), &a),
+            cache.refresh_with_claims(old.clone(), &b),
+            cache.refresh_with_claims(old.clone(), &a),
+            cache.current(),
+        );
+        assert_eq!(first.unwrap().as_str(), "for-a");
+        assert_eq!(same.unwrap().as_str(), "for-a");
+        assert_eq!(ordinary.unwrap().as_str(), "for-a");
+        assert_eq!(other.unwrap().as_str(), "for-b");
+        let late = cache.refresh_with_claims(old.clone(), &b).await.unwrap();
+        assert_eq!(late.as_str(), "for-b");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        let different = cache.refresh_with_claims(old, &a).await.unwrap();
+        assert_eq!(different.as_str(), "for-a");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn claims_refresh_waits_for_an_ordinary_flight_before_asking_the_issuer() {
+        use futures::FutureExt as _;
+
+        let source = Arc::new(ClaimsSource::default());
+        let cache = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
+        let old = AccessToken::new("old", None);
+        cache.install(old.clone()).await;
+        let mut ordinary = cache.refresh();
+        assert!(ordinary.as_mut().now_or_never().is_none());
+        let mut challenged = cache.refresh_with_claims(old, &ClaimsChallenge::new("a"));
+        assert!(challenged.as_mut().now_or_never().is_none());
+        assert_eq!(ordinary.await.unwrap().as_str(), "ordinary");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(challenged.await.unwrap().as_str(), "for-a");
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
     }
 
     struct ControlledRefreshSource {
@@ -1651,6 +1758,7 @@ mod tests {
             *refresher.state.lock().await = RefreshState::Fresh {
                 token: AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30))),
                 refreshed_at: tokio::time::Instant::now(),
+                claims: None,
                 refresh_not_before: None,
             };
         }
@@ -1693,7 +1801,7 @@ mod tests {
     /// user had to re-authorize.
     #[tokio::test]
     async fn a_dropped_refresh_driver_is_transient_not_terminal_auth_loss() {
-        let (tx, rx) = oneshot::channel::<Result<AccessToken, Arc<Error>>>();
+        let (tx, rx) = oneshot::channel::<FlightResult>();
         drop(tx);
 
         let Err(error) = wait_for_refresh(rx).await else {
@@ -1754,6 +1862,7 @@ mod tests {
         *refresher.state.lock().await = RefreshState::Fresh {
             token: cached.clone(),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
         let proactive = refresher.clone_handle();
@@ -1832,6 +1941,7 @@ mod tests {
         *refresher.state.lock().await = RefreshState::Fresh {
             token: AccessToken::new("replacement", Some(Instant::now())),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
         let older = AccessToken::new("older", None);
@@ -1856,6 +1966,7 @@ mod tests {
         *refresher.state.lock().await = RefreshState::Fresh {
             token,
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
 
@@ -1906,6 +2017,7 @@ mod tests {
         *refresher.state.lock().await = RefreshState::Fresh {
             token,
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
 
@@ -1947,6 +2059,7 @@ mod tests {
         *refresher.state.lock().await = RefreshState::Fresh {
             token: AccessToken::new("opaque", None),
             refreshed_at: tokio::time::Instant::now(),
+            claims: None,
             refresh_not_before: None,
         };
 

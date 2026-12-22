@@ -178,14 +178,17 @@ impl<'a> Exchange<'a> {
         // Keep a 401 replacement across hold and expiry bounces. A coordinating
         // source can still report the rejected token through current(), so
         // refresh an expired replacement against itself, on its own source.
-        let token = match &mut self.refreshed_token {
+        let token = match &self.refreshed_token {
             Some((prior, token)) if Arc::ptr_eq(&source, prior) => {
                 if token_expired(token) {
-                    *token = deadline
-                        .bound(source.refresh_if_unchanged(token.clone()))
-                        .await??;
+                    let renewed = self
+                        .refresh_replacement(source.as_ref(), token.clone())
+                        .await?;
+                    self.refreshed_token = Some((Arc::clone(&source), renewed.clone()));
+                    renewed
+                } else {
+                    token.clone()
                 }
-                token.clone()
             }
             _ => deadline.bound(source.current()).await??,
         };

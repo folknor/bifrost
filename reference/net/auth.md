@@ -36,7 +36,8 @@ in without a plain copy.
 
 `OAuthRefresher` runs `Empty` to `Refreshing` to `Fresh`. The first `token()`
 from `Empty` drives the refresh; concurrent callers register a oneshot in
-`Refreshing.waiters` and wait. Success stores `Fresh { token, refreshed_at }`.
+`Refreshing.waiters` and wait. Success caches the token, refresh time and
+any claims challenge the source used.
 Failure fans an `Arc<Error>` to every waiter, since `Error` is not `Clone`.
 The driver is spawned apart from the requesting task, so cancelling the
 request that started it neither poisons the state nor strands waiters.
@@ -108,11 +109,10 @@ keeping a usable fallback, unrelated failures and in-flight coordination.
 ## Target 401 recovery
 
 A 401 from the target forces one refresh, on a budget separate from
-`max_attempts`. The request passes the token it used back to the refresher,
-and a forced refresh starts only if that token is still cached. If another
-request already replaced it, the newer token is returned without an issuer
-call while usable (unexpired, or younger than `max_age` if opaque), including
-when it is the fallback of a flight in progress. A second 401 is `AuthLost`
+`max_attempts`. The request passes the token it used back to the refresher.
+For an ordinary 401, if another request already replaced it, the refresher
+returns the newer token while usable (unexpired, or younger than `max_age`
+if opaque). This includes the fallback of a flight in progress. A second 401 is `AuthLost`
 with `Acknowledged` state and the 401 as final response.
 
 A target 401 for the token a flight would fall back to removes that fallback
@@ -124,12 +124,22 @@ outage or a proxy refusal. A bare forced refresh with no rejected token is no
 evidence against the cached one: ordinary callers keep the fallback, but the
 forcing caller gets the failure.
 
-A 401 with a Bearer `insufficient_claims` challenge (`claims::claims_challenge`)
-still takes the one forced refresh: it is the only way a raw source's
-refused token leaves the cache, and the consumer's `refresh()` may already
-return a token that satisfies the claims. The challenge is remembered for
-the hop and reset with the auth budget on a redirect, so one resource's
-challenge never applies to another's refusal. If the retry is refused
+A Bearer `insufficient_claims` 401 calls
+`TokenSource::refresh_with_claims(used, &challenge)`. Override it to request
+`challenge.claims()` silently so the user can keep working without a sign-in
+prompt. The hook also sees a defect if net can't decode the challenge.
+The default calls `refresh_if_unchanged`. If the replacement expires before
+dispatch, net renews it with the same challenge.
+
+`OAuthRefresher` runs one issuer call at a time. A challenged request can
+reuse a flight, a usable replacement or a fallback only for an equal
+`ClaimsChallenge` (same decoded text or same defect). After a different
+flight succeeds, the waiter checks again and starts or joins a matching
+flight. Ordinary callers can use either kind of token. Issuer failures and
+backoff still apply across challenges.
+
+Net forgets the challenge on redirect when it resets the auth budget.
+If the retry is refused
 without its own challenge, or the refresh fails with `AuthLost`, the
 `AuthLost` keeps the remembered challenge; a transient refresh failure stays
 itself. The projection reads it into `AuthCause::ReauthorizationRequired {

@@ -3793,6 +3793,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn scripted_claims_refresh_retries_with_the_requested_token_even_after_expiry() {
+        struct Source;
+        impl crate::TokenSource for Source {
+            fn current(&self) -> crate::AccountFuture<Result<AccessToken, Error>> {
+                Box::pin(async { Ok(AccessToken::new("ordinary", None)) })
+            }
+            fn refresh(&self) -> crate::AccountFuture<Result<AccessToken, Error>> {
+                self.current()
+            }
+            fn refresh_with_claims(
+                &self,
+                used: AccessToken,
+                challenge: &bifrost_types::ClaimsChallenge,
+            ) -> crate::AccountFuture<Result<AccessToken, Error>> {
+                let token = match (used.as_str(), challenge.claims()) {
+                    ("ordinary", Ok("{}")) => {
+                        AccessToken::new("expired", Some(tokio::time::Instant::now().into_std()))
+                    }
+                    ("expired", Ok("{}")) => AccessToken::new("satisfied", None),
+                    _ => AccessToken::new("wrong-input", None),
+                };
+                Box::pin(async move { Ok(token) })
+            }
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static(r#"Bearer error="insufficient_claims", claims="e30=""#),
+        );
+        let script = ScriptedDispatch::new([
+            canned_with_headers(StatusCode::UNAUTHORIZED, headers, b""),
+            canned(StatusCode::OK, b"ok"),
+        ]);
+        let account = crate::test_support::scripted_net(&script, NetConfig::default())
+            .attach_account(
+                crate::AccountId("claims".to_owned()),
+                crate::AccountSpec::new(Some(Arc::new(Source))),
+            );
+        account
+            .get("https://auth.test/resource")
+            .send()
+            .await
+            .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].headers[AUTHORIZATION], "Bearer ordinary");
+        assert_eq!(requests[1].headers[AUTHORIZATION], "Bearer satisfied");
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn scripted_first_401_claims_survive_a_bare_second_401() {
         let mut challenged = HeaderMap::new();
         challenged.insert(

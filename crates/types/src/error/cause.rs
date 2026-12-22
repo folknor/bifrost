@@ -563,7 +563,8 @@ impl AuthCause {
 ///
 /// The value names tenant policy (authentication-context ids), so it is
 /// internal-only: `Debug` redacts it, it is not serialized, and no support
-/// export carries it. It lives only on the live error and its remediation.
+/// export carries it. Only live token acquisition, the token cache, errors
+/// and remediation use it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ClaimsChallenge {
     claims: Result<String, ClaimsDefect>,
