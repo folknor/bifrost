@@ -363,15 +363,9 @@ pub enum RetryDisposition {
     AfterAuthRefresh,
 }
 
-/// The sealing here is deliberate and has been the state of this file since
-/// the original error-model commit, in both directions: the ADVICE structs
-/// (`ReconcileAdvice`, [`RetryAdvice`]) carry `#[non_exhaustive]`, while the
-/// nested [`ReconcileGuidance`] is a plain public struct with a public field
-/// and so is genuinely constructible downstream. An explicit seal on the
-/// advice plus a real constructor path for the guidance is the intended
-/// posture, not an accident - a finding asserting the reverse arrangement
-/// rested on an inverted reading of this code and has been filed twice. Read
-/// the derives before re-filing it a third time.
+/// Read-back advice for an operation that may have committed. Both this
+/// type and [`RetryAdvice`] are non-exhaustive so new advice fields can
+/// be added. Callers can construct [`ReconcileGuidance`] directly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ReconcileAdvice {
@@ -440,16 +434,14 @@ pub enum ThrottleScope {
 
 /// Engine bucket key for throttle holds that survive across requests.
 ///
-/// Two routes produce one. The engine LIFTS a `ThrottleScope` plus the
-/// identity the error carries into `Owner` / `Folder` / `Account`; and an `Account`
-/// implementation DECLARES the keys a unit of work consumes
-/// (`Account::throttle_keys`), while its errors STAMP the
-/// [`ThrottleBudget`]s a throttled request was held against
-/// (`AccountErrorBuilder::throttle_budget`). `Budget` crosses account
-/// boundaries by design: a budget identity is process-wide, so two attached
-/// accounts declaring the same one share its deadline.
-/// `ThrottleScope::CurrentOperation` never enters a `ThrottleKey`; it is a
-/// per-call hint, not a bucket.
+/// `Account::throttle_keys` declares which keys a request checks.
+/// `AccountError::throttle_holds` identifies the deadlines to record.
+/// Providers name shared budgets with `Throttle::add_budget`. A budget
+/// takes precedence over the scope hint and can span accounts.
+///
+/// Otherwise the engine keys owner, folder and account holds by account
+/// and the resource, if any. Operation-only waits, including local provider
+/// holds, never create a shared key.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum ThrottleKey {

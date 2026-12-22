@@ -367,9 +367,7 @@ pub(crate) fn unsupported_with_reason(
         .expect("valid reason on unsupported refusal")
 }
 
-/// Build an `AccountError` for a locally detected `Unsupported` PIM
-/// operation. The PIM layer used to return `AccountError::Unsupported`;
-/// in the new contract every unsupported call is structured.
+/// Report a locally unsupported PIM operation with the IMAP protocol stamp.
 pub(crate) fn unsupported(operation: AccountOperation) -> AccountError {
     AccountError::unsupported(operation, Protocol::Imap)
 }
@@ -848,8 +846,7 @@ fn classify_sieve(
     // resolves to its recognized ancestor), record what the server sent.
     let meaning = code.map(Sc::meaning);
     let mut t = match meaning.as_ref() {
-        // Explicitly transient: the server asked to be retried. Deriving
-        // this terminal was the imap-S1 defect.
+        // TRYLATER asks for a retry, so report a transient refusal.
         Some(Sc::TryLater) => Translation::new(PrimaryCause::Server(ServerCause::Unavailable {
             retry_hint: None,
         })),

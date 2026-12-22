@@ -1,6 +1,6 @@
 use super::*;
 
-// ===== Structure-aware BODYSTRUCTURE generative pass (imap-T4) =====
+// ===== Structure-aware BODYSTRUCTURE generative pass =====
 //
 // Two phases, both deterministic (fixed-seed SplitMix64, fixed iteration
 // counts, no wall clock, no I/O):
@@ -743,7 +743,7 @@ fn fetch_bodystructure_extension_double_spaces_parse() {
     ));
 }
 
-// H2: MESSAGE/GLOBAL in BODYSTRUCTURE (RFC 9051 Section 7.5.2)
+// MESSAGE/GLOBAL in BODYSTRUCTURE (RFC 9051 Section 7.5.2)
 #[test]
 fn bodystructure_message_global() {
     // message/global has the same structure as message/rfc822:
@@ -767,7 +767,7 @@ fn bodystructure_message_global() {
     }
 }
 
-// H3: BODYSTRUCTURE extension data with nested parentheses
+// BODYSTRUCTURE extension data with nested parentheses
 #[test]
 fn bodystructure_ext_nested_parens() {
     // Extension data with nested parenthesized values after location
@@ -800,7 +800,7 @@ fn bodystructure_mpart_ext_nested_parens() {
     }
 }
 
-// L1: body-fld-lines as u64
+// Body-fld-lines as u64
 #[test]
 fn bodystructure_text_lines_u64() {
     // Technically extreme but valid per RFC 9051 number64
@@ -821,10 +821,8 @@ fn bodystructure_text_lines_u64() {
     }
 }
 
-/// L15: Body extension data containing a literal `{3}\r\na)b` is not handled
-/// by `skip_balanced_parens()`, which only knows about quoted strings and parens.
-/// When the literal content contains `)`, `skip_balanced_parens` mistakes it for
-/// the end of the body structure, causing a misparse.
+/// A literal in a body extension can contain `)`. Consume its declared
+/// length so the literal cannot close the body structure early.
 #[test]
 fn spec_audit_l15_body_extension_literal() {
     // A text BODYSTRUCTURE with an extension field that is a literal string
@@ -2015,7 +2013,7 @@ fn message_global_subtype() {
     }
 }
 
-/// L14: `body-fld-lang` with empty `()` should be rejected.
+/// `body-fld-lang` with empty `()` should be rejected.
 /// RFC 3501 Section 9.
 #[test]
 fn audit_l14_body_language_rejects_empty_parens() {
@@ -2032,7 +2030,7 @@ fn audit_l14_body_language_rejects_empty_parens() {
 
 // ===== Spec audit: tests for previously-known deviations =====
 
-/// M1: RFC 9051 / RFC 3516 Section 4.3 defines `UNKNOWN-CTE` (with hyphen),
+/// RFC 9051 / RFC 3516 Section 4.3 defines `UNKNOWN-CTE` (with hyphen),
 /// but the parser matches `"UNKNOWNCTE"` (no hyphen). The hyphenated form
 /// falls through to `ResponseCode::Other`.
 #[test]

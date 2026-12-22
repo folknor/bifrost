@@ -34,7 +34,7 @@ mod stuck_tests;
 #[cfg(any())]
 mod moved_encoded_word_window_tests;
 
-// ===== skip_tagged_ext_simple terminator matrix (imap-T4) =====
+// ===== skip_tagged_ext_simple terminator matrix =====
 //
 // `skip_tagged_ext_simple` has exactly two callers, each with its own
 // terminator set: ESEARCH (`parse_untagged_esearch`) passes SP/CR, STATUS

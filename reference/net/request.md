@@ -153,8 +153,7 @@ replayed. Per account, `AccountSpec::response_headers_timeout`
 response-header bound, and `read_timeout` (30s) bounds inactivity between
 body chunks.
 
-There are two total bounds, named apart because their clocks start at
-different moments:
+The two total bounds count concurrency waits differently.
 
 - **End-to-end deadline**: `RequestBuilder::timeout` or `deadline`, running
   from the call and bounding the wait for a concurrency claim too.

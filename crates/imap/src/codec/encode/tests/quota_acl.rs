@@ -138,7 +138,7 @@ fn encode_long_quotable_string() {
     assert_eq!(buf.len(), 10_002); // 10000 + 2 quotes
 }
 
-// L15: SETQUOTA command (RFC 2087 Section 4.1)
+// SETQUOTA command (RFC 2087 Section 4.1)
 
 #[test]
 fn encode_setquota_single_resource() {

@@ -484,7 +484,7 @@ mod tests {
         let with = build_capabilities(&profile, &[], false, None, None, true, false, 1);
         assert!(with.pim_methods.send_message);
         assert!(with.pim_methods.draft_send);
-        // Submission does not turn on uploaded-attachment support (A6).
+        // Submission does not turn on uploaded-attachment support.
         assert!(!with.pim_methods.attachment_upload);
     }
 

@@ -127,7 +127,7 @@ fn closed_inflight_carries_attempt_cause() {
     )));
 }
 
-// --- ManageSieve response codes (RFC 5804 1.3, imap-S1) ---
+// --- ManageSieve response codes (RFC 5804 1.3) ---
 
 fn sieve_error(
     code: Option<SieveResponseCode>,
@@ -171,7 +171,7 @@ fn sieve_failures_carry_the_managesieve_protocol() {
     assert_eq!(imap.protocol(), Some(bifrost_types::Protocol::Imap));
 }
 
-/// The imap-S1 defect. `TRYLATER` explicitly means "transient, retry
+/// `TRYLATER` explicitly means "transient, retry
 /// later"; unparsed it fell through to `Server(Error { status: None })`
 /// with an `Acknowledged` attempt, which derives terminal
 /// `ProviderRefused` - so the engine never retried a server that asked
@@ -1149,7 +1149,7 @@ fn condstore_to_basic_strategy_failure_derives_downgrade() {
 
 #[test]
 fn tagged_no_carries_acknowledged_attempt_in_chain() {
-    // imap-D1: tagged NO/BAD is server-acknowledged by definition.
+    // Tagged NO/BAD is server-acknowledged by definition.
     // Recovery rows that key on `Acknowledged` (e.g. tag-less
     // `ServerCause::Error { status: None }` -> `ProviderRefused`)
     // depend on the `Attempt` cause being present and set to

@@ -215,7 +215,7 @@ fn encode_move() {
     assert_eq!(&buf[..], b"A001 MOVE 1:5 \"Trash\"\r\n");
 }
 
-// L14: FETCH CHANGEDSINCE modifier (RFC 7162 Section 3.1.4.1)
+// FETCH CHANGEDSINCE modifier (RFC 7162 Section 3.1.4.1)
 
 #[test]
 fn encode_fetch_changedsince() {
@@ -308,7 +308,7 @@ fn encode_uid_fetch_changedsince_without_vanished_unchanged() {
     );
 }
 
-/// L2: \\Recent in STORE command.
+/// \\Recent in STORE command.
 ///
 /// RFC 3501 Section 9: the `flag` production excludes `\Recent`.
 /// STORE uses `flag` (not `flag-fetch`), so `\Recent` is not permitted.
@@ -337,7 +337,7 @@ fn spec_audit_l2_recent_in_store() {
     );
 }
 
-/// L8: STORE with all flags filtered must return an error.
+/// STORE with all flags filtered must return an error.
 ///
 /// RFC 9051 Section 6.4.6 tightens the ABNF to require at least one flag:
 /// `flag-list = "(" flag *(SP flag) ")"`  -  the content is no longer optional.
@@ -484,7 +484,7 @@ fn store_all_flags_filtered_returns_error() {
     );
 }
 
-/// Regression IMAP-003: STORE Replace with empty flags must produce `FLAGS ()`.
+/// STORE Replace with empty flags must produce `FLAGS ()`.
 ///
 /// RFC 3501 Section 9 / RFC 9051 Section 9: `flag-list = "(" [flag *(SP flag)] ")"`.
 /// `FLAGS ()` is a legitimate command to clear all flags on a message. The encoder
@@ -506,7 +506,7 @@ fn imap_003_store_replace_empty_flags_produces_flags_empty() {
     );
 }
 
-/// Regression IMAP-003: STORE `ReplaceSilent` with empty flags must produce `FLAGS.SILENT ()`.
+/// STORE `ReplaceSilent` with empty flags must produce `FLAGS.SILENT ()`.
 #[test]
 fn imap_003_store_replace_silent_empty_flags_produces_flags_silent_empty() {
     let mut buf = BytesMut::new();
@@ -524,7 +524,7 @@ fn imap_003_store_replace_silent_empty_flags_produces_flags_silent_empty() {
     );
 }
 
-/// Regression IMAP-003: STORE Add with empty flags must still return an error.
+/// STORE Add with empty flags must still return an error.
 ///
 /// Adding zero flags is semantically useless and likely indicates a caller bug.
 #[test]
@@ -542,7 +542,7 @@ fn imap_003_store_add_empty_flags_returns_error() {
     );
 }
 
-/// Regression IMAP-003: STORE Remove with empty flags must still return an error.
+/// STORE Remove with empty flags must still return an error.
 #[test]
 fn imap_003_store_remove_empty_flags_returns_error() {
     let mut buf = BytesMut::new();

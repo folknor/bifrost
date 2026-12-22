@@ -1164,10 +1164,9 @@ pub trait Account: Send + Sync {
     // ------------------------------------------------------------
     // Mail mutation primitives (S1-W1)
     //
-    // Each maps to one wire-level operation. Account impls that do
-    // not natively support a given primitive return
-    // `Err(Error::Unsupported)` and clear the matching flag in
-    // `capabilities().pim_methods`.
+    // An implementation that lacks a primitive clears its flag in
+    // `capabilities().pim_methods` and returns an `AccountError` of
+    // kind `AccountErrorKind::Unsupported(operation)`.
     // ------------------------------------------------------------
 
     /// Add `target` to `container`. JMAP `Email/set` mailboxIds add;
@@ -1191,9 +1190,8 @@ pub trait Account: Send + Sync {
         container: ContainerId,
     ) -> AccountFuture<Result<(), AccountError>>;
 
-    /// Set or clear a single IMAP / JMAP keyword. Gmail and Graph
-    /// return `Err(AccountErrorKind::Unsupported)`; the convenience
-    /// layer chooses an alternate primitive instead.
+    /// Set or clear an IMAP or JMAP keyword. Gmail and Graph report
+    /// `Unsupported(SetKeyword)` so callers can select another primitive.
     #[admission(SetKeyword)]
     fn set_keyword(
         &self,
@@ -1202,8 +1200,8 @@ pub trait Account: Send + Sync {
         value: bool,
     ) -> AccountFuture<Result<(), AccountError>>;
 
-    /// Set or clear membership in a Gmail-style label. JMAP / IMAP /
-    /// Graph return `Err(AccountErrorKind::Unsupported)`.
+    /// Set or clear Gmail label membership. JMAP, IMAP and Graph report
+    /// `Unsupported(SetLabelMembership)`.
     #[admission(SetLabelMembership)]
     fn set_label_membership(
         &self,
@@ -1212,8 +1210,8 @@ pub trait Account: Send + Sync {
         value: bool,
     ) -> AccountFuture<Result<(), AccountError>>;
 
-    /// Set or clear a Graph category. JMAP / IMAP / Gmail return
-    /// `Err(AccountErrorKind::Unsupported)`.
+    /// Set or clear a Graph category. JMAP, IMAP and Gmail report
+    /// `Unsupported(SetCategory)`.
     #[admission(SetCategory)]
     fn set_category(
         &self,
@@ -1222,8 +1220,8 @@ pub trait Account: Send + Sync {
         value: bool,
     ) -> AccountFuture<Result<(), AccountError>>;
 
-    /// Set or clear a Graph singleValueExtendedProperty. JMAP / IMAP
-    /// / Gmail return `Err(AccountErrorKind::Unsupported)`.
+    /// Set or clear a Graph singleValueExtendedProperty. JMAP, IMAP and
+    /// Gmail report `Unsupported(SetExtendedProperty)`.
     #[admission(SetExtendedProperty)]
     fn set_extended_property(
         &self,
@@ -1521,8 +1519,8 @@ pub trait Account: Send + Sync {
     /// (labels are colorable); folder-shaped protocols with no color
     /// concept accept and ignore it.
     ///
-    /// Contract: protocols that do not support nesting return
-    /// `Err(AccountErrorKind::Unsupported)` when `parent` is `Some`.
+    /// Protocols without nesting report `Unsupported(ContainerCreate)`
+    /// when `parent` is `Some`.
     #[admission(ContainerCreate)]
     fn container_create(
         &self,
@@ -1545,8 +1543,8 @@ pub trait Account: Send + Sync {
         style: Option<ContainerStyle>,
     ) -> AccountFuture<Result<(), AccountError>>;
 
-    /// Move a container under a new parent. Folder-kind only;
-    /// label-kind containers return `Err(AccountErrorKind::Unsupported)`.
+    /// Move a folder under a new parent. Label containers report
+    /// `Unsupported(ContainerMove)`.
     #[admission(ContainerMove)]
     fn container_move(
         &self,
@@ -1636,7 +1634,7 @@ pub trait Account: Send + Sync {
     //
     // Providers advertise support through
     // `capabilities().pim_methods`. Accounts without a native or
-    // configured contacts backend return `Err(Unsupported)`.
+    // configured contacts backend report `Unsupported(operation)`.
     // ------------------------------------------------------------
 
     /// List address books or contact folders.
@@ -1779,7 +1777,7 @@ pub trait Account: Send + Sync {
     //
     // Providers advertise support through
     // `capabilities().pim_methods`. Accounts without a native or
-    // configured calendar backend return `Err(Unsupported)`.
+    // configured calendar backend report `Unsupported(operation)`.
     // ------------------------------------------------------------
 
     /// List calendars exposed by this account.
@@ -1898,11 +1896,9 @@ pub trait Account: Send + Sync {
     /// being moved out of (`None` when the consumer is not tracking
     /// a source container, e.g. unifying a flat label-rendering UI).
     ///
-    /// Default impl returns `Err(AccountErrorKind::Unsupported)`; protocol
-    /// crates override with `add_to_container(target)` followed by
-    /// `remove_from_container(source)`. Order: add-then-remove so a
-    /// failure on the second step leaves the message in both
-    /// containers (recoverable) rather than neither (lost).
+    /// The default reports `Unsupported(MoveThread)`. Implementations
+    /// composing two operations should add to the target before removing
+    /// from the source so a failed second step leaves the message reachable.
     #[admission(MoveThread)]
     fn move_thread_provider(
         &self,
@@ -1939,7 +1935,7 @@ pub trait Account: Send + Sync {
     /// Move a thread to Trash, or delete-permanently if already in
     /// Trash.
     ///
-    /// Default impl returns `Err(Unsupported)`. The wire-level
+    /// The default reports `Unsupported(DeleteThread)`. The wire-level
     /// dispatch ("trash if elsewhere; expunge if in Trash") needs
     /// to read the current container set, which is a chained call;
     /// the default impl cannot perform a chained call without

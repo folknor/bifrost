@@ -30,8 +30,8 @@ pub struct RetryPolicy {
     /// Maximum number of attempts including the initial one. A value
     /// of 1 disables retry. Replay policy may stop before this upper bound.
     pub max_attempts: u32,
-    /// Initial backoff before the second attempt. Subsequent attempts
-    /// use decorrelated jitter capped by `max_backoff`.
+    /// Base delay for the first retry. Each retry uses exponential backoff
+    /// with proportional jitter, capped at `max_backoff`.
     pub initial_backoff: Duration,
     /// Hard cap on any single backoff sleep.
     pub max_backoff: Duration,

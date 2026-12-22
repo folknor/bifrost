@@ -969,10 +969,8 @@ async fn submit_write_batch_resource(
         // circuit as `Succeeded`; everything else surfaces as a failed
         // entry carrying its own classified error.
         let (headers, body, retry_after) = super::super::batch::response_parts(&item);
-        // Per-item failures carry `ErrorScope::Message { id }` when
-        // the caller provided a parallel `targets` slice; otherwise
-        // we fall back to `ErrorScope::Account` (graph-F3 done for
-        // patch/move/destroy paths; remaining callers pass empty).
+        // Use the corresponding target's message scope when available.
+        // Without a matching target the failure has account scope.
         let target = item
             .id
             .parse::<usize>()

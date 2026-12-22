@@ -2170,7 +2170,7 @@ mod tests {
         }
     }
 
-    /// The dav-B8 residual, closed on this side: a text `contact_search` pushes
+    /// A text `contact_search` pushes
     /// the filter to the server, which answers with hrefs, and only the sliced
     /// page is hydrated. The eight legs name overlapping resources, so the
     /// candidate set is only right if it is deduped.
@@ -2585,7 +2585,7 @@ mod tests {
         );
     }
 
-    /// The BOUNDED default (dav-F7), pinned by what a consumer observes rather
+    /// The bounded default, pinned by what a consumer observes rather
     /// than by the constant's value: a `contact_search` with no `limit` serves
     /// at most 250 candidates and issues a cursor for the remainder. The
     /// collection is deliberately larger than the bound, because a fixture that

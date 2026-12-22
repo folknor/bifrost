@@ -6,10 +6,8 @@
 //! gated a needed item out of the feature. This file is the compile
 //! check that an account crate riding bifrost-net can actually use it.
 //!
-//! They also pin the two contract facts a hand-rolled double has to
-//! re-derive, and which xc-3 records one crate getting wrong: a 4xx
-//! never surfaces as `Ok(Response)`, and the pipeline above the wire
-//! is the production one.
+//! The seam runs the production pipeline above the wire. With default
+//! status handling, a 4xx response reaches the caller as an error.
 
 #![cfg(feature = "test-support")]
 
@@ -244,9 +242,8 @@ async fn terminal_body_connection_failure_is_marked_and_metered() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn the_consumer_seam_drives_the_real_retry_loop() {
-    // What no seam above `AccountNet` can reach (graph-T1): the number
-    // of attempts and the `Retry-After` honor are decided inside
-    // bifrost-net, below every account crate's own funnel.
+    // Net decides attempt count and Retry-After handling below the
+    // account API. Only the wire seam observes each attempt.
     let mut retry_after = HeaderMap::new();
     retry_after.insert(RETRY_AFTER, HeaderValue::from_static("0"));
     let script = ScriptedDispatch::new([

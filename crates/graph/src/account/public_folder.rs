@@ -735,7 +735,7 @@ fn observation(folder: &FolderId, item_id: &str, change_key: &str, flags: u64) -
 }
 
 /// Project an `EwsItem` to an inventory entry, owner-tagged with both
-/// the public folder and its content mailbox (the A5a owner-tag
+/// the public folder and its content mailbox (the owner-tag
 /// pattern, so the consumer maps the scope to its public owner).
 ///
 /// The id is folder-qualified (`encode_public_item_id`): a raw EWS `ItemId`
@@ -1462,7 +1462,7 @@ async fn fetch_rebaseline_items(
 ///
 /// Opt-in (`with_public_folders`); a per-folder Autodiscover/permission
 /// failure is skipped with a scoped warning, never a discovery-wide failure
-/// (A5a per-mailbox robustness). On a routing-resolution failure (no
+/// for other mailboxes. On a routing-resolution failure (no
 /// public-folder hierarchy at all) the whole public-folder leg is skipped with
 /// a single warning - the primary and shared mailboxes still discover.
 pub(crate) async fn discover_public_folder_scopes(
@@ -5199,7 +5199,7 @@ mod tests {
 
     #[test]
     fn fold_crossing_cap_degrades_with_empty_baseline() {
-        // (c) bug-1 fix: folding an incremental emission that crosses the
+        // (c) Folding an incremental emission that crosses the
         // hard cap degrades exactly like the scan path - empty baseline,
         // degraded set, one over-cap warning - instead of shipping a
         // cap-plus-one-id checkpoint with degraded == false.
@@ -5335,7 +5335,7 @@ mod tests {
 
     #[test]
     fn scan_only_timestamped_arrival_none_watermark_is_emitted() {
-        // Bug 2: a None-watermark folder whose incremental poll saw nothing,
+        // A None-watermark folder whose incremental poll saw nothing,
         // but whose full scan surfaces a NEW TIMESTAMPED item. It must emit
         // (once) rather than be silently installed into the baseline and
         // then filtered as known next poll.
@@ -5540,7 +5540,7 @@ mod tests {
         // None-watermark folder (`watermark_none = true`): the scan is a peer
         // entry point, so a new-to-baseline item emits whether or not it
         // carries a timestamp. `ts` is a brand-new TIMESTAMPED item that first
-        // appears in the scan - it MUST emit (bug 2), unlike the watermarked
+        // appears in the scan - it MUST emit, unlike the watermarked
         // case above. `known` is filtered by the baseline; `alreadyEmitted`
         // by the same-cycle set.
         let scan = vec![

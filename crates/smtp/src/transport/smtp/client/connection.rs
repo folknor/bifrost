@@ -783,7 +783,7 @@ mod transcript_tests {
 
     const HELLO: &str = "EHLO client.example\r\n";
 
-    /// Finding 7: the configured timeout bounds the REPLY, not each line of
+    /// The configured timeout bounds the REPLY, not each line of
     /// it. The socket option is per read syscall, so the driver must re-arm it
     /// with the slack left on a per-reply deadline; otherwise a peer trickling
     /// one line per timeout period stretches one reply to many times the

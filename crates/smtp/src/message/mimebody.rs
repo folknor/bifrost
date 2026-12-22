@@ -1684,7 +1684,7 @@ mod test {
         assert_eq!(formatted.matches("\r\n--BOUNDARY\r\n").count(), 1);
     }
 
-    /// Finding 11: a boundary re-roll must replace the BOUNDARY, not rebuild
+    /// A boundary re-roll must replace the BOUNDARY, not rebuild
     /// the whole Content-Type from `MultiPartKind`. Rebuilding reproduces only
     /// the parameters this crate has a vocabulary for, so a caller's own
     /// parameter on the multipart Content-Type disappeared the moment a part

@@ -59,7 +59,7 @@ fn untagged_critical_event(u: &UntaggedResponse) -> Option<TypedEvent> {
 /// the `From<UntaggedResponse>` event conversion. Without this
 /// explicit emission, `[ALERT]` and `[NOTIFICATIONOVERFLOW]` in tagged
 /// responses would be captured by `apply_side_effects` (state mutation)
-/// but never published as typed events (bug B7, I13).
+/// but never published as typed events (I13).
 pub(super) fn emit_tagged_response_code_events(
     t: &TaggedResponse,
     event_sink: &mut event_sink::DriverEventSink,

@@ -649,9 +649,8 @@ mod tests {
         assert!(h.gate.wait_for_capacity().await.is_ok());
     }
 
-    /// FINDING 1 and 5, the sentinel's two hazards. It does no wire work, so it
-    /// waits without ever taking admission - there is nothing to leak and
-    /// nothing to be refused.
+    /// The sentinel does no wire work. Waiting without admission avoids
+    /// both leaking a permit and refusing completion for lack of one.
     ///
     /// Deterministic: the wait is polled in place rather than raced against a
     /// timer, so "it parked" is observed as a `Pending` poll and not inferred
@@ -899,7 +898,7 @@ mod tests {
         assert_eq!(h.coverage.backfill_in_flight(), 0);
     }
 
-    /// FINDING 5. A page that parks on the bound and resumes AFTER its scope was
+    /// A page that parks on the bound and resumes AFTER its scope was
     /// reset must be abandoned, not published.
     ///
     /// The reset deletes the scope's rows and fences every publication minted

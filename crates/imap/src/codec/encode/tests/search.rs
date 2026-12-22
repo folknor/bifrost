@@ -308,11 +308,9 @@ fn encode_sort_rejects_invalid_charset() {
     );
 }
 
-// ===== Audit finding #8: SORT/SETQUOTA commands encode correctly =====
+// ===== SORT and SETQUOTA wire encoding =====
 
-/// The SORT command encoder exists internally even though the public
-/// API does not expose it. Verify encoding is correct so that when
-/// finding #8 is fixed (public API exposure), the wire format is ready.
+/// Check the internal SORT encoder independently of public API exposure.
 ///
 /// Note: the encoder wraps the `sort_criteria` field in parentheses, so
 /// the `sort_criteria` field should contain just the sort keys (e.g. `"DATE"`),

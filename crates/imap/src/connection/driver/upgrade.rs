@@ -55,7 +55,7 @@ pub(super) async fn run_upgrade(
 /// STARTTLS upgrade (RFC 3501 Section 6.2.1 / RFC 9051 Section 6.2.1).
 ///
 /// 1. Send STARTTLS, await tagged OK.
-/// 2. Verify the wire buffer is empty (B10 fix: no injected bytes).
+/// 2. Verify the wire buffer is empty to exclude injected bytes.
 /// 3. `mem::replace` the reader with a `Poisoned`-stream reader. No
 ///    `.await` between the buffer check and the replace.
 /// 4. TLS handshake (may suspend). If the handshake fails or the
@@ -93,7 +93,7 @@ pub(super) async fn run_starttls_upgrade(
         return Ok(super::Gated::Withdrawn);
     }
 
-    // Step 2: Verify buffer is empty BEFORE the swap (B10 fix).
+    // Step 2: Verify buffer is empty BEFORE the swap.
     // RFC 3501 Section6.2.1: After STARTTLS OK, the client MUST discard
     // cached data. Extra bytes here could be injected by a MITM
     // before TLS was established.

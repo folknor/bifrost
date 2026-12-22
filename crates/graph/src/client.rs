@@ -32,10 +32,9 @@ pub(crate) const OUTLOOK_BASE: &str = "https://outlook.office365.com";
 /// real Graph endpoint or a harness redirect.
 const GRAPH_HOST: &str = "graph.microsoft.com";
 
-/// Execution budget for every buffered Graph request. It starts once the
-/// request holds its mailbox concurrency slots, so a busy backfill queue
-/// never spends it, and covers the attempts, short retry waits and body
-/// drain. Without one, a request whose server kept answering slowly could
+/// Default execution budget for buffered Graph requests. It starts with
+/// the call and pauses for each mailbox concurrency wait. Attempts, short
+/// retry waits and body drain spend it. Without it a slow server could
 /// sit in the transport for minutes before the engine learned anything;
 /// an enterprise user opening a message expects either the message or an
 /// error that sync can pace. Two minutes leaves a healthy large JSON

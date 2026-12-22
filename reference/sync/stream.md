@@ -4,7 +4,10 @@ The change stream contract, acknowledgement outcomes, receiver membership,
 delivery close, the multiplexer, and hydration passthrough. Receipt token
 versions are in [formats.md](formats.md).
 
-## Stream contract: broadcast + consumer ack
+## Numbered delivery and consumer acknowledgements
+
+Subscribe to `account_changes_stream` to apply and acknowledge data.
+Use `account_changes_observer` for best-effort monitoring.
 
 ### Object changes and inventory removals
 
@@ -261,21 +264,22 @@ output checkpoint beside its envelope check; establishment judges a fresh
 `Ready` cursor at ingress. Each is an `Internal(AccountContract)` failure
 attributed to the scope the engine asked about, published as `Terminated` on
 the stream paths. The scope a caller supplies is checked as well:
-`drive_changes_stream` refuses an input cursor of another scope, and
+`drive_changes_stream_admitted` refuses an input cursor of another scope, and
 establishment a stored row of another scope, with `Error::CursorScopeMismatch`
 (a wiring or store fault, not the provider's); `PagePublisher::publish_page`
 takes the page's scope and refuses a checkpoint naming another before minting.
 `finalize` keeps its own check as the install's backstop.
 
-### Broadcast
+### Live publication and cursor advancement
 
-`drive_changes_stream` broadcasts each `Batch` (item plus
-optional `Checkpoint`) onto the per-account broadcast channel and
-advances the in-memory `CursorRegistry` immediately so the next
-poll iteration starts from the freshly-yielded cursor. It holds no handle
-on the writer channel and cannot write to `CheckpointStore`, which makes
-the consumer-ack rule structural. Durable persistence is
-consumer-ack-driven, in the steps listed after the lease rules below.
+`drive_changes_stream_admitted` publishes through `ChangeDelivery`.
+Data batches reserve space in the account's bounded numbered queues.
+The observer broadcast ring receives copies without acknowledgement tokens.
+
+The driver installs a published cursor in the in-memory `CursorRegistry`
+for the next poll. If no numbered reader received the changes, the engine
+records a [live delivery gap](rebaseline.md#live-delivery-gaps).
+Only the writer advances the durable checkpoint after acknowledgement.
 
 Polling and push reconciliation enter the same `CursorRegistry::with_drive`
 scope for each `CursorScope`. The combinator snapshots the cursor and registry
@@ -312,23 +316,20 @@ Lease entries no drive holds are pruned on the same call, which is safe
 because a held lease keeps a second `Arc` alive and `lock_drive` clones it
 under the same write lock.
 
-The consumer-ack steps:
+To acknowledge a publication, follow these steps.
 
-1. Consumer subscribes via `account_changes_stream`, receives a
-   `MultiplexerEvent { scope, event, checkpoint }`.
-2. Consumer atomically persists `(items, checkpoint)` in their
-   own store.
-3. Persist `encode_ack_token(event.ack_token().expect("token"), keys)` with
-   the batch, then call `SyncEngine::ack(account, token)`. Scope, checkpoint
-   and acknowledgement lane come from that opaque token. Diagnostic-only
-   events have no token.
-4. The per-account writer task (one per slot, reached through the slot's
-   `WriterHandle`) receives an `AckRequest`,
-   writes to `CheckpointStore`, announces the commit if the lane is current,
-   and releases the publication to wake `pause` / `checkpoint_now` waiters. The returned `DurableCheckpointSet`
-   contains the latest durable checkpoint for every change scope and
-   backfill partition; it is empty when the account is safely idle
-   without any durable checkpoint yet.
+1. Read a `MultiplexerEvent` from the numbered stream. It identifies the
+   scope and contains an `Arc<SyncEvent<Change>>` and optional checkpoint.
+2. Commit the batch and its checkpoint together in your store. When
+   `event.ack_token()` returns a token, save `encode_ack_token(token, keys)`
+   in the same transaction for replay after a crash.
+3. After committing the entire prefix, pass the token to
+   `SyncEngine::ack(account, token)`. A page without a token still counts
+   toward the next acknowledgement.
+4. Check the [acknowledgement outcome](#structured-degradation-and-acknowledgement-outcomes).
+   The account writer persists an advancing checkpoint and wakes boundary
+   waiters. `pause` and `checkpoint_now` return the `DurableCheckpointSet`
+   for change scopes and backfill partitions.
 
 On restart the engine reads the last-acked cursor from the store
 and re-runs `changes_stream` from there; items the consumer
@@ -495,8 +496,9 @@ which catches disagreements before a page position can reach `changes_stream`.
 The terminal `Done` still installs the ordinary live change cursor in the
 registry.
 
-`ChangesEvent` is the per-batch outcome returned by the driver:
-`Advanced` / `Done` / `Stopped` / `Paused` / `Terminated(AccountError)`.
+The live driver returns a `ChangesEvent` for the drive. A certified frontier
+yields `CaughtUp(LiveFrontier)`. Other outcomes are `Done`, `Deferred`,
+`Stopped`, `Paused` and `Terminated(AccountError)`.
 
 `account_changes_stream` returns a numbered `ChangesReceiver` with
 `recv` and `try_recv`. Data publications, including pages without checkpoints,
@@ -550,7 +552,7 @@ for a complete rebaseline End, `RebaselineSettled { account_settled }`
 durable or completion was withheld before promising durability.
 Prior-attachment backfill rows are `Unvouchable`. A checkpoint-free repair ack
 is `RepairAccepted`: it acknowledges repair delivery without promising a
-checkpoint write. The writer mints a repair batch's token, broadcasts the
+checkpoint write. The writer mints a repair batch's token, publishes the
 batch and parks the pass's resolutions under the token in one turn, so the
 acknowledgement always arrives after its resolutions are parked and an
 acknowledgement that finds nothing parked is never remembered. At most 64
@@ -611,7 +613,7 @@ while A's entry waits for an acknowledgement nobody can send, so
   subscriptions are untouched, and a refused gate remains free to subscribe
   with its own ledger. Users get a refused stream rather than misrouted
   acknowledgement accounting.
-- `PagePublisher::new` and `drive_changes_stream` take the gate and the
+- `PagePublisher::new` and `drive_changes_stream_admitted` take the gate and the
   control separately, and supplying them together is the pairing declaration.
   The page and marker doors (`PagePublisher::publish_page`, the inventory
   walks, fusion) and a live drive with a control claim the pairing
@@ -678,8 +680,8 @@ acknowledgement still persists its checkpoint together with its own prefix's
 debt (see "Supersession FOLDS" in [coverage.md](coverage.md)), so the retirement loses only proof, which costs
 a re-walk. The guarded send reports a closed gate as `FencedSend::Closed`,
 distinct from `Sent(false)` (an open gate with no numbered receiver): a live
-drive then retires its registration, installs no cursor for the batch it never
-broadcast and ends with a quiet `Done` rather than a restart. Warnings raised during
+drive retires its registration on closure, skips cursor installation and
+ends with a quiet `Done`. Warnings raised during
 teardown go to tracing only. A user who detached an account expects its feed
 to end, not to keep receiving events from a mailbox they removed.
 
@@ -1057,7 +1059,7 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   its Mailbox position is private to lifecycle. Google commits its baseline
   and pending differences in account state before yielding `Polled`.
   Both providers end on the first failure and let the engine retry.
-  A terminal lifecycle error is broadcast once and parks the reader
+  The reader publishes a terminal lifecycle error once and parks
   until account replacement. Engine directives are handed to the reopen
   channel exactly once per stream failure - only `RestartAccount`, the one
   directive that actually replaces this reader's connection, then waits
@@ -1131,17 +1133,14 @@ and wait. Re-establishment supplies a new scope incarnation and both tokens.
 Topology replacement cancels every old drive token, clears terminal verdicts
 and revives the lifetime token of each retained parked scope. Retained scopes
 keep their cursor, incarnation and any server-requested wait.
-A terminal lifecycle reader broadcasts once and waits for shutdown or an account
-generation change, then opens the replacement's lifecycle stream.
+After publishing a terminal error, the lifecycle reader waits for shutdown
+or an account generation change, then opens the replacement's stream.
 
 Fresh unsupported change cursor envelopes from changes or inventory fusion
 are scoped `Internal(AccountContract)` failures with terminal recovery. They
 do not request an account-wide schema reset; schema recovery is reserved for
 incompatible persisted envelopes. A published `Terminated` outcome reaches
 recovery before a concurrently changed pause or stop boundary is honored.
-
-Output is a `broadcast::Sender<MultiplexerEvent>`. The event
-carries `{ scope, event: Arc<SyncEvent<Change>>, checkpoint }`.
 
 After publishing any complete stream item, `Pause` returns `Paused` and
 drops the activity guard even when that item carried no checkpoint.
@@ -1155,8 +1154,8 @@ edges, and engine-announced identity generations). A walk page (`InventoryFusion
 `BackfillRunner`) carries each listed `InventoryEntry` whole as
 `Change::Inventory` (see "Inventory entries" below), so memberships,
 fingerprint, blob id, thread id and threading headers reach the consumer
-without a second metadata fetch. Message content never rides the
-broadcast. A consumer that needs more than the entry, or that must
+without a second metadata fetch. The stream omits message content.
+A consumer that needs more than the entry, or that must
 reconcile an entry against state it already holds, calls `get_stream`,
 normally with `Projection::Metadata` first and then a fuller projection
 as needed.

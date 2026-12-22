@@ -776,9 +776,7 @@ fn hydrated_from_value(id: ObjectId, value: &Value, projection: Projection) -> H
         },
         // Graph's JSON message resource is not assembled RFC822, so the
         // body-bearing projections cannot honestly produce `RawMime`
-        // here (the prior code minted a JSON blob, violating the
-        // RawMime = RFC822-bytes contract). A3 has no per-item `$value`
-        // fetch in the hydration path (that N+1 is A1's call), so these
+        // here. Hydration avoids an extra `$value` fetch per item, so these
         // projections degrade to `Metadata` (falling back to `FlagsOnly`
         // when the inventory entry cannot be built). The assembled bytes
         // come exclusively through the dedicated `open_raw_rfc822` read.
@@ -806,8 +804,7 @@ fn hydrated_from_value(id: ObjectId, value: &Value, projection: Projection) -> H
 
 /// Build a `Metadata` kind from the Graph message JSON, falling back to
 /// `FlagsOnly` when an inventory entry cannot be constructed. Shared by
-/// the `Metadata` projection and the body-bearing projections that A3
-/// degrades to metadata (the real body path is `open_raw_rfc822`).
+/// metadata and body projections. Use `open_raw_rfc822` for message bytes.
 fn metadata_or_flags(id: &ObjectId, value: &Value) -> HydratedObjectKind {
     // Use the requested mailbox to qualify a validated native parent.
     // Outlook users expect a bad parent to withhold membership, never to
@@ -1706,7 +1703,7 @@ mod tests {
         assert_eq!(rest, vec![primary]);
     }
 
-    /// A3: Graph hydration body projections no longer mint a JSON
+    /// Graph hydration body projections no longer mint a JSON
     /// `RawMime` (the prior contract violation). They degrade to
     /// `Metadata` (or `FlagsOnly` on the fallback path), never
     /// `RawMime`. Asserting the exact degraded variant records the

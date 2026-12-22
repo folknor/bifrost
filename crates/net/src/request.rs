@@ -803,11 +803,10 @@ impl RequestBuilder {
     ///
     /// The resolved policy gates transport failures and retryable HTTP statuses.
     /// A 401 or 429 refusal may be retried even when the policy forbids replay.
-    /// An ambiguous terminal outcome retains commit evidence for read-back
-    /// instead of authorizing another write: a non-replayable request that
-    /// received any non-401 answer, or dropped past `Unsent`, carries
-    /// a possible-commit ledger verdict, and `into_account_error` then narrows its
-    /// classification to non-idempotent whatever the operation table says.
+    /// For a non-replayable attempt, the ledger records a possible commit
+    /// after a response outside `crate::is_proven_refusal` or a transport
+    /// failure past `Unsent`. Account error translation then overrides the
+    /// operation's idempotency so an ambiguous write requires read-back.
     ///
     /// The declaration is dropped when a redirect rewrites the method (a
     /// 301/302/303 POST becoming a GET); the new method's default applies.
@@ -1905,17 +1904,6 @@ fn append_status_marker(buf: &mut Vec<u8>, marker: &[u8]) {
     buf.extend_from_slice(marker);
 }
 
-/// Exponential backoff with jitter. The base doubles per attempt,
-/// capped at `policy.max_backoff`. Decorrelated jitter (half-to-full
-/// of the base) prevents thundering-herd retries from one shared
-/// outage.
-///
-/// Jitter is **proportional** to the capped backoff rather than a
-/// fixed 0..1 s window. With a short `initial_backoff` (e.g. 10 ms),
-/// a fixed-ms jitter would dominate by two orders of magnitude and
-/// make the backoff effectively a random-1-second sleep. By taking
-/// jitter from `0..capped`, the wait stays in the spirit of the
-/// policy: half-base plus up-to-full-base.
 /// The terminal error for a retryable status whose wait net will not sleep:
 /// a 429 stays the throttle it is, anything else reports that the server's
 /// wait stopped the loop. Both carry the received response and its hint.
@@ -1936,6 +1924,10 @@ fn server_wait_refusal(
     }
 }
 
+/// Double the base delay up to 16 times and cap it at `max_backoff`.
+/// Add jitter from zero up to the capped base to half that base, then
+/// cap the result again. Scaling jitter with the delay keeps clients
+/// from retrying in lockstep without overwhelming short backoffs.
 fn backoff_for(policy: &RetryPolicy, attempt: u32) -> Duration {
     let base = policy.initial_backoff;
     let exp = attempt.saturating_sub(1).min(16);
@@ -4192,9 +4184,8 @@ mod tests {
         ));
     }
 
-    /// The account execution budget starts once the request holds its
-    /// concurrency claim: ten seconds queued behind a sibling does not spend
-    /// a five-second budget.
+    /// The execution clock pauses during claim waits. Ten seconds queued
+    /// behind a sibling leave the five-second budget available.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn execution_budget_starts_after_the_concurrency_claim() {
         let script = ScriptedDispatch::new([

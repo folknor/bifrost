@@ -1364,7 +1364,7 @@ async fn pipelined_server_rejections_carry_their_command_phase() {
     }
 }
 
-/// Finding 2: without PIPELINING, a routine negative reply must be handled
+/// Without PIPELINING, a routine negative reply must be handled
 /// exactly as the pipelined path handles it - RSET (or nothing, for a
 /// rejected MAIL FROM) and a reusable connection - not `abort()`.
 #[tokio::test]

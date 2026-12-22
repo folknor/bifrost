@@ -29,7 +29,7 @@ fn rfc2047_candidate_window_is_capped_for_unbroken_printable_runs() {
         window.len()
     );
     // The bound must not truncate an overlong-but-real encoded word, which
-    // this decoder still accepts (regression IMAP-001).
+    // this decoder still accepts.
     let long_word = format!("UTF-8?B?{}?=", "QQ==".repeat(20));
     assert_eq!(
         super::encoded_words::encoded_word_window(&long_word),

@@ -58,38 +58,17 @@ for open debt, so a repair that closes the debt completes the scope only at the
 next attach; and a complete rebaseline End carries no coverage report, so a sweep
 closes no debt either.
 
-#### AUD-113 - Runtime schema test cites an attach-time refusal
+#### AUD-11 - Correct remaining sync delivery comments
 
-**Documentation defect. Small. `sync`.** The comment above
-`a_runtime_schema_refusal_re_enumerates_the_scope_in_the_same_session` in
-`crates/sync/src/engine/rebaseline_tests.rs` uses JMAP's retired id encoding
-as an example of a payload refusal first found by a changes poll. Attach
-now checks that version through `validate_cursor_payload`. A malformed body
-under the current version still illustrates the runtime case.
-
-#### AUD-11 - Reference pages and comments state things that are false
-
-**Live documentation defect. Small. Several crates, so run it alone or split it
-by crate.**
-
-- `reference/net.md` "Two-tier handle", and `NetInner::governor`: accounts do
-  not share host quotas. `DavDispatch::new`: DAV registers no rate bucket.
-- `rate.rs`: a 429 no longer refunds; the Graph cost and scope are wrong.
-- `RetryPolicy::initial_backoff` and `backoff_for`: the jitter is proportional,
-  not decorrelated. `backoff_for`'s doc sits on `server_wait_refusal`.
-- `AccountSpec::execution_timeout`, the Graph and Google constants and
-  `reference/graph/account.md`: the budget starts with the call.
-- `RequestBuilder::replay` names a function that does not exist.
-- types `lib.rs` (no workspace dependencies), the `ThrottleKey` doc, the
-  `Error::Unsupported` mentions, the `ReconcileAdvice` doc.
-- `reference/error-model.md`: the `debug_assert!`, `derive`'s inputs, the
-  missing `Cancelled`.
-- sync module docs: `multiplexer/poll.rs`, `backfill/checkpoint.rs`,
-  `backfill/runner.rs`, the `LiveSupersedes` type, `engine/mod.rs` (`lane`),
-  the `backfill_lane_flow_control.rs` header. `reference/sync/stream.md` still
-  says "broadcast". jmap `inventory_partition_stream`: it advertises `Full`.
-- Comments citing ids from deleted ledgers (`sync-D5` and similar) and "Audit
-  boundary" notes, across the workspace.
+**Documentation only. `sync`.** In `crates/sync/src/engine/backfill.rs`,
+the subscriber waits still describe a broadcast ring and cite sync-N3.
+In `cursor/coverage.rs`, the publication and unread-page comments still
+describe that ring and several test comments cite deleted numbered findings.
+In `engine/writer/`, check the publication comments in `protocol.rs`,
+`provisional.rs`, `repair.rs` and `repair_publication_tests.rs`.
+Only observers use broadcast for change events. Numbered subscribers receive
+data through bounded queues. Preserve the reasons for waiting and for tracking
+each page's eligible readers when removing the citations.
 
 ### Behaviour to build
 
@@ -101,24 +80,6 @@ The yardstick in `AGENTS.md` settles these.
 slow a large mailbox's first sync noticeably, and no measurement was recorded.
 
 ### Cleanup and refactors
-
-#### AUD-105 - Correct who consumes the IMAP negotiation warning
-
-**Stale explanation. `sync`.** `reference/sync/errors.md` and the comment on
-`an_inventory_warning_reaches_the_change_stream` in
-`crates/sync/src/multiplexer/fusion.rs` describe a shared `AtomicBool` that
-the changes path can spend. Only inventory takes the one-shot under the pool
-mutex (`crates/imap/src/account/pool.rs`, `take_qresync_warning`). The changes
-path reads `qresync_negotiation_reason` without consuming it. Align both
-explanations with `reference/imap/sync.md` on QRESYNC negotiation.
-
-#### AUD-99 - Correct the deferred refresh example in the detach comment
-
-**Stale comment. `sync`.** The writer deadline comment in
-`crates/sync/src/engine/mod.rs` names the deferred worker's membership
-refresh as a poll without a shutdown arm. In `engine/attach.rs` that
-refresh selects shutdown both at the mutex and during the read. Remove
-the example and keep the explanation of separate phase budgets.
 
 #### AUD-23 - Decide the newest-first mail inventory contract
 

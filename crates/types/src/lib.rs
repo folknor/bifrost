@@ -1,5 +1,5 @@
-//! `bifrost-types` is the trait crate every other bifrost workspace
-//! crate depends on.
+//! `bifrost-types` defines the shared contracts for protocol crates,
+//! the sync engine and the transport.
 //!
 //! It defines the `Account` trait protocol crates implement, the
 //! sync-engine event vocabulary (`SyncEvent`, `Batch`, `Change`,
@@ -8,9 +8,8 @@
 //! settings, hydration), and the error / recovery taxonomy used to
 //! wire fault recovery between protocol crates and the engine.
 //!
-//! Zero workspace-internal dependencies. The engine, every protocol
-//! crate, and `bifrost-net` depend on this crate; this crate depends
-//! on nothing else in the workspace.
+//! Its only workspace dependency is `bifrost-types-macros`, which
+//! generates account wrappers.
 
 #![forbid(unsafe_code)]
 

@@ -1385,7 +1385,7 @@ fn shared_mailbox_permission_loss_derives_disable_scope() {
 #[test]
 fn public_folder_access_denied_quarantines_scope() {
     // A public folder's content mailbox is always its owner, so an
-    // EWS ErrorAccessDenied quarantines just this scope via the A5a
+    // EWS ErrorAccessDenied quarantines just this scope via the
     // ScopeRevoked path rather than escalating account-wide.
     let scope = CursorScope::Folder(bifrost_types::FolderId("AAMkPF=".to_string()));
     let owner = PrincipalId("content@contoso.com".to_string());

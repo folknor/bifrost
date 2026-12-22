@@ -1,8 +1,10 @@
 //! Adaptive poll cadence.
 //!
-//! Each poll task owns its interval and quiet streak. Inbox, viewed
-//! scopes and failed polls reset both to the minimum interval and
-//! zero quiet polls. Other scopes adapt to observed cursor progress.
+//! Each scope's poll task tracks an interval and a quiet streak. Failed
+//! drives, primary mail and viewed scopes reset to the minimum interval.
+//! Otherwise cursor progress halves the interval and five quiet polls
+//! double it, within the configured bounds. An interruption without
+//! progress clears only the streak.
 
 use std::time::Duration;
 
@@ -23,7 +25,7 @@ impl Default for AdaptiveCadence {
     }
 }
 
-/// One round-robin slot.
+/// A scope paired with its poll cadence.
 #[derive(Debug, Clone)]
 pub struct PollSchedule {
     pub scope: CursorScope,

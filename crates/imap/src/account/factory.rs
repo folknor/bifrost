@@ -1,11 +1,5 @@
 //! Account configuration and open: pool construction, DAV attach, ID probe,
 //! QRESYNC negotiation, folder LIST and shared-folder discovery.
-//!
-//! Audit boundary: not line-audited by the 2026-09-04 bug hunt, whose depth
-//! was spent on the driver, framing, pool, push, auth, change strategies,
-//! mutations, inventory, hydration and cursor envelope. An absence of
-//! findings in this module is an absence of reading. Noted so a later
-//! auditor knows where coverage stops.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -512,9 +506,9 @@ impl ImapAccountFactory {
             let folders = list_folders(&conn, &cfg, &profile)
                 .await
                 .map_err(discover_err)?;
-            // Surface shared/other-user folders via NAMESPACE + ACL gating
-            // (A5c). A NAMESPACE-less or personal-only server yields an
-            // empty list; a single revoked prefix is skipped, not fatal.
+            // Discover shared folders through NAMESPACE and ACL checks.
+            // A server with only personal folders or no NAMESPACE yields
+            // an empty list. A revoked prefix affects only that prefix.
             let shared = discover_shared_folders(&conn, &cfg, &profile).await;
             let foreign_namespaces_advertised = shared.foreign_namespaces_advertised;
             let shared_entries = shared.entries;

@@ -1858,15 +1858,11 @@ mod tests {
 
     /// A producer's own inventory warning must reach the consumer.
     ///
-    /// Both engine inventory front ends used to absorb `InventoryEvent::Warning`
-    /// in the same arm as `Progress`, one arm below the `Terminated` case that
-    /// forwards. Two live producers announce a DEGRADE that way and nothing
-    /// else: Graph's public-folder over-cap switch to additions-only, where
-    /// deletions silently stop propagating, and IMAP's QRESYNC -> CONDSTORE
-    /// strategy downgrade. The IMAP case is why absorbing it is worse than
-    /// losing an ordinary message - the warning sits behind a one-shot
-    /// `AtomicBool` shared with the changes path, so whichever lane arrives
-    /// first consumes it and the other can never re-emit.
+    /// Both inventory paths must forward warnings. Graph announces when
+    /// a public folder exceeds the live id cap and stops reporting deletions.
+    /// Only IMAP inventory takes the pool's one-shot QRESYNC negotiation
+    /// warning. Changes can read the same reason for a downgrade without
+    /// consuming or repeating that account warning.
     #[tokio::test]
     async fn an_inventory_warning_reaches_the_change_stream() {
         let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(4);

@@ -83,7 +83,7 @@ proptest! {
 }
 
 // ====================================================================
-// T1: Whitespace Tolerance
+// Whitespace Tolerance
 // ====================================================================
 
 /// Known-valid IMAP *untagged* response wire strings (representative
@@ -199,7 +199,7 @@ proptest! {
     }
 
     // ================================================================
-    // T2: Quoting Tolerance
+    // Quoting Tolerance
     // ================================================================
 
     /// BODYSTRUCTURE media types must be accepted both quoted and
@@ -243,7 +243,7 @@ proptest! {
     }
 
     // ================================================================
-    // T6: Output Normalization
+    // Output Normalization
     // ================================================================
 
     /// BODYSTRUCTURE media subtype and encoding must always be

@@ -1,11 +1,9 @@
 //! BODYSTRUCTURE part traversal and the durable IMAP part-handle encoding.
 //!
-//! Stage one of imap-G1. Nothing here is wired into inventory, hydration, or
-//! the blob openers yet, and `AccountCapabilities::blob_range` deliberately
-//! stays `BlobRangeSupport::No` until a projection actually mints these
-//! handles: a capability that claims a byte path before handles exist is a
-//! promise the crate cannot keep. (The separate [`attachment_entities`]
-//! visitor is wired: attachment search evaluates `SearchFilter::Attachment` with it.)
+//! Attachment search uses [`attachment_entities`] for `SearchFilter::Attachment`.
+//! Inventory and hydration do not issue part handles. Advertising range
+//! reads before callers can obtain those handles would promise a byte path
+//! they cannot use, so `blob_range` stays `BlobRangeSupport::No`.
 //!
 //! Two pieces:
 //!

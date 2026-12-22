@@ -191,7 +191,7 @@ fn untagged_bye() {
     }
 }
 
-/// Regression IMAP-002: empty encoded-text must decode to empty string per Postel's law.
+/// Empty encoded-text must decode to empty string per Postel's law.
 ///
 /// RFC 2047 Section 2 defines `encoded-text = 1*<any printable ASCII except ?>`,
 /// so empty payload is technically malformed. But per Postel's law, some servers
@@ -207,7 +207,7 @@ fn imap_002_empty_encoded_text_base64_decoded() {
     );
 }
 
-/// Regression IMAP-002: empty Q-encoded text must also decode to empty string.
+/// Empty Q-encoded text must also decode to empty string.
 #[test]
 fn imap_002_empty_encoded_text_q_decoded() {
     let input = b"=?UTF-8?Q??=";
@@ -642,7 +642,7 @@ fn recent_zero_still_valid() {
 
 // ===== Tests for audit fixes =====
 
-// H1: Bare `+\r\n` continuation request (RFC 9051 Section 7.6)
+// Bare `+\r\n` continuation request (RFC 9051 Section 7.6)
 #[test]
 fn continuation_bare_plus_crlf() {
     let input = b"+\r\n";
@@ -677,7 +677,7 @@ fn continuation_bare_plus_base64() {
 
 // ===== Spec audit: leniency documentation tests =====
 
-/// L3: Non-standard quoted-string escapes (e.g. `\n`) are accepted for
+/// Non-standard quoted-string escapes (e.g. `\n`) are accepted for
 /// server compatibility per Postel's law. Only `\"` and `\\` are valid
 /// per RFC 3501 Section 9.
 #[test]
@@ -691,7 +691,7 @@ fn spec_audit_l3_nonstandard_escape_accepted() {
     assert_eq!(val, b"hello\\nworld");
 }
 
-/// L5: Bare `+\r\n` without SP is accepted for compatibility with servers
+/// Bare `+\r\n` without SP is accepted for compatibility with servers
 /// that send `+\r\n` for literal synchronization.
 #[test]
 fn spec_audit_l5_continuation_without_sp() {

@@ -691,7 +691,7 @@ fn quote_imap_string_rejects_nul_in_header_value() {
 }
 
 // ---------------------------------------------------------------------------
-// IMAP-002: keyword/unkeyword must validate atom chars (RFC 3501 Section 9)
+// Keyword/unkeyword must validate atom chars (RFC 3501 Section 9)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -729,7 +729,7 @@ fn unkeyword_rejects_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// IMAP-003: uid/sequence must validate sequence sets (RFC 3501 Section 9)
+// UID and sequence searches must validate sequence sets (RFC 3501 Section 9)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -771,7 +771,7 @@ fn sequence_rejects_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// IMAP-004: Date methods must validate IMAP date format (RFC 3501 Section 9)
+// Date methods must validate IMAP date format (RFC 3501 Section 9)
 // ---------------------------------------------------------------------------
 
 #[test]

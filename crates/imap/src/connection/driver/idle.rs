@@ -87,7 +87,7 @@ async fn run_committed_idle(
     let mut done_rx = done_rx;
     let idle_tags = [(tag, Some(true))];
     loop {
-        // Opportunistic drain of pending critical events (D7).
+        // Opportunistic drain of pending critical events.
         let _ = event_sink.drain_pending_nonblocking();
 
         // Use a flag to signal which branch won, avoiding borrow

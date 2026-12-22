@@ -311,7 +311,7 @@ async fn search_pages_within_and_across_three_shared_mailboxes() {
     assert_eq!(c_root.take_rest_requests().len(), 1);
 }
 
-/// O-28: search was the one shared-mailbox door where a revoked share
+/// Search was the one shared-mailbox door where a revoked share
 /// escalated account-wide. The dead mailbox stays configured, so the
 /// old `Err(NoPermission)` did not just fail one call - every retry
 /// and every restarted search died at the same walk position, taking

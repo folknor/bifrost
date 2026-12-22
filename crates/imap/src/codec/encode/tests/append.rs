@@ -308,7 +308,7 @@ fn encode_append_zero_length_body_is_still_a_segment() {
     assert!(cmd.segments().iter().all(|segment| !segment.is_empty()));
 }
 
-// ===== Audit finding #1: APPEND lacks RFC 6855 UTF8 data extension =====
+// ===== RFC 6855 UTF8 APPEND data extension =====
 
 /// RFC 6855 Section 4: when UTF8=ACCEPT has been enabled, APPEND of a
 /// message with UTF-8 headers MUST use the `UTF8` APPEND data extension:
@@ -525,7 +525,7 @@ fn rev2_does_not_imply_binary_for_append() {
 // Audit tests (2026-03-16)
 // =====================================================================
 
-/// H3: Single-message APPEND must filter `\Recent` and `\*`.
+/// Single-message APPEND must filter `\Recent` and `\*`.
 /// RFC 3501 Section 9: `flag` excludes `\Recent` and `\*`.
 #[test]
 fn audit_h3_single_append_filters_recent_and_wildcard() {

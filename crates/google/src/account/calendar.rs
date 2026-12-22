@@ -3,10 +3,6 @@
 //! The Account adapter selects these futures against its shutdown token, so
 //! close can interrupt an active request without adding token plumbing to
 //! every Calendar operation.
-//!
-//! Audit boundary: the 2026-07 google bug sweep did NOT line-audit this
-//! module; it was skipped as already test-dense. A later auditor should read
-//! it fresh rather than assuming that sweep covered it.
 
 use bifrost_types::{
     Application, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets,

@@ -727,7 +727,7 @@ fn atom_still_stops_at_close_bracket() {
     assert_eq!(rest, b"]bar");
 }
 
-// L2: Quoted string accepts any \X escape (deliberate leniency).
+// Quoted string accepts any \X escape (deliberate leniency).
 // RFC 3501 Section 9 says only \" and \\ are valid, but servers
 // in the wild send other escapes. We accept them as literal X.
 #[test]
@@ -740,7 +740,7 @@ fn quoted_string_lenient_escapes() {
     assert_eq!(val, b"hello\\nworld");
 }
 
-// L4: number64 is now capped at 2^63-1 per RFC 9051 Section 4.
+// Number64 is now capped at 2^63-1 per RFC 9051 Section 4.
 // Values above i64::MAX are rejected. The malformed MODSEQ is skipped
 // gracefully; the FETCH response is preserved with mod_seq = None
 // (Postel's law  -  RFC 1122 Section 1.2.2).
@@ -781,7 +781,7 @@ fn regression_literal_count_exceeds_number64_range() {
     );
 }
 
-/// L4: RFC 9051 Section 4 limits number64 to 2^63-1 (non-negative signed 63-bit).
+/// RFC 9051 Section 4 limits number64 to 2^63-1 (non-negative signed 63-bit).
 /// The parser currently uses u64 and happily accepts values above `i64::MAX`.
 #[test]
 fn spec_audit_l4_number64_exceeds_63bit() {
@@ -794,7 +794,7 @@ fn spec_audit_l4_number64_exceeds_63bit() {
     );
 }
 
-/// L6: Atoms with bytes > 0x7F are accepted for compatibility with
+/// Atoms with bytes > 0x7F are accepted for compatibility with
 /// non-conformant servers. RFC 3501 CHAR = %x01-7f but many servers
 /// send non-ASCII bytes in atoms.
 #[test]
@@ -806,7 +806,7 @@ fn spec_audit_l6_atom_with_high_bytes() {
     assert_eq!(val, b"\xc0\xe9abc");
 }
 
-/// M3: `skip_paren_group` must handle literals.
+/// `skip_paren_group` must handle literals.
 /// RFC 3501 Section 9: body-extension may contain nstring with literals.
 #[test]
 fn audit_m3_skip_paren_group_handles_literal() {
@@ -815,7 +815,7 @@ fn audit_m3_skip_paren_group_handles_literal() {
     assert_eq!(rest, b" rest");
 }
 
-/// L5: `nz-number` must reject leading zeros.
+/// `nz-number` must reject leading zeros.
 /// RFC 3501 Section 9: `nz-number = digit-nz *DIGIT`.
 #[test]
 fn audit_l5_nz_number_rejects_leading_zeros() {
@@ -1687,7 +1687,7 @@ fn objectid_valid_chars() {
     assert_eq!(rest, b" rest");
 }
 
-/// Regression IMAP-001: Q-encoded overlong word must also decode.
+/// Q-encoded overlong word must also decode.
 #[test]
 fn imap_001_overlong_q_encoded_word_decoded() {
     // 64 A's in Q-encoding: =?UTF-8?Q?<64 A's>?= = 2+5+1+1+1+64+2 = 76 chars
@@ -1700,7 +1700,7 @@ fn imap_001_overlong_q_encoded_word_decoded() {
     );
 }
 
-/// Regression IMAP-001: overlong encoded words must be decoded per Postel's law.
+/// Overlong encoded words must be decoded per Postel's law.
 ///
 /// RFC 2047 Section 2 says encoded words "MUST NOT be more than 75 characters
 /// long", but that is an ENCODER constraint. Per Postel's law (be liberal in

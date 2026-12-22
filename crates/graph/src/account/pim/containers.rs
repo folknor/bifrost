@@ -81,7 +81,7 @@ pub(crate) async fn containers_list(account: GraphAccount) -> Result<ContainerLi
 /// must not vanish from it silently either.
 ///
 /// Each shared mailbox's well-known folder roles are resolved on ITS OWN
-/// client (nc-4, ruled 2026-09-07). A shared mailbox's `inbox` / `sentItems` /
+/// client. A shared mailbox's `inbox` / `sentItems` /
 /// `deletedItems` ids are its own, so the primary's role map cannot apply,
 /// and without a per-mailbox lookup the role fell back to
 /// `role_from_well_known_name`, which matches the well-known NAME against the

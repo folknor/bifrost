@@ -1,9 +1,9 @@
 //! Per-host token-bucket rate limiter.
 //!
-//! Each protocol declares a `RateLimit` per host and quota scope.
-//! The governor enforces it on every request. A refund wakes the head
-//! immediately via `Notify`. A 429 keeps its debit, so sibling requests
-//! cannot spend the same quota again.
+//! Protocols can register a `RateLimit` per host and quota scope.
+//! Requests without a matching bucket skip rate admission. A refund wakes
+//! the head via `Notify`. Even a retried 429 keeps its debit so sibling
+//! requests cannot spend the same quota again.
 //! Each acquisition takes a ticket in its bucket's queue and
 //! only the head may debit. The queue is ordered by work class: a request a
 //! user is waiting for queues ahead of live and backfill work, and a waiter
@@ -23,9 +23,9 @@ use tokio::time::Instant;
 use crate::error::Error;
 use crate::precedence::Precedence;
 
-/// A per-host quota declaration. Gmail's 250 units/sec, Graph's
-/// per-tenant 10 units/sec, etc. Protocol crates hand a list of
-/// these to `Net::attach_account`.
+/// One bucket declaration for `Net::attach_account`. Graph registers
+/// 10 units per second per account on its API host, at one unit per
+/// request. Google separates API surfaces within each account.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RateLimit {
@@ -141,12 +141,7 @@ pub(crate) struct HostBucket {
     pub(crate) burst_max: u32,
     /// Refill rate copied from `RateLimit::quota_per_second`.
     pub(crate) refill_rate: f64,
-    /// Per-host default cost copied from `RateLimit::cost_default` at
-    /// registration. `RequestBuilder::send_streaming_inner` looks this
-    /// up when the builder did not call `.cost()` so each host can
-    /// have a sensible default (Gmail's cheap reads are 5; Graph's
-    /// query endpoints are 10) without forcing every call site to
-    /// remember.
+    /// The bucket's default cost when the request omits `RequestBuilder::cost`.
     pub(crate) cost_default: u32,
     /// Wall-clock instant of the last refill calculation.
     pub(crate) last_refill: Instant,

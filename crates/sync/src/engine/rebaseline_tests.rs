@@ -1460,15 +1460,12 @@ async fn sync_policy_a_backfill_only_sighting_is_removed_by_a_scope_sweep() {
     engine.detach(&id).await.expect("detach");
 }
 
-/// A stored cursor whose outer envelope attach accepts, but whose payload the
-/// provider refuses at the changes door (JMAP's retired id encoding, or a
-/// cursor bound to a former primary), is met only after a Ready
-/// establishment. The runtime clear must still repair the consumer in the
-/// same attachment, not at the next attach: the clear writes the account
-/// demand, a destructive marker reaches the stream, and the scope's sweep
-/// re-enumerates an object nothing else in the session would publish - the
-/// unchanged mail whose id the clear re-minted - with the completed backfill
-/// marker that would have hidden a re-walk gone.
+/// Attach checks JMAP's payload version through `validate_cursor_payload`.
+/// A malformed body under the current version can still fail decoding on
+/// the first changes poll. The runtime clear must repair the consumer in
+/// this attachment. It records the account demand and removes the completed
+/// backfill marker. The consumer sees a destructive marker and a sweep that
+/// lists unchanged mail it would otherwise miss.
 #[tokio::test(start_paused = true)]
 async fn a_runtime_schema_refusal_re_enumerates_the_scope_in_the_same_session() {
     const STALE: &[u8] = b"retired-payload";

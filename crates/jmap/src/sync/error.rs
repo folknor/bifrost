@@ -1812,7 +1812,7 @@ fn convert_problem(
         // JMAP request envelope; the client side did send valid JSON
         // (any deserialization issue is caught locally before the
         // request leaves), so the server's claim is a protocol contract
-        // violation, not a client bug. Per jmap-F2.
+        // violation, not a client bug.
         (None, ProblemType::JMAP(JMAPError::NotJSON | JMAPError::NotRequest), _, _) => {
             PrimaryCause::Protocol {
                 kind: ProtocolErrorKind::ContractViolation,
@@ -3751,7 +3751,7 @@ mod tests {
 
     #[test]
     fn problem_not_json_maps_protocol_contract_violation() {
-        // jmap-F2: the server's "not JSON" / "not request" complaints
+        // The server's "not JSON" / "not request" complaints
         // describe a protocol contract violation, not a client bug. The
         // local serializer would have caught any client-side malformed
         // JSON before sending; if the server insists otherwise, that is
@@ -3917,7 +3917,7 @@ mod tests {
         }
     }
 
-    /// jmap-N2: `SetErrorType::Other` carries the actual wire code so
+    /// `SetErrorType::Other` carries the actual wire code so
     /// `JmapMethod::Unknown { code }` reflects what the server sent,
     /// instead of synthesizing a placeholder `"other"` literal.
     #[test]
@@ -3946,7 +3946,7 @@ mod tests {
         );
     }
 
-    /// jmap-N1: `terminated_unsupported(op, scope, reason, msg)` carries the
+    /// `terminated_unsupported(op, scope, reason, msg)` carries the
     /// caller's operation. The pre-fix helper hard-coded
     /// `AccountOperation::Discover`, mis-classifying every stream that
     /// emitted an unsupported event.
@@ -3972,7 +3972,7 @@ mod tests {
         }
     }
 
-    /// jmap-N1 follow-on: pagination overflows reclassify as
+    /// Pagination overflows reclassify as
     /// `Protocol(ContractViolation)` because the server response shape
     /// is incompatible with the request; "unsupported" was the wrong
     /// consumer-facing classification.
@@ -3997,7 +3997,7 @@ mod tests {
         }
     }
 
-    /// jmap-D1: WebSocket pre-handshake failures classify as
+    /// WebSocket pre-handshake failures classify as
     /// `Transport(Network)` with `Attempt(Unsent)`, not
     /// `Protocol(PartialResponse) + Acknowledged`.
     #[cfg(feature = "websockets")]
@@ -4106,7 +4106,7 @@ mod tests {
         )));
     }
 
-    /// jmap-D1: WebSocket post-handshake (runtime) failures classify as
+    /// WebSocket post-handshake (runtime) failures classify as
     /// `Protocol(PartialResponse)` with `Attempt(Acknowledged)`.
     #[cfg(feature = "websockets")]
     #[test]

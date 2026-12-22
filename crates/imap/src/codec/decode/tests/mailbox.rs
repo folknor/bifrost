@@ -664,7 +664,7 @@ fn list_with_childinfo_extended_data() {
     );
 }
 
-// M12: SpecialUse::All
+// SpecialUse::All
 #[test]
 fn special_use_all_attribute() {
     use crate::types::mailbox::{MailboxAttribute, MailboxInfo, SpecialUse};
@@ -680,7 +680,7 @@ fn special_use_all_attribute() {
     );
 }
 
-// ===== Audit finding #4: LIST-EXTENDED data parsed and discarded =====
+// ===== Preserve LIST-EXTENDED data =====
 
 /// RFC 9051 Section 7.2.2 / RFC 5258 Section 6: LIST may carry
 /// `mbox-list-extended` items such as OLDNAME. The parser must not
@@ -831,7 +831,7 @@ fn test_list_extended_unknown_simple_then_known() {
     }
 }
 
-/// H2: Unsolicited METADATA notifications use `entry-list` without parens.
+/// Unsolicited METADATA notifications use `entry-list` without parens.
 /// RFC 5464 Section 4.4.2.
 #[test]
 fn audit_h2_metadata_unsolicited_entry_list_no_parens() {
@@ -1340,7 +1340,7 @@ fn spec_audit_status_unknown_parenthesized_value() {
     }
 }
 
-/// L7: Unknown STATUS attributes (e.g. XFOO) cause a parse error instead of
+/// Unknown STATUS attributes (e.g. XFOO) cause a parse error instead of
 /// being gracefully skipped.
 #[test]
 fn spec_audit_l7_status_unknown_attribute_skipped() {
@@ -1386,7 +1386,7 @@ fn status_uidvalidity_zero_accepted() {
     }
 }
 
-// L3: STATUS UIDNEXT/UIDVALIDITY formerly rejected zero (nz-number). Now
+// STATUS UIDNEXT/UIDVALIDITY formerly rejected zero (nz-number). Now
 // accepts 0 per Postel's law (RFC 1122 Section 1.2.2)  -  see the
 // status_uidnext_zero_accepted / status_uidvalidity_zero_accepted tests below.
 
@@ -1410,7 +1410,7 @@ fn status_uidnext_zero_accepted() {
     }
 }
 
-// M3: DELETED STATUS item (RFC 9051)
+// DELETED STATUS item (RFC 9051)
 #[test]
 fn status_deleted_item() {
     let input = b"* STATUS INBOX (MESSAGES 10 DELETED 3)\r\n";

@@ -338,7 +338,7 @@ impl CalDavClient {
     /// REPORT answers with the matching hrefs and nothing else, so the account
     /// layer can sort, slice at the watermark, and multiget just the page.
     /// Requesting `calendar-data` here would put the whole matching result set
-    /// on the wire again on every page, which is the cost dav-B8 is about.
+    /// on the wire again on every page.
     pub(crate) async fn query_event_hrefs_in_range(
         &self,
         calendar_url: &str,
@@ -520,8 +520,7 @@ impl CalDavClient {
             .await
     }
 
-    /// `DELETE` one event resource for the account door. Replayable (dav-D1,
-    /// stated at `DavDispatch::delete_resource`). An event that was already
+    /// `DavDispatch::delete_resource` can replay this DELETE. An event already
     /// absent before this request is the item `NotFound` the shared
     /// absent-target policy keeps for `EventDelete`. A 404 after an earlier
     /// attempt that may have landed is a success: the event is gone, our own
@@ -1241,9 +1240,9 @@ mod tests {
         );
     }
 
-    /// A DELETE is replayed after a mid-flight drop, and the 404 a replayed
-    /// landed DELETE answers is a success - the dav-D1 ruling, at
-    /// `DavDispatch::delete_resource`. Twin of `bifrost-carddav`'s test of the
+    /// `DavDispatch::delete_resource` retries a dropped DELETE. If the first
+    /// attempt removed the event, the replay's 404 means success.
+    /// Twin of `bifrost-carddav`'s test of the
     /// same name; keep them in step. Ablation: declaring the DELETE
     /// unreplayable starves the first case on its script; dropping the
     /// gone-target arm fails the second with `NotFound`.

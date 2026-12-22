@@ -477,7 +477,7 @@ async fn discover_memberships_inner(
                 memberships.push(MembershipScope::Folder(folder));
             }
             // A public folder contributes its content-mailbox owner tag
-            // (the same A5a pattern) plus its folder membership.
+            // plus its folder membership.
             CursorScope::Folder(folder) if seen_folders.insert(folder.clone()) => {
                 if let Some(native) = super::foreign::valid_public_folder_native(&folder.0)
                     && let Some(routing) = account

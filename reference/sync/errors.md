@@ -107,13 +107,11 @@ deletions stop propagating for that folder (see
 `reference/graph/public-folders.md` "Baseline cap and encoding"). IMAP emits
 one for a QRESYNC -> CONDSTORE strategy downgrade.
 
-The IMAP case is why absorbing these was worse than dropping an ordinary
-message: `take_qresync_negotiation_warning` is a ONE-SHOT guarded by an
-`AtomicBool` shared with the changes path. Backfill and deferred inventory
-both reach it at attach, racing the multiplexer, so whichever lane arrived
-first consumed the flag - and if that lane discarded the warning, the
-changes path could never re-emit it. The consumer never learned the
-account was running on a downgraded sync strategy.
+Only inventory takes IMAP's one-shot negotiation warning under the pool
+mutex. The changes stream reads `qresync_negotiation_reason()` without
+consuming the warning. Both inventory paths must forward it or the consumer
+can miss the account's downgrade. See
+[QRESYNC negotiation](../imap/sync.md#qresync-negotiation).
 
 Note this is distinct from the warnings the engine SYNTHESIZES
 (`InventoryWalk::warn_coverage` for incomplete coverage, `announce_page_loss` for page

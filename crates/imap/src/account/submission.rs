@@ -45,7 +45,7 @@ pub struct SmtpSubmissionConfig {
     /// Per-command timeout for the submission transport.
     pub timeout: Option<Duration>,
     /// Override the SMTP credentials. `None` reuses the IMAP account
-    /// credentials (same username + password, or same identity + A1
+    /// credentials (same username + password, or same identity +
     /// token source).
     pub credentials: Option<SubmissionCredentials>,
     /// Pool sizing for the submission transport.
@@ -335,7 +335,7 @@ fn custom_tls(cfg: &SmtpSubmissionConfig) -> Option<bifrost_smtp::transport::smt
 }
 
 /// Derive SMTP credentials: an explicit override if present, else a
-/// structural copy of the IMAP login (password or A1 token source). The
+/// structural copy of the IMAP login (password or token source). The
 /// `Arc<dyn TokenSource>` threads straight across - the same source the
 /// IMAP side reads, so a rotated token is presented on both legs.
 fn resolve_credentials(
@@ -951,7 +951,7 @@ mod tests {
                 token_source,
             } => {
                 assert_eq!(identity, "user@example.com");
-                // Same A1 token source threaded across the IMAP/SMTP boundary.
+                // Same token source threaded across the IMAP/SMTP boundary.
                 assert!(Arc::ptr_eq(&token_source, &source));
             }
             _ => panic!("expected OAuth2 credentials"),

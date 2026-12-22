@@ -321,7 +321,7 @@ fn encode_setmetadata_high_bytes_use_literal_plus_when_available() {
     );
 }
 
-// ===== Audit finding #7: METADATA encoding lacks MAXSIZE/DEPTH options =====
+// ===== GETMETADATA MAXSIZE and DEPTH options =====
 
 /// RFC 5464 Section 5 allows GETMETADATA with options:
 /// `GETMETADATA [options] <mailbox> <entries>`

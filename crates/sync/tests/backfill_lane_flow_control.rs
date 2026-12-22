@@ -1,16 +1,12 @@
 //! End-to-end pins for the bounded backfill lane (`engine::backfill_bound`).
 //!
-//! Cold-start pages and live changes share one broadcast ring with no
-//! producer-side backpressure of its own. Backfill now takes one lane permit per
-//! published page and returns it once the consumer acknowledges that page (or
-//! any later one) through the ack writer, so a slow consumer applies flow
-//! control instead of losing pages to ring overflow and re-reading from the last
-//! durable checkpoint.
+//! Backfill and live changes share bounded numbered delivery. A separate
+//! bound limits unread backfill pages so a cold start leaves room for live
+//! changes. Reading a page can free its capacity before acknowledgement.
+//! The writer handles durable progress separately.
 //!
-//! These drive the whole pipeline against `common::StubAccount` - attach, the
-//! orchestrator's fixed-plan loop, the partition runner, the broadcast, the ack
-//! writer - because every one of the properties below is a property of that
-//! assembly rather than of the bound itself, which has its own unit tests.
+//! These tests drive the engine against `common::StubAccount` to exercise
+//! the partition runner, delivery queues and writer together.
 //!
 //! Every test here runs on the CURRENT-THREAD runtime with `start_paused`. That
 //! is deliberate and is not a weaker choice: a current-thread runtime interleaves
@@ -541,12 +537,8 @@ async fn settled_partition_count(stub: &Arc<common::StubAccount>) -> usize {
 /// Establish that the producer is parked at the bound, holding its pages
 /// UNREAD.
 ///
-/// The bound is a receipt bound: a page leaves the ring's pressure when the
-/// consumer READS it, not when the consumer acknowledges it. So the staging for
-/// a parked producer is a subscriber that does not read - the caller subscribes
-/// (the walk needs a subscriber to start at all) and then simply leaves the
-/// pages sitting in the ring. Reading `LANE` pages, which is what these tests
-/// used to do, now RELEASES the producer for `LANE` more.
+/// Leave the numbered queue unread. Reading `LANE` pages would release
+/// the producer for another `LANE` pages even without an acknowledgement.
 ///
 /// Returns the settled walk length, which the caller may compare against later
 /// readings.
@@ -567,7 +559,7 @@ async fn park_the_producer_unread(stub: &Arc<common::StubAccount>) -> usize {
 /// is parked one bound further along - which is why the callers that assert on
 /// the walk length allow `2 * LANE + 1` rather than `LANE + 1`. What the helper
 /// stages is the hole: pages one receiver took delivery of and never answered
-/// for, which a replacement joining at the ring's tail can never see.
+/// for, which a replacement subscribing later can never see.
 async fn read_without_acknowledging(
     events: &mut bifrost_sync::ChangesReceiver,
 ) -> Vec<(CursorScope, Checkpoint, bifrost_sync::AckToken)> {
@@ -599,7 +591,7 @@ async fn read_without_acknowledging(
 
 /// THE property, and the whole of the receipt bound in one test. A consumer that
 /// does not READ stops the producer: no further partition is even requested from
-/// the account until a page is taken out of the ring. A consumer that reads
+/// the account until a page leaves the queue. A consumer that reads
 /// releases exactly what it read. And an acknowledgement of a page already read
 /// releases nothing further, because the read already did.
 ///
@@ -623,10 +615,8 @@ async fn a_consumer_that_holds_pages_unread_stalls_the_backfill_producer() {
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
 
-    // The consumer subscribes - the walk needs a subscriber to start at all -
-    // and then reads nothing. The bound is enforced BEFORE the wire call, not
-    // merely at the broadcast, so at most one page is in the producer's hand
-    // past the bound.
+    // Subscribe so the walk can start, then leave every page unread.
+    // The producer can read ahead before it parks at publication.
     let parked_at = park_the_producer_unread(&stub).await;
 
     // One read, one page of headroom: the READ is the permit signal.
@@ -662,10 +652,8 @@ async fn a_consumer_that_holds_pages_unread_stalls_the_backfill_producer() {
          after the freed page settled differ by two"
     );
 
-    // And the acknowledgement of that same page releases nothing further. It is
-    // a promise about the consumer's own durability, made on whatever schedule
-    // the consumer likes; the ring pressure it would have relieved was already
-    // relieved by the read.
+    // The acknowledgement certifies durability. The read already returned
+    // capacity, so acknowledging this page cannot free another slot.
     assert_eq!(
         engine
             .ack(&account_id, page.2)
@@ -711,7 +699,7 @@ async fn live_changes_still_flow_while_the_backfill_producer_is_parked() {
         Arc::clone(&stub),
         Arc::new(InMemoryCheckpointStore::default()),
         config(Some(Duration::from_millis(50))),
-        // FINDING 3's bite. `per_account = 2` with the default 1/4 mutation
+        // `per_account = 2` with the default 1/4 mutation
         // share leaves the account exactly ONE sync permit, and `global = 1`
         // makes it the whole engine's. A backfill that parks while holding it
         // starves the live lane on the very mechanism built to protect it. The
@@ -760,13 +748,8 @@ async fn live_changes_still_flow_while_the_backfill_producer_is_parked() {
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 
-/// The whole point of the change: with the bound in place and the consumer
-/// acknowledging as it reads, every inventory page reaches the consumer exactly
-/// once through a ring far smaller than the walk.
-///
-/// Before the lane, this walk overran a 8-slot ring, the receiver reported
-/// `ChangeStreamLagged`, the account's outstanding publications were abandoned,
-/// and the lost pages' ids never arrived at all.
+/// A slow reader receives each inventory page exactly once even when
+/// the walk exceeds the numbered queue's capacity.
 #[tokio::test(start_paused = true)]
 async fn no_backfill_page_is_lost_or_duplicated_under_the_bound() {
     let account_id = AccountId("lane-no-loss".to_owned());
@@ -800,11 +783,8 @@ async fn no_backfill_page_is_lost_or_duplicated_under_the_bound() {
             let completion = checkpoint.partition.0 == b"complete:v2";
             pages += 1;
             seen.extend(batch_ids(&event));
-            // A DELIBERATELY slow consumer. Without it the reader keeps up with
-            // the producer by accident on a fast machine, and the test measures
-            // nothing: the ring is 8 slots against a 40-partition walk, so an
-            // unbounded producer has to be given the chance to run away before
-            // "it did not" means anything.
+            // Give the producer time to fill the queue. A reader keeping
+            // up by accident would hide a missing capacity check.
             tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!(
                 engine
@@ -851,10 +831,8 @@ async fn no_backfill_page_is_lost_or_duplicated_under_the_bound() {
 /// A retained receiver must see the channel CLOSE after detach, not wait for
 /// ever on a channel it is itself keeping open.
 ///
-/// The receiver's handle back to the account's delivery gate is weak for exactly
-/// this reason: a strong one kept the broadcast sender alive, so a consumer
-/// draining the ring after `detach` would sit in `recv()` indefinitely with no
-/// producer left and no way to learn that.
+/// The receiver holds a weak reference to the delivery gate. Keeping the
+/// gate alive could leave `recv()` waiting forever after the queue drains.
 #[tokio::test(start_paused = true)]
 async fn a_retained_receiver_sees_the_channel_close_after_detach() {
     let account_id = AccountId("lane-close".to_owned());
@@ -893,7 +871,7 @@ async fn a_retained_receiver_sees_the_channel_close_after_detach() {
     );
 }
 
-/// FINDING 3. A walk whose pages reached NOBODY must not settle the scope.
+/// A walk whose pages reached NOBODY must not settle the scope.
 ///
 /// The receiver-drop sweep wakes the parked producer; if the consumer that left
 /// was the only one, every page that follows is retired on send, the completion
@@ -952,8 +930,8 @@ async fn a_walk_that_reached_nobody_is_not_settled() {
 /// walk finishes proves nothing about the middle of it.
 ///
 /// A fills the lane and leaves without acknowledging: the departure sweep retires
-/// those pages as undelivered, because a replacement joins at the ring's TAIL and
-/// can never take delivery of them. B subscribes immediately - the sweep runs
+/// those pages as undelivered because a replacement misses earlier pages.
+/// B subscribes immediately. The sweep runs
 /// inline in `drop`, so no producer poll can interleave - and then receives and
 /// acknowledges every remaining page plus the completion marker. Every
 /// point-in-time check is satisfied: a subscriber was there at the end, the walk
@@ -1033,9 +1011,8 @@ async fn a_mid_walk_receiver_replacement_does_not_settle_the_scope() {
     })
     .await;
 
-    // The staging is only meaningful if the replacement really did start BEYOND
-    // the pages its predecessor stranded. A broadcast receiver joins at the ring
-    // tail, so it cannot have them - assert it rather than assume it.
+    // A new numbered receiver joins after earlier publications. Check
+    // that the replacement really missed its predecessor's unread pages.
     let first_page = first_page.expect("the replacement receives pages at all");
     assert!(
         !stranded.contains(&first_page),
@@ -1225,9 +1202,9 @@ fn partition_key(event: &MultiplexerEvent) -> Option<String> {
 /// With spare capacity the marker goes out to every receiver at once, so the
 /// interleaving needs no gap at all: A holds an unacknowledged page, B subscribes
 /// behind it, both are sent the rest of the walk and the marker, and only then
-/// does A depart. The sweep retires A's page - B joined the ring after it and can
-/// never acknowledge it - while the marker is already sitting in B's ring, and B
-/// acknowledges it in good faith. Every check made before that point passed.
+/// does A depart. The sweep retires A's page, which B joined too late
+/// to receive. B already has the marker queued and acknowledges it in
+/// good faith. Every check before that point passed.
 ///
 /// Nothing else the writer looks at can see this: the debt ledger is asked about
 /// COVERAGE, and a page that was clean and simply never persisted owes nothing.
@@ -1238,11 +1215,8 @@ async fn a_page_lost_after_the_marker_was_published_is_refused_at_ack_time() {
     let scope = CursorScope::Account;
     let stub = Arc::new(paged_stub(&scope));
     let store = Arc::new(InMemoryCheckpointStore::default());
-    // SPARE capacity is the whole point of this interleaving: the marker has to
-    // be published while a page is still outstanding, which a bound of `LANE`
-    // cannot do - the page A never answers for would park the walk instead. A
-    // wider ring for the same reason: nothing here is a slow-consumer test, and B
-    // must not lag while it acknowledges.
+    // Leave both bounds large enough to publish the marker while A still
+    // has an unread page. Otherwise queue pressure could mask the race.
     let mut spacious = config(None);
     spacious.backfill.lane_capacity = 16;
     spacious.multiplexer.changes_capacity = 128;
@@ -1680,7 +1654,7 @@ async fn the_live_driver_refuses_a_backfill_checkpoint() {
     let mut stub = common::StubAccount::new(vec![scope.clone()]);
     let hook_scope = scope.clone();
     // The first poll runs as soon as attach has spawned its workers, which can
-    // be before this test subscribes; a termination broadcast then reaches
+    // be before this test subscribes. A termination then reaches
     // nobody. Offer the offending batch from the second poll on, which is
     // always a cadence tick later and so after the subscription below.
     let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2244,8 +2218,7 @@ async fn a_departure_inside_a_live_detach_records_no_loss() {
     // A takes one page and ACKNOWLEDGES NOTHING, here or later - every page it
     // reads is a strandable hole, which is all this test needs of it. Stopping
     // here parks the producer at the bound, which is what keeps the walk from
-    // running past B's subscription: B joins at the ring's tail, so a walk that
-    // finished first would leave it nothing to receive at all.
+    // finishing before B subscribes. B can only receive later pages.
     let mut first = engine
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
@@ -2260,8 +2233,7 @@ async fn a_departure_inside_a_live_detach_records_no_loss() {
     .await
     .expect("the first page reaches the first consumer");
 
-    // B joins at the ring's tail - so the page A is holding is unreachable to it
-    // for ever - and carries the walk to a legitimately durable completion
+    // B cannot receive the page A holds. It reads through the completion
     // marker. A is drained (never acknowledged) on each pass, because A is the
     // only receiver eligible to free the pages the producer is parked on; B's
     // reads cannot, having joined behind them.
@@ -3036,7 +3008,7 @@ async fn the_runner_records_pages_that_reached_only_the_sentinel() {
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 
-/// FINDING 1, end to end. The completion sentinel waits on the same bound as a
+/// The completion sentinel waits on the same bound as a
 /// page, and a version of that wait which re-acquired scheduler admission on the
 /// wake left the account's only sync permit held for the rest of the attachment.
 ///
@@ -3179,9 +3151,8 @@ async fn detach_does_not_wait_out_a_producer_parked_on_capacity() {
     );
 }
 
-/// FINDING 4, end to end. A subscriber that received pages and then dropped can
-/// never acknowledge them - and neither can its REPLACEMENT, which joins at the
-/// ring's tail and so starts behind those pages.
+/// After a numbered subscriber drops, its replacement cannot receive
+/// the pages published before it joined.
 ///
 /// The bite is the resubscribe, and it is immediate: it lands well inside the
 /// parked producer's one-second liveness tick, so a rule that asks "is anyone

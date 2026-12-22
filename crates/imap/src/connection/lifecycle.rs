@@ -283,7 +283,7 @@ impl ImapConnection {
     /// The upgrade is atomic via the `Poisoned` sentinel pattern (I9, I10):
     ///
     /// 1. Send STARTTLS, await tagged OK.
-    /// 2. Verify the wire buffer is empty (no injected bytes  -  B10 fix).
+    /// 2. Verify the wire buffer is empty to exclude injected bytes.
     /// 3. `mem::replace` the reader with a `Poisoned`-stream reader.
     /// 4. TLS handshake (may suspend). If it fails or the future is
     ///    cancelled, the reader stays wrapping `Poisoned` forever.

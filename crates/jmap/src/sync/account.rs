@@ -840,6 +840,8 @@ impl Account for JmapAccount {
         partitioning_for_scope(scope, self.registry.primary.limits.max_objects_in_get.get())
     }
 
+    /// Walk the advertised `Full` partition. Email pages by anchor within
+    /// that walk. An explicit narrower partition is unsupported.
     fn inventory_partition_stream(
         &self,
         scope: CursorScope,

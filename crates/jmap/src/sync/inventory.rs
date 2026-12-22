@@ -741,8 +741,7 @@ pub(super) fn mailbox_to_inventory(mailbox: Mailbox, state: &ServerVersion) -> I
 /// Container state condensed into the `flags_hash` slot of a mailbox
 /// `Fingerprint`. A mailbox has no flag set, so the tracked properties are
 /// encoded as `key=value` pseudo-flags and run through the same crate-owned
-/// derivation every other `flags_hash` producer uses - the point of finding 3
-/// is that no producer of this field invents its own hash. Set semantics are
+/// derivation as every other `flags_hash` producer. Set semantics are
 /// harmless here because the keys are distinct by construction.
 fn mailbox_flags_hash(mailbox: &Mailbox) -> u64 {
     let mut parts = Vec::new();

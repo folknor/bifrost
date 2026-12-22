@@ -274,7 +274,7 @@ mod tests {
         );
     }
 
-    /// Finding 4c: ported off the loopback listener, the async mirror of the
+    /// Ported off the loopback listener, the async mirror of the
     /// blocking pin. The transcript scripts the greeting and the `AUTH
     /// PLAIN`-advertising EHLO reply and NOTHING else, so an AUTH command
     /// reaching the wire fails the write outright instead of producing the
@@ -306,7 +306,7 @@ mod tests {
         transcript.assert_exhausted();
     }
 
-    /// Finding 4c: the async escape-hatch mirror. The transcript DOES script
+    /// The async escape-hatch mirror. The transcript DOES script
     /// an `AUTH PLAIN` step here, so the exact base64 credential line the
     /// driver puts on the wire is asserted by the transcript itself.
     #[tokio::test(crate = "tokio")]
@@ -386,7 +386,7 @@ mod tests {
                 .collect()
         }
 
-        /// Finding 4b: the async transport-level LMTP delivery pin, ported off
+        /// The async transport-level LMTP delivery pin, ported off
         /// the `TcpListener`/`UnixListener` scripted servers it used to run
         /// against. The transcript asserts the exact command sequence the old
         /// `assert_lmtp_delivery_commands` checked, and the returned statuses
@@ -445,7 +445,7 @@ mod tests {
             transcript.assert_exhausted();
         }
 
-        /// Finding 4b: what the old `UnixListener` test could actually pin
+        /// What the old `UnixListener` test could actually pin
         /// in-process is the routing decision, not the kernel's socket. The
         /// delivery behaviour over a Unix-domain LMTP socket is identical to
         /// the TCP case above (same connection driver), so what is left to pin
@@ -609,10 +609,8 @@ mod tests {
             }
         }
 
-        /// smtp-M1. SMTP was the one protocol whose bytes reached the wire
-        /// unmetered, which made an account's bandwidth cap silently
-        /// PARTIAL: honoured on its other traffic, ignored on submission -
-        /// the upstream-heavy path a cap usually exists to protect.
+        /// Submission can dominate an account's outbound traffic. Skipping
+        /// SMTP metering would leave those uploads outside the account cap.
         ///
         /// Drives a real send through the transport and asserts the sink
         /// saw traffic in both directions, rather than asserting the

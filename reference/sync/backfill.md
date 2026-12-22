@@ -29,20 +29,17 @@ checkpoint reads are local work and take no scheduler admission; the partition
 start uses `DriveStart` after these waits and checks the original walk fence
 and registry incarnation before opening its stream.
 
-`BackfillRunner::run_partition` walks
-`inventory_partition_stream(scope, partition)` and broadcasts each
-page as a synthetic `Batch` carrying a `BackfillCheckpoint`. It does
-NOT write to `CheckpointStore`: durable persistence is
-consumer-ack-deferred, exactly like `drive_changes_stream`. The
-consumer persists the page items, then calls
-`SyncEngine::ack` with the page's acknowledgement token; the
-ack writer commits it through the store transition
-(`CheckpointStore::apply_transition`, row and ledger together). This keeps
-at-least-once intact for cold-start hydration: after a crash between
-broadcast and the consumer's write, the next walk starts at or before that
-page, so no inventory page is lost. An eager engine-side write would let the
-store record progress the consumer never durably persisted, losing
-that page's objects permanently. The orchestrator continuously rescans
+`BackfillRunner::run_partition` reads the partition stream or continues
+from a provider position. It publishes entries and removals together through
+numbered delivery. Accepted pages include a `BackfillCheckpoint`. A barrier
+that stops the walk can still deliver the page without a checkpoint.
+
+After committing the data through the page, call `SyncEngine::ack` with
+its token. The writer commits an advancing row and ledger together through
+`CheckpointStore::apply_transition`. If the engine wrote the checkpoint at
+publication, a crash before the consumer commit could skip mail on restart.
+
+The orchestrator continuously rescans
 the cursor registry by scope incarnation and plans partitions from
 `Account::inventory_partitioning(scope)`. It walks one scope at a time and
 picks each next scope after the subscriber wait, re-reading eligibility and
@@ -55,26 +52,18 @@ turn, so a scope that parks cannot take every turn and a recreated folder
 waits for the next pass rather than overtaking one already waiting. An enterprise user
 opening a folder whose history is still filling in expects that folder next.
 JMAP and Gmail need no discovery hint for this: their mail scope is
-account-wide, not a folder. Before walking any scope the
-orchestrator parks on `wait_for_real_subscriber` (the same guard the
-deferred-inventory fusion path uses): cold-start pages broadcast onto
-the per-account channel during `attach`, but the consumer can only
-`account_changes_stream` after `attach` inserts the slot, and a
-`tokio::broadcast` receiver that joins late starts at the ring tail and
-never sees values sent before it subscribed (the slot keeps a sentinel
-receiver so the channel never closes, and the send "succeeds" in front of
-no real reader). The gate asks `ChangeDelivery::has_numbered_subscriber`,
-never the broadcast's receiver count, so neither the sentinel nor an
-observer opens it. For a `Ready`-cursor account whose entire cold start
-rides backfill (Gmail `CursorScope::Account`, JMAP
-`CursorScope::Type(Email)`) skipping the wait silently drops the initial
-inventory page and the consumer ingests zero objects. That gate and the
-bounded lane below compose cleanly and answer different questions: the gate is
-a one-time wait for a FIRST subscriber before the walk starts, while the lane
-bounds how far ahead of that subscriber the walk may run. A subscriber that
-arrives, satisfies the gate, and then leaves is handled by the lane's release
-paths, not by re-entering the gate - the walk keeps running and its pages are
-retired as undelivered, which is the pre-lane behaviour. Planning
+account-wide.
+
+Before choosing a scope, the orchestrator waits for a numbered reader
+through `wait_for_real_subscriber`. Deferred inventory uses the same check.
+A consumer can subscribe only after attach exposes the slot. Its queue
+omits earlier data, so starting sooner could leave it without the first
+page of mail. Neither the observer ring nor its sentinel counts toward
+`ChangeDelivery::has_numbered_subscriber`.
+
+The [backfill bound](#backfill-flow-control) limits unread pages during
+the walk. If readers leave, the departure sweep handles pages that no
+remaining reader can reach. Planning
 (`backfill/plan.rs::backfill_plan_for`) maps the account's advertised
 `InventoryPartitioning` straight to a list of `InventoryPartition`s through
 three pure, published window planners in `backfill/partitioner.rs`:
@@ -264,15 +253,14 @@ from a deleted folder. Consumers cannot write a second completion verdict.
 Account projections are removed on detach, so identically-shaped scopes from
 different accounts and later attachments cannot share completion. The sole durable record is
 the consumer-acked `BackfillCheckpoint` in the `CheckpointStore`. On
-completion the orchestrator broadcasts a durable completion marker - a
+completion the orchestrator publishes a completion marker, a
 synthetic empty `Batch` whose `BackfillCheckpoint` sits on the
 `completion_partition` sentinel key (`partitioner::completion_partition`,
 distinct from every `page:F:T` / `uid:E:F:T` / `time:F:T` key). It rides
-the same consumer-ack path as the page batches (`emit_backfill_complete`
--> broadcast -> consumer persist+ack -> ack writer `apply_transition`), and
-because it is ordered behind every page it only lands durably after the
-consumer has persisted all of them - a crash before completion re-walks
-rather than recording a false "done". Its `items_estimated` records the
+the same acknowledgement path as the page batches. The orchestrator calls
+`emit_backfill_complete` after the pages. Acknowledging the marker certifies
+that you committed the preceding pages, so a crash before that commit leaves
+the walk eligible for replay. Its `items_estimated` records the
 observed total and its `items_done` reports that same count, including zero for
 an empty inventory. Under `backfill_checkpoint_is_later` completion wins resume
 selection by key kind, independently of older partitions' counts, so a shrinking
@@ -399,7 +387,7 @@ numbered capacity give back scheduler admission. Repair reserves capacity
 before entering the writer turn, so it can still handle control and persistence
 requests while delivery is full.
 
-`ChangeDelivery` privately owns the raw broadcast sender. Slot, recovery,
+`ChangeDelivery` privately owns the observer broadcast sender. Slot, recovery,
 multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
 and `with_capacities` build the channel inside the gate, so no raw sender
 exists outside it; a caller that needs the ring kept open holds an `observe`
@@ -577,12 +565,9 @@ doing, pulsing one `Notify`:
   nothing further for a page that was already read - but removing the ENTRY
   frees every unread page folded into it as well, and it does so for every
   receiver, which is the narrowing described in the contract above;
-- with no eligible live receiver at all, `page_unread` falls back to "has
-  anybody read it": a page broadcast to nobody stays charged until some other
-  path retires it - which is what keeps a send that reached only the slot's
-  sentinel receiver charged until the runner retires it - while a page whose
-  only reader has since departed has left the ring for good and frees the
-  producer rather than parking it for the life of the attachment;
+- with no eligible live receiver, `page_unread` checks whether anyone read
+  the page. An unread page stays charged until retirement. A page read by
+  a departed subscriber no longer blocks the producer.
 - a store failure after a valid acknowledgement retires the entry the same way.
   The entry tracks delivery, not durability, and holding it would park cold
   start over a transient store error;
@@ -595,8 +580,8 @@ doing, pulsing one `Notify`:
   failure on the lineage read that precedes the claim lookup therefore
   retires the publication being acknowledged and never a sibling a
   mismatched receipt names, which is refused as `UnknownPublication`;
-- a send that reached only the slot's sentinel receiver is retired by the
-  runner, as it always was;
+- the publisher retires a page that reached no numbered subscriber,
+  even if observers received a copy.
 - a durable scope reset (`invalidate_scope`, on both of the writer's passes)
   removes the scope's entries, subsumed pages included, and also extracts that
   scope's share of the carry-forward slot, so debt rescued by a sweep reaches
@@ -1050,13 +1035,11 @@ insertion.
 path calls `add`, so the filter is a no-op and every inventory
 entry and removal is forwarded. Cold-start can therefore re-emit an
 entry for an object the live stream already announced, possibly older
-than what the consumer holds. That is accepted: consumers must already
-tolerate a repeated entry, because a crash mid-plan re-walks every
-partition and re-emits consumer-acked pages, and an entry carries no
-freshness claim in any case ("Inventory entries" ([stream.md](stream.md))).
+than what the consumer holds. Consumers already reconcile repeated
+observations because a restart can repeat acknowledged pages. An inventory
+entry makes no freshness claim (see [Inventory entries](stream.md#inventory-entries)).
 
-Populating it from `drive_changes_stream` looks obvious and is
-wrong, for two independent reasons:
+Two independent problems prevent suppression based on live publication.
 
 - **Publication is not receipt.** With no numbered reader a live batch
   can still reach the observer ring. Even if a numbered reader was present,
@@ -1064,23 +1047,15 @@ wrong, for two independent reasons:
   an empty queue. Recording on publication could suppress the inventory
   copy of an object the consumer never applied.
 - **Selection and publication are separate operations.** The runner
-  decides to keep an entry and broadcasts it later; the live feed
-  records and broadcasts separately. These are distinct spawned
-  tasks on a multi-threaded runtime, so they run genuinely in
-  parallel - the absence of an await between the runner's `take` and
-  its `send` does not close the window. A mutex makes each `add` and
-  `take` atomic but does nothing for the compound take-then-publish,
-  which is what the guarantee needs.
+  can decide to keep an entry before a live deletion and publish it after
+  the deletion. Separate tasks can run in parallel even without an await
+  between selection and publication. Locking each `add` and `take` leaves
+  that ordering race open.
 
-The only sound record trigger the engine has is the consumer ack:
-`ack` is what this crate already treats as proof of
-receipt, precisely because broadcast delivery is not. A correct
-design buffers ids as pending keyed by their batch's checkpoint and
-promotes them only on ack, with a policy for batches carrying no
-checkpoint and a bound on the pending buffer. It would also need
-take-and-publish to be one indivisible decision on both sides, and
-a test-only seam to prove it - the window has no scheduling point,
-so no mock server can stage the interleaving black-box.
+To suppress safely, the engine would need bounded storage for pending ids
+and a covering acknowledgement before promoting them, including ids on
+checkpoint-free pages. Both producers would need to order selection and
+publication together for each id.
 
 `take` is O(1): it removes from the membership set only and leaves
 a tombstone slot in the eviction ring, so a future sound producer
@@ -1128,8 +1103,8 @@ This keeps repair debt attributable to the inventory the user can re-walk.
 
 Contract-violation terminations from live changes drives use the same account
 and scope generation fence as ordinary publications. A malformed batch or
-checkpoint returned by an obsolete handle produces neither a termination
-broadcast nor a recovery outcome for the replacement.
+checkpoint from an obsolete handle triggers neither a termination event
+nor recovery for the replacement.
 
 ### Scope walk completion and admission owners
 

@@ -1782,7 +1782,7 @@ fn fetch_seq_zero_rejected() {
     ));
 }
 
-// M1: RFC822.SIZE as u64 (RFC 9051 number64)
+// RFC822.SIZE as u64 (RFC 9051 number64)
 #[test]
 fn fetch_rfc822_size_large_u64() {
     // Value exceeding u32::MAX
@@ -1799,7 +1799,7 @@ fn fetch_rfc822_size_large_u64() {
     }
 }
 
-// M2: RFC822, RFC822.HEADER, RFC822.TEXT FETCH items
+// RFC822, RFC822.HEADER, RFC822.TEXT FETCH items
 #[test]
 fn fetch_rfc822_full_message() {
     let input = b"* 1 FETCH (RFC822 \"From: a@b.com\\r\\nHello\")\r\n";
@@ -1873,7 +1873,7 @@ fn sort_with_modseq() {
     }
 }
 
-/// M2: THREADID NIL must be case-insensitive.
+/// THREADID NIL must be case-insensitive.
 /// RFC 8474 Section 4.
 #[test]
 fn audit_m2_threadid_mixed_case_nil() {
@@ -1928,7 +1928,7 @@ fn threadid_nil_at_end_of_fetch() {
     assert!(fr.thread_id.is_none());
 }
 
-/// M5: BINARY section parts must use `nz-number`.
+/// BINARY section parts must use `nz-number`.
 /// RFC 3516 Section 7.
 #[test]
 fn audit_m5_binary_section_rejects_zero_part() {
@@ -1959,7 +1959,7 @@ fn binary_section_spec_valid_dotted_path() {
     assert_eq!(parts, vec![1, 2, 3]);
 }
 
-/// L6: MODSEQ in FETCH must be >= 1.
+/// MODSEQ in FETCH must be >= 1.
 /// RFC 7162 Section 7.
 /// A malformed MODSEQ (0) must be skipped gracefully, and other
 /// attributes (e.g. UID) must be preserved (Postel's law  -  RFC 1122 Section 1.2.2).
@@ -1983,7 +1983,7 @@ fn audit_l6_fetch_modseq_accepts_zero() {
     );
 }
 
-/// L6: HIGHESTMODSEQ response code value must be >= 1.
+/// HIGHESTMODSEQ response code value must be >= 1.
 /// RFC 7162 Section 3.1.2.
 #[test]
 fn audit_l6_highestmodseq_response_code_accepts_zero() {
@@ -2004,7 +2004,7 @@ fn audit_l6_highestmodseq_response_code_accepts_zero() {
     }
 }
 
-/// L13: EMAILID never allows NIL per RFC 8474 Section 7 formal syntax:
+/// EMAILID never allows NIL per RFC 8474 Section 7 formal syntax:
 ///   fetch-emailid-resp = "EMAILID" SP "(" objectid ")"
 /// Only THREADID has the `nil` alternative. When a server sends EMAILID NIL,
 /// the parser must reject it (the `(` parser fails on NIL).
@@ -3077,7 +3077,7 @@ fn skip_paren_group_incomplete_is_an_error_not_incomplete() {
     //
     // The outer body is unbalanced, so the BODYSTRUCTURE prefix gate treats
     // it as a provider contract violation rather than laundering the FETCH
-    // into `Unknown` and silently dropping the message's body (C4).
+    // into `Unknown` and silently dropping the message's body.
     let input = b"* 1 FETCH (BODYSTRUCTURE (\"text\" \"plain\" NIL NIL NIL \"7bit\" 42 3 NIL NIL NIL NIL (unclosed-ext\r\n";
     let result = parse_response(input);
     assert!(!matches!(result, Err(nom::Err::Incomplete(_))));

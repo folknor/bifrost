@@ -410,7 +410,7 @@ async fn validate_and_seed(
     // `Email/changes` state is per (accountId, type) and cannot
     // be filtered by mailbox, so a per-mailbox topology would
     // stream the same account-wide change set once per mailbox
-    // (the original B9 defect); the account-level scope streams
+    // instead of once per account. The account-level scope streams
     // it exactly once, and per-mailbox membership is derived at
     // hydration from the qualified `mailboxIds` - the same model
     // the primary `Type(Email)` scope uses. A probe failure -
@@ -752,7 +752,7 @@ fn push_email_alias(emails: &mut Vec<String>, email: &str) {
 /// The session's non-personal mail accounts (foreign / shared /
 /// delegate), excluding the primary mail account. JMAP servers list
 /// shared/delegated accounts with `isPersonal: false` and their own
-/// `accountCapabilities`; A5a auto-discovers them from the session (no
+/// `accountCapabilities`; the factory discovers them from the session (no
 /// config needed, unlike Graph). Reading the session document alone -
 /// and every `open` fetches a fresh one - is what backs the advertised
 /// `discovers_foreign_namespaces_on_rediscovery` capability: a share granted
@@ -941,7 +941,7 @@ fn foreign_seed_slot(
 /// probe failure must not fail the whole open (initial attach does not
 /// retry `factory.open`, so that blocks the user's own primary mail on
 /// a delegate outage), and it must not skip silently (that erases the
-/// share for the session, the original G8 defect). The skip's scope
+/// share for the session). The skip's scope
 /// names the foreign accountId so the consumer knows WHICH share is
 /// degraded and the recovery class says whether a reopen can heal it.
 async fn seed_foreign_account_or_skip(
@@ -2384,7 +2384,7 @@ mod tests {
         assert_open_batch(&requests[1], "shared");
     }
 
-    /// B9's regression guard: `Email/changes` is account-wide, so a share
+    /// `Email/changes` is account-wide, so a share
     /// with M mailboxes must seed exactly ONE cursor scope - the
     /// account-level `Folder` scope, carrying the account's Email state -
     /// never one scope per mailbox each replaying the identical change
@@ -3782,7 +3782,7 @@ mod tests {
     }
 
     // ---------------------------------------------------------------
-    // Foreign thread-id qualification (nc-7).
+    // Foreign thread-id qualification.
     //
     // A foreign thread id is owner-qualified in the object namespace, the
     // same way its account's `Email` ids and `blobId`s already were. Every

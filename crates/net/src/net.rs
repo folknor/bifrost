@@ -58,9 +58,8 @@ pub(crate) struct NetInner {
     /// Crate-private wire dispatch seam. Production delegates to
     /// HTTP; unit tests install a scripted in-process dispatcher.
     pub(crate) dispatch: Arc<dyn Dispatch>,
-    /// Per-host rate-limit governor. Shared across every account so
-    /// multi-account quota sharing on Gmail / Graph works out of the
-    /// box.
+    /// Accounts share a governor. Only matching host and quota scope
+    /// pairs share tokens. Google and Graph include the account in the scope.
     pub(crate) governor: RateLimitGovernor,
     /// Bandwidth meter, partitioned per account.
     pub(crate) meter: Arc<BandwidthMeter>,
@@ -1196,8 +1195,9 @@ impl AccountNet {
 /// tokens come from, and what retry budget to apply by default.
 #[non_exhaustive]
 pub struct AccountSpec {
-    /// Per-host rate-limit declarations. Empty means "no governor
-    /// enforcement for this account", which is the default for JMAP.
+    /// Rate buckets to register. An empty list registers none. Without
+    /// an explicit scope, requests to undeclared hosts still look up
+    /// `QuotaScope::HostOnly` in the shared governor.
     pub hosts: Vec<RateLimit>,
     /// Raw input boundary: attachment admits this into a CoordinatedTokenSource.
     /// Optional OAuth token provider. Coordinating sources are retained as-is;
@@ -1213,15 +1213,13 @@ pub struct AccountSpec {
     pub trusted_origins: Option<crate::TrustedOrigins>,
     /// Default retry policy.
     pub default_retry: RetryPolicy,
-    /// Execution budget for this account's buffered requests (`send`). Its
-    /// clock starts once the request holds its concurrency claims, so time
-    /// queued behind sibling requests is not counted, and it then bounds
-    /// rate admission, token work, every attempt, retry waits, redirects and
-    /// the body drain. Streamed responses (`send_streaming`,
-    /// `download_stream`) never take it. A caller's own `timeout` or
-    /// `deadline` is end-to-end and applies as well, the earlier expiry
-    /// winning; `without_timeout` suppresses this budget. `None` sets no
-    /// budget.
+    /// Execution budget for buffered requests (`send`). The clock starts
+    /// with the call and pauses for each concurrency claim wait. It covers
+    /// rate admission, token work, attempts, retry waits, redirects and
+    /// body drain. Streamed responses never take it. A caller's `timeout`
+    /// or `deadline` also bounds claim waits and the earlier expiry wins.
+    /// `without_execution_budget` exempts a request, `without_timeout`
+    /// clears both bounds and `None` sets no account budget.
     pub execution_timeout: Option<Duration>,
     /// Per-attempt response-header bound.
     /// Connection setup itself is controlled by `NetConfig::connect_timeout`.

@@ -1,10 +1,4 @@
 //! Scope and membership discovery fan-in for the IMAP account.
-//!
-//! Audit boundary: not line-audited by the 2026-09-04 bug hunt, whose depth
-//! was spent on the driver, framing, pool, push, auth, change strategies,
-//! mutations, inventory, hydration and cursor envelope. An absence of
-//! findings in this module is an absence of reading. Noted so a later
-//! auditor knows where coverage stops.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -146,7 +140,7 @@ where
 /// folder keeps its `Folder` membership for folder-keyed routing. A
 /// shared/other-user folder (`shared_owner.is_some()`) also emits its
 /// owning `Owner(owner)` membership so the consumer maps the scope to a
-/// shared mailbox identity (A5c). The owner tag does not form via the
+/// shared mailbox identity. The owner tag does not form via the
 /// generic `CursorScope::covers` rule, which deliberately keeps principals
 /// separate from containers, so it must be emitted explicitly here.
 fn memberships_for_entry(

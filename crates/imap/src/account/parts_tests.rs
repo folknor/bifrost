@@ -425,7 +425,7 @@ fn handle_round_trips() {
     assert_eq!(decoded.encoding.token, "base64");
 }
 
-/// The whole point of P2 (b): an unmodelled encoding survives the handle
+/// An unmodelled encoding survives the handle
 /// round trip with the server's spelling intact, so the byte path stage two
 /// builds can still say what the server claimed instead of only `unknown`.
 #[test]

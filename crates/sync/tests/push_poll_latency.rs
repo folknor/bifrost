@@ -255,7 +255,7 @@ async fn a_push_drive_account_contract_error_is_published_and_parks_its_scope() 
     engine.detach(&account_id).await.expect("detach succeeds");
 }
 
-/// E6: one failed hinted scope must not abandon the remaining scopes of a
+/// One failed hinted scope must not abandon the remaining scopes of a
 /// multi-scope hint - AND the failing scope must still reach recovery. The
 /// predecessor of this test counted drive attempts only, so it passed against
 /// a reconciler that swallowed the error entirely.

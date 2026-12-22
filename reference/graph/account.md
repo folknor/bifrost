@@ -334,22 +334,22 @@ no batch tally: its counter is complete only when drained, and push traffic
 is not an engine batch.
 
 One batch is many requests: a mutation chunk is the `$batch` plus one etag
-GET per id the preflight re-read, and a delta walk pages. The declaration has
-a `graph.quota` `QuotaScope` with the engine `AccountId` as its component, so
-Graph's per-tenant bucket is per account.
+GET per id the preflight re-read, and a delta walk pages. The Graph host's
+`graph.quota` bucket uses the engine `AccountId` as its scope. It refills
+at 10 units per second and charges one unit per request by default.
 
 ## Execution budget
 
-Every buffered Graph request carries a two-minute execution budget
-(`GRAPH_EXECUTION_TIMEOUT`, `AccountSpec::execution_timeout`). Its clock
-starts once the request holds its mailbox concurrency slots, so a queue on
-the four-slot mailbox limit never spends it; it covers attempts, net's short
-retry waits and the body drain. Without it a slow server could hold a request
-for minutes before the engine learned anything. Streamed downloads and EWS
-streaming never take it, and an `execute_aux` caller that passes its own
-budget (the upload session) is exempt in favour of that budget. Long server
-waits are returned at once with the hint (see
-[net/request.md "Timeouts and deadlines"](../net/request.md#timeouts-and-deadlines)).
+Graph sets a two-minute budget for buffered requests
+(`GRAPH_EXECUTION_TIMEOUT`, `AccountSpec::execution_timeout`). The clock
+starts with the call and pauses for each mailbox concurrency wait.
+Attempts, short retry waits and body drain count toward the budget so a
+slow server cannot delay error reporting indefinitely.
+
+Streamed downloads and EWS streaming skip this budget. An `execute_aux`
+caller that supplies its own timeout, such as an upload session, uses that
+timeout instead. Net returns long server waits with the original hint.
+See [Timeouts and deadlines](../net/request.md#timeouts-and-deadlines).
 
 ## Capabilities
 

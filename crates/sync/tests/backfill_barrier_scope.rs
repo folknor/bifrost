@@ -1,11 +1,5 @@
-//! End-to-end pin for A2's final shape: a barrier stops the SCOPE walk
-//! through the REAL orchestrator, not just inside `ScopeWalkDriver`.
-//!
-//! Round 3 unit-tested the driver because no reusable `Account` double
-//! existed; this file drives the whole pipeline - attach, cursor
-//! establishment, the backfill orchestrator's fixed-plan loop, the partition
-//! runner, the broadcast channel - against `common::StubAccount`, and pins
-//! the properties that were each separately gotten wrong during the arc:
+//! A barrier stops the scope walk. These tests drive the orchestrator
+//! against `common::StubAccount` through numbered delivery.
 //!
 //! - the partition after a barrier is never even REQUESTED from the account;
 //! - the barrier page's items are delivered with its checkpoint STRIPPED;
@@ -266,8 +260,7 @@ async fn a_barrier_stops_the_whole_scope_walk_through_the_real_orchestrator() {
 
     // The next retry re-checks the waiver at the barrier hit, converts it to
     // unresolved waived debt, crosses it, requests the later partition, and
-    // emits the completion sentinel. This is the end-to-end escape hatch A8
-    // was missing.
+    // emits the completion sentinel.
     let released = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let event = events.recv().await.expect("broadcast stays open");

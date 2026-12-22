@@ -45,10 +45,9 @@ pub(crate) const GMAIL_API_BASE: &str = "https://www.googleapis.com/gmail/v1/use
 // It prevents concurrent walks and scopes from multiplying the per-walk width.
 pub(crate) const GMAIL_DATA_CONCURRENCY: usize = 32;
 
-/// Execution budget for buffered Google API requests. It starts once the
-/// request holds its Gmail concurrency slot, so queueing behind a busy
-/// backfill never spends it, and covers the attempts, short retry waits and
-/// body drain. Without one, a slowly answering server could hold a request
+/// Execution budget for buffered Google API requests. It starts with the
+/// call and pauses for each Gmail concurrency wait. Attempts, short retry
+/// waits and body drain spend it. Without it a slow server could hold a request
 /// in the transport for minutes before the engine learned anything; an
 /// enterprise user expects either the result or an error sync can pace.
 /// Requests that carry a whole message, an attachment or a Drive upload are

@@ -1,36 +1,21 @@
 //! `changes_stream` driver.
 //!
-//! `drive_changes_stream` consumes an `Account::changes_stream(cursor)`
-//! result and translates each `SyncEvent<Change>` into a
-//! `MultiplexerEvent` tagged with the originating scope. The driver
-//! broadcasts the event (with its checkpoint, if any) to the per-account
-//! broadcast channel and updates the in-memory cursor registry so the
-//! next poll iteration uses the advanced cursor.
+//! `drive_changes_stream_admitted` reads `Account::changes_stream(cursor)`
+//! and publishes scoped `MultiplexerEvent` values through `ChangeDelivery`.
+//! Data pages reserve numbered queue capacity even without a checkpoint.
 //!
 //! ## Cursor-durability contract
 //!
-//! The driver does NOT persist the cursor to `CheckpointStore`. The
-//! consumer is responsible for calling
-//! `SyncEngine::ack(account, token)` after they have
-//! durably persisted the batch items in their own store. Only then does
-//! the engine persist the cursor.
+//! Publication advances the in-memory `CursorRegistry` for the next poll.
+//! The consumer commits the covered data and token together before calling
+//! `SyncEngine::ack(account, token)`. Only the writer advances the durable
+//! cursor. An earlier write could skip mail after a crash.
 //!
-//! This shape preserves the trait contract that `Batch` carries
-//! `(items, checkpoint)` for atomic consumer persistence. If the engine
-//! persists the cursor before the consumer acknowledges, a crash
-//! between broadcast and the consumer's write loses items. The ack
-//! channel closes the gap.
-//!
-//! The in-memory `CursorRegistry` IS advanced on broadcast so polling
-//! makes forward progress within a single session; only the durable
-//! `CheckpointStore` write awaits the ack. On restart the engine reads
-//! the last-acked cursor from the store and re-runs `changes_stream`
-//! from there - any items the consumer never durably persisted come
-//! across again. A deletion does not on a snapshot-diff provider when the
-//! consumer committed a batch whose acknowledgement never landed; the
-//! consumer's saved tokens handed to the next attach close that window
-//! (`cursor::chain`). Each publication here carries the next position of the
-//! chain of the entry its lease captured.
+//! Restart resumes from the durable cursor. A snapshot comparison cannot
+//! always recover a deletion if the consumer committed a batch but its
+//! acknowledgement never arrived. Passing the saved tokens to
+//! `SyncEngine::attach_resuming` closes that gap. Each publication extends
+//! the chain of the entry the drive leased (`cursor::chain`).
 
 use std::sync::Arc;
 
@@ -104,18 +89,11 @@ pub enum ChangesEvent {
     Terminated(AccountError),
 }
 
-/// Consume a `changes_stream` to completion or to the next boundary
-/// request, broadcasting each event onto the per-account channel.
+/// Drive changes without scheduler admission or a leased chain position
+/// in tests. Production uses `drive_changes_stream_admitted`.
 ///
-/// The in-memory cursor registry is updated when a checkpoint arrives;
-/// the durable `CheckpointStore` write happens through
-/// `SyncEngine::ack`, not here. See module docs for the
-/// rationale.
-///
-/// This driver deliberately does NOT feed `LiveSupersedes`. Having
-/// broadcast a change is not evidence the consumer received it, so it
-/// is not a sound basis for suppressing the object's inventory copy;
-/// see the `LiveSupersedes` type docs for the full argument.
+/// The driver leaves `LiveSupersedes` empty because publication alone
+/// cannot prove the consumer committed a change.
 ///
 /// A published change checkpoint always carries its `AckToken`: every drive
 /// has a control, and the `publish` closure mints the publication whenever
@@ -125,10 +103,6 @@ pub enum ChangesEvent {
 /// Takes the account's `ChangeDelivery` rather than its raw sender because a
 /// published checkpoint registers a claim that only a NUMBERED receiver can
 /// answer for, and only the delivery gate knows whether one took delivery.
-/// Checkpoint-free data follows the same reservation path as checkpointed data.
-///
-/// The test door: a drive with no scheduler admission and no leased chain
-/// position. Production enters through `drive_changes_stream_admitted`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn drive_changes_stream(

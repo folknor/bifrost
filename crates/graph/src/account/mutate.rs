@@ -805,7 +805,7 @@ fn chunk_events<'a>(
             // requests. Classify as `Request(Malformed)` so recovery
             // routes to `ClientBug` rather than the misleading
             // `Unsupported(BulkMove)` shape that suggests the protocol
-            // doesn't support moves at all. (graph-F4 / F1b)
+            // doesn't support moves at all.
             pending.push(ItemOutcome::Failed(BatchFailure::new(
                 id.clone(),
                 super::graph_error::invalid_item_error(

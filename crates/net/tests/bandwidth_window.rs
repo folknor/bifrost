@@ -1,6 +1,6 @@
 //! Unit tests for `BandwidthMeter` sliding-window math.
 //!
-//! T5: record bytes across multiple wall-clock seconds, then assert
+//! Record bytes across multiple wall-clock seconds, then assert
 //! `observed_bps` is the trailing window's bytes divided by the
 //! elapsed window length, capped at ten seconds.
 //!
@@ -13,7 +13,7 @@
 use bifrost_net::bandwidth::BandwidthMeter;
 use bifrost_types::AccountId;
 
-/// T5: cumulative byte counts are the sum of every `record_*` call,
+/// Cumulative byte counts are the sum of every `record_*` call,
 /// regardless of window state. `observed_bps` reflects the trailing
 /// window. The sliding window is anchored on monotonic `Instant`,
 /// which `tokio::time::pause` does not control, so the strongest

@@ -14,7 +14,7 @@ fn q_encoding_forms_decode_through_encoded_word() {
     assert_eq!(decode_encoded_words(b"=?UTF-8?Q?caf=C3=A9?="), "café");
 }
 
-// ===== Expansion bounds (imap-T4) =====
+// ===== Expansion bounds =====
 //
 // The recorded concern was that a ~100 KB base64 payload in a legacy
 // multi-byte charset expands several-fold with nothing capping the resulting

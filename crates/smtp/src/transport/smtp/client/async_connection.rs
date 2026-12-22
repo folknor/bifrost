@@ -1205,7 +1205,7 @@ mod transcript_tests {
 
     const HELLO: &str = "EHLO client.example\r\n";
 
-    /// Finding 7: the configured timeout bounds the REPLY, not each line of
+    /// The configured timeout bounds the REPLY, not each line of
     /// it. Arming it per line let a peer trickling one line per timeout period
     /// stretch one reply to `MAX_RESPONSE_BYTES / line` times the configured
     /// timeout, with only the size caps as a bound. The peer here answers - it

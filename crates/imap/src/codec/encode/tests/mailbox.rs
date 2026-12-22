@@ -386,7 +386,7 @@ fn encode_select_mailbox_with_spaces() {
     assert_eq!(&buf[..], b"A001 SELECT \"my folder\"\r\n");
 }
 
-// M11: QRESYNC seq-match-data encoding (RFC 7162 Section 3.2.5.2)
+// QRESYNC seq-match-data encoding (RFC 7162 Section 3.2.5.2)
 #[test]
 fn encode_select_qresync_seq_match_data() {
     let mut buf = BytesMut::new();
@@ -410,7 +410,7 @@ fn encode_select_qresync_seq_match_data() {
     );
 }
 
-// M13: CONDSTORE SELECT parameter (RFC 7162 Section 3.1.1)
+// CONDSTORE SELECT parameter (RFC 7162 Section 3.1.1)
 #[test]
 fn encode_select_condstore() {
     let mut buf = BytesMut::new();
@@ -1128,7 +1128,7 @@ fn audit_finding3_qresync_valid_known_uids_with_seq_match() {
     );
 }
 
-// ===== Audit finding #3: QRESYNC encoder fabricates known_uids =====
+// ===== QRESYNC requires known UIDs before sequence match data =====
 
 /// RFC 7162 Section 3.2.5.2 ABNF:
 /// `"QRESYNC" SP "(" uidvalidity SP mod-sequence-value

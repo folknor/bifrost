@@ -763,7 +763,7 @@ pub(crate) fn draft_discard(
 /// Serialize a `DraftPatch` into RFC 5322 octets via the shared
 /// `bifrost-types` MIME assembler - the same path the send surface uses,
 /// so IMAP has one composition path, not two. Inline attachments are now
-/// supported on drafts; uploaded-attachment handles remain rejected (A6).
+/// supported on drafts; uploaded-attachment handles remain rejected.
 /// The `Bcc:` header is preserved in the saved draft body (unlike the
 /// send path, which strips it).
 fn draft_patch_to_rfc5322(patch: &DraftPatch) -> Result<Vec<u8>, AccountError> {

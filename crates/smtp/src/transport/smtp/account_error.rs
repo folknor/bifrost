@@ -1157,7 +1157,7 @@ mod tests {
 
     #[test]
     fn future_release_unsupported_and_over_limit_map_to_distinct_kinds() {
-        // A4 brick 4.6a: the FUTURERELEASE-unsupported and HOLDFOR-over-
+        // The FUTURERELEASE-unsupported and HOLDFOR-over-
         // limit cases must be told apart downstream. The former is an
         // unsupported send (so the IMAP boundary can surface a stable
         // Unsupported(Send) kind); the latter is a malformed request (the

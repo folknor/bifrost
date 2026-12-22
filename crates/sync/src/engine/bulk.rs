@@ -72,7 +72,7 @@ impl SyncEngine {
     ///   / schema clear. The campaign returns with a partial outcome
     ///   accounting for work seen so far, without waiting for a resume when
     ///   the directive (or anything else) pauses the account: submitted work
-    ///   it could not observe is `Unconfirmed`. (sync-D5)
+    ///   it could not observe is `Unconfirmed`.
     /// - terminal recovery -> `failed_terminal`.
     ///
     /// `ItemOutcome::Uncertain` is always queued for read-back. One whose

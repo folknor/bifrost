@@ -14,10 +14,6 @@
 //! cursor envelope failure), this module builds directly with
 //! `AccountErrorBuilder` and attaches the surface's wire cause
 //! (`WireCause::Gmail`, `GoogleCalendar`, `GooglePeople` or `GoogleDrive`).
-//!
-//! Audit boundary: the 2026-07 google bug sweep did NOT line-audit this
-//! module; it was skipped as already test-dense. A later auditor should read
-//! it fresh rather than assuming that sweep covered it.
 
 use bifrost_types::{
     AccessCause, AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause,

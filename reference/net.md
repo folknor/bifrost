@@ -65,8 +65,9 @@ let account = net.attach_account(account_id, spec);  // per-account
 
 - **`Net`**: the straumr HTTP pools, the rate governor, the bandwidth meter and
   registry, the hold registry and the proxy snapshot. Cloning it is one
-  `Arc` bump. Accounts on one `Net` share host quotas, so several Gmail or
-  Graph accounts coordinate.
+  `Arc` bump. Accounts share a [rate bucket](net/admission.md#rate-limit-governor)
+  only when both host and quota scope match. Graph scopes by account.
+  Google scopes by account and API surface.
 - **`AccountNet`**: token source, timeouts, User-Agent, buffered-body
   ceiling, redirect policy, default `RetryPolicy`, priority and the
   account's `BandwidthBudget`. A clone shares the registration and any

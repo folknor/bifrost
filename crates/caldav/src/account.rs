@@ -2985,7 +2985,7 @@ mod tests {
         }
     }
 
-    /// caldav-F1: a VTODO or VJOURNAL sharing the collection must not occupy
+    /// A VTODO or VJOURNAL sharing the collection must not occupy
     /// the event cursor.
     ///
     /// The depth-1 PROPFIND carries no component type, so the only way to keep
@@ -3148,7 +3148,7 @@ mod tests {
         }
     }
 
-    /// The dav-B8 residual, closed: `events_in_range` pushes the time-range
+    /// `events_in_range` pushes the time-range
     /// filter to the server and hydrates only the page it is about to serve.
     ///
     /// Before this the REPORT asked for `calendar-data` and the whole matching

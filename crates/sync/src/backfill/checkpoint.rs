@@ -1,9 +1,9 @@
 //! Backfill checkpoint writer.
 //!
-//! The runner emits a `BackfillCheckpoint` at every partition boundary and a
-//! finer-grained partial checkpoint at each `Batch` boundary inside a
-//! partition. This module wraps the durable write so the runner doesn't need
-//! to know the persistence shape.
+//! A caller managing its own backfill can persist a checkpoint through
+//! the account writer under a scope permit. The engine's partition runner
+//! publishes checkpoints with pages and leaves persistence to the
+//! consumer acknowledgement path.
 
 use crate::AckOutcome;
 use crate::engine::writer::{BackfillPermit, WeakWriter};

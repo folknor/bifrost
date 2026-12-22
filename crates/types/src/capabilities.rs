@@ -285,10 +285,10 @@ pim_method_support! {
 /// Per-method dispatch advertisement for the PIM trait surface.
 ///
 /// Each field describes a primitive, convenience or request path on `Account`.
-/// `true` means the implementation handles the method instead of
-/// always returning `Err(Error::Unsupported)`. It does not promise a
-/// lossless provider model, native server-side filtering, or support
-/// for every optional field that can appear on that provider's wire
+/// `true` means the implementation handles the method instead of always
+/// returning an `AccountError` of kind `AccountErrorKind::Unsupported`.
+/// It does not promise a lossless provider model, native server-side
+/// filtering, or support for every optional field on the provider's wire
 /// object. `false` means the method is unsupported and should
 /// short-circuit. The convenience layer's default impls inspect this
 /// flag set to decide whether to dispatch into a primitive or return
@@ -356,10 +356,8 @@ pub struct PimMethodSupport {
     /// Native large-attachment hosting + share-link generation (Google
     /// Drive, Microsoft OneDrive). Gates `host_attachment`. `true` only on
     /// the Gmail and Graph accounts; `false` -> `host_attachment` returns
-    /// `Unsupported(HostAttachment)` (JMAP, IMAP, CalDAV, CardDAV). This
-    /// flag is the bifrost replacement for ratatoskr's consumer-side
-    /// `supports_cloud_upload(provider) = matches!(Graph | Gmail)` (closes
-    /// the A8 provider-identity leak A-1).
+    /// `Unsupported(HostAttachment)` (JMAP, IMAP, CalDAV, CardDAV). Check
+    /// this flag so consumers need no list of providers that support uploads.
     pub host_attachment: bool => [HostAttachment],
     pub draft_create: bool => [DraftCreate],
     pub draft_update: bool => [DraftUpdate],

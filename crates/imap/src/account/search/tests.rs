@@ -42,7 +42,7 @@ fn search_folder_order_survives_registry_rebuild_with_display_ties() {
     }
 }
 
-// imap-F2: the locally-malformed helpers used to build an
+// The locally-malformed helpers used to build an
 // operation-less `Request(Malformed)`, so every PIM lane's client-bug
 // errors arrived indistinguishable in telemetry. Each helper now takes
 // the operation its caller is servicing. The recovery class was already

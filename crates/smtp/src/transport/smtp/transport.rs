@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(builder.info.authentication(), [Mechanism::Plain]);
     }
 
-    /// Finding 4c: ported off the loopback listener. The transcript scripts
+    /// Ported off the loopback listener. The transcript scripts
     /// the greeting and the `AUTH PLAIN`-advertising EHLO reply and NOTHING
     /// else, so an AUTH command reaching the wire fails the write outright
     /// ("transcript exhausted by client write") instead of producing the
@@ -354,7 +354,7 @@ mod tests {
         transcript.assert_exhausted();
     }
 
-    /// Finding 4c: the escape-hatch mirror, also ported off the listener. Here
+    /// The escape-hatch mirror, also ported off the listener. Here
     /// the transcript DOES script an `AUTH PLAIN` step, so the exact base64
     /// credential line the driver puts on the wire is asserted by the
     /// transcript itself.
@@ -531,7 +531,7 @@ mod tests {
                 .collect()
         }
 
-        /// Finding 4b: the transport-level LMTP delivery pin, ported off the
+        /// The transport-level LMTP delivery pin, ported off the
         /// `TcpListener`/`UnixListener` scripted servers it used to run
         /// against. The transcript asserts the exact command sequence the old
         /// `assert_lmtp_delivery_commands` checked, and the returned statuses
@@ -587,7 +587,7 @@ mod tests {
             transcript.assert_exhausted();
         }
 
-        /// Finding 4b: what the old `UnixListener` test could actually pin
+        /// What the old `UnixListener` test could actually pin
         /// in-process is the routing decision, not the kernel's socket. The
         /// delivery behaviour over a Unix-domain LMTP socket is identical to
         /// the TCP case above (same `SmtpConnection`, same driver), so what is

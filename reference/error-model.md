@@ -188,10 +188,6 @@ Arc. Derivation is pure: same parts in, same classification out.
 A malformed sync-state chain passed directly to the internal derivation helper
 fails closed as terminal `InternalFailure`; it never panics or invents a cursor
 target. The builder's primary-derived kind prevents that shape in normal use.
-Acknowledged transport evidence is rejected by `try_build` in the classification
-prefix. If passed directly to internal derivation, it is conservatively read as
-InFlight in every build profile, without a panic: an enterprise user expects
-uncertain writes reconciled rather than a crashed client.
 
 ## AccountErrorKind and message keys
 
@@ -421,12 +417,15 @@ account replacement carries it forward.
 
 ### Central derivation
 
-`recovery::derive(kind, operation, chain, throttle_scope,
-idempotency_override, protocol)` is the single mapping. The first `Attempt`
-cause supplies `TransmissionState` (default `Unsent`). The idempotency
-override takes precedence over `operation.is_idempotent()`. A missing
-operation defaults to idempotent. The rules at altitude (read
-`derive_*` for exact rows):
+`recovery::derive` classifies the primary leg. The builder passes the kind,
+the original operation and protocol, the classification prefix of the cause
+chain, the throttle scope and the idempotency override. Diagnostic causes
+added by decoration cannot change recovery.
+
+The first `Attempt` in that prefix supplies `TransmissionState`, defaulting
+to `Unsent`. The idempotency override takes precedence over
+`operation.is_idempotent()`. A missing operation defaults to idempotent.
+The following rules summarize the mapping.
 
 - **Transport(ProxyAuthentication)** -> terminal `ProxyCredentialsRejected`,
   the one transport kind that is not transient. Proxies commonly authenticate
@@ -458,12 +457,12 @@ operation defaults to idempotent. The rules at altitude (read
   route stays on the status path. Net also latches a CONNECT-refused proxy
   credential and fails later requests through it locally with this kind
   (reference/net/routing.md, "The proxy latch").
-- **Transport** (every other kind) -> transient. `transient_retry_or_reconcile`:
-  `Unsent`/`Acknowledged`, or `InFlight`+idempotent -> `Retry(SameRequest,
-  Transport)`; `InFlight`+non-idempotent ->
-  `Reconcile(TransportDropAfterSend, [CheckTarget])`. `Acknowledged` is
-  a producer bug here: `debug_assert!` in debug, defensive demotion to
-  `InFlight` in release (and `try_build` rejects it upstream anyway).
+- **Transport** (every other kind) retries the same request for `Unsent`
+  or an idempotent operation. An `InFlight` non-idempotent request requires
+  `Reconcile(TransportDropAfterSend, [CheckTarget])`. The builder rejects
+  `Acknowledged` transport evidence in the classification prefix. Direct
+  internal calls to `derive` treat it as `InFlight` in every build profile
+  so uncertain writes get read back without crashing the client.
 - **Authentication** -> `RefreshTransient` is `Retry(AfterAuthRefresh,
   RefreshTransient)` (carries the chain's server retry hint); `Expired` /
   `Revoked` / `ReauthorizationRequired` collapse to `AuthLost`.
@@ -1215,10 +1214,11 @@ compensation cause summaries. Submission and CloudFile scopes identify those
 resources; UploadSession deliberately carries no credential-bearing URL.
 
 `RecoveryClass::is_item_local` owns the per-item versus stream termination
-partition. `severity` owns failed-leg dominance: retry, reconcile/engine,
-permanent failure, permission/policy/consent, authentication loss, then
-cancellation. Cancellation ends its owning operation and cannot authorize a
-retry. Both projections exhaustively classify variants in bifrost-types.
+partition. `severity` ranks failures from retry through reconciliation or
+engine action, permanent failure, permission or policy intervention,
+authentication loss and proxy credential rejection. `Cancelled` ranks
+highest. It stops the owning operation without authorizing a retry or
+reporting a fatal error. Both projections cover every recovery class.
 `EngineDirective::target_scope` and `identity` likewise own directive shape
 projections; identity retains kind and target while grouping downgrade payloads
 and operator reasons within a campaign.

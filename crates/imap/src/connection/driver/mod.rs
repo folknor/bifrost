@@ -428,7 +428,7 @@ pub(super) async fn driver_task(
     mut event_sink: event_sink::DriverEventSink,
 ) {
     let logged_out = loop {
-        // Opportunistic drain of pending critical events (D7).
+        // Opportunistic drain of pending critical events.
         // Ignore CallerGone  -  the cmd_rx.recv() below will also
         // observe the caller being gone via channel close.
         let _ = event_sink.drain_pending_nonblocking();

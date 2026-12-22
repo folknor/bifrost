@@ -633,7 +633,7 @@ fn a_rejected_pipelined_mail_from_drains_the_window_without_reset_or_abort() {
     assert_eq!(harness.ops.last().map(String::as_str), Some("CLOSE"));
 }
 
-/// Finding 2: a routine negative reply after an accepted `MAIL FROM` is
+/// A routine negative reply after an accepted `MAIL FROM` is
 /// cleared with RSET and the connection survives. Only a peer that fails to
 /// acknowledge the reset costs the connection.
 #[test]

@@ -1,9 +1,9 @@
 //! Unit tests for `RateLimitGovernor`.
 //!
-//! T3: token-bucket math - debit drains, refill recovers,
+//! Token-bucket math - debit drains, refill recovers,
 //! `refund_scoped` wakes a parked waiter.
 //!
-//! T4: cost-exceeds-burst short-circuits to
+//! Cost-exceeds-burst short-circuits to
 //! `Error::CostExceedsBurst` with the exact integers the caller
 //! registered.
 
@@ -197,7 +197,7 @@ async fn a_waiter_woken_by_unregister_is_not_recaptured_by_a_re_registered_host(
         .unwrap();
 }
 
-/// T3: register a host at 10 units/sec, burst 5; debit 5 immediately
+/// Register a host at 10 units/sec, burst 5; debit 5 immediately
 /// (drains the bucket), debit 1 (must wait); refund 1 (must wake the
 /// waiter). Asserts the timing intent rather than exact wall time -
 /// we measure against the tokio test runtime so refunds are
@@ -268,7 +268,7 @@ async fn token_bucket_refills_on_tokio_virtual_time() {
     waiting.await.expect("virtual second refills the bucket");
 }
 
-/// T4: cost > burst returns `Error::CostExceedsBurst` immediately,
+/// Cost > burst returns `Error::CostExceedsBurst` immediately,
 /// without parking. The integers in the variant are the caller's
 /// original `u32` values, not the floating-point bucket size.
 #[tokio::test(flavor = "current_thread")]
@@ -288,9 +288,8 @@ async fn acquire_cost_exceeds_burst_short_circuits() {
     }
 }
 
-/// Sanity check: `cost_default_for_scoped` returns the registered default
-/// and `None` for unregistered hosts. Covers the N7 surface used by
-/// `RequestBuilder::send_streaming_inner`.
+/// Requests without an explicit cost use the registered bucket's default.
+/// `cost_default_for_scoped` returns `None` for unregistered keys.
 #[tokio::test]
 async fn cost_default_for_returns_registered_default() {
     let governor = RateLimitGovernor::new();

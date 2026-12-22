@@ -1,9 +1,9 @@
 //! Unit tests for `OAuthRefresher` single-flight behaviour.
 //!
-//! T1: N concurrent `token()` calls produce exactly one underlying
+//! N concurrent `token()` calls produce exactly one underlying
 //! `refresh()` invocation, even with N tasks racing.
 //!
-//! T2: when the underlying `refresh()` returns an error, every
+//! When the underlying `refresh()` returns an error, every
 //! waiter receives the SAME `Arc<Error>` (verified via `Arc::ptr_eq`
 //! on the inner `RefreshFailed::source`).
 
@@ -77,7 +77,7 @@ impl TokenSource for CountingSource {
 // clock the window was 50ms of wall time, and a task the scheduler polled late
 // under a loaded test run started a second refresh and failed the test.
 
-/// T1: eight concurrent `token()` calls collapse to one `refresh()`.
+/// Eight concurrent `token()` calls collapse to one `refresh()`.
 #[tokio::test(start_paused = true)]
 async fn single_flight_collapses_concurrent_refreshes() {
     let source = CountingSource::new(Duration::from_millis(50), false);
@@ -101,7 +101,7 @@ async fn single_flight_collapses_concurrent_refreshes() {
     );
 }
 
-/// T2: on failure, every waiter receives the SAME shared `Arc<Error>`.
+/// On failure, every waiter receives the SAME shared `Arc<Error>`.
 #[tokio::test(start_paused = true)]
 async fn single_flight_failure_shares_one_arc_across_waiters() {
     let source = CountingSource::new(Duration::from_millis(50), true);

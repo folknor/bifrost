@@ -970,8 +970,7 @@ fn publication_metrics_count_logical_units_that_reach_numbered_receivers() {
     }
 }
 
-/// FINDINGS 3, 4 and 5 at the seam that has to notice, and all three are one
-/// ordering question. Receiver A takes delivery of two pages, B subscribes
+/// Receiver A takes delivery of two pages, B subscribes
 /// afterwards, A drops. The subscriber COUNT never reaches zero, and B joined
 /// with an empty queue beyond A's pages, so nothing can ever acknowledge them
 /// and the producer would park for the life of the attachment.
@@ -1343,7 +1342,7 @@ async fn a_departing_latecomer_does_not_free_a_page_its_predecessor_holds() {
     );
 }
 
-/// FINDING 4 specifically. A receiver that subscribes AFTER the send must not
+/// A receiver that subscribes AFTER the send must not
 /// be counted as a possible reader of it. The stamp is taken inside the
 /// delivery lock at send time, so a post-hoc read of the numbering - which is
 /// what the previous revision did - cannot mis-attribute the batch.
@@ -1363,7 +1362,7 @@ async fn a_subscriber_that_arrives_after_the_send_is_not_a_possible_reader() {
     );
 }
 
-/// FINDING 6. Retiring the last outstanding registration can make the account
+/// Retiring the last outstanding registration can make the account
 /// quiescent, and a `pause` waiter sits on the checkpoint watch rather than on
 /// the ledger. The sweep goes through the ledger directly, so it has to
 /// republish quiescence itself or the waiter never wakes.

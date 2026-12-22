@@ -315,7 +315,7 @@ fn empty_base_name_key() {
     assert_eq!(result[0].1, "value");
 }
 
-// --- L10: RFC 2231 continuation gap detection ---
+// --- RFC 2231 continuation gap detection ---
 
 #[test]
 fn continuation_gap_assembles_all_segments() {
@@ -367,7 +367,7 @@ fn continuation_gap_mid_sequence_tolerates() {
     assert_eq!(result[0].1, "AB");
 }
 
-// --- L11: RFC 2047 encoded-word fallback in BODYSTRUCTURE parameters ---
+// --- RFC 2047 encoded-word fallback in BODYSTRUCTURE parameters ---
 
 #[test]
 fn rfc2047_encoded_word_fallback_base64() {
@@ -399,7 +399,7 @@ fn rfc2047_fallback_does_not_corrupt_plain_values() {
     assert_eq!(result[0].1, "report.pdf");
 }
 
-// --- L12: decode_without_bom_handling preserves leading U+FEFF ---
+// --- decode_without_bom_handling preserves leading U+FEFF ---
 
 #[test]
 fn non_utf8_charset_preserves_leading_feff() {
@@ -421,7 +421,7 @@ fn non_utf8_charset_preserves_leading_feff() {
     assert_eq!(result[0].1, "ï»¿À");
 }
 
-// --- Issue #10: RFC 2231-decoded values must not be double-decoded as RFC 2047 ---
+// --- RFC 2231-decoded values must not be double-decoded as RFC 2047 ---
 
 #[test]
 fn rfc2231_decoded_value_not_double_decoded_as_rfc2047() {
@@ -436,7 +436,7 @@ fn rfc2231_decoded_value_not_double_decoded_as_rfc2047() {
     assert_eq!(result[0].1, "=?UTF-8?B?dGVzdA==?=");
 }
 
-// --- Issue #11: Duplicate continuation indices must keep first value ---
+// --- Duplicate continuation indices must keep first value ---
 
 #[test]
 fn duplicate_continuation_index_keeps_first() {
@@ -808,7 +808,7 @@ fn rfc2231_continuation_bomb_is_linear_and_capped() {
     );
 }
 
-// ===== Structure-aware generative pass (imap-T4) =====
+// ===== Structure-aware generative pass =====
 //
 // The hand-written cases above each pin one named shape. This pass instead
 // builds well-formed RFC 2231 parameter lists from a grammar, applies targeted

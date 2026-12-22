@@ -1047,15 +1047,9 @@ impl SyncEngine {
             )),
         );
 
-        // Spawn the backfill orchestrator. It walks the registered
-        // scopes and runs one `BackfillRunner::run_partition` per
-        // scope under a default policy. Items + checkpoints flow onto
-        // the same per-account broadcast.
-        // The de-dup set the partition runner filters against. Nothing
-        // populates it - see the `LiveSupersedes` type docs for why
-        // broadcasting a live change is not evidence the consumer got
-        // it, and therefore not a sound basis for suppressing that
-        // object's inventory copy.
+        // The orchestrator runs each scope's partitions through the same
+        // numbered delivery gate as live changes. Leave `LiveSupersedes`
+        // empty because publication cannot prove durable receipt.
         let live_supersedes = Arc::new(LiveSupersedes::new());
 
         // The attach's Topology marker, installed before the slot is
@@ -1197,10 +1191,8 @@ impl SyncEngine {
             )),
         );
 
-        // Deferred inventory establishment must happen after the slot
-        // can be subscribed to. The worker waits for a real subscriber
-        // before broadcasting cold-start inventory batches, so those
-        // batches do not vanish during attach.
+        // Wait for a numbered subscriber before publishing inventory.
+        // A consumer cannot subscribe until attach exposes the slot.
         if !deferred_inventory_scopes.is_empty() {
             let inventory_ctx = Arc::clone(&ctx);
             // Sampled here, not on the worker's first poll: a reattach can
@@ -2501,14 +2493,10 @@ async fn reread_deferred(
 /// Park until a NUMBERED subscriber - one that can acknowledge - is present
 /// on the account's change stream.
 ///
-/// Asked of the delivery gate, which holds the live numbered set, and not of
-/// the broadcast's receiver count: the count includes the slot's sentinel and
-/// every observer, and an observer opened the gate once - the walk ran its
-/// pages into a reader that never acknowledges, and the acknowledger, joining
-/// at the ring's tail afterwards, could never see them. We use the slot's
-/// `subscriber_notify` (fired by `SyncEngine::account_changes_stream`, and
-/// deliberately NOT by `account_changes_observer`) so this waits without
-/// hot-polling. (sync-N3)
+/// Only numbered subscribers can acknowledge. An observer could receive
+/// an entire walk before the first numbered reader joins, leaving the
+/// consumer without those pages. Wait on `subscriber_notify`, which
+/// `account_changes_stream` signals, to avoid hot-polling.
 ///
 /// The `Notified` future is created BEFORE the predicate is checked, on every
 /// turn of the loop. `Notify::notify_waiters` stores no permit: it wakes only

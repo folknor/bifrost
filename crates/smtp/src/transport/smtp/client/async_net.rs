@@ -650,7 +650,7 @@ mod tokio_test {
         assert!(error.is_timeout(), "expected timeout, got {error:?}");
     }
 
-    /// Finding 6: the meter keeps separate inbound and outbound budgets, and
+    /// The meter keeps separate inbound and outbound budgets, and
     /// the stream must keep them separate too. A single shared sleep slot made
     /// the debt parked by the final DATA-body write gate the read of the
     /// server's reply to it, spending the caller's read timeout on outbound
@@ -943,7 +943,7 @@ mod tokio_test {
         );
     }
 
-    /// Finding 4b: this used to bind a `TcpListener` and park a thread in a
+    /// This used to bind a `TcpListener` and park a thread in a
     /// 250ms `thread::sleep` so the handshake would outlive a 50ms deadline.
     /// `StalledPeer` is the in-memory equivalent - it swallows the opaque
     /// `ClientHello` and never answers - so the deadline is the only thing that

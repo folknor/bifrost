@@ -129,9 +129,9 @@ Email scopes the probe publishes compare-and-swap (see
 `RestartScope`: an expired open-time state returned every time would restart
 the scope indefinitely, and the one-shot seed bounds that to one extra
 restart. A share revoked between open and establishment surfaces on its first
-live drive, which disables that scope. Unseeded scopes return
-`Error::Unsupported`, not a cursor over an empty state that would look like a
-working cursor returning nothing.
+live drive, which disables that scope. For an unseeded scope, establishment
+returns `Unsupported(EstablishCursor)` with reason `CursorScope`. A cursor
+over an empty state would make an unsupported scope look empty.
 
 ## Email inventory
 

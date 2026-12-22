@@ -1261,7 +1261,7 @@ fn response_code_copyuid_zero_uidvalidity_accepted() {
     }
 }
 
-// ===== L4: Typed ResponseCode variants =====
+// ===== Typed ResponseCode variants =====
 
 /// `UIDNOTSTICKY` response code (RFC 4315 Section 2 / RFC 9051 Section 7.1).
 #[test]
@@ -1400,7 +1400,7 @@ fn spec_audit_useattr_response_code() {
     }
 }
 
-// ===== L40/L17: UTF8=ONLY capability =====
+// ===== UTF8=ONLY capability =====
 
 /// `UTF8=ONLY` capability (RFC 6855 Section 4).
 #[test]
@@ -1419,15 +1419,10 @@ fn capability_utf8_only() {
     }
 }
 
-// ===== Audit finding #7: METADATA response codes not parsed =====
+// ===== METADATA response codes =====
 
-/// RFC 5464 Section 4.2.1: the server may include `[METADATA LONGENTRIES n]`
-/// in a tagged OK response to indicate truncated values. This response code
-/// is currently flattened into generic tagged status handling.
-///
-/// This test documents that METADATA-specific response codes are not parsed
-/// into distinct `ResponseCode` variants.
-/// `[METADATA LONGENTRIES n]` response code (RFC 5464 Section 4.2.1).
+/// Preserve the truncated value size in `MetadataLongEntries` when a
+/// tagged OK includes LONGENTRIES (RFC 5464 Section 4.2.1).
 #[test]
 fn audit_finding7_metadata_longentries_response_code() {
     let input = b"A001 OK [METADATA LONGENTRIES 2048] completed\r\n";
@@ -1484,7 +1479,7 @@ fn audit_finding7_metadata_noprivate_response_code() {
     }
 }
 
-/// M11: `METADATA-SERVER` should be a dedicated Capability variant.
+/// `METADATA-SERVER` should be a dedicated Capability variant.
 /// RFC 5464 Section 1.
 #[test]
 fn audit_m11_metadata_server_capability() {
@@ -1492,21 +1487,21 @@ fn audit_m11_metadata_server_capability() {
     assert!(matches!(cap, Capability::MetadataServer));
 }
 
-/// L11: STARTTLS should be a dedicated Capability variant.
+/// STARTTLS should be a dedicated Capability variant.
 #[test]
 fn audit_l11_starttls_capability_variant() {
     let (_, cap) = capability(b"STARTTLS").unwrap();
     assert!(matches!(cap, Capability::StartTls));
 }
 
-/// L11: LOGINDISABLED should be a dedicated Capability variant.
+/// LOGINDISABLED should be a dedicated Capability variant.
 #[test]
 fn audit_l11_logindisabled_capability_variant() {
     let (_, cap) = capability(b"LOGINDISABLED").unwrap();
     assert!(matches!(cap, Capability::LoginDisabled));
 }
 
-/// L17: `SORT=DISPLAY` should be recognized as a Sort variant.
+/// `SORT=DISPLAY` should be recognized as a Sort variant.
 /// RFC 5256 Section 2.
 #[test]
 fn audit_l17_sort_display_capability() {

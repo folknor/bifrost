@@ -1856,7 +1856,7 @@ mod tests {
         }
     }
 
-    /// gmail-G14: the history id and the expiration are one transition on
+    /// The history id and the expiration are one transition on
     /// one owned value. The assertion pins the EXACT expected pair rather
     /// than "not the stale one" - a test that only excludes the stale
     /// expiration is also satisfied by any other wrong value.
@@ -1905,12 +1905,10 @@ mod tests {
         );
     }
 
-    /// gmail-G3, the half a `select!` cannot hold. Both request paths run
-    /// `users.watch` to completion, so a close that lands while the request
-    /// is in flight finds a *created* remote watch. Committing it would leave
-    /// a Gmail-side watch nobody renews and no `close()` retires - G3's exact
-    /// failure mode surviving G3's fix. The guard must refuse the commit AND
-    /// retire the watch it refused.
+    /// Both request paths run `users.watch` to completion. If close races
+    /// the request, the server may already have created a watch. Installing
+    /// it would leave nobody to renew or retire it, so the guard must
+    /// refuse the commit and retire the remote watch.
     #[tokio::test]
     async fn a_watch_that_completes_after_close_is_retired_not_installed() {
         let (client, script) = scripted_client([canned(StatusCode::NO_CONTENT)]);

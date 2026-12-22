@@ -334,7 +334,7 @@ fn encode_id_accepts_exactly_at_limits() {
     );
 }
 
-/// L10: AUTHENTICATE with empty initial response must send `=`.
+/// AUTHENTICATE with empty initial response must send `=`.
 /// RFC 4959 Section 3.
 #[test]
 fn audit_l10_authenticate_empty_initial_response() {

@@ -1,52 +1,31 @@
 //! Backfill partition runner.
 //!
-//! Walks `inventory_partition_stream(scope)` and forwards each `Batch`
-//! as a `MultiplexerEvent` carrying inventory entries and removals plus
-//! a `BackfillCheckpoint` checkpoint. The runner filters
-//! each page through `LiveSupersedes`, which is intentionally never
-//! populated - see that type's docs for why "we broadcast it" is not
-//! evidence the consumer received it, and what a sound producer would
-//! have to prove first.
+//! The runner opens a partition stream, resumes a provider position or
+//! reads a rebaseline stream for an installed view. It publishes inventory
+//! entries and removals together through `PagePublisher::publish_inventory`.
+//! It holds a page so the provider can report a position after the batch.
+//! Accepted pages get a `BackfillCheckpoint`. A stopping barrier can still
+//! deliver data without a checkpoint.
 //!
 //! ## Checkpoint-durability contract
 //!
-//! Durable persistence is consumer-ack-deferred, mirroring
-//! `drive_changes_stream`. The runner broadcasts each page and its
-//! `BackfillCheckpoint` but does NOT write to `CheckpointStore`. The
-//! consumer atomically persists the page items in their own store, then
-//! calls `SyncEngine::ack` with the page's acknowledgement token;
-//! the per-account ack writer, for an acknowledgement that advances the
-//! durable checkpoint, writes it through `CheckpointStore::apply_transition`
-//! and wakes pause / checkpoint waiters after publishing the durable boundary
-//! and releasing the acknowledgement by publication identity.
-//!
-//! This closes the at-least-once gap an eager engine-side write would
-//! open: a crash between broadcast and the consumer's write re-walks the
-//! partition on restart, so no inventory page is lost. A plan of one
-//! partition continues at the position the provider reported by the furthest
-//! acknowledged page, if it reported one (`WalkProgress`); any other fixed plan
-//! restarts from its first partition; an open-ended page walk resumes from
-//! the furthest acknowledged row, past its window only when that row's batch
-//! closed the window (`partitioner::WindowMark`). An eager write
-//! would let the store record progress the consumer never durably
-//! persisted, permanently losing that page's objects on cold start.
+//! The runner leaves checkpoint writes to the account writer. The consumer
+//! commits the data through a page before calling `SyncEngine::ack` with
+//! its token. Advancing the durable position earlier could skip mail after
+//! a crash. The next walk can repeat pages, depending on the plan and the
+//! last durable position.
 //!
 //! ## Flow control
 //!
-//! The same acknowledgement is also what frees the backfill bound. The
-//! runner waits, before registering a page, until the account has fewer than
-//! `BackfillConfig::lane_capacity` published-but-unanswered backfill batches, so
-//! it is not asked for the next page while the bound is full. That capacity is
-//! not a separate ledger: it is the publication's own boundary registration in
-//! `PendingCoverage` (see `crate::engine::backfill_bound`), which is why nothing here has
-//! to remember to release anything.
+//! Before registering a checkpointed page, the engine waits for space under
+//! `BackfillConfig::lane_capacity`. A parked producer releases scheduler
+//! admission. Each registration charges the backfill bound until the last
+//! eligible numbered reader reads or leaves, or the registration settles.
+//! Reading frees capacity even when the consumer defers acknowledgement.
 //!
-//! The page is then broadcast through `ChangeDelivery::publish_backfill`, which
-//! sends it and stamps its publication with the receiver numbering as ONE step
-//! under the delivery lock - that stamp is what later tells a page whose readers
-//! have all gone from one a newly-arrived reader is about to acknowledge. Live
-//! changes take no capacity, are never stamped, and are never delayed by a
-//! parked backfill.
+//! Live changes bypass the backfill bound. Both producers reserve space in
+//! the shared numbered delivery queue, where unread copies still count even
+//! after an acknowledgement.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -76,48 +55,23 @@ pub const LIVE_SUPERSEDES_DEFAULT_CAP: usize = 100_000;
 /// The set is capped (default `LIVE_SUPERSEDES_DEFAULT_CAP`); on
 /// overflow the oldest insertion is dropped.
 ///
-/// # Nothing populates this set, deliberately
+/// # Why the engine leaves the set empty
 ///
-/// `BackfillRunner::run_partition` filters against it, but no producer
-/// calls `add`, so it filters nothing. That is a considered decision,
-/// not an oversight, and wiring the multiplexer or push reconciler into
-/// it re-introduces silent data loss. Two independent reasons:
+/// `BackfillRunner::run_partition` checks this set before publishing held
+/// pages, but the engine never calls `add`. Publishing a live change does
+/// not prove that a consumer committed it. A numbered reader can leave
+/// with unread pages, a later subscriber misses earlier publications and
+/// observers can lag. Suppressing the inventory copy could hide mail.
 ///
-/// 1. **Broadcasting is not receiving.** The per-account channel is a
-///    `tokio::broadcast`. The slot holds a sentinel receiver, so `send`
-///    reports success even when no consumer is attached; a subscriber
-///    that arrives later starts at the ring's tail and never sees
-///    earlier values; and a subscriber that lags has values overwritten
-///    out from under it, which this crate does not detect or replay.
-///    Recording an id on `send` therefore records ids the consumer will
-///    never receive - and suppressing the inventory copy of one of
-///    those is permanent loss of that object for the session, because
-///    the in-memory cursor has already advanced past it.
+/// Safe suppression would need evidence of durable receipt. Pending ids
+/// would need bounded storage until the consumer acknowledges the covering
+/// prefix, including a rule for pages without their own checkpoint.
+/// Selection and publication would also have to agree on ordering for
+/// each id. A live deletion between filtering and publication can otherwise
+/// precede a stale inventory entry for the same object.
 ///
-/// 2. **Selection and publication are separate operations.** Even with
-///    a correct record trigger, backfill decides to keep an entry and
-///    broadcasts it much later. A live change landing in that gap is
-///    recorded too late to suppress anything, so the runner still
-///    emits an entry for an object the live stream just destroyed.
-///    Any working design has to make "decide + publish" indivisible for
-///    a given id on both sides.
-///
-/// The only sound record trigger this engine has is the consumer ack:
-/// `SyncEngine::ack` is what the crate already treats as
-/// proof of receipt, precisely because broadcast delivery is not. A
-/// correct implementation buffers ids as pending, keyed by the
-/// checkpoint of the batch carrying them, and promotes them to
-/// suppressing only once that checkpoint is acked - with a policy for
-/// batches whose `checkpoint` is `None`, since those can never be
-/// promoted, and a bound on the pending buffer.
-///
-/// That is worth building only if the duplicate is expensive, and it is
-/// not: consumers must already tolerate a repeated entry, because a
-/// crash mid-plan re-walks every partition and re-emits acked pages
-/// (see the module docs), and an entry is an observation with no
-/// freshness claim, which a consumer already reconciles against what it
-/// holds (see `Change::Inventory`). An unpopulated set costs duplicates
-/// the consumer already absorbs. A wrongly populated one drops mail.
+/// Consumers already reconcile repeated `Change::Inventory` observations
+/// after a restart. Leaving the set empty preserves that contract.
 #[derive(Debug)]
 pub struct LiveSupersedes {
     inner: Mutex<LiveSupersedesInner>,
@@ -440,7 +394,7 @@ impl BackfillRunner {
         loop {
             // Cancellation is armed around the POLL and nowhere else.
             //
-            // Not across the body: the page's registration and its broadcast
+            // Keep the page's registration and delivery together. They
             // are one indivisible step, and stopping between them would mint a
             // publication no acknowledgement can ever retire. Everything the
             // previous page did - `walk.accept`, the publish pair, the
@@ -863,18 +817,9 @@ impl HeldPage {
         // Where the provider can continue after this page, as last reported.
         position: Option<bifrost_types::OpaqueProgressBytes>,
     ) -> Result<u64, Error> {
-        // FLOW CONTROL, and it belongs exactly here: after the page has been
-        // read off the provider stream and BEFORE it is registered. Parking
-        // here stops the stream being polled again, so the account is not
-        // asked for the next page while `lane_capacity` are unanswered. The
-        // held page adds one page of lookahead per running partition, never
-        // an unbounded one: the stream is not polled again until this returns.
-        //
-        // Before the registration and not after, because the registration IS
-        // the capacity: waiting afterwards would be waiting on a bound this
-        // page has already consumed. The wait also hands the account's
-        // scheduler admission back for its duration, so a parked cold start is
-        // not sitting on the permit polling needs.
+        // Registration charges capacity, so wait first and give polling
+        // the scheduler permit while parked. We stop polling the provider
+        // here even if the next batch arrived behind this held page.
         if let Some(pass) = admission.take() {
             *admission = Some(pass.wait_for_capacity().await.map_err(capacity_error)?);
         }
@@ -1676,11 +1621,8 @@ mod tests {
 
     #[test]
     fn an_unpopulated_set_forwards_every_inventory_entry() {
-        // The production state: nothing calls `add`, so backfill keeps
-        // every entry. Pinned deliberately - a change that starts
-        // populating the set flips this test, which is the moment to
-        // re-read the `LiveSupersedes` docs on why "we broadcast it" is
-        // not evidence the consumer received it.
+        // The engine starts with an empty set. Publishing live data alone
+        // cannot justify suppressing an inventory observation.
         let live = LiveSupersedes::new();
         let mut kept = vec![entry("a"), entry("b"), entry("c")];
         let mut removed = Vec::new();

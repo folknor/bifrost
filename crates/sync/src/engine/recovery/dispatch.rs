@@ -176,7 +176,7 @@ async fn handle_engine_directive(
         EngineDirective::RestartScope(directive_scope) => {
             // Pass the directive's own scope to broadcast_warning so
             // the multiplexer event's `scope` matches the affected
-            // scope - not the worker-suggested fallback. (sync-N4)
+            // scope - not the worker-suggested fallback.
             deferred = repair_or_park(ctx, directive_scope, None).await;
         }
         EngineDirective::DowngradeCapabilityForScope(directive_scope) => {
@@ -350,7 +350,6 @@ async fn handle_engine_directive(
             // for it until the consumer flips `AccountControl::Resume`.
             // The reason is bounded (`PauseReason::OperatorOverrideRequired`);
             // the typed directive reason rides through the warning too.
-            // (sync-D9)
             // Deliberately account-scoped, not the worker's fallback:
             // the directive pauses the WHOLE account, and a consumer
             // routing the warning to one folder's scope would misfile

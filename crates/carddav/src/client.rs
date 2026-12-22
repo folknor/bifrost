@@ -550,7 +550,7 @@ impl CardDavClient {
 
     /// `DELETE` one vCard resource for the account door; twin of
     /// `bifrost-caldav`'s `delete_event`, and the two must move together.
-    /// Replayable (dav-D1, stated at `DavDispatch::delete_resource`). A contact
+    /// Replayable (see `DavDispatch::delete_resource`). A contact
     /// already absent before this request is the item `NotFound` the shared
     /// absent-target policy keeps for `ContactDelete`; a 404 after an earlier
     /// attempt that may have landed is a success, because the contact is gone
@@ -1296,10 +1296,9 @@ mod tests {
         );
     }
 
-    /// A DELETE is replayed after a mid-flight drop, and the 404 a replayed
-    /// landed DELETE answers is a success, reported with no validator - the
-    /// dav-D1 ruling, at `DavDispatch::delete_resource`. Twin of
-    /// `bifrost-caldav`'s test of the same name; keep them in step.
+    /// `DavDispatch::delete_resource` retries a dropped DELETE. If the first
+    /// attempt removed the contact, the replay's 404 means success with no
+    /// validator. Keep the matching CalDAV test in step.
     #[tokio::test]
     async fn a_dropped_delete_replays_and_a_gone_target_is_a_success() {
         let answer = |status: StatusCode, etag: Option<&str>| {
@@ -2337,9 +2336,7 @@ mod tests {
     ///
     /// Twin of `bifrost-caldav`'s
     /// `event_update_moves_across_calendars_and_updates_in_place_otherwise`;
-    /// keep them in step. This crate refused the relocation before dav-B11 and,
-    /// unlike its CalDAV twin, never pinned the refusal - which is why the
-    /// behaviour change here broke no test. The pair is pinned now.
+    /// keep both tests in step so neither dialect silently loses relocation.
     #[tokio::test]
     async fn contact_update_moves_across_address_books_and_updates_in_place_otherwise() {
         use bifrost_types::account::Account as _;

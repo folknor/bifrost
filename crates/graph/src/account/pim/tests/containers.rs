@@ -81,7 +81,7 @@ fn shared_mailbox_folder_projects_as_shared_namespaced_container() {
 }
 
 /// A shared mailbox's well-known folder roles are resolved on its own client,
-/// so a non-English shared Inbox carries `FolderRole::Inbox` (nc-4). The
+/// so a non-English shared Inbox carries `FolderRole::Inbox`. The
 /// primary is armed with an EMPTY script, so a lookup that fell back to `/me`
 /// hits the seam's exhaustion panic; the shared script answers the listing,
 /// then the six well-known lookups, of which only `inbox` resolves. Ablation:

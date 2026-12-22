@@ -1634,7 +1634,7 @@ pub(crate) fn fetch_to_inventory_in(
     let envelope = fetch.envelope;
     // A shared/other-user folder's inventory item carries both its
     // `Folder` membership and its owning `Owner(owner)` membership so
-    // the consumer can map the item to a shared mailbox identity (A5c).
+    // the consumer can map the item to a shared mailbox identity.
     let mut memberships = vec![membership_scope(folder)];
     if let Some(owner) = shared_owner {
         memberships.push(bifrost_types::MembershipScope::Owner(owner.clone()));

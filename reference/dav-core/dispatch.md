@@ -20,10 +20,9 @@ walk live here once because a divergence between two copies is a credential
 leak; origin, redirect and hop-budget tests run in dav-core for both
 protocols.
 
-All DAV traffic rides `bifrost-net`, so DAV legs share the retry budget,
-per-host rate limiting, bandwidth metering and observability with every other
-HTTP crate. Scripted transcripts exercise DAV flows at the wire, below all of
-it, without a listener.
+DAV uses `bifrost-net` for retries, bandwidth metering and observability.
+`DavDispatch::new` shares the HTTP pool and registers no rate bucket.
+Scripted transcripts exercise this pipeline at the wire without a listener.
 
 ### Transport boundary
 

@@ -8,9 +8,9 @@ the notification and feeds the hint into the engine's `InvalidationSink`.
 
 ## Subscribing
 
-`PubSubConfig` has a `topic` and an optional `label_ids` filter. Push is
-opt-in: without `with_pubsub_config`, `push_subscribe` is
-`AccountError::Unsupported`.
+`PubSubConfig` has a `topic` and an optional `label_ids` filter. Without
+`with_pubsub_config`, `push_subscribe` returns an `AccountError` of kind
+`Unsupported(PushSubscribe)`.
 
 `push_subscribe` sends a command to the watch actor, which calls `users.watch`
 and enters `Watched { history_id, expiration }` atomically. The handle is a

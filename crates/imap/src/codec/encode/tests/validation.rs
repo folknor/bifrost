@@ -231,7 +231,7 @@ fn sequence_set_rejects_overflow_u32() {
     assert!(SequenceSet::<crate::types::Uid>::new("99999999999:1").is_err());
 }
 
-/// L9: `SequenceSet::new` rejects invalid input (RFC 3501 Section 9).
+/// `SequenceSet::new` rejects invalid input (RFC 3501 Section 9).
 #[test]
 fn audit_l9_sequence_set_rejects_invalid() {
     assert!(SequenceSet::<crate::types::Uid>::new("abc").is_err());
@@ -242,12 +242,12 @@ fn audit_l9_sequence_set_rejects_invalid() {
     assert!(SequenceSet::<crate::types::Uid>::new("1,2,3").is_ok());
 }
 
-/// L14: Validate sequence set format.
+/// Validate sequence set format.
 ///
 /// RFC 3501 Section 9: `sequence-set = (seq-number / seq-range) *("," sequence-set)`
 /// where `seq-number = nz-number / "*"` and `nz-number = digit-nz *DIGIT`.
 /// Invalid sequence sets like empty strings, alphabetic text, or space-separated
-/// L14: sequence-set validation  -  RFC 3501 Section 9 says non-digit sequence
+/// Sequence-set validation  -  RFC 3501 Section 9 says non-digit sequence
 /// numbers must be rejected. The `SequenceSet` newtype catches these at
 /// construction time.
 #[test]

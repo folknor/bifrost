@@ -51,10 +51,6 @@
 //! `GmailClient` builder funnel, including its API-surface attribution and
 //! inbound byte accounting. A session Location is accepted only on the configured
 //! Drive upload surface; chunk and cancel also check it before dispatch.
-//!
-//! Audit boundary: the 2026-07 google bug sweep did NOT line-audit this
-//! module; it was skipped as already test-dense. A later auditor should read
-//! it fresh rather than assuming that sweep covered it.
 
 use bifrost_types::{
     Application, CompensationOutcome, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect,

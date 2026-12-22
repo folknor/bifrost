@@ -1326,7 +1326,7 @@ async fn a_page_published_inside_a_resets_await_window_frees_the_bound() {
     writer.await.expect("writer exits");
 }
 
-/// FINDING 8. A token from one lane presented with another lane's checkpoint is
+/// A token from one lane presented with another lane's checkpoint is
 /// REFUSED, and a refusal is not evidence of delivery: nothing may be retired,
 /// and the live publication the token names must keep its capacity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

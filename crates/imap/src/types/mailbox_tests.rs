@@ -299,8 +299,6 @@ fn as_imap_str_custom() {
     assert_eq!(attr.as_imap_str(), "\\MyCustom");
 }
 
-// ===== Spec audit tests for L13/L7 =====
-
 // ===== Case-insensitive Custom attribute equality (RFC 3501 Section 7.2.2) =====
 
 #[test]

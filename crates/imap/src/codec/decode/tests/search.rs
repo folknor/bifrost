@@ -1126,10 +1126,8 @@ fn search_empty_results_still_works() {
     panic!("expected Search");
 }
 
-/// M2: ESEARCH unknown keys with parenthesized values are not skipped correctly.
-/// The current skip logic only consumes a single token, so a parenthesized group
-/// like `(1 2)` causes a parse failure because after consuming `(1` the inner
-/// `2` becomes an "unknown key" whose `sp` call hits `)` and errors out.
+/// Skip the whole parenthesized value of an unknown ESEARCH key.
+/// Skipping just the first token would hide the following COUNT.
 #[test]
 fn spec_audit_m2_esearch_parenthesized_unknown_value() {
     let input = b"* ESEARCH (TAG \"A001\") XFOO (1 2) COUNT 5\r\n";
@@ -1149,7 +1147,7 @@ fn spec_audit_m2_esearch_parenthesized_unknown_value() {
     }
 }
 
-/// M5: `* SORT 2 3 6` should parse into `UntaggedResponse::Sort { nums: vec![2, 3, 6], mod_seq: None }`
+/// `* SORT 2 3 6` should parse into `UntaggedResponse::Sort { nums: vec![2, 3, 6], mod_seq: None }`
 /// per RFC 5256 Section 4.
 #[test]
 fn spec_audit_m5_sort_response() {
@@ -1167,7 +1165,7 @@ fn spec_audit_m5_sort_response() {
     }
 }
 
-/// M1: ESEARCH `tag-string` must accept `astring`.
+/// ESEARCH `tag-string` must accept `astring`.
 /// RFC 9051 Section 9: `tag-string = astring`.
 #[test]
 fn audit_m1_esearch_tag_string_accepts_astring() {
@@ -1187,7 +1185,7 @@ fn audit_m1_esearch_tag_string_accepts_astring() {
     }
 }
 
-/// M4: THREAD member UIDs must use `nz-number`  -  UID 0 is invalid.
+/// THREAD member UIDs must use `nz-number`  -  UID 0 is invalid.
 /// RFC 5256 Section 5.
 #[test]
 fn audit_m4_thread_rejects_zero_uid() {

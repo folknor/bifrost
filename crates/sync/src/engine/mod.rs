@@ -27,8 +27,8 @@
 //! - `passthrough` - the read-only hydration and PIM forwarders.
 //! - `context` - the account slot and its owned resources, which workers
 //!   share.
-//! - `lane` - the bounded backfill lane: producer-side flow control so a
-//!   cold start has a separate budget within numbered delivery.
+//! - `backfill_bound` limits unread backfill pages within numbered
+//!   delivery and manages scheduler admission while producers wait.
 //!
 //! Public entry points stay on `SyncEngine`; worker implementations own
 //! their protocols and state beneath this module.
@@ -541,18 +541,9 @@ impl DetachingAccount {
         // as at a crash). Ruled 2026-09-06; the full reasoning and the cost of
         // the alternative are at `PendingCoverage::release_undelivered`.
         //
-        // The writer phase - this drain and the writer await below - gets a FRESH
-        // `detach_timeout` rather than the remainder of the worker deadline, for
-        // the same reason `Account::close()` does. Detach is documented as "up to
-        // `detach_timeout` of worker awaits PLUS the trailing phases", and a
-        // single shared deadline silently zeroes whichever phase runs last: a
-        // provider stream that neither yields nor ends parks a worker until the
-        // deadline wherever its poll has no shutdown arm (the deferred-inventory
-        // worker's membership refresh is one such poll), and the writer then reached `await_worker_until` with `remaining == 0`
-        // and was aborted IMMEDIATELY, without draining. That is precisely the
-        // "writer aborted with unpersisted work" outcome the two-phase ordering
-        // and `take_ack_writer` exist to prevent, reached by a different route.
-        // A straggler worker must not be able to spend the drain's budget.
+        // Give the writer drain and join a fresh `detach_timeout`. A slow
+        // worker can use the whole worker budget. Reusing its deadline
+        // would then abort the writer before it could drain pending writes.
         //
         // Four waits have separate budgets: workers, writer, reopen lock
         // and provider close. Repair cancellation also joins its children
@@ -1897,8 +1888,7 @@ impl SyncEngine {
     /// Tear down the account's server-side push subscriptions, then detach
     /// it.
     ///
-    /// The explicit opt-in the push contract needed (xc-2, ruled 2026-09-07,
-    /// option C). Plain [`Self::detach`] deliberately leaves server-side
+    /// Plain [`Self::detach`] deliberately leaves server-side
     /// subscriptions alive, because push delivers to a consumer-owned endpoint
     /// and an app that wants events to queue for its next start is a
     /// legitimate shape; but the window in which a consumer CAN tear them down

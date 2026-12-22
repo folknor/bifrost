@@ -1531,12 +1531,9 @@ async fn a_401_is_retried_after_a_forced_refresh_before_it_becomes_auth_lost() {
     }
 }
 
-/// What no Graph-local seam could reach, and what graph-T1 was filed
-/// for: the retry loop runs BELOW this crate's funnel, so a seam that
-/// answered at the funnel could pin which outcome a status produced
-/// but never how many attempts it cost. Scripting at the wire makes
-/// the attempt count observable - one funnel call, two wire requests,
-/// and a transient 503 the caller never sees.
+/// Net retries below the Graph request layer. Scripting the wire lets us
+/// count both attempts for one Graph call and verify that the caller never
+/// sees the transient 503.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_transient_5xx_is_retried_below_the_graph_funnel() {
     use http::StatusCode;

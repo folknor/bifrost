@@ -700,7 +700,7 @@ fn metadata_sub_atom_non_ascii_uses_lossy_conversion() {
 
 // ==============================================================    // Audit tests (2026-03-16)
 // ==============================================================
-/// H1: METADATA entry names must accept `astring`, not just `string`.
+/// METADATA entry names must accept `astring`, not just `string`.
 /// RFC 5464 Section 5: `entry = astring`.
 #[test]
 fn audit_h1_metadata_entry_names_accept_astring() {

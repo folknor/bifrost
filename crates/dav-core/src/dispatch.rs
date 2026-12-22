@@ -151,9 +151,8 @@ pub struct DavDispatch {
 impl DavDispatch {
     /// Attach a DAV account to the process-wide shared transport.
     ///
-    /// The shared `Net` is the same one the other HTTP protocol crates use, so a
-    /// DAV leg joins the existing per-host rate-limit buckets and connection
-    /// pool rather than opening a private client beside them.
+    /// DAV shares the connection pool with other accounts on this `Net`.
+    /// Its account spec registers no rate bucket.
     #[must_use]
     pub fn new(
         account_id: AccountId,
@@ -1146,7 +1145,7 @@ impl DavDispatch {
 
     /// `DELETE` one resource. A target that is already gone is a success.
     ///
-    /// RULED 2026-09-07 (dav-D1). A DELETE is REPLAYABLE, as HTTP says, and
+    /// By owner ruling, DELETE can replay as HTTP permits, and
     /// a 404 or 410 answer is absorbed here rather than classified: a delete
     /// whose target does not exist has reached its intended end state. That is
     /// what makes the replay safe. A DELETE dropped mid-flight before the
@@ -2540,12 +2539,10 @@ mod tests {
         );
     }
 
-    /// A DELETE replays after a mid-flight drop, and a target already gone is
-    /// a success - the two halves of the dav-D1 ruling, which only hold
-    /// together: the replay is safe BECAUSE the 404 a replayed landed DELETE
-    /// answers is absorbed. Ablation: with the 404 arm removed the second case
-    /// reports a successful delete as `NotFound`; with the request declared
-    /// unreplayable the first case starves on the script.
+    /// A DELETE can replay after a mid-flight drop because the first
+    /// attempt may have removed the target. A 404 on replay then counts
+    /// as success. The first case requires a retry and the second catches
+    /// a replay incorrectly reported as `NotFound`.
     #[tokio::test]
     async fn a_delete_replays_and_reads_a_gone_target_as_success() {
         let gone = |status: StatusCode| Canned::Response {

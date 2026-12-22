@@ -185,7 +185,7 @@ fn namespace_no_extension_data_empty_vec() {
     }
 }
 
-// M14: NAMESPACE delimiter multibyte UTF-8
+// NAMESPACE delimiter multibyte UTF-8
 #[test]
 fn namespace_multibyte_delimiter() {
     // Use a 2-byte UTF-8 character as delimiter (U+00F7 division sign = 0xC3 0xB7)
@@ -206,7 +206,7 @@ fn namespace_multibyte_delimiter() {
     }
 }
 
-// L13: NAMESPACE with extension data is parsed and preserved.
+// NAMESPACE with extension data is parsed and preserved.
 // RFC 2342 Section6 allows extension key-value pairs after the delimiter.
 #[test]
 fn namespace_with_extension_data_l13() {
@@ -225,7 +225,7 @@ fn namespace_with_extension_data_l13() {
     }
 }
 
-/// L7: NAMESPACE with empty `()` should be accepted per Postel's law.
+/// NAMESPACE with empty `()` should be accepted per Postel's law.
 /// RFC 2342 Section 6 strictly requires `1*` (at least one descriptor),
 /// but non-conformant servers send `()` instead of `NIL` for empty
 /// namespace categories. Accepted per Postel's law (RFC 1122 Section 1.2.2).

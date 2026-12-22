@@ -629,7 +629,7 @@ pub(in crate::engine) fn begin_scope_repair(
 /// re-establishment failures the scope is abandoned, a
 /// `SyncEvent::Terminated(last_error)` is broadcast for that scope, and the
 /// operator is alerted via `EngineNotice::EstablishRetryBudgetExhausted`. The
-/// other scopes keep running. (sync-D6, sync-D7) A budget that ends on the
+/// other scopes keep running. A budget that ends on the
 /// checkpoint store parks the scope's repair instead, and an attempt whose own
 /// committed reset returned before walking earns one extra pass (see
 /// `re_establish_scope_inner`).

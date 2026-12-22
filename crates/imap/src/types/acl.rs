@@ -3,7 +3,7 @@
 //! The wire form of an ACL rights set is a flat string of one ASCII letter
 //! per right (`AclEntry.rights` / `Response::MyRights.rights`). This module
 //! parses that string into an order-insensitive [`MailboxRights`] set and
-//! exposes the account-layer gating predicates A5c needs at shared-folder
+//! exposes the account-layer gating predicates used at shared-folder
 //! discovery time. It is an advisory pre-flight hint, not an enforcement
 //! layer: a folder with no read right is skipped at discovery, but the
 //! server's `NO [ACL]` response stays authoritative for individual

@@ -764,7 +764,7 @@ fn command_set_quota_empty_root() {
     }
 }
 
-// L14: FETCH with CHANGEDSINCE modifier (RFC 7162 Section 3.1.4.1)
+// FETCH with CHANGEDSINCE modifier (RFC 7162 Section 3.1.4.1)
 
 #[test]
 fn command_fetch_changedsince() {

@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn locally_invalid_object_id_classifies_as_request_malformed() {
-        // imap-D4: get_stream emits ItemOutcome::Failed carrying a
+        // `get_stream` emits ItemOutcome::Failed carrying a
         // structured `AccountError` for locally-invalid ids (rather
         // than dropping the failure as a free-form Warning). The
         // streaming wrapper plumbs the structured failure straight

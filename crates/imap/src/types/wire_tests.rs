@@ -95,7 +95,7 @@ fn malformed_base64_graceful() {
     assert!(!result.is_empty());
 }
 
-// L8: Decoder passes through non-ASCII bytes outside Base64 segments.
+// Decoder passes through non-ASCII bytes outside Base64 segments.
 // RFC 3501 Section 5.1.3 says bytes 0x80-0xFF should be Base64-encoded,
 // but as a client library we accept them gracefully (Postel's law).
 #[test]
