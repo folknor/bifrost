@@ -217,13 +217,23 @@ pub(crate) struct GmailHistoryItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct GmailHistoryMessageWrapper {
-    pub(crate) message: GmailMessage,
+    pub(crate) message: GmailHistoryMessage,
+}
+
+/// History can identify a message without listing its labels. Preserve
+/// that distinction from an explicit empty list until the page is complete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GmailHistoryMessage {
+    pub(crate) id: String,
+    pub(crate) thread_id: String,
+    pub(crate) label_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GmailHistoryLabelWrapper {
-    pub(crate) message: GmailMessage,
+    pub(crate) message: GmailHistoryMessage,
     pub(crate) label_ids: Vec<String>,
 }
 

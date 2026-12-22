@@ -163,6 +163,14 @@ impl GmailErrorContext {
         ctx
     }
 
+    /// A message can disappear between history.list and the minimal read
+    /// for missing labels. Only history.list can establish cursor loss.
+    pub(crate) fn change_message() -> Self {
+        let mut ctx = Self::changes_prelude();
+        ctx.resource = Some(GmailResource::Message);
+        ctx
+    }
+
     /// A changes-walk failure before `users.history.list` is sent: the
     /// `users.getProfile` identity probe, or a persisted cursor that does
     /// not decode. The cursor scope is diagnostic only. The probe presents

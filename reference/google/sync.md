@@ -214,7 +214,23 @@ History entries map in `changes_from_history`:
 |---|---|
 | `messagesAdded` | `ObjectChange::Created`, plus one `ScopeChange::Added` per label |
 | `messagesDeleted` | `ObjectChange::Destroyed` |
-| `labelsAdded`, `labelsRemoved` | `ScopeChange` rows per label |
+| `labelsAdded`, `labelsRemoved` | One `ScopeChange` per changed label, plus `ObjectChangeKind::Updated` for flag changes |
+
+You can follow object changes alone to keep flags current. Reading mail
+elsewhere removes `UNREAD`, which changes `\Seen`. The same rule covers
+every [label that affects flags](mail.md#flag-translation). Each history
+record emits at most one update per message across both label lists.
+`Created` or `Destroyed` for that message in the same record takes precedence.
+
+When `messagesAdded` omits `labelIds`, the stream reads the message with
+`users.messages.get(format=minimal)` before publishing the page. An explicit
+empty list needs no read. The read gives current memberships, which can
+overlap later history, so apply membership changes idempotently.
+
+If the message has vanished, the stream skips its creation and label changes
+on that page and keeps any deletion. This uses the same
+[absence assumption](#cursor-bridged-absence) as inventory. Any other read
+failure or a reply for another id ends the walk without a checkpoint.
 
 ### Hydration
 

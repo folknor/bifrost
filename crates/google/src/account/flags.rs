@@ -101,6 +101,11 @@ impl<'a> GmailLabelId<'a> {
         !matches!(self, Self::System(SystemLabel::Draft | SystemLabel::Sent))
     }
 
+    pub(super) fn affects_flags(self) -> bool {
+        // UNREAD suppresses Seen, so it affects flags without producing one.
+        matches!(self, Self::System(SystemLabel::Unread)) || self.flag().is_some()
+    }
+
     fn flag(self) -> Option<GmailFlag<'a>> {
         match self {
             Self::System(SystemLabel::Starred) => Some(GmailFlag::Flagged),

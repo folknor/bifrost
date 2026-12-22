@@ -15,17 +15,18 @@ use bifrost_types::{
     MembershipScope, ObjectChange, ObjectChangeKind, ObjectId, PageBoundary, ScopeChange,
     ScopeChangeKind, SyncEvent,
 };
-use futures::stream;
+use futures::{StreamExt, stream};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::GmailClient;
 use crate::error::{Error, PageRefusal, ProviderFault};
-use crate::types::{GmailHistoryItem, GmailMessage, GmailProfile};
+use crate::types::{GmailHistoryItem, GmailProfile};
 
 #[cfg(test)]
 use super::cursor::decode_gmail_state;
 use super::cursor::{cursor_for_history, decode_gmail_state_for_profile};
 use super::error as account_error;
+use super::flags::GmailLabelId;
 
 /// Upper bound on `users.history.list` pages in a single walk.
 ///
@@ -162,8 +163,7 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
             result = state.client.get_history(start_history_id, state.page_token.as_deref()) => result,
         };
         match history {
-            Ok(response) => {
-                let bytes_in = state.tally.take();
+            Ok(mut response) => {
                 let history_id = response.history_id.0;
                 state.pages_walked += 1;
                 if let Some(refusal) = walk_refusal(
@@ -195,6 +195,16 @@ fn stream_from_state(state: ChangeState) -> AccountStream<SyncEvent<Change>> {
                     );
                     return Some((SyncEvent::Terminated(error), state));
                 }
+                let completed = tokio::select! {
+                    biased;
+                    () = state.shutdown.cancelled() => return None,
+                    result = complete_added_labels(&state.client, &mut response.history) => result,
+                };
+                if let Err(error) = completed {
+                    state.phase = ChangePhase::Ended;
+                    return Some((SyncEvent::Terminated(error), state));
+                }
+                let bytes_in = state.tally.take();
                 let items = changes_from_history(&response.history);
                 let is_final = response.next_page_token.is_none();
                 // The first live history response identifies the mailbox
@@ -286,16 +296,81 @@ struct ChangeState {
     shutdown: CancellationToken,
 }
 
+/// New mail should appear in its folders even when history omits labelIds.
+/// Fill in the missing sets in place so concurrent reads can't reorder history.
+async fn complete_added_labels(
+    client: &GmailClient,
+    history: &mut [GmailHistoryItem],
+) -> Result<(), bifrost_types::AccountError> {
+    let mut reads = Vec::new();
+    for item in history.iter_mut() {
+        for added in &mut item.messages_added {
+            let message = &mut added.message;
+            if message.label_ids.is_none() {
+                reads.push(async move {
+                    let result = client.get_message(&message.id, "minimal").await;
+                    (message, result)
+                });
+            }
+        }
+    }
+    let mut vanished = HashSet::new();
+    let mut pending =
+        stream::iter(reads).buffer_unordered(crate::transport::GMAIL_DATA_CONCURRENCY);
+    while let Some((message, result)) = pending.next().await {
+        let error = match result {
+            Ok(current) if current.id == message.id => {
+                message.label_ids = Some(current.label_ids);
+                continue;
+            }
+            Ok(_) => Error::provider_response(
+                ProviderFault::ContractViolation,
+                "gmail users.messages.get answered with another message",
+            ),
+            Err(error) => error,
+        };
+        let error = account_error::into_account_error(
+            error,
+            account_error::GmailErrorContext::change_message(),
+        );
+        if !error.permits_absence_inference(bifrost_types::ResourceKind::Message) {
+            return Err(error);
+        }
+        vanished.insert(message.id.clone());
+    }
+    drop(pending);
+    if !vanished.is_empty() {
+        // Suppress stale upserts and edges together. Keep any deletion
+        // reported by history, including one later in this same page.
+        for item in history {
+            item.messages_added
+                .retain(|row| !vanished.contains(&row.message.id));
+            item.labels_added
+                .retain(|row| !vanished.contains(&row.message.id));
+            item.labels_removed
+                .retain(|row| !vanished.contains(&row.message.id));
+        }
+    }
+    Ok(())
+}
+
 fn changes_from_history(history: &[GmailHistoryItem]) -> Vec<Change> {
     let mut changes = Vec::new();
     for item in history {
+        let mut announced = HashSet::new();
         for added in &item.messages_added {
+            announced.insert(&added.message.id);
             let object_id = ObjectId(added.message.id.clone());
             changes.push(Change::ObjectChange(ObjectChange {
                 id: object_id.clone(),
                 kind: ObjectChangeKind::Created,
             }));
-            for label in label_ids(&added.message) {
+            for label in added
+                .message
+                .label_ids
+                .as_ref()
+                .expect("completed history page")
+            {
                 changes.push(Change::ScopeChange(ScopeChange {
                     id: object_id.clone(),
                     membership: MembershipScope::Label(LabelId(label.clone())),
@@ -304,37 +379,42 @@ fn changes_from_history(history: &[GmailHistoryItem]) -> Vec<Change> {
             }
         }
         for deleted in &item.messages_deleted {
+            announced.insert(&deleted.message.id);
             changes.push(Change::ObjectChange(ObjectChange {
                 id: ObjectId(deleted.message.id.clone()),
                 kind: ObjectChangeKind::Destroyed,
             }));
         }
-        for labels_added in &item.labels_added {
-            let object_id = ObjectId(labels_added.message.id.clone());
-            for label in &labels_added.label_ids {
-                changes.push(Change::ScopeChange(ScopeChange {
-                    id: object_id.clone(),
-                    membership: MembershipScope::Label(LabelId(label.clone())),
-                    kind: ScopeChangeKind::Added,
-                }));
-            }
-        }
-        for labels_removed in &item.labels_removed {
-            let object_id = ObjectId(labels_removed.message.id.clone());
-            for label in &labels_removed.label_ids {
-                changes.push(Change::ScopeChange(ScopeChange {
-                    id: object_id.clone(),
-                    membership: MembershipScope::Label(LabelId(label.clone())),
-                    kind: ScopeChangeKind::Removed,
-                }));
+        for (rows, kind) in [
+            (&item.labels_added, ScopeChangeKind::Added),
+            (&item.labels_removed, ScopeChangeKind::Removed),
+        ] {
+            for row in rows {
+                let id = &row.message.id;
+                // Object-only consumers must see mail read elsewhere. One
+                // refresh per message in this record covers both buckets.
+                if row
+                    .label_ids
+                    .iter()
+                    .any(|label| GmailLabelId::parse(label).affects_flags())
+                    && announced.insert(id)
+                {
+                    changes.push(Change::ObjectChange(ObjectChange {
+                        id: ObjectId(id.clone()),
+                        kind: ObjectChangeKind::Updated,
+                    }));
+                }
+                for label in &row.label_ids {
+                    changes.push(Change::ScopeChange(ScopeChange {
+                        id: ObjectId(id.clone()),
+                        membership: MembershipScope::Label(LabelId(label.clone())),
+                        kind,
+                    }));
+                }
             }
         }
     }
     changes
-}
-
-fn label_ids(message: &GmailMessage) -> Vec<String> {
-    message.label_ids.clone()
 }
 
 #[cfg(test)]
@@ -709,18 +789,102 @@ mod tests {
         );
     }
 
-    /// Gmail omits `labelIds` on a message with no labels; the row must
-    /// still create the object.
+    /// An explicit empty list is a complete answer.
     #[test]
     fn messages_added_without_labels_still_creates_the_object() {
         let changes = changes_from_history(&history(json!([{
-            "messagesAdded": [{ "message": { "id": "m2", "threadId": "t2" } }],
+            "messagesAdded": [{ "message": message("m2", &[]) }],
         }])));
         assert_eq!(
             object_changes(&changes),
             vec![("m2".to_owned(), ObjectChangeKind::Created)]
         );
         assert!(scope_changes(&changes).is_empty());
+    }
+
+    async fn sparse_addition(reply: Canned, later: serde_json::Value) -> Vec<SyncEvent<Change>> {
+        let client = scripted_client(vec![
+            ok_json(json!({ "emailAddress": "person@example.com", "historyId": "100" })),
+            ok_json(json!({
+                "historyId": "101",
+                "history": [{
+                    "messagesAdded": [
+                        {"message": message("empty", &[])},
+                        {"message": {"id": "sparse", "threadId": "t"}}
+                    ],
+                }, later]
+            })),
+            reply,
+        ]);
+        let profile = GmailProfile {
+            email_address: "person@example.com".to_string(),
+            history_id: crate::types::HistoryId(100),
+        };
+        changes_stream(
+            client,
+            profile,
+            cursor_for_history(100, "person@example.com"),
+        )
+        .collect()
+        .await
+    }
+
+    #[tokio::test]
+    async fn missing_labels_are_resolved_before_publishing_the_page() {
+        let events = sparse_addition(ok_json(message("sparse", &["INBOX"])), json!({})).await;
+        let [SyncEvent::Batch(batch), SyncEvent::CaughtUp { .. }] = events.as_slice() else {
+            panic!("expected the completed page and its checkpoint");
+        };
+        assert_eq!(
+            object_changes(&batch.items),
+            vec![
+                ("empty".to_owned(), ObjectChangeKind::Created),
+                ("sparse".to_owned(), ObjectChangeKind::Created),
+            ]
+        );
+        assert_eq!(
+            scope_changes(&batch.items),
+            vec![(
+                "sparse".to_owned(),
+                "INBOX".to_owned(),
+                ScopeChangeKind::Added
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_message_cannot_supply_missing_labels_or_advance_history() {
+        let events = sparse_addition(ok_json(message("other", &["INBOX"])), json!({})).await;
+        assert!(matches!(events.as_slice(), [SyncEvent::Terminated(error)]
+            if matches!(error.kind(), bifrost_types::AccountErrorKind::Protocol(
+                bifrost_types::ProtocolErrorKind::ContractViolation))));
+    }
+
+    #[tokio::test]
+    async fn deletion_during_missing_labels_lookup_skips_only_the_vanished_message() {
+        let events = sparse_addition(
+            Canned::Response {
+                status: StatusCode::NOT_FOUND,
+                headers: http::HeaderMap::new(),
+                body: Bytes::new(),
+            },
+            json!({
+                "labelsAdded": [{"message": message("sparse", &[]), "labelIds": ["STARRED"]}],
+                "messagesDeleted": [{"message": message("sparse", &[])}],
+            }),
+        )
+        .await;
+        let [SyncEvent::Batch(batch), SyncEvent::CaughtUp { .. }] = events.as_slice() else {
+            panic!("a missing message does not invalidate the history cursor");
+        };
+        assert_eq!(
+            object_changes(&batch.items),
+            vec![
+                ("empty".to_owned(), ObjectChangeKind::Created),
+                ("sparse".to_owned(), ObjectChangeKind::Destroyed),
+            ]
+        );
+        assert!(scope_changes(&batch.items).is_empty());
     }
 
     #[test]
@@ -751,9 +915,10 @@ mod tests {
             }],
         }])));
 
-        assert!(
-            object_changes(&changes).is_empty(),
-            "a label flip is not an object birth or death"
+        assert_eq!(
+            object_changes(&changes),
+            vec![("m4".to_owned(), ObjectChangeKind::Updated)],
+            "one refresh covers both label deltas in this record"
         );
         assert_eq!(
             scope_changes(&changes),
@@ -775,6 +940,31 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn flag_label_deltas_refresh_objects_in_history_order() {
+        for label in [
+            "unread",
+            "STARRED",
+            "DRAFT",
+            "IMPORTANT",
+            "CATEGORY_SOCIAL",
+            "Label_1",
+        ] {
+            let changes = changes_from_history(&history(json!([
+                {"labelsRemoved": [{"message": message("m", &[]), "labelIds": [label]}]},
+                {"labelsAdded": [{"message": message("m", &[]), "labelIds": [label]}]}
+            ])));
+            assert_eq!(
+                object_changes(&changes),
+                vec![
+                    ("m".to_owned(), ObjectChangeKind::Updated),
+                    ("m".to_owned(), ObjectChangeKind::Updated),
+                ],
+                "{label}"
+            );
+        }
     }
 
     /// The label rows carry the *changed* labels from `labelIds`, not
@@ -847,12 +1037,14 @@ mod tests {
             "labelsAdded": [{ "message": message("c", &[]), "labelIds": ["L"] }],
             "labelsRemoved": [{ "message": message("d", &[]), "labelIds": ["L"] }],
         }])));
-        assert_eq!(changes.len(), 4);
+        assert_eq!(changes.len(), 6);
         assert_eq!(
             object_changes(&changes),
             vec![
                 ("a".to_owned(), ObjectChangeKind::Created),
                 ("b".to_owned(), ObjectChangeKind::Destroyed),
+                ("c".to_owned(), ObjectChangeKind::Updated),
+                ("d".to_owned(), ObjectChangeKind::Updated),
             ]
         );
     }
