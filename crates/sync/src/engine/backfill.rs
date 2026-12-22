@@ -181,7 +181,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 if coverage.undelivered_watermark(&scope) != parked.undelivered_before {
                     scan.note_lost_pages(incarnation_key.clone());
                     settle_backfill_loss(&writer_tx, &account_id, &scope).await;
-                    scan.record_attempt(incarnation_key, false);
+                    scan.record_attempt(incarnation_key, false, &coverage);
                     continue;
                 }
                 // A consumer's own lane read can fence the attempt while it is
@@ -216,7 +216,6 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // walk begins, so the settle is recorded against a validated
                 // reading and an earlier scope's sweep is not charged here.
                 let undelivered_before = scan.begin_walk(&incarnation_key, &coverage);
-                coverage.backfill_began(&scope);
                 // The incarnation this walk belongs to, snapshotted at its
                 // START and carried into the completion marker, so a reset
                 // anywhere inside the walk is never adopted as its own.
@@ -245,7 +244,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                             error = %err,
                             "backfill resume read failed; the scope is retried"
                         );
-                        scan.record_attempt(incarnation_key, false);
+                        scan.record_attempt(incarnation_key, false, &coverage);
                         continue;
                     }
                 };
@@ -265,7 +264,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                         // Unknown debt still stops the walk, but must not tell
                         // the operator to waive a barrier nobody has observed.
                         tracing::warn!(%error, ?scope, "backfill barrier query failed");
-                        scan.record_attempt(incarnation_key, false);
+                        scan.record_attempt(incarnation_key, false, &coverage);
                         continue;
                     }
                 };
@@ -286,7 +285,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     // withholds a scope until its delay elapses, so reusing it
                     // here parks the query on the same 5s-to-5min ramp the walk
                     // itself would have used.
-                    scan.record_barrier_wait(incarnation_key);
+                    scan.record_barrier_wait(incarnation_key, &coverage);
                     continue;
                 }
                 let acc_arc = account.load_full();
@@ -332,8 +331,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 // consumer-acked checkpoints, so this never skips a window the
                 // consumer has not durably persisted.
                 let ScopeResume::Walk(driver) = resume else {
-                    scan.settled(incarnation_key);
-                    coverage.backfill_finished(&scope);
+                    scan.record_attempt(incarnation_key, true, &coverage);
                     continue;
                 };
                 // The driver owns the sequence: a barrier stops the SCOPE, not
@@ -555,10 +553,7 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             // reading `begin_walk` took as this walk started, so a loss landing
             // between the checks above and this line cannot be adopted as the
             // baseline it was never checked against.
-            scan.record_attempt(incarnation_key, concluded);
-            if concluded {
-                coverage.backfill_finished(&scope);
-            }
+            scan.record_attempt(incarnation_key, concluded, &coverage);
         }
         // A parked walk whose hold has expired is due at once. While a sweep
         // keeps it out, due at once would be a busy loop.

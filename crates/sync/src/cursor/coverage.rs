@@ -1532,9 +1532,9 @@ const BACKFILL_TURN: std::time::Duration = std::time::Duration::from_secs(600);
 /// mailbox from ever finishing its download. So a sweep waits while the
 /// backfill gets further, whatever it is owed for: an enterprise user expects
 /// the first download to finish before the client reads the mailbox a second
-/// time. Only new ground counts as getting further, so a walk that keeps
-/// failing in one place, or lists old ground again, gives up its turn after
-/// [`BACKFILL_TURN`] and the repair runs.
+/// time. A failed attempt that listed no new ground lets the repair run
+/// during backoff. Otherwise short sessions could each restart the clock
+/// and leave deleted mail visible indefinitely.
 #[derive(Debug, Clone, Copy)]
 struct BackfillTurn {
     /// The most items a walk of the scope has listed in this attachment.
@@ -1542,7 +1542,17 @@ struct BackfillTurn {
     /// What the current walk listed in the partitions it is done with.
     walked: u64,
     since: tokio::time::Instant,
-    finished: bool,
+    state: TurnState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnState {
+    Waiting,
+    Advancing,
+    Stalled,
+    /// An incomplete sweep owes the backfill a full turn before trying again.
+    AfterSweep,
+    Finished,
 }
 
 impl BackfillTurn {
@@ -1551,7 +1561,7 @@ impl BackfillTurn {
             furthest: 0,
             walked: 0,
             since: tokio::time::Instant::now(),
-            finished: false,
+            state: TurnState::Waiting,
         }
     }
 }
@@ -1649,7 +1659,8 @@ impl PendingCoverage {
     pub(crate) fn backfill_holds_turn(&self, scope: &CursorScope) -> bool {
         let mut turns = self.backfill_turns();
         let turn = turns.entry(scope.clone()).or_insert_with(BackfillTurn::new);
-        !turn.finished && turn.since.elapsed() < BACKFILL_TURN
+        !matches!(turn.state, TurnState::Finished | TurnState::Stalled)
+            && turn.since.elapsed() < BACKFILL_TURN
     }
 
     /// A walk of `scope` begins. A scope whose earlier walk finished starts a
@@ -1657,10 +1668,24 @@ impl PendingCoverage {
     pub(crate) fn backfill_began(&self, scope: &CursorScope) {
         let mut turns = self.backfill_turns();
         let turn = turns.entry(scope.clone()).or_insert_with(BackfillTurn::new);
-        if turn.finished {
-            *turn = BackfillTurn::new();
+        match turn.state {
+            TurnState::Finished => *turn = BackfillTurn::new(),
+            TurnState::Advancing => turn.state = TurnState::Waiting,
+            TurnState::Waiting | TurnState::Stalled | TurnState::AfterSweep => {}
         }
         turn.walked = 0;
+    }
+
+    /// A failed walk keeps priority across the retry wait only if it got
+    /// further or the last sweep gave it a full turn. Once stalled, only new
+    /// progress can reclaim priority before the sweep closes its gate.
+    pub(crate) fn backfill_failed(&self, scope: &CursorScope) {
+        if let Some(turn) = self.backfill_turns().get_mut(scope)
+            && turn.state == TurnState::Waiting
+        {
+            turn.state = TurnState::Stalled;
+            self.gap_raised.notify_one();
+        }
     }
 
     /// The walk is done with a partition in which it listed `items`.
@@ -1679,6 +1704,9 @@ impl PendingCoverage {
         if total > turn.furthest {
             turn.furthest = total;
             turn.since = tokio::time::Instant::now();
+            if !matches!(turn.state, TurnState::AfterSweep | TurnState::Finished) {
+                turn.state = TurnState::Advancing;
+            }
         }
     }
 
@@ -1692,8 +1720,11 @@ impl PendingCoverage {
     /// A sweep of `scope` ended without completing, so the backfill it shut out
     /// gets a full turn before the next one.
     pub(crate) fn yield_to_backfill(&self, scope: &CursorScope) {
-        if let Some(turn) = self.backfill_turns().get_mut(scope) {
+        if let Some(turn) = self.backfill_turns().get_mut(scope)
+            && turn.state != TurnState::Finished
+        {
             turn.since = tokio::time::Instant::now();
+            turn.state = TurnState::AfterSweep;
         }
     }
 
@@ -1702,7 +1733,7 @@ impl PendingCoverage {
         self.backfill_turns()
             .entry(scope.clone())
             .or_insert_with(BackfillTurn::new)
-            .finished = true;
+            .state = TurnState::Finished;
         self.gap_raised.notify_one();
     }
 

@@ -238,6 +238,57 @@ async fn a_refused_position_walks_the_partition_whole_in_the_same_attempt() {
     engine.detach(&id).await.expect("detach");
 }
 
+fn enable_sweep(account: &mut common::StubAccount) {
+    account.rebaseline_hook = Some(Arc::new(|cursor| {
+        vec![InventoryEvent::Done(InventoryCompletion::complete(
+            CoverageDomain::full(cursor.scope.clone()),
+            Some(Checkpoint::Change(common::cursor_for(
+                &cursor.scope,
+                b"rebased",
+            ))),
+            PartitionEnd::Exhausted,
+        ))]
+    }));
+}
+
+/// A retry fails before listing anything beyond the acknowledged prefix.
+/// The consumer should see the repair even in a session shorter than the
+/// ten-minute timeout for a walk still in flight.
+#[tokio::test(start_paused = true)]
+async fn a_sweep_runs_in_a_short_session_when_backfill_stops_advancing() {
+    let id = AccountId("position-stalled".into());
+    let store = Arc::new(InMemoryCheckpointStore::default());
+    let mut stub = account(Some(2));
+    stub.partition_resume_hook = Some(Arc::new(|_| vec![dropped_connection()]));
+    enable_sweep(&mut stub);
+    let stub = Arc::new(stub);
+    let engine = attach(&id, &store, &stub).await;
+    let mut receiver = engine.account_changes_stream(&id).expect("subscribe");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = receiver.recv().await.expect("stream open");
+            if read(&event.event).1 {
+                assert_eq!(*stub.resumed_from.lock().unwrap(), [position(1)]);
+            }
+            let Some(token) = event.ack_token().cloned() else {
+                continue;
+            };
+            let outcome = engine.ack(&id, token).await.expect("ack");
+            if matches!(outcome, bifrost_sync::AckOutcome::RebaselineSettled { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the stalled retry lets the sweep settle");
+    assert_eq!(
+        engine.backfill_registry().snapshot(&id, &SCOPE),
+        Some(BackfillState::Retrying)
+    );
+    drop(receiver);
+    engine.detach(&id).await.expect("detach");
+}
+
 /// A first attach always owes the consumer a rebaseline sweep. It does not start
 /// while the backfill gets further: it would refuse every page of it. It runs
 /// once the backfill is complete.
@@ -256,16 +307,7 @@ async fn a_sweep_waits_for_a_backfill_that_gets_further() {
         let first = resumes.fetch_add(1, Ordering::SeqCst) == 0;
         walk(after + 1, first.then_some(4))
     }));
-    account.rebaseline_hook = Some(Arc::new(|cursor| {
-        vec![InventoryEvent::Done(InventoryCompletion::complete(
-            CoverageDomain::full(cursor.scope.clone()),
-            Some(Checkpoint::Change(common::cursor_for(
-                &cursor.scope,
-                b"rebased",
-            ))),
-            PartitionEnd::Exhausted,
-        ))]
-    }));
+    enable_sweep(&mut account);
     let account = Arc::new(account);
     let engine = attach(&id, &store, &account).await;
     let mut receiver = engine.account_changes_stream(&id).expect("subscribe");

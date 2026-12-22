@@ -308,21 +308,25 @@ replacement, including when the old primary is now a share.
   scope while it runs, every first attach owes one, and a sweep ahead of the
   download would have the consumer read each message by itself. So a sweep,
   whatever it is owed for, waits while the scope's backfill is unfinished and
-  gets further (`BackfillTurn` in `cursor/coverage.rs`). An enterprise user expects the first download to
-  finish before the client reads the mailbox a second time.
+  gets further (`BackfillTurn` in `cursor/coverage.rs`). An enterprise user
+  expects the first download to finish before the client reads the mailbox
+  a second time.
 
   Getting further means a walk listed more items than any walk of the scope
-  had in this attachment. After ten minutes without that the sweep runs, so a
-  walk that keeps failing in one place, or lists old ground again, does not
-  hold the repair back. A sweep that ends incomplete gives an unfinished
-  backfill another ten minutes. The worker asks before it starts an attempt,
-  and the attempt asks again in the cut that closes the observation gate.
-  While a sweep holds the gate the orchestrator does not start the scope's
-  walk, and a walk that was waiting for admission ends there. One limit follows: an account whose
-  backfill keeps failing and which is never attached for ten minutes keeps
-  its repair owed. A Gmail mailbox whose id listing alone takes longer than
-  that can lose its turn before the first message, which costs it one short
-  sweep.
+  had in this attachment. A walk that gets further keeps priority through
+  its retry wait. If a walk fails without getting further, the sweep can
+  start during backoff. A short session can then clear mail deleted elsewhere.
+  A retry regains priority as soon as it lists more items.
+
+  Even without a failure, ten minutes without progress lets the sweep run.
+  A Gmail mailbox whose id listing alone takes longer can lose its turn
+  before the first message, which costs it one short sweep. An incomplete
+  sweep gives an unfinished backfill another full ten minutes.
+
+  The worker checks priority before it starts an attempt and again when
+  the attempt closes the observation gate. While a sweep holds the gate
+  the orchestrator skips the scope, and a walk waiting for admission ends
+  at admission.
 - **Exclusion.** The attempt holds the scope's establishment owner and its
   activity guard from before Begin through the End or abandonment: no fusion
   or establishment publishes in the scope meanwhile. It takes the scope's

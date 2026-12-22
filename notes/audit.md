@@ -34,17 +34,6 @@ Rules, as in the other findings documents:
 
 ### Defects
 
-#### AUD-122 - Short sessions with a failing backfill never get their sweep
-
-**Latent. Small. `sync`.** A sweep waits while its scope's backfill is
-unfinished and got further in the last ten minutes (`BackfillTurn` in
-`crates/sync/src/cursor/coverage.rs`). If the backfill fails every time and the
-account is never attached for ten minutes, the repair stays owed, so mail
-deleted elsewhere stays visible. A Gmail sweep now takes about a minute, so for
-Gmail the sweep could go first, if the consumer lets the backfill fill in the
-objects it created without content. It would then have to be told which objects
-the backfill is going to deliver, or it reads each one by itself.
-
 #### AUD-123 - A sweep that is not Gmail's still reads every entry again
 
 **Limit, not a defect. Medium. `jmap`, `imap`, `graph`.** Only Gmail lists

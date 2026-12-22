@@ -283,6 +283,7 @@ impl BackfillScan {
         coverage: &PendingCoverage,
     ) -> crate::cursor::UndeliveredMark {
         let watermark = coverage.undelivered_watermark(&key.0);
+        coverage.backfill_began(&key.0);
         // After the watermark, never before: see the check below. Read before
         // the scan lock so no coverage lock is taken under it.
         let unrepaired_loss = coverage.backfill_loss_outstanding(&key.0);
@@ -351,8 +352,8 @@ impl BackfillScan {
             .operator_blocked = true;
     }
 
-    pub(crate) fn record_barrier_wait(&mut self, key: ScanKey) {
-        self.record_attempt(key.clone(), false);
+    pub(crate) fn record_barrier_wait(&mut self, key: ScanKey, coverage: &PendingCoverage) {
+        self.record_attempt(key.clone(), false, coverage);
         self.mark_operator_blocked(&key);
     }
 
@@ -373,11 +374,20 @@ impl BackfillScan {
         }
     }
 
-    pub(crate) fn record_attempt(&mut self, key: ScanKey, completed: bool) {
+    pub(crate) fn record_attempt(
+        &mut self,
+        key: ScanKey,
+        completed: bool,
+        coverage: &PendingCoverage,
+    ) {
         if completed {
-            self.settled(key);
+            self.settled(key.clone());
+            coverage.backfill_finished(&key.0);
             return;
         }
+        // Every failure that schedules a retry gives the sweep a chance,
+        // including a failed lane read or a block before the provider call.
+        coverage.backfill_failed(&key.0);
         let mut state = self.state.lock().expect("backfill scan poisoned");
         let entry = state.incarnations.entry(key).or_default();
         let backoff = entry
@@ -392,6 +402,35 @@ impl BackfillScan {
 mod scan_projection_tests {
     use super::*;
     use bifrost_types::ChangeCursor;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_backfill_reclaims_priority_only_on_new_progress() {
+        let scope = CursorScope::Account;
+        let key = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
+        let coverage = PendingCoverage::new();
+        let mut scan = BackfillScan::default();
+        for expected in [true, false] {
+            scan.begin_walk(&key, &coverage);
+            coverage.note_backfill_progress(&scope, 5);
+            scan.record_attempt(key.clone(), false, &coverage);
+            assert_eq!(coverage.backfill_holds_turn(&scope), expected);
+        }
+        // A sweep was admitted but has not closed the observation gate yet.
+        scan.begin_walk(&key, &coverage);
+        coverage.note_backfill_progress(&scope, 5);
+        assert!(!coverage.backfill_holds_turn(&scope));
+        coverage.note_backfill_progress(&scope, 6);
+        assert!(!coverage.close_observation_in_turn(&scope, [1; 16]));
+        scan.record_attempt(key.clone(), false, &coverage);
+        scan.begin_walk(&key, &coverage);
+        scan.record_barrier_wait(key.clone(), &coverage);
+        assert!(coverage.close_observation_in_turn(&scope, [1; 16]));
+        coverage.reopen_observation(&scope, [1; 16]);
+        coverage.yield_to_backfill(&scope);
+        scan.begin_walk(&key, &coverage);
+        scan.record_barrier_wait(key, &coverage);
+        assert!(coverage.backfill_holds_turn(&scope));
+    }
 
     fn cursor(scope: CursorScope) -> ChangeCursor {
         ChangeCursor {
@@ -431,18 +470,18 @@ mod scan_projection_tests {
             registry.snapshot(&account, &scope),
             Some(BackfillState::Running)
         );
-        scan.record_attempt(key.clone(), false);
+        scan.record_attempt(key.clone(), false, &coverage);
         assert_eq!(
             registry.snapshot(&account, &scope),
             Some(BackfillState::Retrying)
         );
-        scan.record_barrier_wait(key.clone());
+        scan.record_barrier_wait(key.clone(), &coverage);
         assert_eq!(
             registry.snapshot(&account, &scope),
             Some(BackfillState::OperatorBlocked)
         );
         scan.begin_walk(&key, &coverage);
-        scan.record_attempt(key.clone(), true);
+        scan.record_attempt(key.clone(), true, &coverage);
         assert_eq!(
             registry.snapshot(&account, &scope),
             Some(BackfillState::Completed)
@@ -454,7 +493,7 @@ mod scan_projection_tests {
         );
         // Re-establishment must not inherit even a loss-free completion.
         scan.begin_walk(&key, &coverage);
-        scan.record_attempt(key.clone(), true);
+        scan.record_attempt(key.clone(), true, &coverage);
         cursors.delete(&scope);
         assert_eq!(registry.snapshot(&account, &scope), None);
         cursors.put(cursor(scope.clone()));
@@ -486,7 +525,7 @@ mod scan_projection_tests {
         let scope = CursorScope::Account;
         let key = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
         scan.begin_walk(&key, &coverage);
-        scan.record_attempt(key.clone(), false);
+        scan.record_attempt(key.clone(), false, &coverage);
         let selected = scan.select(
             vec![key.clone()],
             &HashSet::new(),
@@ -517,7 +556,7 @@ mod scan_projection_tests {
         let old = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
         scan.begin_walk(&old, &coverage);
         coverage.note_undelivered(&scope, 1);
-        scan.record_attempt(old, true);
+        scan.record_attempt(old, true, &coverage);
 
         let replacement = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(2));
         scan.begin_walk(&replacement, &coverage);
@@ -586,7 +625,7 @@ mod scan_projection_tests {
         let scope = CursorScope::Account;
         let key = (scope.clone(), crate::cursor::ScopeIncarnation::for_test(1));
         scan.begin_walk(&key, &coverage);
-        scan.record_attempt(key.clone(), true);
+        scan.record_attempt(key.clone(), true, &coverage);
         assert!(
             scan.select(
                 vec![key],
@@ -675,6 +714,7 @@ mod sequencing_tests {
         scan.record_attempt(
             (scope.clone(), crate::cursor::ScopeIncarnation::for_test(7)),
             false,
+            &coverage,
         );
         assert!(
             scan.select(
@@ -702,6 +742,7 @@ mod sequencing_tests {
         scan.record_attempt(
             (scope.clone(), crate::cursor::ScopeIncarnation::for_test(7)),
             true,
+            &coverage,
         );
         tokio::time::advance(BACKFILL_RETRY_CAP * 2).await;
         assert!(
@@ -815,6 +856,7 @@ mod sequencing_tests {
         scan.record_attempt(
             (scope.clone(), crate::cursor::ScopeIncarnation::for_test(3)),
             true,
+            &coverage,
         );
 
         assert_eq!(
@@ -862,7 +904,7 @@ mod sequencing_tests {
         );
         // The attempt ends on a transient failure, with every page it published
         // still in a live consumer's hands.
-        scan.record_attempt(key.clone(), false);
+        scan.record_attempt(key.clone(), false, &coverage);
         assert!(
             !scan.restarts_from_scratch(&key),
             "a plain failure is not a reason to distrust the stored resume position"
