@@ -3,7 +3,7 @@
 
 mod common;
 
-use bifrost_sync::{CheckpointStore, InMemoryCheckpointStore, SyncEngine};
+use bifrost_sync::{CheckpointStore, EngineConfig, InMemoryCheckpointStore, SyncEngine};
 use bifrost_types::{
     AccountErrorBuilder, AccountId, AccountOperation, AttemptCause, Cause, Checkpoint, CursorScope,
     FolderId, InventoryEvent, PrimaryCause, TransmissionState, TransportCause, TransportErrorKind,
@@ -56,10 +56,9 @@ async fn deferred_inventory_restores_push_before_refreshing_memberships() {
         .await
         .expect("attach");
     account.push_withdraw_scope(&scope);
-    let (probe, parked, _) = common::StallProbe::install();
-    let release = Arc::new(tokio::sync::Notify::new());
+    let (probe, parked, destroyed) = common::StallProbe::install();
     *account.memberships_stall.lock().expect("stall lock") =
-        Some((Arc::clone(&release), Some(probe)));
+        Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
     let _reader = engine.account_changes_stream(&id).expect("subscribe");
     tokio::time::timeout(Duration::from_secs(5), parked)
         .await
@@ -69,7 +68,66 @@ async fn deferred_inventory_restores_push_before_refreshing_memberships() {
         *account.push_log.eligibility.lock().expect("eligibility"),
         [(scope.clone(), true), (scope, false)],
     );
-    release.notify_one();
+    let started = tokio::time::Instant::now();
+    engine.detach(&id).await.expect("detach");
+    let dropped = destroyed.await.expect("membership stream dropped");
+    assert!(
+        dropped.duration_since(started) < EngineConfig::default().detach_timeout,
+        "shutdown should drop the refresh before the worker deadline"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deferred_inventory_releases_the_refresh_turn_and_walk_slot_on_timeout() {
+    let scopes = vec![folder("inbox"), folder("archive"), folder("sent")];
+    let mut account = common::StubAccount::new(scopes);
+    account.establishment = |_| bifrost_types::CursorEstablishment::EstablishViaInventory;
+    account.establishment_concurrency = std::num::NonZeroUsize::new(2);
+    account.inventory_hook = Some(common::establishing_inventory());
+    let account = Arc::new(account);
+    let id = AccountId("deferred-refresh-timeout".into());
+    let budget = Duration::from_secs(3);
+    let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::default()))
+        .config(EngineConfig {
+            reopen_step_timeout: budget,
+            ..EngineConfig::default()
+        })
+        .build()
+        .expect("engine");
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(common::StubFactory::queue(vec![Arc::clone(&account)])),
+        )
+        .await
+        .expect("attach");
+    let stall_next = || {
+        let (probe, parked, destroyed) = common::StallProbe::install();
+        *account.memberships_stall.lock().expect("stall lock") =
+            Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
+        (parked, destroyed)
+    };
+    let (first, dropped) = stall_next();
+    let _reader = engine.account_changes_stream(&id).expect("subscribe");
+    tokio::time::timeout(budget, first)
+        .await
+        .expect("first refresh starts")
+        .expect("first refresh parked");
+    let started = tokio::time::Instant::now();
+    let (next, _) = stall_next();
+    let destroyed = tokio::time::timeout(budget * 2, dropped)
+        .await
+        .expect("refresh must time out while the account stays attached")
+        .expect("stream dropped");
+    assert_eq!(destroyed.duration_since(started), budget);
+    tokio::time::timeout(budget, next)
+        .await
+        .expect("another walk takes the refresh turn")
+        .expect("next refresh parked");
+    until("the queued walk gets a slot", || {
+        account.inventory_opened.lock().expect("opened").len() == 3
+    })
+    .await;
     engine.detach(&id).await.expect("detach");
 }
 

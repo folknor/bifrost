@@ -569,11 +569,6 @@ pub struct StubAccount {
     /// and then PARKS on this `Notify` before ending; `notify_waiters` lets the
     /// stream finish.
     ///
-    /// This does NOT make a straggler worker. `InventoryFusion::run_stream`
-    /// polls the provider stream under the walk's shutdown token, so a detach
-    /// drops a parked inventory stream as soon as it cancels the slot. Tests
-    /// that need a worker `detach` must wait on use `memberships_stall`.
-    ///
     /// The deferred-inventory worker waits for a real subscriber before walking
     /// anything, so a test that wants this stream parked must subscribe first.
     pub inventory_stall: Option<Arc<tokio::sync::Notify>>,
@@ -584,19 +579,9 @@ pub struct StubAccount {
     /// taken by the call it stalls. That call yields `memberships` and then
     /// parks on the `Notify`; the optional probe observes the parked stream.
     ///
-    /// Armed after attach because attach walks memberships itself. The call it
-    /// is aimed at is the deferred-inventory worker's membership refresh after
-    /// a successful inventory establishment: that walk polls the provider with
-    /// no shutdown arm, so a parked one keeps the worker a STRAGGLER that
-    /// `detach` can only abort at its worker deadline. It needs the inventory
-    /// walk to establish a cursor first - an `inventory_hook` whose `Done`
-    /// carries a change checkpoint for the scope.
-    ///
-    /// Parking a CHANGES stream does NOT make a straggler, which was
-    /// established by measurement: the multiplexer owns its per-scope poll
-    /// tasks and retires them itself in its shutdown tail (it CANCELS their
-    /// tokens; the explicit abort there is for the lifecycle task), so they are
-    /// not among the workers `detach` waits on.
+    /// Arm after attach to stall a refresh. Deferred inventory drops the
+    /// stream on shutdown. A scoped establishment in the reopen listener
+    /// can hold it until the worker deadline.
     pub memberships_stall: Mutex<Option<(Arc<tokio::sync::Notify>, Option<StallProbe>)>>,
     /// Number of resume streams that were polled.
     pub inventory_resume_calls: Arc<std::sync::atomic::AtomicUsize>,

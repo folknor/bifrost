@@ -1739,8 +1739,7 @@ pub(super) async fn run_deferred_inventory_establishment(
         let cap = establishment_cap(&ctx);
         let now = tokio::time::Instant::now();
         // Shutdown starts nothing new and leaves each walk in flight to end at
-        // its own shutdown arms, as the walk would alone; detach's worker
-        // deadline is what bounds one that has none (a membership refresh).
+        // its own shutdown arms, as the walk would alone.
         if ctx.shutdown.is_cancelled() {
             queue.clear();
         }
@@ -2351,22 +2350,38 @@ async fn walk_deferred_item(
                 Step::Finished
             }
             Ok(crate::multiplexer::FusionOutcome::Established) => {
-                let _turn = memberships.lock().await;
+                let _turn = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return Step::Finished,
+                    turn = memberships.lock() => turn,
+                };
                 // The account and the topology it belongs to, read in one
                 // cut: a cutover swaps the handle and advances the
                 // generation together, so this refresh can never link an
                 // old account's memberships into the replaced topology.
                 let (generation, current) =
                     cursors.topology_generation_with(|| account.load_full());
-                // No shutdown arm on this provider poll, unlike the walk above:
-                // a wedged `discover_memberships` keeps this worker alive until
-                // detach aborts it at its worker deadline. The detach teardown
-                // tests rely on exactly that to stage a straggler, so arming it
-                // means restaging them - with the `Drop`-instant probe kept.
-                if let Err(err) =
-                    link_discovered_memberships_at(current.as_ref().as_ref(), &cursors, generation)
-                        .await
-                {
+                // Give each listing its own budget once it has the turn.
+                // Push routing is best effort. A stalled listing must let
+                // later folders start without repeating this establishment.
+                let linked = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => return Step::Finished,
+                    () = tokio::time::sleep(ctx.reopen_step_wait) => {
+                        tracing::warn!(
+                            target: "bifrost.sync.changes",
+                            account = ?account_id,
+                            scope = ?scope,
+                            timeout = ?ctx.reopen_step_wait,
+                            "deferred inventory: membership refresh timed out"
+                        );
+                        return Step::Finished;
+                    }
+                    result = link_discovered_memberships_at(
+                        current.as_ref().as_ref(), &cursors, generation,
+                    ) => result,
+                };
+                if let Err(err) = linked {
                     tracing::warn!(
                         target: "bifrost.sync.changes",
                         account = ?account_id,

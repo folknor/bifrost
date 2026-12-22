@@ -433,11 +433,12 @@ so either branch may win, and the runner's is `biased` toward cancellation on
 purpose. The guarantee is that no publication is ever partial, and no cursor advances past an item the
 consumer did not receive, so a discarded item is re-read by the next drive.
 
-**Do not**: the deferred-inventory worker's membership refresh after a
-successful establishment (`link_discovered_memberships`) does not select on
-cancellation while reading `discover_memberships`, so a wedged provider stream
-there keeps the worker alive until teardown aborts it at the deadline. The
-detach teardown tests use exactly that as their straggler.
+After a deferred inventory walk establishes a cursor, the worker refreshes
+push routing. Shutdown cancels both the wait for the refresh mutex and the
+provider read. Each listing gets `EngineConfig::reopen_step_timeout` once it
+acquires the mutex. On timeout the worker logs a warning and releases the
+walk slot so other folders can start syncing. The established cursor and
+membership batches already linked remain in place.
 
 The push reconciler shares the registry's scope lifetime and drive tokens.
 Deletion or cursor replacement releases its lease even when the provider is
@@ -819,8 +820,16 @@ one of them:
 - Receiver departure (`ChangeDelivery::depart`) retires published backfill
   batches no remaining receiver can reach, releasing their boundary waits.
   It also disturbs open establishment windows and voids their change
-  publications. Ordinary live change publications outside those windows
-  are outside the departure sweep.
+  publications. For ordinary live changes, departure releases an unread
+  checkpoint, including a checkpoint-only `Done`, when the last numbered
+  receiver eligible at send time leaves. A later subscriber starts with an
+  empty queue and cannot acknowledge that token. The durable snapshot stays
+  unchanged and [live delivery gaps](rebaseline.md#live-delivery-gaps)
+  still trigger repair for lost changes.
+
+  Once any numbered receiver reads the live token, you can acknowledge it
+  after dropping the stream. Departure then leaves the registration in place
+  so a pause still waits for that acknowledgement.
 - Supersession: a newer broadcast on the same LANE replaces the older
   one, folding its coverage claim in. A lane is one scope's changes
   stream, or one backfill partition of one scope. The shared per-scope

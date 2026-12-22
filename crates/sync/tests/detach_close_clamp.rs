@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bifrost_sync::{CheckpointStore, EngineConfig, InMemoryCheckpointStore, SyncEngine};
-use bifrost_types::{AccountFactory, AccountId, CursorScope};
+use bifrost_types::{
+    AccountFactory, AccountId, CursorScope, FolderId, MembershipScope, ScopeLifecycle,
+    ScopeLifecycleEvent,
+};
 
 async fn attach(account_id: &AccountId, stub: Arc<common::StubAccount>) -> SyncEngine {
     let engine = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::default()))
@@ -127,27 +130,36 @@ async fn a_close_that_fails_is_absorbed_without_spending_the_budget() {
     assert!(engine.account_changes_stream(&account_id).is_err());
 }
 
-/// The clamp is a FRESH budget, not the remainder of the worker deadline.
-///
-/// A straggler worker that burns the whole `detach_timeout` must not take the
-/// close budget with it: a perfectly healthy close needing one round trip would
-/// then be reported as hung and its connection abandoned on a path where nothing
-/// was wrong. The straggler here is the deferred-inventory worker, parked in the
-/// membership refresh that follows a successful inventory establishment - one of
-/// the workers `detach` actually joins, and a provider poll with no shutdown arm,
-/// so it is aborted only at the deadline. The close, which answers only after a
-/// delay of its own, still completes.
-///
-/// Two stagings that do NOT work, both established by measurement. A parked
-/// CHANGES stream: the multiplexer owns its per-scope poll tasks and retires
-/// them itself in its shutdown tail (it CANCELS their tokens - the explicit abort
-/// there is for the lifecycle task), so they are not among the workers `detach`
-/// waits on, and a first version of this test staged that way detached in 11ms.
-/// And a parked INVENTORY stream, which this test used until the fusion walk
-/// gained its shutdown arm: detach now drops that stream as soon as it cancels
-/// the slot. The elapsed assertion below is what catches either, and is why it
-/// stays.
-///
+fn folder() -> CursorScope {
+    CursorScope::Folder(FolderId("inbox".into()))
+}
+
+/// Use a folder model so a creation dispatches to the reopen listener.
+/// Its scoped establishment reads memberships under the reopen lock and
+/// stays in that dispatch until the worker deadline. A deferred inventory
+/// refresh would leave immediately on shutdown.
+async fn park_listener(
+    stub: &common::StubAccount,
+    events: tokio::sync::mpsc::Sender<ScopeLifecycleEvent>,
+) -> tokio::sync::oneshot::Receiver<tokio::time::Instant> {
+    let (probe, parked, destroyed) = common::StallProbe::install();
+    *stub.memberships_stall.lock().expect("stall lock") =
+        Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
+    events
+        .send(ScopeLifecycleEvent::Lifecycle(ScopeLifecycle::Created(
+            MembershipScope::Folder(FolderId("new".into())),
+        )))
+        .await
+        .expect("send creation");
+    tokio::time::timeout(Duration::from_secs(120), parked)
+        .await
+        .expect("the listener reaches membership discovery")
+        .expect("the parked signal is not dropped");
+    destroyed
+}
+
+/// The close still gets a full budget after the listener spends the worker
+/// deadline. Only the deadline abort can drop the parked stream.
 /// Ablation: switch the clamp to `timeout_at(deadline, ...)` on the shared
 /// worker deadline and the close is cut off before it answers - `closed` still
 /// reads 1, since that counter is bumped on entry, and `close_returned`, which
@@ -155,37 +167,15 @@ async fn a_close_that_fails_is_absorbed_without_spending_the_budget() {
 #[tokio::test(start_paused = true)]
 async fn a_slow_close_after_a_straggler_worker_still_completes() {
     let account_id = AccountId("detach-close-after-straggler".to_owned());
-    let mut stub = common::StubAccount::new(vec![
-        CursorScope::Account,
-        CursorScope::Type(bifrost_types::ObjectType::Contact),
-    ]);
-    stub.establishment = |scope| match scope {
-        CursorScope::Type(_) => bifrost_types::CursorEstablishment::EstablishViaInventory,
-        other => {
-            bifrost_types::CursorEstablishment::Ready(common::cursor_for(other, b"stub-ready"))
-        }
-    };
-    stub.inventory_hook = Some(common::establishing_inventory());
+    let mut stub = common::StubAccount::new(vec![folder()]);
+    let (events, rx) = tokio::sync::mpsc::channel(1);
+    stub.lifecycle_rx = std::sync::Mutex::new(Some(rx));
     let gate = Arc::new(tokio::sync::Notify::new());
     stub.close_gate = Some(Arc::clone(&gate));
     let stub = Arc::new(stub);
     let closed = Arc::clone(&stub.closed);
     let engine = attach(&account_id, Arc::clone(&stub)).await;
-    // Armed after attach, which walks memberships itself. Never notified: the
-    // deferred-inventory worker cannot leave its membership refresh, so the
-    // worker deadline is spent in full and the close begins with none of it left.
-    let (probe, parked, _destroyed) = common::StallProbe::install();
-    *stub.memberships_stall.lock().expect("stall lock") =
-        Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
-    // The deferred worker waits for a real subscriber before it walks anything,
-    // so the straggler does not exist until somebody subscribes.
-    let _subscriber = engine
-        .account_changes_stream(&account_id)
-        .expect("attached account has a change stream");
-    tokio::time::timeout(Duration::from_secs(120), parked)
-        .await
-        .expect("the deferred inventory worker reaches its parked membership refresh")
-        .expect("the parked signal is not dropped");
+    let destroyed = park_listener(&stub, events).await;
 
     // Release the close a beat after it is entered, so it is genuinely slow and
     // genuinely finite. `notify_waiters` only reaches a waiter already parked,
@@ -209,13 +199,11 @@ async fn a_slow_close_after_a_straggler_worker_still_completes() {
     .await
     .expect("the detach ends")
     .expect("detach succeeds");
-    let elapsed = started.elapsed();
     releasing.await.expect("the releaser does not panic");
+    let dropped = destroyed.await.expect("membership stream dropped");
     assert!(
-        elapsed >= EngineConfig::default().detach_timeout,
-        "the staging requires a worker that really is a straggler: the parked \
-         inventory worker must have been aborted at the worker deadline, so the close \
-         begins with none of that deadline left. waited {elapsed:?}"
+        dropped.duration_since(started) >= EngineConfig::default().detach_timeout,
+        "listener must spend the worker budget before close"
     );
 
     assert_eq!(
@@ -410,73 +398,18 @@ impl CheckpointStore for StallingAckStore {
 
 /// A straggler worker must not cost the ack writer its final drain.
 ///
-/// The defect this pins: `detach` handed the stream workers and the ack writer
-/// ONE deadline, so a provider stream that neither yields nor ends burnt the
-/// whole `detach_timeout` in the worker phase and `await_worker_until` then
-/// reached the writer with `remaining == 0` and aborted it IMMEDIATELY, with no
-/// drain at all. Acknowledged work the writer was carrying was thrown away by a
-/// worker that had nothing to do with it - the same "writer aborted with
-/// unpersisted work" outcome the writer-last ordering exists to prevent, reached
-/// from the other side.
-///
-/// Staging, in order:
-/// - the deferred-inventory worker establishes its scope through a normal
-///   inventory walk, then parks in the membership refresh that follows it, on a
-///   provider stream that never ends. It is one of the workers `detach` actually
-///   joins and that poll has no shutdown arm, so it is retired only by the
-///   worker deadline's abort. A parked CHANGES stream does NOT work: the
-///   multiplexer owns its per-scope poll tasks and retires them itself in its
-///   shutdown tail (cancelling their tokens; the explicit abort there is for the
-///   lifecycle task), so they are not among the workers `detach` joins and a
-///   test staged that way detaches in milliseconds. Nor, any longer, does a
-///   parked INVENTORY stream: the fusion walk polls it under the slot's shutdown
-///   token.
-/// - a consumer acknowledgement is in flight and the writer is parked INSIDE
-///   the checkpoint store when `detach` starts, which `entered` establishes.
-/// - the store is released a beat AFTER the worker deadline would have expired,
-///   so only a writer given budget of its own is still there to finish.
-///
-/// **The straggler's own staging is pinned, not assumed.** Elapsed time alone
-/// does not pin it: the store releases on its own timer at
-/// `detach_timeout + 100ms`, so an `elapsed >= detach_timeout` assertion holds
-/// even if the parked worker had gained a shutdown arm and left immediately.
-/// What is measured instead is the stalled provider stream's DESTRUCTION, taken
-/// from inside its `Drop` (`StallProbe`) rather than when this task receives the
-/// signal, since a receive is subject to scheduling delay. The memberships gate
-/// is never released, so the only thing that can destroy that stream is the
-/// worker deadline's abort, and the assertion is that it happened at least one
-/// full worker budget after `detach` began.
-///
-/// That probe already earned its keep once. This test used to park the
-/// INVENTORY stream, and giving the fusion walk its shutdown arm - exactly the
-/// change the probe was written to detect - is what failed it and forced the
-/// restaging onto the membership refresh.
-///
-/// Two ablations, two separate claims:
-/// - pass the worker phase's `deadline` to `await_ack_writer_until` instead of
-///   `writer_deadline` and the writer is aborted while parked in the store -
-///   `released` stays at 0, the cursor never lands, and the acknowledging caller
-///   gets "ack writer dropped before persisting".
-/// - give the deferred worker's membership refresh a cancellation arm, so the
-///   provider stream is dropped promptly on the slot token: the destruction-time
-///   assertion fails even though the store's own timer still holds total elapsed
-///   above the worker budget.
+/// Park the reopen listener and release the store just after the worker
+/// deadline. Sharing that deadline with the writer would abort the write.
+/// The release timer alone would account for the elapsed time, so measure
+/// the lifetime of the parked stream separately, inside its Drop.
 #[tokio::test(start_paused = true)]
 async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     let account_id = AccountId("detach-writer-drain".to_owned());
-    let mut stub = common::StubAccount::new(vec![
-        CursorScope::Account,
-        CursorScope::Type(bifrost_types::ObjectType::Contact),
-    ]);
-    stub.establishment = |scope| match scope {
-        CursorScope::Type(_) => bifrost_types::CursorEstablishment::EstablishViaInventory,
-        other => {
-            bifrost_types::CursorEstablishment::Ready(common::cursor_for(other, b"stub-ready"))
-        }
-    };
-    stub.inventory_hook = Some(common::establishing_inventory());
+    let mut stub = common::StubAccount::new(vec![folder()]);
+    let (events, rx) = tokio::sync::mpsc::channel(1);
+    stub.lifecycle_rx = std::sync::Mutex::new(Some(rx));
     stub.changes_hook = Some(Arc::new(|cursor| {
-        if cursor.scope == CursorScope::Account {
+        if cursor.scope == folder() {
             vec![bifrost_types::SyncEvent::Done(Some(
                 bifrost_types::Checkpoint::Change(common::cursor_for(&cursor.scope, ACKED_STATE)),
             ))]
@@ -503,26 +436,10 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
         .expect("attach succeeds");
     let engine = Arc::new(engine);
 
-    // Armed after attach, which walks memberships itself. Never notified: the
-    // deferred-inventory worker cannot leave its membership refresh, so the
-    // worker phase is spent in full and the ONLY thing that can destroy the
-    // provider stream is the worker deadline's abort.
-    let (probe, parked, destroyed) = common::StallProbe::install();
-    *stub.memberships_stall.lock().expect("stall lock") =
-        Some((Arc::new(tokio::sync::Notify::new()), Some(probe)));
-
-    // The deferred worker waits for a real subscriber before it walks anything,
-    // so the straggler does not exist until somebody subscribes.
     let mut subscriber = engine
         .account_changes_stream(&account_id)
         .expect("attached account has a change stream");
-    // Not "the stream was constructed" but "its tail is actually parked": the
-    // straggler must exist before detach starts, or the destruction measurement
-    // below is measuring nothing.
-    tokio::time::timeout(Duration::from_secs(120), parked)
-        .await
-        .expect("the deferred inventory worker reaches its parked membership refresh")
-        .expect("the parked signal is not dropped");
+    let destroyed = park_listener(&stub, events).await;
 
     // A real delivered publication supplies the acknowledgement token.
     let token = tokio::time::timeout(Duration::from_secs(120), async {
@@ -613,7 +530,7 @@ async fn a_straggler_worker_does_not_cost_the_ack_writer_its_drain() {
     );
 
     let persisted = store
-        .get_change_cursor(&account_id, &CursorScope::Account)
+        .get_change_cursor(&account_id, &folder())
         .await
         .expect("the store answers")
         .expect("the acknowledged cursor is durable");
