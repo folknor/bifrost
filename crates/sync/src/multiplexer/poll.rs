@@ -1,9 +1,8 @@
 //! Adaptive poll cadence.
 //!
-//! Each non-IDLE scope has its own poll interval that halves on
-//! observed change (down to a min) and doubles after five consecutive
-//! no-change ticks (up to a max). The state lives in
-//! `HashMap<CursorScope, AdaptiveCadence>` on the multiplexer.
+//! Each poll task owns its interval and quiet streak. Inbox, viewed
+//! scopes and failed polls reset both to the minimum interval and
+//! zero quiet polls. Other scopes adapt to observed cursor progress.
 
 use std::time::Duration;
 

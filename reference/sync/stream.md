@@ -750,9 +750,14 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
 - **Adaptive polling** per scope:
   `AdaptiveCadence` starts at `MultiplexerConfig::poll_initial`
   (default 60s), halves on observed change down to `poll_min`
-  (default 30s), doubles after **five** consecutive no-change
-  ticks up to `poll_max` (default 30 minutes). The pure helper is
+  (default 30s) and doubles after five consecutive quiet polls up to
+  `poll_max` (default 30 minutes). A pause or capacity deferral without
+  progress breaks the quiet streak. The pure helper for completed polls is
   `Multiplexer::updated_cadence(cur, seen_change, min, max)`.
+  Users expect mail promptly when connectivity returns. A failed drive
+  clears the quiet streak and resets the interval to `poll_min`. Recovery
+  time counts toward that interval, so the scheduled retry waits for the
+  longer of the recovery delay and `poll_min`. Server holds still apply.
   Every recovery delay in the poll loop - the `Retry` and `Reconcile` arms of
   `handle_drive_outcome` - selects on the scope token and the account shutdown
   token, so a deleted scope or a detaching account leaves immediately instead
@@ -776,8 +781,14 @@ Worker drain deadlines and writer-last ordering live in `engine::teardown`.
   several scopes for simultaneous views. Providers can use the set to
   prioritize local resources. Each newly viewed scope with a live poll
   task gets the same coalesced, admitted early turn as a provider wake.
-  A user opening a folder should get a capacity check promptly even if
-  its poll has backed off. A scope without a live poll keeps its existing
+  Users expect the open folder and Inbox to stay current even when push
+  stops. The poll task keeps both at `poll_min` with no quiet streak.
+  Clearing a view lets that scope adapt again from the minimum. A view
+  applies only in the lifecycle epoch in which you asserted it.
+  The engine uses the first mail scope in provider discovery order for
+  Inbox. This includes an account or Email cursor that covers all mail.
+  If the provider can't identify Inbox, its first mail scope still gets
+  that cadence. A scope without a live poll keeps its existing
   inventory or recovery path. The setter is ordered with cutover. Updates
   during replacement staging go to the installed provider. After cutover
   the consumer asserts the view again against the replacement topology,

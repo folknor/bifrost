@@ -73,6 +73,8 @@ struct Counts {
     noisy: AtomicUsize,
     same: AtomicUsize,
     other: AtomicUsize,
+    /// `same` as of the noisy scope's last failure.
+    same_at_failure: AtomicUsize,
 }
 
 fn keys_for(scope: &CursorScope) -> Vec<ThrottleKey> {
@@ -94,14 +96,19 @@ fn stub(counts: &Arc<Counts>, throttles: bool) -> Arc<common::StubAccount> {
     let counts = Arc::clone(counts);
     account.changes_hook = Some(Arc::new(move |cursor: &ChangeCursor| match &cursor.scope {
         CursorScope::Type(t) if *t == NOISY => {
-            // Throttle only once the observed scopes have polled, so the
-            // "they were running before the deadline" precondition rests on
-            // staging rather than on winning an admission race.
-            let ready =
-                counts.same.load(Ordering::SeqCst) > 0 && counts.other.load(Ordering::SeqCst) > 0;
+            // Throttle only once the observed scopes have polled, the held
+            // one since the last failure. All of them become due the instant
+            // a deadline expires and this stub answers with no latency, so an
+            // ungated retry could record the next deadline first every time;
+            // the preconditions and resumption must rest on staging rather
+            // than on winning that race.
+            let same = counts.same.load(Ordering::SeqCst);
+            let ready = same > counts.same_at_failure.load(Ordering::SeqCst)
+                && counts.other.load(Ordering::SeqCst) > 0;
             if !throttles || !ready {
                 return Vec::<SyncEvent<Change>>::new();
             }
+            counts.same_at_failure.store(same, Ordering::SeqCst);
             counts.noisy.fetch_add(1, Ordering::SeqCst);
             vec![SyncEvent::Terminated(stamped_throttle())]
         }

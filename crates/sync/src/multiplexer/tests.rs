@@ -139,7 +139,6 @@ async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
     let recovery = handle_drive_outcome(
         &scope,
         Ok(ChangesEvent::Terminated(error)),
-        false,
         (
             crate::types::AccountGeneration::for_test(7),
             drive_identity(),
@@ -153,7 +152,7 @@ async fn a_cancelled_scope_does_not_wait_out_its_retry_hint() {
     )
     .await;
 
-    assert_eq!(recovery.exit, Some(PollExit::Retire));
+    assert_eq!(recovery, DriveRecovery::Exit(PollExit::Retire));
     assert!(
         started.elapsed() < std::time::Duration::from_secs(600),
         "the cancelled scope must not sleep off the provider hint"
@@ -173,7 +172,6 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
     let recovery = handle_drive_outcome(
         &scope,
         Err(Error::Account(error.clone())),
-        false,
         (
             crate::types::AccountGeneration::for_test(7),
             drive_identity(),
@@ -187,7 +185,7 @@ async fn account_error_from_driver_routes_through_recovery_plan() {
     )
     .await;
 
-    assert!(recovery.exit.is_none());
+    assert_eq!(recovery, DriveRecovery::Failed);
     let request = reopen_rx.try_recv().expect("engine directive forwarded");
     assert!(matches!(
         request,
@@ -215,7 +213,6 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
             handle_drive_outcome(
                 &CursorScope::Account,
                 Err(Error::Account(error)),
-                false,
                 (
                     crate::types::AccountGeneration::for_test(7),
                     drive_identity(),
@@ -228,7 +225,6 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
                 &CancellationToken::new(),
             )
             .await
-            .exit
         }
     });
     for _ in 0..16 {
@@ -240,7 +236,7 @@ async fn shutdown_unparks_an_engine_directive_send_against_a_full_reopen_channel
         .await
         .expect("shutdown frees the send")
         .expect("task");
-    assert_eq!(exit, Some(PollExit::Retire));
+    assert_eq!(exit, DriveRecovery::Exit(PollExit::Retire));
     drop(reopen_rx);
 }
 
@@ -392,6 +388,110 @@ fn cadence_halves_on_change() {
     let next = Multiplexer::updated_cadence(cur, true, ms(100), ms(60_000));
     assert_eq!(next.interval, ms(400));
     assert_eq!(next.no_change_streak, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_cadence_failure_breaks_a_quiet_run_and_honours_the_server_wait() {
+    use crate::test_common::{StubAccount, cursor_for};
+    use bifrost_types::{RetryHint, ServerCause};
+    use tokio::time::Instant;
+
+    let scope = CursorScope::Folder(bifrost_types::FolderId("archive".into()));
+    let mut stub = StubAccount::new(vec![scope.clone()]);
+    let (tx, mut polls) = mpsc::unbounded_channel();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    stub.changes_hook = Some(Arc::new(move |_| {
+        tx.send(Instant::now()).unwrap();
+        // Five quiet polls double the interval. Fail in place of the
+        // tenth, which would otherwise double it again.
+        if count.fetch_add(1, Ordering::Relaxed) == 9 {
+            let error = AccountErrorBuilder::new(PrimaryCause::Server(ServerCause::RateLimited {
+                throttle: Default::default(),
+                retry_hint: Some(RetryHint::After(Duration::from_secs(45))),
+            }))
+            .operation(AccountOperation::SyncChanges)
+            .try_build()
+            .unwrap();
+            vec![SyncEvent::Terminated(error)]
+        } else {
+            vec![SyncEvent::Done(None)]
+        }
+    }));
+    let (mux, _events) = replacement_test_mux(stub);
+    mux.cursors.put(cursor_for(&scope, b"unchanged"));
+    let shutdown = mux.shutdown.clone();
+    let poll = tokio::spawn(mux.run());
+    let mut previous = polls.recv().await.unwrap();
+    for seconds in [
+        60, 60, 60, 60, 120, 120, 120, 120, 120, 45, 30, 30, 30, 30, 60,
+    ] {
+        let now = polls.recv().await.unwrap();
+        assert_eq!(now - previous, Duration::from_secs(seconds));
+        previous = now;
+    }
+    shutdown.cancel();
+    poll.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn poll_cadence_pins_inbox_and_live_views_until_cleared() {
+    use crate::test_common::{StubAccount, StubFactory};
+    let folder = |id: &str| CursorScope::Folder(bifrost_types::FolderId(id.into()));
+    let inbox = folder("opaque-primary");
+    let viewed = folder("opened");
+    let other = folder("other");
+    let mut account = StubAccount::new(vec![inbox.clone(), viewed.clone(), other.clone()]);
+    let counts = Arc::new(StdMutex::new(HashMap::new()));
+    account.changes_hook = Some(Arc::new({
+        let counts = Arc::clone(&counts);
+        move |cursor| {
+            *counts
+                .lock()
+                .unwrap()
+                .entry(cursor.scope.clone())
+                .or_insert(0) += 1;
+            vec![SyncEvent::Done(None)]
+        }
+    }));
+    let engine = crate::SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .build()
+        .unwrap();
+    let id = AccountId("cadence".into());
+    engine
+        .attach(
+            id.clone(),
+            Arc::new(StubFactory::queue(vec![Arc::new(account)])),
+        )
+        .await
+        .unwrap();
+    let revision = engine.topology(&id).unwrap().revision;
+    let snapshot = || {
+        let counts = counts.lock().unwrap();
+        [counts[&inbox], counts[&viewed], counts[&other]]
+    };
+    async fn tick(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+        }
+    }
+    tick(1).await;
+    assert_eq!(snapshot(), [1, 1, 1]);
+    engine
+        .set_viewed_scopes(&id, revision, std::slice::from_ref(&viewed))
+        .unwrap();
+    tick(1).await;
+    assert_eq!(snapshot(), [1, 2, 1]);
+    for _ in 0..6 {
+        tick(30).await;
+    }
+    assert_eq!(snapshot(), [7, 8, 4]);
+    engine.set_viewed_scopes(&id, revision, &[]).unwrap();
+    for _ in 0..6 {
+        tick(30).await;
+    }
+    assert_eq!(snapshot(), [13, 13, 6]);
+    engine.detach(&id).await.unwrap();
 }
 
 #[test]

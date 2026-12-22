@@ -87,6 +87,10 @@ struct RegistryState {
     /// retains the scope keeps it, because the server's wait still stands.
     /// Both producers (poll and push) consult it before admission.
     retry_not_before: HashMap<CursorScope, tokio::time::Instant>,
+    /// The provider's preferred mail scope and the poll tasks' snapshot
+    /// of the current view. A staged topology starts unviewed.
+    primary_mail: Option<CursorScope>,
+    poll_views: HashMap<CursorScope, LifecycleEpoch>,
     /// Cursor shapes of the CURRENT account model: every scope discovered or
     /// registered since the last topology replacement, which replaces it.
     /// Lifecycle creation maps a new membership through this, not through the
@@ -552,10 +556,38 @@ impl CursorRegistry {
     /// deferred to inventory, or one whose establishment failed, has none).
     pub(crate) fn note_discovered(&self, scopes: &[CursorScope]) {
         let mut guard = self.state.write().expect("poisoned");
+        // Discovery puts Inbox first. Its id can be opaque, and Gmail
+        // and JMAP cover it with an account or Email cursor instead.
+        use bifrost_types::ObjectType::Email;
+        guard.primary_mail = scopes
+            .iter()
+            .find(|scope| {
+                matches!(
+                    scope,
+                    CursorScope::Account
+                        | CursorScope::Type(Email)
+                        | CursorScope::Folder(_)
+                        | CursorScope::FolderType { ty: Email, .. }
+                )
+            })
+            .cloned();
         for scope in scopes {
             guard.model.record(scope);
             guard.reach.record(scope);
         }
+    }
+
+    pub(crate) fn set_poll_views(&self, views: HashMap<CursorScope, LifecycleEpoch>) {
+        self.state.write().expect("poisoned").poll_views = views;
+    }
+
+    pub(crate) fn poll_at_minimum(&self, scope: &CursorScope) -> bool {
+        let state = self.state.read().expect("poisoned");
+        state.primary_mail.as_ref() == Some(scope)
+            || state
+                .poll_views
+                .get(scope)
+                .is_some_and(|epoch| *epoch == self.lifecycle_epoch(scope))
     }
 
     /// Shapes of the current account model; see `RegistryState::model`.

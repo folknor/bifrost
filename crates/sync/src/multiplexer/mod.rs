@@ -772,10 +772,10 @@ async fn spawn_scope_poll_inner(
                 continue;
             }
         };
+        let finished = tokio::time::Instant::now();
         let recovered = handle_drive_outcome(
             &scope,
             outcome,
-            advanced,
             (generation.0, generation.1, drive_generation),
             &reopen_tx,
             &account_id,
@@ -785,13 +785,7 @@ async fn spawn_scope_poll_inner(
         )
         .await;
 
-        cadence = Multiplexer::updated_cadence(
-            cadence,
-            recovered.advanced,
-            config.poll_min,
-            config.poll_max,
-        );
-        if let Some(exit) = recovered.exit {
+        if let DriveRecovery::Exit(exit) = recovered {
             if exit != PollExit::Park || cursors.park_scope_for_drive(&scope, drive_generation) {
                 return exit;
             }
@@ -802,6 +796,23 @@ async fn spawn_scope_poll_inner(
             }
             continue;
         }
+        // An outage says nothing about folder activity. Users expect a
+        // prompt refresh on recovery and while watching a folder or Inbox,
+        // even after a long quiet period. Start a fresh quiet run in each
+        // case. Only this drive's progress counts, sampled under its lease.
+        cadence = if recovered == DriveRecovery::Failed || cursors.poll_at_minimum(&scope) {
+            AdaptiveCadence {
+                interval: config.poll_min,
+                no_change_streak: 0,
+            }
+        } else if recovered == DriveRecovery::Interrupted && !advanced {
+            AdaptiveCadence {
+                no_change_streak: 0,
+                ..cadence
+            }
+        } else {
+            Multiplexer::updated_cadence(cadence, advanced, config.poll_min, config.poll_max)
+        };
         if matches!(
             boundary.peek(),
             crate::cancel::BoundaryRequest::CheckpointNow
@@ -826,7 +837,13 @@ async fn spawn_scope_poll_inner(
                 continue;
             }
         }
-        next_poll = tokio::time::Instant::now() + cadence.interval;
+        // Recovery has already waited out any retry hint. Count that
+        // time toward the minimum instead of adding a second delay.
+        next_poll = if recovered == DriveRecovery::Failed {
+            finished
+        } else {
+            tokio::time::Instant::now()
+        } + cadence.interval;
         early_wake = wait_for_poll(
             &mut wake_rx,
             &account,
@@ -900,29 +917,18 @@ enum PollExit {
     Park,
 }
 
-struct DriveRecovery {
-    advanced: bool,
-    exit: Option<PollExit>,
-}
-
-/// A recovery delay cut short by detach or scope deletion. The scope is left
-/// RETIRED, never parked: shutdown and deletion do not issue terminal verdicts.
-fn retired() -> DriveRecovery {
-    DriveRecovery {
-        advanced: false,
-        exit: Some(PollExit::Retire),
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveRecovery {
+    Complete,
+    Interrupted,
+    Failed,
+    Exit(PollExit),
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_drive_outcome(
     scope: &CursorScope,
     outcome: Result<ChangesEvent, Error>,
-    // `advanced`: whether this drive moved the scope's cursor, measured by
-    // the caller while it still held the drive lease. Deliberately not
-    // re-read here - the lease is already released by the time this runs, so
-    // a concurrent push reconcile could be credited to this drive.
-    advanced: bool,
     // The generation of the incarnation the drive ran against, and the
     // driven scope's lifecycle epoch and registry incarnation, stamped on any
     // engine directive so the listener declines it once that account or that
@@ -960,29 +966,11 @@ async fn handle_drive_outcome(
                 covered_through = ?frontier.covered_through(),
                 "live continuation certified"
             );
-            DriveRecovery {
-                advanced,
-                exit: None,
-            }
+            DriveRecovery::Complete
         }
-        Ok(ChangesEvent::Done) => DriveRecovery {
-            advanced,
-            exit: None,
-        },
-        Ok(ChangesEvent::Deferred) => DriveRecovery {
-            advanced: false,
-            exit: None,
-        },
-        Ok(ChangesEvent::Stopped) => DriveRecovery {
-            advanced: false,
-            exit: Some(PollExit::Retire),
-        },
-        // Pause is a temporary park; the poll loop's boundary check picks it
-        // up at the top of the next iteration.
-        Ok(ChangesEvent::Paused) => DriveRecovery {
-            advanced,
-            exit: None,
-        },
+        Ok(ChangesEvent::Done) => DriveRecovery::Complete,
+        Ok(ChangesEvent::Deferred | ChangesEvent::Paused) => DriveRecovery::Interrupted,
+        Ok(ChangesEvent::Stopped) => DriveRecovery::Exit(PollExit::Retire),
         Ok(ChangesEvent::Terminated(error)) => {
             use crate::recovery::{RecoveryPlan, retry_delay};
             // Dispatch via `dispatch_stream_failure` so the closed `RecoveryPlan`
@@ -1006,14 +994,11 @@ async fn handle_drive_outcome(
                         crate::recovery::HINTLESS_RETRY_WAIT,
                     );
                     tokio::select! {
-                        () = shutdown.cancelled() => return retired(),
-                        () = scope_cancel.cancelled() => return retired(),
+                        () = shutdown.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
+                        () = scope_cancel.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
                         () = tokio::time::sleep(delay) => {}
                     }
-                    DriveRecovery {
-                        advanced: false,
-                        exit: None,
-                    }
+                    DriveRecovery::Failed
                 }
                 RecoveryPlan::Reconcile(advice) => {
                     // A read stream's reconcile collapses to "rerun
@@ -1029,14 +1014,11 @@ async fn handle_drive_outcome(
                         crate::recovery::HINTLESS_RETRY_WAIT,
                     );
                     tokio::select! {
-                        () = shutdown.cancelled() => return retired(),
-                        () = scope_cancel.cancelled() => return retired(),
+                        () = shutdown.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
+                        () = scope_cancel.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
                         () = tokio::time::sleep(delay) => {}
                     }
-                    DriveRecovery {
-                        advanced: false,
-                        exit: None,
-                    }
+                    DriveRecovery::Failed
                 }
                 RecoveryPlan::Engine(directive) => {
                     let directive_scope = directive.target_scope();
@@ -1065,22 +1047,19 @@ async fn handle_drive_outcome(
                     // deleted scope does not revoke it.
                     tokio::select! {
                         biased;
-                        () = shutdown.cancelled() => return retired(),
+                        () = shutdown.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
                         _ = reopen_tx.send(request) => {}
                     }
                     if account_wide {
                         // Match the reconciler's bounded handoff: avoid driving
                         // the old account while its directive is being handled.
                         tokio::select! {
-                            () = shutdown.cancelled() => return retired(),
-                            () = scope_cancel.cancelled() => return retired(),
+                            () = shutdown.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
+                            () = scope_cancel.cancelled() => return DriveRecovery::Exit(PollExit::Retire),
                             () = tokio::time::sleep(crate::recovery::REOPEN_WAIT) => {}
                         }
                     }
-                    DriveRecovery {
-                        advanced: false,
-                        exit: None,
-                    }
+                    DriveRecovery::Failed
                 }
                 RecoveryPlan::Terminal(fatal) => {
                     let err = fatal.as_ref();
@@ -1100,10 +1079,7 @@ async fn handle_drive_outcome(
                     // just said "nothing left to try", turning a terminal
                     // error into a once-per-second re-drive that
                     // re-broadcasts `Terminated` forever.
-                    DriveRecovery {
-                        advanced: false,
-                        exit: Some(PollExit::Park),
-                    }
+                    DriveRecovery::Exit(PollExit::Park)
                 }
             }
         }
@@ -1115,10 +1091,7 @@ async fn handle_drive_outcome(
                 error = %err,
                 "drive_changes_stream errored"
             );
-            DriveRecovery {
-                advanced: false,
-                exit: None,
-            }
+            DriveRecovery::Failed
         }
     }
 }

@@ -1159,8 +1159,8 @@ impl SyncEngine {
     /// Replace the scopes the user is viewing on the installed account.
     /// Pass an empty slice to clear the view. Newly viewed scopes with live
     /// poll tasks are offered an early turn under their usual admission and
-    /// capacity checks. The call records interest synchronously and needs no
-    /// Tokio runtime.
+    /// capacity checks. Polling stays at `poll_min` while the view applies.
+    /// The call records interest synchronously and needs no Tokio runtime.
     ///
     /// `revision` is the topology the view was decided against
     /// ([`Self::topology`]). A replacement clears the view and publishes
@@ -1200,6 +1200,9 @@ impl SyncEngine {
         }
         current.as_ref().as_ref().set_viewed_scopes(scopes);
         *viewed = next;
+        // Publish the same snapshot before waking polls. The view lock
+        // serializes this with the registry swap that clears both views.
+        slot.cursors.set_poll_views(viewed.clone());
         for (scope, wake) in wakes {
             wake.enqueue(&slot.scope_tokens, scope);
         }

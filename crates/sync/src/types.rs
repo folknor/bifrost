@@ -90,8 +90,8 @@ impl Default for SchedulerConfig {
 pub struct MultiplexerConfig {
     /// Initial NOOP/STATUS poll interval for non-IDLE scopes.
     pub poll_initial: Duration,
-    /// Floor on the adaptive cadence (interval halves on change-seen
-    /// down to this minimum).
+    /// Poll interval for Inbox and viewed scopes. Other scopes halve
+    /// their interval on change down to this floor and reset to it on failure.
     pub poll_min: Duration,
     /// Ceiling on the adaptive cadence (interval doubles on five
     /// consecutive no-change ticks up to this maximum).

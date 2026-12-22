@@ -935,7 +935,7 @@ async fn poll_next_event(
 /// the poll loop to park and re-enter at the top of the next iteration, which
 /// is exactly the loop that a stopping account is trying to wind down; the
 /// task only exited once something else noticed. `Stopped` is the exit signal
-/// (`DriveRecovery::exit`), so it has to come from here.
+/// (`DriveRecovery::Exit`), so it has to come from here.
 fn refused_activity_outcome(request: BoundaryRequest) -> ChangesEvent {
     match request {
         BoundaryRequest::Stop => ChangesEvent::Stopped,
