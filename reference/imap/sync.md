@@ -283,18 +283,20 @@ a position's UIDVALIDITY.
 The installed change cursor identifies the repair domain as one sticky folder
 under its UIDVALIDITY; a complete sweep replaces the consumer's membership for
 the whole folder, edges from older generations included. Composed DAV scopes
-delegate to their account. Repair runs the descending inventory on one
-EXAMINE and checks UIDVALIDITY before emitting. Sticky UIDs below UIDNEXT can
-only disappear, so when the distinct fetched count equals EXISTS, every
-member was fetched. These leave the attempt incomplete: a missing row that
-leaves a count gap, a missing UIDNEXT on a nonempty selection, a yield before
-enumeration finishes, or an entry that cannot be represented. Held cursors
-and other views are refused.
+delegate to their account. Repair checks UIDVALIDITY before emitting and
+refuses Held cursors and other views.
+
+Repair follows the [inventory handoff rules](#walks-yield-their-session) so
+opening a message or pausing between pages needn't restart a large folder.
+Sticky UIDs below the first EXAMINE's UIDNEXT can only disappear, even across
+a reselection. Repair therefore compares the distinct fetched count with the
+first EXAMINE's EXISTS. A count gap, a missing UIDNEXT on a nonempty initial
+selection or an unrepresentable entry leaves the repair incomplete.
 
 Repair pages have no positions. A complete `Done` offers a change cursor
-whose known set is exactly the repair sightings; QRESYNC and CONDSTORE keep
-the selection's MODSEQ. Basic repair uses cursor tag 6; its first successful
-live poll invalidates every surviving sighting's flags while diffing
+whose known set is exactly the repair sightings. QRESYNC and CONDSTORE keep
+the first selection's MODSEQ. Basic repair uses cursor tag 6. Its first
+successful live poll invalidates every surviving sighting's flags while diffing
 membership, then checkpoints in the Basic shape, which keeps the flag refresh
 owed across a restart without MODSEQ. A message seen only by repair and then
 expunged disappears on the next live continuation. Repair stages its cursor
@@ -308,8 +310,8 @@ A QRESYNC, CONDSTORE or Basic pass publishes nothing until its last command is
 done and its session is back in the pool. It keeps UIDs until then and builds
 each page when the stream has room (`publish_deltas`, `flush_released`). A
 consumer that hydrates the first page may need that session, and so may a
-repair walk of the folder that runs beside the pass. Held passes still publish
-with their selection leased.
+repair walk of the folder that runs beside the pass. For Held passes, see
+[retained polls](retained.md#changes).
 
 ## Inventory partition planning and redemption
 

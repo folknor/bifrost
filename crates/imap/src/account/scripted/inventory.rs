@@ -332,8 +332,26 @@ async fn an_interrupted_modseq_walk_resumes_below_its_acknowledged_band() {
 /// walk then takes it back, reselects, and finishes on its original cursor.
 #[tokio::test]
 async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
+    walk_with_queued_open(None, true).await;
+}
+
+#[tokio::test]
+async fn rebaseline_keeps_the_original_selection_across_a_queued_open() {
+    walk_with_queued_open(Some(2), true).await;
+    walk_with_queued_open(Some(2), false).await;
+    // Only two sightings for three original members. The second EXAMINE
+    // agrees with the sightings but cannot certify the original membership.
+    walk_with_queued_open(Some(3), true).await;
+}
+
+async fn walk_with_queued_open(repair_count: Option<u32>, condstore: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let caps = if condstore {
+        "IMAP4rev1 CONDSTORE"
+    } else {
+        "IMAP4rev1"
+    };
+    let (conn, mut server) = driver_pair(&preauth_greeting(caps)).await;
     let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
     let folder = crate::types::MailboxName::new("INBOX").unwrap();
     let served = std::sync::Arc::new(AtomicBool::new(false));
@@ -346,11 +364,18 @@ async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
         // The reselection after the handoff reports a newer MODSEQ, which
         // the walk's cursor must not adopt.
         let mut modseq = 10;
+        let mut count = repair_count.unwrap_or(2);
         loop {
             let line = read_line(&mut server).await;
             if line.contains("EXAMINE") || line.contains("SELECT") {
-                respond(&mut server, &format!("* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n* OK [HIGHESTMODSEQ {modseq}] modseq\r\n{} OK selected\r\n", tag_of(&line))).await;
+                let highest = if condstore {
+                    format!("* OK [HIGHESTMODSEQ {modseq}] modseq\r\n")
+                } else {
+                    String::new()
+                };
+                respond(&mut server, &format!("{SELECT_PREAMBLE}* {count} EXISTS\r\n* OK [UIDVALIDITY 5] epoch\r\n* OK [UIDNEXT 65538] next\r\n{highest}{} OK selected\r\n", tag_of(&line))).await;
                 modseq = 12;
+                count = 2;
                 continue;
             }
             assert!(line.contains("UID FETCH"), "{line}");
@@ -358,18 +383,19 @@ async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
             if let Some(seen) = first_fetch.take() {
                 seen.send(()).unwrap();
                 (&mut open_queued_seen).await.unwrap();
-            } else if fetches == 2 {
+            } else if (condstore && fetches == 2) || line.contains("UID FETCH 1 ") {
                 assert!(
                     script_served.load(Ordering::SeqCst),
                     "the walk sent its next FETCH before the queued open ran"
                 );
             }
+            let attr = if condstore { " MODSEQ (3)" } else { "" };
             let row = if line.contains(":65537 ") {
-                "* 1 FETCH (UID 65537 FLAGS (\\Seen) MODSEQ (3))\r\n"
+                format!("* 2 FETCH (UID 65537 FLAGS (\\Seen){attr})\r\n")
             } else if line.contains("UID FETCH 1 ") {
-                "* 2 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (3))\r\n"
+                format!("* 1 FETCH (UID 1 FLAGS (\\Seen){attr})\r\n")
             } else {
-                ""
+                String::new()
             };
             respond(
                 &mut server,
@@ -383,7 +409,15 @@ async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
     });
     let stream = {
         let _walk = bifrost_types::WorkClass::Backfill.enter();
-        account.inventory_stream(crate::account::folder_scope(&folder))
+        if repair_count.is_some() {
+            account.rebaseline_stream(&cursor_for(&FolderCursor::Basic {
+                uidvalidity: nz(5),
+                uidnext: crate::types::Uid::new(2),
+                known_uids: UidSet::from_numbers([1]),
+            }))
+        } else {
+            account.inventory_stream(crate::account::folder_scope(&folder))
+        }
     };
     let events = tokio::spawn(stream.collect::<Vec<_>>());
     first_fetch_seen.await.unwrap();
@@ -397,19 +431,31 @@ async fn a_backfill_walk_hands_its_only_session_to_a_queued_open() {
     served.store(true, Ordering::SeqCst);
     drop(opened);
     let events = events.await.unwrap();
-    let _server = script.await.unwrap();
+    if repair_count == Some(3) {
+        assert!(matches!(events.last(), Some(InventoryEvent::Terminated(_))));
+        let _server = script.await.unwrap();
+        return;
+    }
     let Some(InventoryEvent::Done(completion)) = events.last() else {
         panic!("the walk finished: {events:?}");
     };
+    let _server = script.await.unwrap();
     let Some(bifrost_types::Checkpoint::Change(cursor)) = completion.checkpoint.offered() else {
         panic!("a full walk ends on a change cursor");
     };
     assert_eq!(
         crate::account::envelope::decode_cursor(cursor).expect("a change cursor"),
-        crate::account::FolderCursor::Condstore {
-            uidvalidity: crate::types::UidValidity::new(5).unwrap(),
-            modseq: crate::types::ModSeq::new(10).unwrap(),
-            known_uids: crate::account::UidSet::from_numbers([1, 65537]),
+        if condstore {
+            FolderCursor::Condstore {
+                uidvalidity: nz(5),
+                modseq: crate::types::ModSeq::new(10).unwrap(),
+                known_uids: UidSet::from_numbers([1, 65537]),
+            }
+        } else {
+            FolderCursor::BasicRebase {
+                uidvalidity: nz(5),
+                known_uids: UidSet::from_numbers([1, 65537]),
+            }
         },
     );
 }

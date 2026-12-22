@@ -584,7 +584,6 @@ struct WalkSession {
     uidvalidity: crate::types::UidValidity,
     attrs: Vec<FetchAttr>,
     include_modseq: bool,
-    repairing: bool,
 }
 
 impl WalkSession {
@@ -619,11 +618,6 @@ impl WalkSession {
         window: bool,
     ) -> Result<(), InventoryError> {
         if self.conn.is_none() {
-            if self.repairing {
-                return Err(unproven_repair(
-                    "IMAP repair released its selection before enumeration finished",
-                ));
-            }
             let opened = account
                 .open_walk(
                     walk,
@@ -1005,7 +999,7 @@ async fn run_inventory(
             undelivered: UidSet::from_numbers(walked.undelivered),
         };
         let bytes_in = super::measured_bytes_in(conn.connection(), &mut previous_bytes_in);
-        let Some(generation) = retained else {
+        if retained.is_none() {
             // The last wire command is done: a one-shot walk's ordinary
             // session goes back before anything waits on the consumer.
             drop(conn);
@@ -1014,48 +1008,23 @@ async fn run_inventory(
             }
             finish_inventory(&walk, view, cursor, walked.last_page, &tx, bytes_in).await?;
             return Ok(());
-        };
-        // A retained walk keeps its lease (and with it its minting pin)
-        // through the terminal output: lease admission never waits on the
-        // gate, so holding it cannot block another lane. The terminal events
-        // are reserved first, then enqueued under the lock that withdraws
-        // generations (`RetainedSelections::commit_walk`), so a generation
-        // withdrawn while the walk waited on its consumer is never certified.
+        }
+        // Keep the minting pin through publication. Lease admission never
+        // waits, so the consumer can still open ids the walk just minted.
         let _lease = conn;
-        let checkpoint = Some(Checkpoint::Change(encode_cursor_in(
-            folder_scope(&walk.name),
-            Some(view),
-            &cursor,
-        )));
-        // Reserved together, so a channel with room for one never holds the
-        // first slot while waiting for the second.
-        let terminal = if walked.last_page.is_empty() { 1 } else { 2 };
-        let mut permits = tx
-            .reserve_many(terminal)
+        let committed = account
+            .retained
+            .finish(
+                super::retained::Pass::Inventory,
+                &walk,
+                cursor,
+                walked.last_page,
+                &tx,
+                bytes_in,
+            )
             .await
             .map_err(|_| ChannelDropped)?;
-        let final_page = if terminal == 2 { permits.next() } else { None };
-        let done = permits.next().expect("a reserved slot for Done");
-        let committed = account.retained.commit_walk(&walk.name, generation, || {
-            if let Some(permit) = final_page {
-                permit.send(batch(
-                    walked.last_page,
-                    PageBoundary::Final,
-                    checkpoint.clone(),
-                    bytes_in,
-                ));
-            }
-            done.send(SyncEvent::Done(checkpoint));
-            walk.set_cursor(cursor);
-            // The folder's readable turn starts once its baseline is out;
-            // slot rotation counts its residency from here.
-            if let Some(entry) = &walk.entry {
-                entry.record_retained_walk();
-            }
-        });
         if !committed {
-            // Unsent permits were released with the closure; the restart
-            // error has room to reach the consumer.
             return Err(InventoryError::Imap(super::stale_selection(&walk)));
         }
         return Ok(());
@@ -1110,7 +1079,6 @@ async fn run_inventory(
         uidvalidity,
         attrs,
         include_modseq,
-        repairing,
     };
     let mut ceiling = match known_ceiling {
         Some(ceiling) => ceiling,
@@ -1299,9 +1267,11 @@ async fn run_inventory(
         return Ok(());
     }
     let known_uids = UidSet::from_numbers(known);
-    // Sticky UIDs below SELECT's UIDNEXT can only disappear. Matching
-    // EXISTS proves that every UID from the selection was represented by
-    // the walk. Any expunge after its row remains in R for live replay.
+    // Even across a reselection, sticky UIDs below the original UIDNEXT
+    // can only disappear. Compare with the original EXISTS so a later
+    // arrival cannot replace a missing member and a later expunge cannot
+    // lower the count we owe. Live replay starts at the original MODSEQ,
+    // or rechecks every survivor's flags for Basic.
     if repairing && usize::try_from(selected.mailbox.exists).ok() != Some(known_uids.uid_count()) {
         return Err(unproven_repair(
             "IMAP repair did not enumerate every UID present at selection",

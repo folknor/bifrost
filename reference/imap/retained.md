@@ -39,11 +39,14 @@ Taking a lease never waits: a writer exists only once the entry is
 unpublished, so a lease of a published entry is granted at once and one that
 would queue behind a writer is refused as stale. A retained walk blocked on
 its consumer therefore delays only its own expired generation's release,
-never a hydration of an id it just emitted. A walk's terminal `Final` and
-`Done` are reserved first and enqueued under the lock that withdraws
-generations, together with the cursor, residency start and the folder's
-retained-walk record; a generation withdrawn meanwhile ends the walk with the
-stale-selection error and certifies nothing.
+never a hydration of an id it just emitted.
+
+Inventory and changes reserve room for `Final` (when needed) and `Done`
+together. Under the lock that withdraws generations,
+`RetainedSelections::finish` checks that the selection still serves this
+folder, sends the reserved events and records the cursor. If the generation
+expired, the stream reports the stale-selection error without a checkpoint.
+Only inventory starts residency and records a completed walk on the folder.
 
 ## Identity
 
@@ -126,6 +129,11 @@ live retained selection, and every wire-epoch strategy whose fresh selection
 reports UIDNOTSTICKY (even at an equal UIDVALIDITY), restart the folder the
 same way instead of computing a delta that could name the wrong messages.
 Retained polls end on `Done`, never a sticky-folder frontier.
+
+The poll releases its lease after the last command, before sending any
+changes. Hydration can share a live selection, but teardown needs every
+lease back. A stalled poll therefore leaves the session free for UNSELECT
+when a folder edit withdraws the generation.
 
 A retained selection never reads or writes the MODSEQ cache
 (`FolderWalk::without_modseq_cache`): it is keyed by wire UIDVALIDITY, which

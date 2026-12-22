@@ -172,6 +172,11 @@ struct Teardown {
     done: Arc<tokio::sync::Notify>,
 }
 
+pub(super) enum Pass {
+    Inventory,
+    Changes,
+}
+
 /// The account's retained selections.
 pub(crate) struct RetainedSelections {
     slots: usize,
@@ -823,22 +828,62 @@ impl RetainedSelections {
         })
     }
 
-    /// Commit a retained walk's terminal output: under the lock that
-    /// withdraws entries, check `generation` is still the published,
-    /// usable selection of the current incarnation of `folder`, and if so
-    /// run `commit` (which must not block: it enqueues the reserved terminal
-    /// events and records the cursor) and start the generation's readable
-    /// turn. `false` when the generation is over: nothing was published.
-    ///
-    /// A consumer takes the walk's `Done` as proof of coverage under that
-    /// generation, so a walk whose generation was withdrawn while it waited
-    /// on its consumer must not certify it afterwards; an expiry after this
-    /// commit is the ordinary end of a live baseline.
-    pub(crate) fn commit_walk(
+    /// Reserve both checkpoint events together before taking the withdrawal
+    /// lock. A generation withdrawn while the consumer was busy gets neither
+    /// event and leaves the cached cursor alone. The caller can then use the
+    /// released capacity to send the stale-selection error.
+    pub(super) async fn finish<T>(
+        &self,
+        pass: Pass,
+        walk: &super::FolderWalk,
+        cursor: super::FolderCursor,
+        last_page: Vec<T>,
+        tx: &tokio::sync::mpsc::Sender<bifrost_types::SyncEvent<T>>,
+        bytes_in: u64,
+    ) -> Result<bool, tokio::sync::mpsc::error::SendError<()>> {
+        use bifrost_types::{Checkpoint, PageBoundary, SyncEvent};
+
+        let generation = cursor.held_generation().expect("a retained cursor");
+        let checkpoint = Some(Checkpoint::Change(super::envelope::encode_cursor_in(
+            super::folder_scope(&walk.name),
+            None,
+            &cursor,
+        )));
+        let terminal = if last_page.is_empty() { 1 } else { 2 };
+        let mut permits = tx.reserve_many(terminal).await?;
+        let final_page = if terminal == 2 { permits.next() } else { None };
+        let done = permits.next().expect("a reserved slot for Done");
+        Ok(self.commit_if_current(&walk.name, generation, |held| {
+            if let Some(permit) = final_page {
+                permit.send(super::batch(
+                    last_page,
+                    PageBoundary::Final,
+                    checkpoint.clone(),
+                    bytes_in,
+                ));
+            }
+            done.send(SyncEvent::Done(checkpoint));
+            walk.set_cursor(cursor);
+            // Only a completed inventory starts the folder's readable turn.
+            if matches!(pass, Pass::Inventory) {
+                if let Some(entry) = &walk.entry {
+                    entry.record_retained_walk();
+                }
+                held.walked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(|| self.now());
+            }
+        }))
+    }
+
+    /// Check publication, usability and registry incarnation under the lock
+    /// that withdraws generations. The commit must not block.
+    pub(super) fn commit_if_current(
         &self,
         folder: &MailboxName,
         generation: HeldGeneration,
-        commit: impl FnOnce(),
+        commit: impl FnOnce(&Held),
     ) -> bool {
         let state = self.lock();
         let Some(held) = state
@@ -853,11 +898,7 @@ impl RetainedSelections {
         {
             return false;
         }
-        commit();
-        held.walked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert_with(|| self.now());
+        commit(held);
         true
     }
 

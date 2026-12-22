@@ -831,6 +831,60 @@ async fn membership_is_delivered_once_whatever_order_flags_arrive_in() {
     account.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_stalled_held_poll_releases_its_lease_and_cannot_certify_a_withdrawn_generation() {
+    use crate::account::{BATCH_ITEMS, STREAM_CAPACITY};
+
+    let server = Renumbering::new();
+    let account = account(2, &["INBOX"], &server).await;
+    let (ids, cursor) = inventory(&account, "INBOX").await;
+    let saved = crate::account::decode_cursor(&cursor).unwrap();
+    // Model enough expunges to fill the stream even after one page is
+    // taken. The last removal would share Final with the checkpoint.
+    let mut baseline = saved.clone();
+    let FolderCursor::Held { known_uids, .. } = &mut baseline else {
+        panic!("expected a retained cursor");
+    };
+    let removed = u32::try_from((STREAM_CAPACITY + 1) * BATCH_ITEMS + 1).unwrap();
+    *known_uids = UidSet::from_numbers(1..=removed + 2);
+    server.messages.lock().unwrap()[1].1 = "\\Flagged";
+    let mut stream = account.changes_stream(cursor_for(&baseline));
+    assert!(matches!(stream.next().await, Some(SyncEvent::Batch(_))));
+    assert!(matches!(
+        hydrate_flags(&account, vec![ids[0].clone()])
+            .await
+            .as_slice(),
+        [bifrost_types::ItemOutcome::Succeeded(_)]
+    ));
+    let barrier = account.retained.barrier(&inbox(), Some('/')).await;
+    assert_eq!(
+        account.retained.releasing(),
+        0,
+        "teardown waited for the poll's consumer"
+    );
+    loop {
+        match stream.next().await.expect("a terminal event") {
+            SyncEvent::Batch(page) => assert!(page.checkpoint.is_none()),
+            SyncEvent::Terminated(error) => {
+                assert_eq!(
+                    error.recovery(),
+                    &bifrost_types::RecoveryClass::Engine(
+                        bifrost_types::EngineDirective::RestartScope(crate::account::folder_scope(
+                            &inbox()
+                        ))
+                    )
+                );
+                assert!(stream.next().await.is_none());
+                break;
+            }
+            _ => panic!("a withdrawn generation cannot commit"),
+        }
+    }
+    assert_eq!(account.folders.get(&inbox()).unwrap().cursor(), Some(saved));
+    drop(barrier);
+    account.close().await.unwrap();
+}
+
 /// A hierarchy edit never waits on a lane still using the folder's retained
 /// selection: that lane may itself be waiting for the edit's caller to drain
 /// its stream. The generation still ends at once.
@@ -886,7 +940,7 @@ async fn a_withdrawn_generation_commits_no_terminal_output() {
     assert!(
         account
             .retained
-            .commit_walk(&inbox(), generation, || ran = true)
+            .commit_if_current(&inbox(), generation, |_| ran = true)
     );
     assert!(ran, "a live generation commits");
     let busy = account
@@ -899,7 +953,7 @@ async fn a_withdrawn_generation_commits_no_terminal_output() {
     assert!(
         !account
             .retained
-            .commit_walk(&inbox(), generation, || ran = true)
+            .commit_if_current(&inbox(), generation, |_| ran = true)
     );
     assert!(!ran, "a withdrawn generation commits nothing");
     // Its handles are refused at once, never queued behind the release that

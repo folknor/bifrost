@@ -1199,38 +1199,6 @@ async fn finish_changes(
     Ok(())
 }
 
-/// The at-most-`BATCH_ITEMS`-per-page guarantee holds by convention, not by
-/// construction. QRESYNC, CONDSTORE and both Basic paths use
-/// [`flush_released`], and the retained selection calls this one; a new
-/// emission loop must use one of them because the event types do not enforce a
-/// page-size limit. Only this one publishes with the session held.
-///
-/// Consolidating the three behind a `Strategy` trait was proposed and rejected:
-/// QRESYNC handles its SELECT-parse downgrade and discards the suspect
-/// connection, CONDSTORE has a fallible bounded FETCH stream but no VANISHED
-/// lane, and Basic has no change-source stream at all. A shared runner would
-/// end up owning strategy-specific wire policy. The consolidation was taken
-/// at this narrower seam instead, which is the part that is genuinely common.
-async fn flush_page(
-    tx: &tokio::sync::mpsc::Sender<SyncEvent<Change>>,
-    changes: &mut Vec<Change>,
-    connection: &crate::ImapConnection,
-    previous_bytes_in: &mut u64,
-) -> Result<(), ChangeError> {
-    if changes.len() < BATCH_ITEMS {
-        return Ok(());
-    }
-    let bytes_in = super::measured_bytes_in(connection, previous_bytes_in);
-    tx.send(batch(
-        std::mem::take(changes),
-        PageBoundary::Page,
-        None,
-        bytes_in,
-    ))
-    .await
-    .map_err(|_| ChangeError::ChannelDropped)
-}
-
 /// Publish what a pass found, once it has given its session back. A pass can
 /// cover the whole folder, so it keeps UIDs until then and each page's changes
 /// are built only when the consumer has room for them. Answers the last,
@@ -1255,8 +1223,9 @@ async fn publish_deltas(
     Ok(changes)
 }
 
-/// [`flush_page`] for a pass that already gave its session back. The first
-/// page takes the bytes it read.
+/// Every change strategy calls this after each delta, with its session
+/// or lease already returned. The event type does not enforce the
+/// `BATCH_ITEMS` limit. The first page takes the bytes the pass read.
 async fn flush_released(
     tx: &tokio::sync::mpsc::Sender<SyncEvent<Change>>,
     changes: &mut Vec<Change>,
@@ -1519,7 +1488,6 @@ async fn run_held(
     let conn = super::PooledConn::leased(&account.pool, lease);
     let connection = conn.connection();
     let mut previous_bytes_in = connection.bytes_in();
-    let held = generation;
     let live = UidSet::from_numbers(
         super::inventory::search_inventory_uids(connection, account.command_timeout()).await?,
     );
@@ -1554,12 +1522,24 @@ async fn run_held(
             }
         }
     }
+    // Another reader can lease this selection even while we hold it.
+    // Once withdrawn, though, the session cannot be unselected until the
+    // last lease ends. A folder edit should not leave a slot tied up while
+    // the consumer drains this poll.
+    let mut bytes_in = super::measured_bytes_in(connection, &mut previous_bytes_in);
+    drop(conn);
     let mut changes = Vec::with_capacity(BATCH_ITEMS);
     let mut next_flags = std::collections::BTreeMap::new();
     for uid in known_uids.iter() {
         if !observed.contains_key(&uid) {
-            changes.push(held_change(&folder, held, uidvalidity, uid, Delta::Removed));
-            flush_page(&tx, &mut changes, connection, &mut previous_bytes_in).await?;
+            changes.push(held_change(
+                &folder,
+                generation,
+                uidvalidity,
+                uid,
+                Delta::Removed,
+            ));
+            flush_released(&tx, &mut changes, &mut bytes_in).await?;
         }
     }
     let mut next_undelivered = Vec::new();
@@ -1596,8 +1576,8 @@ async fn run_held(
             (None, None) => {}
         }
         if let Some(delta) = delta {
-            changes.push(held_change(&folder, held, uidvalidity, uid, delta));
-            flush_page(&tx, &mut changes, connection, &mut previous_bytes_in).await?;
+            changes.push(held_change(&folder, generation, uidvalidity, uid, delta));
+            flush_released(&tx, &mut changes, &mut bytes_in).await?;
         }
     }
     let next = FolderCursor::Held {
@@ -1607,10 +1587,22 @@ async fn run_held(
         flags: next_flags,
         undelivered: UidSet::from_numbers(next_undelivered),
     };
-    let bytes_in = super::measured_bytes_in(connection, &mut previous_bytes_in);
-    // A Held cursor is written without a view; the account's is passed only
-    // because the encoder takes one.
-    finish_changes(walk, account.wire_view(), next, changes, tx, bytes_in, None).await
+    let committed = account
+        .retained
+        .finish(
+            super::retained::Pass::Changes,
+            &walk,
+            next,
+            changes,
+            &tx,
+            bytes_in,
+        )
+        .await
+        .map_err(|_| ChangeError::ChannelDropped)?;
+    if !committed {
+        return Err(not_sticky_restart(&folder));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
