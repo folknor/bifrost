@@ -870,6 +870,21 @@ async fn a_destroy_expunge_naming_another_message_wakes_the_folder() {
     assert!(!destroy_wakes("* VANISHED (EARLIER) 9\r\n").await);
 }
 
+/// FLAGS that a destroy's silent STORE reports for its own target are another
+/// client's change. They matter if the message stays, and only then.
+#[tokio::test]
+async fn a_failed_destroy_keeps_the_flags_its_store_reported() {
+    let row = "* 3 FETCH (UID 3 FLAGS (\\Seen))\r\n";
+    let (outcomes, woke) = destroy_storing(&[3], row, None, "* 3 EXPUNGE\r\n", None).await;
+    assert_eq!(outcomes, vec!["succeeded"]);
+    assert!(!woke, "the message is gone");
+    let refused = "TAG NO [CANNOT] refused\r\n";
+    let (_, woke) = destroy_storing(&[3], row, None, refused, None).await;
+    assert!(woke, "the message stayed");
+    let (_, woke) = destroy_storing(&[3], "", None, refused, None).await;
+    assert!(!woke, "the refusal alone is no evidence");
+}
+
 /// Without UIDPLUS the destroy falls back to a plain `EXPUNGE` once `UID
 /// SEARCH DELETED` shows no foreign UID marked. Every acknowledged plain
 /// EXPUNGE wakes the folder: a message another client marked `\Deleted` in
@@ -922,8 +937,9 @@ async fn a_move_fallback_store_row_naming_another_message_wakes_the_folder() {
 }
 
 /// The fallback's STORE succeeded and its `UID EXPUNGE` was refused: the
-/// STORE's row for another message still wakes the folder, carried out of the
-/// failed move in `MoveFallbackIncomplete`.
+/// STORE's rows still wake the folder, carried out of the failed move in
+/// `MoveFallbackIncomplete`. The one for the message of the move counts too,
+/// since the STORE was silent and the message is still there.
 #[tokio::test]
 async fn a_failed_move_fallback_keeps_its_store_rows() {
     assert!(
@@ -934,8 +950,8 @@ async fn a_failed_move_fallback_keeps_its_store_rows() {
         .await
     );
     assert!(
-        !move_fallback_wakes_on(
-            "* 3 FETCH (UID 3 FLAGS (\\Deleted))\r\n",
+        move_fallback_wakes_on(
+            "* 3 FETCH (UID 3 FLAGS (\\Seen \\Deleted))\r\n",
             "TAG NO [CANNOT] refused\r\n"
         )
         .await
@@ -1110,6 +1126,18 @@ async fn destroy_on(
     untagged: &'static str,
     probe: Option<&'static str>,
 ) -> (Vec<&'static str>, bool) {
+    destroy_storing(uids, "", deleted, untagged, probe).await
+}
+
+/// As `destroy_on`, with the STORE answered by `stored` before its tagged OK.
+/// An `untagged` that holds `TAG` is the whole answer to the expunge.
+async fn destroy_storing(
+    uids: &'static [u32],
+    stored: &'static str,
+    deleted: Option<&'static str>,
+    untagged: &'static str,
+    probe: Option<&'static str>,
+) -> (Vec<&'static str>, bool) {
     use bifrost_types::{Account, ItemOutcome, SyncEvent};
     use futures::{FutureExt, StreamExt};
 
@@ -1131,7 +1159,11 @@ async fn destroy_on(
         )).await;
         let store = read_line(&mut server).await;
         assert!(store.contains(" UID STORE "), "expected STORE, got {store}");
-        respond(&mut server, &format!("{} OK done\r\n", tag_of(&store))).await;
+        respond(
+            &mut server,
+            &format!("{stored}{} OK done\r\n", tag_of(&store)),
+        )
+        .await;
         if let Some(deleted) = deleted {
             let search = read_line(&mut server).await;
             assert!(
@@ -1153,11 +1185,12 @@ async fn destroy_on(
                 "expected UID EXPUNGE, got {expunge}"
             );
         }
-        respond(
-            &mut server,
-            &format!("{untagged}{} OK done\r\n", tag_of(&expunge)),
-        )
-        .await;
+        let answer = if untagged.contains("TAG") {
+            untagged.replace("TAG", tag_of(&expunge))
+        } else {
+            format!("{untagged}{} OK done\r\n", tag_of(&expunge))
+        };
+        respond(&mut server, &answer).await;
         if deleted.is_some() {
             let search = read_line(&mut server).await;
             assert!(

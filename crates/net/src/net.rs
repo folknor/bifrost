@@ -46,6 +46,13 @@ pub struct Net {
     pub(crate) inner: Arc<NetInner>,
 }
 
+/// What a shared [`Net`] without usable TLS trust knows.
+struct Unusable {
+    detail: String,
+    /// The shared constructor it came from, to ask again.
+    reload: fn() -> Net,
+}
+
 /// Backing state for `Net`. Kept private so the Phase 2
 /// implementation can rearrange without touching call sites.
 pub(crate) struct NetInner {
@@ -56,7 +63,7 @@ pub(crate) struct NetInner {
     pub(crate) tls: crate::tls::TlsConnector,
     /// Why this Net refuses every request: a shared Net whose TLS trust could
     /// not be loaded. See [`Net::shared_default`].
-    pub(crate) unusable: Option<String>,
+    unusable: Option<Unusable>,
     pub(crate) proxy: Arc<crate::proxy::Routing>,
     /// Crate-private wire dispatch seam. Production delegates to
     /// HTTP; unit tests install a scripted in-process dispatcher.
@@ -214,7 +221,7 @@ impl Net {
 
     // TLS trust requires separate clients, but does not partition process quota,
     // provider holds, bandwidth admission or observation.
-    fn shared_build(config: NetConfig) -> Self {
+    fn shared_build(config: NetConfig, reload: fn() -> Net) -> Self {
         static RESOURCES: OnceLock<SharedNetResources> = OnceLock::new();
         let (registry, governor, meter, holds) = RESOURCES.get_or_init(|| {
             (
@@ -225,7 +232,7 @@ impl Net {
             )
         });
         let tls = Self::build_tls(&config);
-        let mut net = Self::usable_or_refusing(config, tls, Arc::clone(registry));
+        let mut net = Self::usable_or_refusing(config, tls, Arc::clone(registry), reload);
         let inner = Arc::get_mut(&mut net.inner).expect("new Net is uniquely owned");
         inner.governor = governor.clone();
         inner.meter = Arc::clone(meter);
@@ -242,6 +249,7 @@ impl Net {
         config: NetConfig,
         tls: Result<crate::tls::TlsConnector, Error>,
         registry: Arc<BandwidthRegistry>,
+        reload: fn() -> Net,
     ) -> Self {
         let (tls, unusable) = match tls {
             Ok(tls) => (tls, None),
@@ -250,9 +258,12 @@ impl Net {
                     .platform_roots(false)
                     .build()
                     .expect("a connector without roots reads nothing"),
-                Some(match error {
-                    Error::InvalidRequest { detail, .. } => detail,
-                    other => other.to_string(),
+                Some(Unusable {
+                    detail: match error {
+                        Error::InvalidRequest { detail, .. } => detail,
+                        other => other.to_string(),
+                    },
+                    reload,
                 }),
             ),
         };
@@ -268,9 +279,9 @@ impl Net {
     pub(crate) fn check_usable(&self) -> Result<(), Error> {
         match &self.inner.unusable {
             None => Ok(()),
-            Some(detail) => Err(Error::InvalidRequest {
+            Some(unusable) => Err(Error::InvalidRequest {
                 field: "tls",
-                detail: detail.clone(),
+                detail: unusable.detail.clone(),
             }),
         }
     }
@@ -294,11 +305,14 @@ impl Net {
     ///
     /// If the platform's trust store cannot be loaded, every request on the
     /// returned `Net` fails with [`Error::InvalidRequest`] and the reason. The
-    /// next call reads the store again. `Net::new` reports it at once.
+    /// next call reads the store again, and so does attaching an account to
+    /// the returned `Net`. `Net::new` reports it at once.
     #[must_use]
     pub fn shared_default() -> Self {
         static DEFAULT: OnceLock<Net> = OnceLock::new();
-        Self::shared_in(&DEFAULT, || Net::shared_build(NetConfig::default()))
+        Self::shared_in(&DEFAULT, || {
+            Net::shared_build(NetConfig::default(), Net::shared_default)
+        })
     }
 
     /// Shared transport that accepts invalid TLS certificates.
@@ -323,7 +337,7 @@ impl Net {
                 dangerous_accept_invalid_certs: true,
                 ..NetConfig::default()
             };
-            Net::shared_build(config)
+            Net::shared_build(config, Net::shared_accepting_invalid_certs)
         })
     }
 
@@ -344,6 +358,14 @@ impl Net {
     /// `AccountNet` carrying the per-account token source, rate
     /// limits, and default retry policy.
     pub fn attach_account(&self, id: AccountId, spec: AccountSpec) -> AccountNet {
+        // An account factory keeps the Net that it was made with. Reopening
+        // the account must do after a repair, so ask for the shared one again.
+        if let Some(unusable) = &self.inner.unusable {
+            let current = (unusable.reload)();
+            if current.inner.unusable.is_none() {
+                return current.attach_account(id, spec);
+            }
+        }
         let mut registered_hosts = Vec::with_capacity(spec.hosts.len());
         for limit in &spec.hosts {
             if self.inner.governor.register(limit.clone()) {
@@ -1609,20 +1631,29 @@ mod tests {
     async fn a_shared_net_without_trust_refuses_with_the_reason_and_is_not_kept() {
         use crate::{BandwidthRegistry, Error};
         use std::sync::OnceLock;
-        let config = NetConfig {
-            proxy: Some(Default::default()),
-            ..NetConfig::default()
-        };
-        let failed = || {
+        fn config() -> NetConfig {
+            NetConfig {
+                proxy: Some(Default::default()),
+                ..NetConfig::default()
+            }
+        }
+        fn without_trust(reload: fn() -> Net) -> Net {
             Net::usable_or_refusing(
-                config.clone(),
+                config(),
                 Err(Error::InvalidRequest {
                     field: "tls",
                     detail: "no usable platform root certificate".into(),
                 }),
                 Arc::new(BandwidthRegistry::new()),
+                reload,
             )
-        };
+        }
+        fn failed() -> Net {
+            without_trust(failed)
+        }
+        fn good() -> Net {
+            Net::new(config()).unwrap()
+        }
         let slot = OnceLock::new();
         let net = Net::shared_in(&slot, failed);
         let account = net.attach_account(AccountId("no-trust".into()), AccountSpec::new(None));
@@ -1649,8 +1680,10 @@ mod tests {
             Some(Error::InvalidRequest { field: "tls", .. })
         ));
 
-        // The host was repaired.
-        let good = || Net::new(config.clone()).unwrap();
+        // The host was repaired. A factory still holds the Net that refused.
+        let reopened = without_trust(good)
+            .attach_account(AccountId("reopened".into()), AccountSpec::new(None));
+        assert!(reopened.net().check_usable().is_ok());
         let repaired = Net::shared_in(&slot, good);
         assert!(repaired.check_usable().is_ok());
         assert!(Arc::ptr_eq(

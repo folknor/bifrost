@@ -1129,13 +1129,13 @@ async fn run_folder_mutation_with(
                     fetches,
                     ..
                 } => {
-                    // The STORE succeeded before the move failed: its rows for
-                    // a message outside the move are another client's change,
-                    // whatever the move's own outcome.
+                    // The silent STORE succeeded before the move failed. Its
+                    // rows are another client's changes, those for the
+                    // messages of the move too: they are still here.
                     if let Some(uid_set) = target_batch.uid_set() {
                         account
                             .observer(folder, conn.connection())
-                            .fetches(fetches, uid_set.as_sequence_set());
+                            .silent_store(fetches, uid_set.as_sequence_set());
                     }
                     let mut copy = copy.clone();
                     // A destination whose UIDs are not sticky names no
@@ -1295,20 +1295,20 @@ async fn run_destroy_mutation_group(
         output.stopped(target_batch.into_ids());
         return Vec::new();
     }
-    let outcome = match store {
+    let observer = account.observer(folder, conn.connection());
+    let (outcome, mut rows) = match store {
         Ok(result) => {
-            // Only rows outside the operand: flags of a message about to be
-            // expunged matter to nobody.
-            account
-                .observer(folder, conn.connection())
-                .fetches(&result.fetches, uid_set.as_sequence_set());
+            // Only rows outside the operand yet. Those inside it matter for
+            // the messages that turn out to stay, below.
+            observer.fetches(&result.fetches, uid_set.as_sequence_set());
             if let Some(error) = store_permission_error(&result, operation) {
+                observer.silent_store(&result.fetches, uid_set.as_sequence_set());
                 let error = walk.error(error, super::error::ImapErrorContext::operation(operation));
                 return target_batch.settle(operation, folder, |target| {
                     target.seal(mutation_error_verdict(&error))
                 });
             }
-            StoreWireOutcome::from_store_result(&result)
+            (StoreWireOutcome::from_store_result(&result), result.fetches)
         }
         Err(err) => {
             let error = walk.error(
@@ -1339,8 +1339,19 @@ async fn run_destroy_mutation_group(
         None => Ok(std::collections::HashSet::new()),
     };
     let survivors = match expunged {
-        Ok(survivors) => survivors,
+        Ok(survivors) => {
+            // The STORE was silent, so its rows are another client's changes.
+            // They are lost with a message that is gone, and must not be with
+            // one that stays.
+            rows.retain(|row| {
+                row.uid
+                    .is_some_and(|uid| survivors.contains(&uid) || !expunge_uids.contains(&uid))
+            });
+            observer.silent_store(&rows, uid_set.as_sequence_set());
+            survivors
+        }
         Err(err) => {
+            observer.silent_store(&rows, uid_set.as_sequence_set());
             // The expunge failure applies only to the UIDs this round
             // actually marked `\Deleted`; the rest keep the STORE's own
             // verdict.

@@ -616,7 +616,9 @@ outside the command's operand, the account wakes that folder:
 - a flag `UID STORE` row with FLAGS inside the operand as well: every flag
   STORE is `.SILENT`, so the server says nothing of the command's own effect
   and such a row is another client's change. A server that echoes a silent
-  STORE anyway costs one extra `Updated` for our own change
+  STORE anyway costs one extra `Updated` for our own change. The STORE of a
+  destroy or of the no-MOVE fallback counts likewise for each target that
+  stays in the folder
 - a `UID MOVE` (or the fallback's `UID EXPUNGE`) or a destroy's `UID EXPUNGE`
   whose live VANISHED names a UID outside the operand, or that reported more
   sequence EXPUNGE frames than the operand has UIDs (an unrelated EXPUNGE

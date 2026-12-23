@@ -648,10 +648,15 @@ mod tests {
     async fn a_refusal_at_the_total_deadline_is_no_mere_timeout() {
         use straumr_http::TlsPeer;
         use straumr_tls::tls::Error as TlsError;
-        async fn send(late: DriverError) -> Error {
+        // Peer panics on a second dial, so a refusal must not be retried.
+        async fn send(late: DriverError, max_attempts: u32) -> Error {
             account(Err(late))
                 .post("https://mail.test/")
                 .without_bearer_auth()
+                .retry(crate::RetryPolicy {
+                    max_attempts,
+                    ..Default::default()
+                })
                 .send()
                 .await
                 .err()
@@ -663,16 +668,20 @@ mod tests {
             ErrorKind::ProxyAuthenticationRequired,
             ErrorKind::ProxyAuthenticationRejected,
         ] {
-            let error = send(behind(kind)).await;
+            let error = send(behind(kind), 3).await;
             assert!(
                 matches!(error.terminal(), Error::ProxyAuthentication),
                 "{error:?}"
             );
         }
         let ems = TlsError::ExtendedMasterSecretRequired;
-        let error = send(behind(ErrorKind::OriginTls).with_tls(TlsPeer::Origin, ems)).await;
+        let error = send(
+            behind(ErrorKind::OriginTls).with_tls(TlsPeer::Origin, ems),
+            3,
+        )
+        .await;
         assert!(is_extended_master_secret_required(&error), "{error:?}");
-        let error = send(behind(ErrorKind::Connect)).await;
+        let error = send(behind(ErrorKind::Connect), 1).await;
         assert!(
             matches!(error.terminal(), Error::Timeout { .. }),
             "{error:?}"

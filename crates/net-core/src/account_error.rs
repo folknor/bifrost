@@ -353,6 +353,12 @@ fn translate_with_terminal(
         Error::InvalidHeader { .. } => {
             invalid_argument(&ctx, "header", "invalid request header".to_owned())
         }
+        // About this host's trust settings, with no request text in it.
+        // Support has to tell a missing CA bundle from an unreadable one.
+        Error::InvalidRequest {
+            field: field @ "tls",
+            detail,
+        } => invalid_argument(&ctx, field, detail),
         Error::InvalidRequest { field, .. } => {
             invalid_argument(&ctx, field, "invalid request".to_owned())
         }
@@ -1200,6 +1206,28 @@ mod explicit_throttle_scope_tests {
 #[cfg(test)]
 mod safe_constructor_tests {
     use super::*;
+
+    #[test]
+    fn a_trust_failure_keeps_its_reason_for_support() {
+        let error = into_account_error(
+            Error::InvalidRequest {
+                field: "tls",
+                detail: "no usable platform root certificate".into(),
+            },
+            NetErrorContext {
+                provider: None,
+                protocol: Protocol::Jmap,
+                operation: bifrost_types::AccountOperation::SyncChanges,
+                scope: None,
+            },
+            None,
+        );
+        let shown = error.support_consented().support_text;
+        assert!(
+            shown.iter().any(|s| s.contains("no usable platform root")),
+            "{shown:?}"
+        );
+    }
 
     #[test]
     fn account_exports_withhold_constructor_and_source_prose() {

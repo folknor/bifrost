@@ -140,7 +140,9 @@ On a host whose trust store cannot be loaded (no CA bundle, an unreadable
 request and tunnel with `InvalidRequest` and the reason, where `Net::new`
 returns that error itself. A user expects the account to show the problem,
 not the client to crash. Such a `Net` is not kept: the next call reads the
-store again, so reopening the account after a repair needs no restart.
+store again, and so does attaching an account to a `Net` that refuses, for
+the factories that hold on to theirs. Reopening the account after a repair
+is enough. The reason is in the support diagnostics of the `AccountError`.
 
 JMAP attaches each account to the `Net` supplied through
 `JmapAccountFactory::with_net`, or else to `Net::shared_for_tls`. Its

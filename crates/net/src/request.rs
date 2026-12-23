@@ -1789,6 +1789,11 @@ fn status_error_is_replayable(status: StatusCode, replayable: bool) -> bool {
 /// A variant carrying no transmission evidence is not replayable here:
 /// `InvalidRequest` and the rest are local failures a retry cannot fix.
 pub(crate) fn transport_error_is_replayable(error: &Error, idempotent: bool) -> bool {
+    // The peer refuses every handshake alike. A retry would only delay the
+    // reason, or lose it to the deadline.
+    if crate::is_extended_master_secret_required(error) {
+        return false;
+    }
     let state = match error {
         Error::Network {
             transmission_state, ..
