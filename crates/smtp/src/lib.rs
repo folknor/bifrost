@@ -45,7 +45,7 @@
 //! [Tokio 1.x]: https://docs.rs/tokio/1
 //! [DKIM]: https://datatracker.ietf.org/doc/html/rfc6376
 
-#![doc(html_root_url = "https://docs.rs/bifrost-smtp/0.1.0")]
+#![doc(html_root_url = "https://docs.rs/bifrost-smtp/0.2.0")]
 #![forbid(unsafe_code)]
 #![deny(
     unreachable_pub,

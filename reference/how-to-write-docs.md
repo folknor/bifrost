@@ -4,7 +4,7 @@ House rules for prose in `docs/` and `reference/`. Read this before editing
 either tree. The rules started from the Vercel writing guidelines
 (vercel-labs/writing-guidelines, `command.md`), but every rule bifrost keeps
 is stated here, so this file stands alone: a Vercel rule not written here
-does not apply. Where this file and AGENTS.md disagree, AGENTS.md wins.
+does not apply. Where this file and `AGENTS.md` disagree, `AGENTS.md` wins.
 
 ## Know which page you are writing
 
@@ -15,7 +15,8 @@ Each page does one job. Decide which before writing:
   quotable, organized by surface (trait, method, type, cursor tag).
 - **Conceptual**: the reader wants the model. Explain it so they could teach
   it back; examples welcome.
-- **Troubleshooting**: the reader hit a refusal. Name the cause, then the fix.
+- **Troubleshooting**: the reader hit a refusal. Name the cause, then the
+  fix.
 
 Title a page by the reader's question, not the engineer's name for the
 feature, and give it a goal you could test ("configure", "explain",
@@ -32,6 +33,8 @@ with one line each, and holds only the contracts every subsystem shares.
 
 ## Open every page and section with a summary
 
+Orient the reader before dropping into details:
+
 - The page opens with one paragraph saying what it covers and where the
   detailed parts live.
 - Every `##` and `###` section opens with a sentence that says what the
@@ -42,11 +45,13 @@ with one line each, and holds only the contracts every subsystem shares.
 
 ## Voice
 
+Write directly and literally, naming the actor and the action:
+
 - Address the reader as `you`, never "the user" or "one". "The user" is
   fine when it names the end user of ratatoskr, as the product yardstick
   does.
-- Active voice. Test: append "by monkeys". If the sentence still parses, it's
-  passive; name who does the thing (usually the crate, the server, the
+- Active voice. Test: append "by monkeys". If the sentence still parses, it
+  is passive; name who does the thing (usually the crate, the server, the
   engine, or you).
 - Imperative for steps: "Run `brokkr check`", not "You will need to run".
 - Contractions are fine (`can't`, `doesn't`, `you'll`).
@@ -63,8 +68,10 @@ with one line each, and holds only the contracts every subsystem shares.
 
 ## Sentences and paragraphs
 
+Keep sentences short and paragraphs focused on one idea:
+
 - Aim for sentences under 20 words. Long technical rules can run longer, but
-  if you have to reread one, split it: name the subject, the action and the
+  if you have to reread one, split it: name the subject, the action, and the
   consequence.
 - No pronouns reaching back several sentences. Repeat the noun.
 - No stop-start fragments splitting one idea ("It refuses. This is
@@ -76,9 +83,11 @@ with one line each, and holds only the contracts every subsystem shares.
 - Paragraphs of two to four sentences, one idea each. A paragraph past five
   sentences is either two paragraphs or a list.
 - Three or more parallel items in a sentence become a list.
-- Don't say the same thing twice ("never bites, so it never refuses").
+- Don't say the same thing twice ("never triggers, so it never refuses").
 
 ## Words
+
+Cut filler, vague quantifiers, and subjective difficulty labels:
 
 - Banned as descriptions of reader effort: `easy`, `simple`, `quick`,
   `simply`.
@@ -96,7 +105,7 @@ with one line each, and holds only the contracts every subsystem shares.
   budget of `4 x 1024 x 1024` bytes.
 - No all-caps emphasis. Bold is for a list item's term or a critical fact,
   never for tone; reaching for bold means the sentence is weak.
-- Inline code for paths, file extensions, identifiers, keys and short
+- Inline code for paths, file extensions, identifiers, keys, and short
   snippets: anything that would look wrong outside a monospace font.
 
 ## Say each fact once
@@ -113,23 +122,27 @@ point names it and links, it doesn't restate the conditions.
 
 ## Earn every detail
 
+Keep durable docs focused on the current contract and the reasons behind it:
+
 - A document states the current contract. Dated history ("this changed",
   "used to", "this paragraph said X until...", "landed in commit abc"),
-  review-round narration and deferred work belong in git history and
+  review-round narration, and deferred work belong in git history and
   `notes/`, not in `docs/` or `reference/`.
 - The reason for a contract stays: the product-yardstick choice and the
   user expectation that settled it, or the failure mode a rule prevents.
   How the project arrived at it goes.
-- Cut a number, name or implementation detail if a more general phrasing
+- Cut a number, name, or implementation detail if a more general phrasing
   wouldn't change what the reader understands or does.
 - Internal type and function names belong in `reference/` when a reader
   changing the code needs them, and nowhere in `docs/`.
-- `docs/` doesn't send readers to AGENTS.md or CLAUDE.md. Write the context
-  in.
+- `docs/` doesn't send readers to `AGENTS.md` or `CLAUDE.md`. Write the
+  context in.
 - A limit or behavior that is unverified against a live server says so, in
   one clause, at the rule it qualifies.
 
 ## Citations
+
+Cite specifications and code symbols in a form that does not drift:
 
 - Cite an RFC by number and section ("RFC 8984 section 1.4.6").
 - Never cite a `notes/` document or a findings-entry id. Carry the context
@@ -138,9 +151,11 @@ point names it and links, it doesn't restate the conditions.
 
 ## Headings
 
+Treat headings as stable navigation and citation targets:
+
 - Sentence case: "Cursor envelope versions", not "Cursor Envelope Versions".
 - Descriptive, so a reader can guess the content: never `Overview`, `Notes`,
-  `Caveats` alone.
+  or `Caveats` alone.
 - A heading quoted elsewhere is an interface. Code comments and other docs
   cite sections by heading text (`reference/sync/stream.md` "Identity
   generations"). Before renaming or moving one, run `rg -n "<file>.md"`
@@ -155,6 +170,8 @@ point names it and links, it doesn't restate the conditions.
 
 ## Lists
 
+Keep list punctuation and structure consistent:
+
 - Introduce a list with a colon.
 - Bulleted for unordered, numbered for sequences.
 - `- **Term**: description` for definition-style lists.
@@ -162,6 +179,8 @@ point names it and links, it doesn't restate the conditions.
   Don't mix the two in one list.
 
 ## Code blocks and examples
+
+Keep every code block short, labeled, and introduced in prose:
 
 - Every block has a language tag (`rust`, `toml`, `text`, `sh`).
 - Introduce every block in prose: what it shows and why it's there.
@@ -174,11 +193,15 @@ point names it and links, it doesn't restate the conditions.
 
 ## Links and source layout
 
-- Link text names the destination; never a bare URL, `here` or `link`.
+Keep links descriptive and vertical spacing minimal:
+
+- Link text names the destination; never a bare URL, `here`, or `link`.
 - One blank line before a heading and around a code block; no `---` rules
   between sections and no extra blank lines.
 
 ## Refusal tables
+
+Format refusal tables so a reader can act on them immediately:
 
 - Columns: the error kind or message key, the cause, the fix.
 - The fix is an action the reader can take, imperative.
@@ -187,14 +210,18 @@ point names it and links, it doesn't restate the conditions.
 
 ## Typography and wrapping
 
+Keep source files plain ASCII and wrapped for terminal and diff reading:
+
 - Files stay ASCII: no curly quotes, no ellipsis character, no
-  non-breaking spaces, no em or en dashes. Those are gremlins under
-  AGENTS.md. Check with `rg -n "[^\x00-\x7F]" FILE`.
-- A hyphen as punctuation is a gremlin of the same kind. Use a colon, comma
+  non-breaking spaces, and no em or en dashes. Those are gremlins under
+  `AGENTS.md`. Check with `rg -n "[^\x00-\x7F]" FILE`.
+- A hyphen as punctuation is a gremlin of the same kind. Use a colon, comma,
   or period.
 - Hard-wrap prose at about 78 columns.
 
 ## Before you commit a rewrite
+
+Verify these four checks before committing a documentation rewrite:
 
 1. In a prose rewrite, every technical claim survived: reword, don't
    re-derive. A claim that changes is a factual correction or a retirement,

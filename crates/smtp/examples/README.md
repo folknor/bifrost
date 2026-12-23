@@ -1,37 +1,62 @@
-# Bifrost SMTP Examples
+# Bifrost SMTP examples
 
-This folder contains examples showing how to use Bifrost SMTP in your own projects.
-The sync examples need no crate features. The async examples require the
-`tokio` feature. TLS is always provided by straumr-tls, and SMTP/LMTP transports
-always use connection pooling.
+This directory contains runnable examples for `bifrost-smtp`. The
+message-builder, synchronous SMTP, and LMTP examples compile with default
+crate features; the async Tokio examples require the `tokio` feature. TLS
+runs on `straumr-tls` with the operating system certificate store, and all
+SMTP and LMTP transports use connection pooling.
 
 ## Message builder examples
 
-- [basic_html.rs] - Create an HTML email.
+Build an RFC 5322 / MIME message without opening a network connection:
+
+- [basic_html.rs]: build a multipart/alternative message with plain-text and
+  HTML bodies and print the formatted bytes to stdout.
 
 ## SMTP examples
 
-- [smtp.rs] - Send through a local SMTP daemon on port 25.
-- [smtp_tls.rs] - Send through a TLS-wrapped SMTP submission server with password auth.
-- [smtp_starttls.rs] - Send through a STARTTLS SMTP submission server with password auth.
-- [smtp_oauth2.rs] - Send through a STARTTLS SMTP submission server with OAuth2 bearer-token auth.
-- [smtp_selfsigned.rs] - Send through a TLS-wrapped SMTP server with a custom root certificate.
-- [autoconfigure.rs] - Probe TLS-wrapped, STARTTLS, and plaintext connection modes for one host.
+Send through blocking `SmtpTransport` connections:
+
+- [smtp.rs]: send through a local unencrypted SMTP daemon on port 25.
+- [smtp_tls.rs]: send through a TLS-wrapped SMTP submission server with
+  password authentication.
+- [smtp_starttls.rs]: send through a STARTTLS SMTP submission server with
+  password authentication.
+- [smtp_oauth2.rs]: send through a STARTTLS SMTP submission server with
+  OAuth2 bearer-token authentication.
+- [smtp_selfsigned.rs]: send through a TLS-wrapped SMTP server on port 465
+  using a custom PEM root certificate from `certificate.pem`.
+- [autoconfigure.rs]: take an SMTP host as a command-line argument and probe
+  TLS-wrapped, STARTTLS, and plaintext connection modes with
+  `test_connection()`.
 
 ## Async Tokio examples
 
-- [tokio_smtp_tls.rs] - Async TLS-wrapped SMTP submission.
-- [tokio_smtp_starttls.rs] - Async STARTTLS SMTP submission.
+Send through `AsyncSmtpTransport` with `--features tokio`:
+
+- [tokio_smtp_tls.rs]: async TLS-wrapped SMTP submission with password
+  authentication.
+- [tokio_smtp_starttls.rs]: async STARTTLS SMTP submission with password
+  authentication.
 
 ## LMTP examples
 
-- [lmtp.rs] - Send through a local LMTP TCP listener on port 24 and inspect one response per recipient.
+Deliver through `LmtpTransport` and inspect per-recipient replies:
 
-The examples use placeholder relay names and credentials. Replace them with
-values from your SMTP provider or local mail server before running them.
-For error handling, SMTP reply failures carry the full server response through
-`transport::smtp::Error::smtp_response()`, with helpers for the status code and
-enhanced status code.
+- [lmtp.rs]: send to two recipients through a local LMTP TCP listener on
+  port 24 and print the per-recipient responses.
+
+## Running and error handling
+
+Replace the placeholder relay hostnames, addresses, and credentials in the
+transport examples with values for your mail server before running them. Run
+a synchronous example with `cargo run -p bifrost-smtp --example smtp_tls`,
+or an async example with
+`cargo run -p bifrost-smtp --example tokio_smtp_tls --features tokio`.
+
+For error handling, SMTP reply failures expose the server response through
+`transport::smtp::Error::smtp_response()`, alongside `status()` for the SMTP
+status code and `enhanced_status_code()` for the RFC 3463 enhanced code.
 
 [basic_html.rs]: ./basic_html.rs
 [smtp.rs]: ./smtp.rs

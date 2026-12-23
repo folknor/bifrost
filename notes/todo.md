@@ -348,6 +348,34 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
+### Documentation pass before 0.2.0, 2026-12-23
+
+Reported by an agent that reviewed the README and process docs. Nobody has
+verified any of these. The passes over the other `reference/` pages did not
+finish, so those pages are unreviewed.
+
+- **`bifrost-jmap` exports nothing under its default features.** `default` in
+  `crates/jmap/Cargo.toml` leaves out `sync`, and `#[cfg(feature = "sync")]
+  pub mod sync` is reported as the only public item in the crate, so `cargo
+  add bifrost-jmap` gives an empty crate.
+- **The `bifrost-smtp` crate docs leave out two features**: the default
+  `account-error`, which gates `submission`, and `test-support`.
+- **Wrong RFC in the `Quota/query` test comment.**
+  `crates/jmap/src/quota/query/wire_tests.rs` cites RFC 9404. JMAP Quotas is
+  RFC 9425.
+- **Wrong RFC in the `AddressBook` doc comment.**
+  `crates/jmap/src/address_book/mod.rs` cites RFC 8887. It is RFC 9610.
+- **`crates/smtp/Cargo.toml` lists every example except `basic_html`.** Cargo
+  finds it anyway, so only the list is inconsistent.
+- **AGENTS.md has gaps.** "Crates present" leaves out `bifrost-types`,
+  `bifrost-types-macros`, `bifrost-dav-core` and `bifrost-sync`. "Async-only
+  (no maybe_async, no blocking)" contradicts the blocking SMTP transports.
+  The reference list leaves out `reference/types.md`.
+- **There is no `docs/` directory**, though AGENTS.md and
+  `reference/how-to-write-docs.md` describe it as a standing folder.
+- **The README's getting-started example was never compiled.** The agent
+  checked it by reading the source.
+
 ## Coverage gaps from the October 2026 hunt
 
 Not findings; areas the hunt did not reach in depth, for the next pass.

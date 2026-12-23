@@ -19,7 +19,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0 OR MIT"
@@ -32,16 +32,16 @@ authors = ["folk@folk.wtf"]
 # so publishing strips them and test-only edges never constrain the publish
 # order. A leaf crate no member depends on has no entry (cargo rejects an
 # unused workspace dependency).
-bifrost-caldav = { path = "crates/caldav", version = "0.1.0" }
-bifrost-carddav = { path = "crates/carddav", version = "0.1.0" }
-bifrost-dav-core = { path = "crates/dav-core", version = "0.1.0" }
-bifrost-mime = { path = "crates/mime", version = "0.1.0" }
-bifrost-net = { path = "crates/net", version = "0.1.0" }
-bifrost-net-core = { path = "crates/net-core", version = "0.1.0" }
-bifrost-sasl = { path = "crates/sasl", version = "0.1.0" }
-bifrost-smtp = { path = "crates/smtp", version = "0.1.0" }
-bifrost-types = { path = "crates/types", version = "0.1.0" }
-bifrost-types-macros = { path = "crates/types-macros", version = "0.1.0" }
+bifrost-caldav = { path = "crates/caldav", version = "0.2.0" }
+bifrost-carddav = { path = "crates/carddav", version = "0.2.0" }
+bifrost-dav-core = { path = "crates/dav-core", version = "0.2.0" }
+bifrost-mime = { path = "crates/mime", version = "0.2.0" }
+bifrost-net = { path = "crates/net", version = "0.2.0" }
+bifrost-net-core = { path = "crates/net-core", version = "0.2.0" }
+bifrost-sasl = { path = "crates/sasl", version = "0.2.0" }
+bifrost-smtp = { path = "crates/smtp", version = "0.2.0" }
+bifrost-types = { path = "crates/types", version = "0.2.0" }
+bifrost-types-macros = { path = "crates/types-macros", version = "0.2.0" }
 
 # Async runtime
 tokio = { version = "1.47", default-features = false }

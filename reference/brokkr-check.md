@@ -1,109 +1,115 @@
 # brokkr check: what makes it fast, and what keeps it fast
 
-How `brokkr check` spends its wall time in this workspace, the shape of the
-configuration that keeps it short, and the rules that stop it growing back.
-The sweeps themselves, and what each one covers, are listed in `AGENTS.md`;
-`brokkr man sweeps` and `brokkr man test-lanes` are the authority on the tool.
+This page records how `brokkr check` spends its wall time in this workspace,
+why `brokkr.toml` configures the test profile and sweeps as it does, and the
+rules that prevent test wall time from growing back. The sweeps themselves
+and their coverage live in `AGENTS.md`; `brokkr man sweeps` and
+`brokkr man test-lanes` are the authority on the tool.
 
 ## Measurements
 
-Warm runs on one host (`plantasjen`), from `brokkr check-history` and
-`brokkr check --timings`, 2026-12-03:
+Warm runs on one host (`plantasjen`), recorded from `brokkr check-history`
+and `brokkr check --timings` on 2026-12-03:
 
-| | before | after |
+| Metric | Before | After |
 |---|---|---|
-| warm `brokkr check` | 2m09s | 17.2s |
-| test phase | 1m58s | 13.7s |
-| clippy phase | 2.6s | 2.5s |
-| test executions | 22603 | 22603 |
-| slowest test | 5.002s | 0.88s |
+| Warm `brokkr check` | 2m09s | 17.2s |
+| Test phase | 1m58s | 13.7s |
+| Clippy phase | 2.6s | 2.5s |
+| Test executions | 22603 | 22603 |
+| Slowest test | 5.002s | 0.88s |
 
 The warm check is almost entirely the test phase. Compilation only matters
-after an edit, and this workspace has no build script, so nothing rebuilds
-on a no-edit run.
+after an edit, and this workspace has no build scripts (`build.rs`), so
+nothing rebuilds on a no-edit run.
 
 Re-measure with `brokkr check --timings` on a warm tree and compare against
-`brokkr check-history`. `scripts/timing_by_sweep.py` sums a saved `--timings`
-output by sweep and lists every test over one second.
+`brokkr check-history`. `scripts/timing_by_sweep.py` sums a saved
+`--timings` output by sweep and lists every test at or above 1s.
 
 ## Where the time went
 
-Two causes, both in the test phase.
+Two causes accounted for the pre-fix wall time, both in the test phase.
 
-**Tests waiting out real budgets.** Five tests each ran for exactly 5.002s,
-in both the `workspace` and `install-shape` sweeps: half of all test time.
-None of them was exercising a timeout. Each one left something alive that a
-teardown waits for, and the teardown's budget expired instead:
+**Tests waiting out real budgets.** Five tests each ran for 5.002s in both
+the `workspace` and `install-shape` sweeps, accounting for half of all test
+time. None of them tested a timeout. Each left a handle or peer alive that
+teardown waited on, so the teardown budget expired instead:
 
-- three `bifrost-sync` reattach tests kept a `WriterHandle` across `detach`,
-  holding the ack writer's request channel open until its `detach_timeout`;
-- an IMAP driver test kept the connection handle alive, so the driver never
-  exited and `finish_or_abort` hit `LOGOUT_DRAIN_TIMEOUT`;
-- an IMAP search test's scripted server never answered LOGOUT, so the
-  driver's drain ran to the same timeout.
+- Three `bifrost-sync` reattach tests kept a `WriterHandle` across `detach`,
+  holding the ack writer's request channel open until `detach_timeout`.
+- An IMAP driver test kept the connection handle alive, so the driver never
+  exited and `finish_or_abort` waited for `LOGOUT_DRAIN_TIMEOUT`.
+- An IMAP search test's scripted server never answered `LOGOUT`, so the
+  driver drain waited for `LOGOUT_DRAIN_TIMEOUT`.
 
 **Serial execution.** With no test profile, brokkr runs every plain libtest
-lane with `--test-threads=1`, so all 22603 executions ran one at a time.
+lane with `--test-threads=1`, so all 22603 test executions ran one at a time.
 
 ## The configuration
 
-`[test] default_profile = "edit"` names every `[[check]]` entry and sets
-`test_threads = 0`, so tests run concurrently inside each test binary.
-Binaries within a sweep, and sweeps, still run one after another.
+`[test] default_profile = "edit"` in `brokkr.toml` names every `[[check]]`
+entry and sets `test_threads = 0`, so tests run concurrently inside each
+test binary. Binaries within a sweep, and sweeps themselves, still run one
+after another.
 
-`parallel` lanes, which also run binaries concurrently, were considered and
-rejected. A `parallel` lane has no doctest pass of its own. Replacing it with
-a `doc_only` entry runs `cargo test --doc`, which overrides a manifest's
-`doctest = false` and makes brokkr refuse forwarded target selectors such as
+`parallel` lanes, which also run binaries concurrently, are not used. A
+`parallel` lane has no doctest pass of its own. Pairing it with a `doc_only`
+entry runs `cargo test --doc`, which overrides a manifest's `doctest = false`
+and makes brokkr refuse forwarded target selectors such as
 `brokkr check -p bifrost-net -- --test auth_single_flight`. A
 `certifies = "complete"` default profile derives exact doctest carriers but
 refuses `-p` and forwarded test arguments. Plain lanes keep doctests inline
 under `[test] doctests = true`, honouring each manifest, and keep both
-commands working. Revisit this if the serial tail across binaries becomes the
-cost: the measurement to take is each sweep's wall time against its slowest
+commands working. Revisit this if the serial tail across binaries becomes
+the dominant cost by measuring each sweep's wall time against its slowest
 binary.
 
 Entries that select different packages with each package's own features fold
-into one `feature_unification = "package"` entry (`no-default`,
-`sync-pim-off-and-smtp-tokio`): brokkr runs entries strictly one after
-another, and package mode already gives each package its own resolution.
+into one `feature_unification = "package"` entry (`no-default` and
+`sync-pim-off-and-smtp-tokio`). Brokkr runs entries strictly one after
+another, and package mode already resolves each package independently.
 Entries over the same package with different features cannot fold. Use
-package-qualified feature tokens in a fold, so a token cannot reach a
-package that happens to define a feature of the same name.
+package-qualified feature tokens in a folded entry so a token cannot enable
+a same-named feature on another package in that entry.
 
-An optimized test profile was not adopted: after the fixes above, no test
-spends long enough in CPU work for it to pay.
+An optimized test profile is not enabled because no test spends enough time
+in CPU work for optimization to pay back its compile cost.
 
 ## Rules that keep it fast
 
-- **A test never waits out a real timer to pass.** A test that expects a
-  teardown or drain to finish on its own bounds it well inside the budget
-  and fails on expiry: the sync reattach fixture's `detach_promptly` under a
-  one-hour `detach_timeout`, the recovery attribution tests' `detach_promptly`
-  under the default one, the IMAP tests' join of the driver task under a
-  bound shorter than `LOGOUT_DRAIN_TIMEOUT`. A test that is about a deadline
-  runs on a paused tokio clock (`start_paused = true`) and asserts the expiry
-  outcome. The deferred inventory fusion test in
-  `crates/sync/tests/scheduler_admission.rs` uses a paused clock and checks
-  that the worker reaches the admission queue before releasing the held
-  permit. Nothing enforces this rule mechanically: a grep can find
-  `std::thread::sleep`, but none of the five cases above slept, they waited
-  on a production timeout. The enforcement is the slowest-tests list in
-  `--timings`; a test near a whole number of seconds is the signature.
-- **A test is safe to run beside the others in its binary.** Since
-  `test_threads = 0`, a test that mutates process-global state (a registry, a
-  shared `Net` resource or meter) uses keys no other test uses. A test that
-  needs tasks to meet in a window uses a paused clock, not a real sleep: the
-  `bifrost-net` single-flight tests raced on a 50ms real window before they
-  moved to one.
-- **The default profile lists every sweep.** An entry missing from
-  `[test.profiles.edit] sweeps` is silently never run. The `profile-sweeps`
-  `[[script_check]]` (`scripts/check_profile_sweeps.py`) fails the check
-  unless the list equals the `[[check]]` names in order.
-- **Read-only script checks run in the background stage**, so they never sit
-  in series ahead of clippy.
-- **No build script prints a value that changes per commit or per run.**
-  `cargo:rustc-env` reaches every target of its package and recompiles it and
-  everything downstream on every check. There are no build scripts today;
-  read build identity with `option_env!` at an executable entry point if one
-  is ever needed.
+Follow these rules when adding tests, sweeps, or scripts to the workspace:
+
+- **Never wait out a real timer to pass a test.** A test that expects a
+  teardown or drain to finish on its own bounds it well inside the
+  production budget and fails on expiry: the sync reattach fixture calls
+  `detach_promptly` under a one-hour `detach_timeout`, the recovery
+  attribution tests call `detach_promptly` under the default timeout, and
+  the IMAP driver and search tests join the driver task under
+  `LOGOUT_DRAIN_TIMEOUT / 2`. A test that exercises a deadline runs on a
+  paused Tokio clock (`start_paused = true`) and asserts the expiry outcome.
+  For example, `deferred_inventory_fusion_waits_for_its_admission` in
+  `crates/sync/tests/scheduler_admission.rs` runs with `start_paused = true`
+  and checks that the worker reaches the admission queue before releasing
+  the held permit. Nothing enforces this rule mechanically (a grep finds
+  `std::thread::sleep`, not a production timeout). Check the slowest-tests
+  list in `--timings`: a test near a whole number of seconds is the
+  signature.
+- **Make every test safe to run concurrently in its binary.** Because
+  `test_threads = 0`, any test that mutates process-global state (a
+  registry, a shared `Net` resource, or a meter) uses keys no other test
+  uses. A test that needs concurrent tasks to meet in a window uses a paused
+  clock instead of a real sleep: `crates/net/tests/auth_single_flight.rs`
+  uses `start_paused = true` instead of a 50 ms wall-clock window.
+- **Keep the default profile's sweep list complete.** An entry missing from
+  `[test.profiles.edit] sweeps` is silently skipped. The `profile-sweeps`
+  `[[script_check]]` (`scripts/check_profile_sweeps.py`) fails `brokkr check`
+  unless `sweeps` equals the `[[check]]` names in order.
+- **Run read-only script checks in the background stage.** Setting
+  `stage = "background"` keeps script checks (`http-free` and
+  `profile-sweeps`) from running in series ahead of clippy.
+- **Never emit per-commit or per-run values from a build script.**
+  `cargo:rustc-env` reaches every target of its package and recompiles that
+  package and everything downstream on every check. The workspace has no
+  build scripts; if build identity is ever needed, read it with `option_env!`
+  at an executable entry point.
