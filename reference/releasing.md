@@ -11,9 +11,7 @@ number covering every published crate.
    start a fresh empty `Unreleased` above it.
 3. Run `brokkr check` and commit the bump on `main`.
 4. Publish the crates to crates.io in dependency order (a crate is published
-   only after everything it depends on). The straumr crates are path
-   dependencies on a sibling checkout with a version beside the path, so the
-   straumr versions the root `Cargo.toml` names must be on crates.io first.
+   only after everything it depends on).
 5. Tag the commit that was published, annotated, as `v<version>`, and push the
    tag: `git tag -a v<version> -m "bifrost <version>"`, then
    `git push origin v<version>`.

@@ -510,7 +510,7 @@ mod tests {
             .platform_roots(false)
             .build()
             .unwrap()
-            .client_config("mail_internal.example", &[])
+            .client_config("mail-.example", &[])
             .err()
             .expect("not a reference name");
         let text = cause.to_string();
@@ -519,7 +519,7 @@ mod tests {
             io::Error::other(cause),
         )));
         let error = account
-            .get("https://mail_internal.example/")
+            .get("https://mail-.example/")
             .without_bearer_auth()
             .retry(crate::RetryPolicy {
                 max_attempts: 3,
@@ -831,14 +831,24 @@ mod tests {
     }
 
     impl straumr_http::ForwardProxy for RejectingProxy {
-        fn authorization(&self, _: &Method, _: &str) -> Option<http::HeaderValue> {
-            Some(http::HeaderValue::from_static("Basic proxy"))
+        fn authorize(
+            self: Box<Self>,
+            _: &Method,
+            _: &str,
+        ) -> straumr_http::Result<straumr_http::PreparedForward> {
+            Ok(straumr_http::PreparedForward {
+                header: Some(http::HeaderValue::from_static("Basic proxy")),
+                exchange: self,
+            })
         }
+    }
+
+    impl straumr_http::ForwardExchange for RejectingProxy {
         fn before_write(&mut self) -> straumr_http::Result<()> {
             Ok(())
         }
         fn response(
-            &mut self,
+            self: Box<Self>,
             _: straumr_http_core::Status,
             _: &[&[u8]],
             asked: straumr_http::Dispatch,

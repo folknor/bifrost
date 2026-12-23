@@ -31,7 +31,7 @@ bifrost-sasl = { workspace = true }
 bifrost-types = { workspace = true }
 straumr-tls = { workspace = true, features = ["tokio"] }
 straumr-http = { workspace = true }
-# ForwardProxy::response names the core status type.
+# ForwardExchange::response names the core status type.
 straumr-http-core = { workspace = true }
 straumr-proxy = { workspace = true }
 url = { workspace = true }

@@ -103,9 +103,11 @@ more than the builder exposes:
   unreadable or refused rules out the certificate it belongs to. A server
   can fail for that alone. With system trust on Windows and macOS the
   platform judges a staple that straumr cannot verify.
-- An HTTPS request to a host name that TLS cannot verify, such as one with an
-  underscore, is `InvalidRequest` before any dial, and is not retried. A
-  WebSocket upgrade opens its tunnel first and reports a TLS failure.
+- An HTTPS request to a host name that TLS cannot verify, such as one with a
+  label that ends in a hyphen, is `InvalidRequest` before any dial, and is
+  not retried. A WebSocket upgrade opens its tunnel first and reports a TLS
+  failure. An underscore is accepted, since internal networks have such
+  hosts.
 
 `NetConfig::root_certs` adds `tls::RootCertificate` values to platform trust.
 Use `from_der` or `from_pem` and chain `with_root_cert` for each private CA.
