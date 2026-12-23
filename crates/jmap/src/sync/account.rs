@@ -2302,9 +2302,9 @@ mod tests {
         )))
         .expect("a refused frame on a closed connection");
         super::close_outcome(Err(crate::Error::WebSocketSend(
-            crate::client_ws::SendFailure::InFlight(straumr_ws::Error::Io(std::io::Error::from(
-                std::io::ErrorKind::BrokenPipe,
-            ))),
+            crate::client_ws::SendFailure::InFlight(
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe).into(),
+            ),
         )))
         .expect("a write that failed mid-flush closes the connection too");
         super::close_outcome(Err(crate::Error::WebSocketNotConnected))

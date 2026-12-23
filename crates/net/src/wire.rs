@@ -9,7 +9,8 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use http::{HeaderMap, Method, header};
 use straumr_http::{
-    Client, Config, Connector, ErrorKind, IdlePool, NonZeroDuration, Protocol, TlsPolicy,
+    Client, Config, Connector, ErrorKind, IdlePool, LimitKind, LocalKind, NonZeroDuration,
+    Protocol, TlsPolicy,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver};
 
@@ -98,7 +99,7 @@ impl Clients {
             },
             ..Config::default()
         };
-        let direct = Client::try_tokio(config.clone()).map_err(invalid)?;
+        let direct = Client::try_tokio(config.clone()).map_err(|e| invalid(describe(&e)))?;
         Ok(Self {
             config,
             tls,
@@ -147,51 +148,26 @@ impl Connector for Dial {
         let Some(proxy) = &self.proxy else {
             return straumr_http::Direct(self.tls.clone()).connect(target);
         };
-        // A fresh connector has no second password latch or backoff.
-        // The HTTP deadline bounds setup. ProxyConnector adds its timeout
-        // to Instant directly, so never pass Duration::MAX here.
-        let routes = ProxyConnector::new(Resolver::routes(vec![straumr_proxy::Route::Proxy(
-            proxy.clone(),
-        )]))
-        .with_timeout(DRIVER_HORIZON)
-        .with_proxy_tls(self.tls.clone())
-        .with_origin_tls(self.tls.clone());
-        let dial = HttpConnector::new(routes).forward_http().connect(target);
-        Box::pin(async move {
-            let mut transport = dial.await?;
-            if let Some(login) = transport.forward.take() {
-                transport.forward = Some(Box::new(Forward(login)));
-            }
-            Ok(transport)
-        })
+        proxied(proxy, &self.tls).connect(target)
     }
 }
 
-// The proxy connector normally consumes a forward 407 as a login error.
-// Return the entire response head to the ledger instead. An upstream proxy
-// may already have relayed the write, and only CONNECT can set our latch.
-struct Forward(Box<dyn straumr_http::ForwardProxy>);
-
-impl straumr_http::ForwardProxy for Forward {
-    fn authorization(&self, method: &Method, uri: &str) -> Option<http::HeaderValue> {
-        self.0.authorization(method, uri)
-    }
-
-    fn try_authorization(
-        &self,
-        method: &Method,
-        uri: &str,
-    ) -> straumr_http::Result<Option<http::HeaderValue>> {
-        self.0.try_authorization(method, uri)
-    }
-
-    fn before_write(&mut self) -> straumr_http::Result<()> {
-        self.0.before_write()
-    }
-
-    fn response(&mut self, _: straumr_http_core::Status, _: &[&[u8]]) -> straumr_http::Result<()> {
-        Ok(())
-    }
+fn proxied(proxy: &Proxy, tls: &TlsPolicy) -> HttpConnector {
+    // A fresh connector has no second password latch or backoff.
+    // The HTTP deadline bounds setup.
+    let routes = ProxyConnector::new(Resolver::routes(vec![straumr_proxy::Route::Proxy(
+        proxy.clone(),
+    )]))
+    .with_timeout(DRIVER_HORIZON)
+    .with_proxy_tls(tls.clone())
+    .with_origin_tls(tls.clone());
+    // The proxy connector normally consumes a forward 407 as a login error.
+    // Return the entire response head to the ledger instead. An upstream
+    // proxy may already have relayed the write, and only CONNECT can set
+    // our latch.
+    HttpConnector::new(routes)
+        .forward_http()
+        .refusals_as_responses()
 }
 
 // DAV peers return hrefs with literal brackets and stray percent signs.
@@ -222,8 +198,8 @@ fn wire_url(url: &url::Url) -> std::borrow::Cow<'_, str> {
 
 impl Request {
     pub async fn send(mut self) -> Result<Response, Error> {
-        let mut request =
-            straumr_http::Request::new(self.method, &wire_url(&self.url)).map_err(invalid)?;
+        let mut request = straumr_http::Request::new(self.method, &wire_url(&self.url))
+            .map_err(|e| invalid(describe(&e)))?;
         // The driver owns framing. Verify a caller's assertion before
         // removing it, including duplicate lengths.
         let length = self.body.as_ref().map_or(0, UploadBody::len);
@@ -258,24 +234,43 @@ impl Request {
     }
 }
 
-fn timeout(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::ConnectTimeout
-            | ErrorKind::IdleTimeout
-            | ErrorKind::TotalTimeout
-            | ErrorKind::HeadTimeout
-            | ErrorKind::PingTimeout
-    )
+/// What failed, without foreign text. The driver's `Display` leaves out the
+/// cause, so add the parts of it that quote nobody: a TLS error, a reason
+/// from the driver's own closed lists, or the kind of an I/O error.
+fn describe(error: &straumr_http::Error) -> String {
+    if let Some((_, tls)) = error.tls() {
+        return format!("{error}: {tls}");
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(source) = cause {
+        if let Some(reason) = source.downcast_ref::<straumr_http::InvalidRequest>() {
+            return format!("{error}: {reason}");
+        }
+        if let Some(reason) = source.downcast_ref::<straumr_http::InvalidSetting>() {
+            return format!("{error}: {reason}");
+        }
+        if let Some(io) = source.downcast_ref::<io::Error>() {
+            // What our own TLS factory said. io::Error::source skips it.
+            if let Some(tls) = io
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<crate::tls::TlsError>())
+            {
+                return format!("{error}: {tls}");
+            }
+            return format!("{error}: {}", io.kind());
+        }
+        cause = source.source();
+    }
+    error.to_string()
 }
 
 pub(crate) fn body_error(error: straumr_http::Error) -> Error {
     let transmission_state = TransmissionState::Acknowledged;
-    if timeout(error.kind()) {
+    if error.is_timeout() {
         Error::Timeout { transmission_state }
     } else {
         Error::Network {
-            message: format!("response body chunk error: {error}"),
+            message: format!("response body chunk error: {}", describe(&error)),
             transmission_state,
             source: Some(Box::new(error)),
         }
@@ -309,66 +304,78 @@ pub(crate) fn redact(error: Error) -> Error {
     redacted
 }
 
-fn tls_message(error: &straumr_http::Error) -> String {
+/// Whether the TLS session could not be made for want of random numbers.
+fn lacks_entropy(error: &straumr_http::Error) -> bool {
+    if error.kind() != ErrorKind::TlsSetup {
+        return false;
+    }
     let mut cause = std::error::Error::source(error);
     while let Some(source) = cause {
-        // io::Error::source skips the wrapped TLS error itself.
-        if let Some(tls) = source
-            .downcast_ref::<io::Error>()
-            .and_then(io::Error::get_ref)
-            .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
-        {
-            if matches!(tls, straumr_tls::tls::Error::ExtendedMasterSecretRequired) {
-                return EMS_REQUIRED.into();
-            }
-            return format!("{error}: {tls}");
+        if let Some(io) = source.downcast_ref::<io::Error>() {
+            return matches!(
+                straumr_tls::tls::Error::of(io),
+                Some(straumr_tls::tls::Error::Entropy(_))
+            );
         }
         cause = source.source();
     }
-    error.to_string()
+    false
 }
 
 fn send_error(error: straumr_http::Error) -> Error {
-    // Only use progress on errors returned by Client::send. A standalone
-    // Error (including a body error) defaults to NotSent. REFUSED_STREAM
-    // or an excluding GOAWAY proves non-processing even after a write.
-    let transmission_state = if !error.redirected()
-        && (error.dispatch() == straumr_http::Dispatch::NotSent
-            || error.kind() == ErrorKind::Refused)
-    {
+    // The driver alone knows whether nobody acted on the request: nothing of
+    // it was written, or an HTTP/2 server disowned it. An error that belongs
+    // to no request proves nothing and counts as in flight.
+    let transmission_state = if error.unprocessed() {
         TransmissionState::Unsent
     } else {
         TransmissionState::InFlight
     };
     match error.kind() {
-        // A local encoding or size rejection repeats for the same input.
-        // Limit can also mean excessive interim responses *after* a write.
-        // OriginLimit is temporary pool pressure and stays retryable.
+        // A local encoding or size rejection repeats for the same input, and
+        // so does a broken invariant. Every conversion that drops the
+        // transmission state needs the guard: a request's body can fail after
+        // its head was written. Limits on the response and pool pressure stay
+        // in the network arm. TLS setup does not: the roots were loaded when
+        // the Net was built, so what fails here is a name or a setting, or
+        // else the system had no random numbers, which can pass.
         ErrorKind::Invalid
-        | ErrorKind::Limit
-        | ErrorKind::Upload
+        | ErrorKind::TlsSetup
+        | ErrorKind::Limit(
+            LimitKind::UrlBytes
+            | LimitKind::RequestFields
+            | LimitKind::RequestFieldBytes
+            | LimitKind::HeaderMap,
+        )
+        | ErrorKind::RequestBody
         | ErrorKind::Json
         | ErrorKind::Decode
         | ErrorKind::Resume
-        | ErrorKind::Redirect
-            if transmission_state == TransmissionState::Unsent =>
+        | ErrorKind::Local(LocalKind::Invariant)
+            if transmission_state == TransmissionState::Unsent && !lacks_entropy(&error) =>
         {
-            invalid(error)
+            invalid(describe(&error))
         }
         ErrorKind::ProxyAuthenticationRejected | ErrorKind::ProxyAuthenticationRequired
             if transmission_state == TransmissionState::Unsent =>
         {
             Error::ProxyAuthentication
         }
-        ErrorKind::OriginCertificate(_) | ErrorKind::OriginTls | ErrorKind::ProxyTls => {
-            Error::Tls {
-                message: tls_message(&error),
-                transmission_state,
-            }
-        }
-        kind if timeout(kind) => Error::Timeout { transmission_state },
+        ErrorKind::OriginCertificate
+        | ErrorKind::OriginTls
+        | ErrorKind::ProxyCertificate
+        | ErrorKind::ProxyTls => Error::Tls {
+            message: match error.tls() {
+                Some((_, straumr_tls::tls::Error::ExtendedMasterSecretRequired)) => {
+                    EMS_REQUIRED.into()
+                }
+                _ => describe(&error),
+            },
+            transmission_state,
+        },
+        _ if error.is_timeout() => Error::Timeout { transmission_state },
         _ => Error::Network {
-            message: error.to_string(),
+            message: describe(&error),
             transmission_state,
             source: Some(Box::new(error)),
         },
@@ -442,7 +449,7 @@ mod tests {
         assert_eq!((response.bytes_out, response.bytes_in), (4, 3));
     }
 
-    async fn reset(peer: &mut DuplexStream, code: u8) {
+    async fn reset(peer: &mut DuplexStream, early_hints: bool, code: u8) {
         let mut preface = [0; 24];
         peer.read_exact(&mut preface).await.unwrap();
         assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
@@ -454,6 +461,12 @@ mod tests {
             peer.read_exact(&mut vec![0; size as usize]).await.unwrap();
             if frame[3] == 1 {
                 assert_eq!(&frame[5..], &[0, 0, 0, 1]);
+                if early_hints {
+                    // :status 103, as a literal.
+                    peer.write_all(b"\0\0\x05\x01\x04\0\0\0\x01\x08\x03103")
+                        .await
+                        .unwrap();
+                }
                 peer.write_all(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, code])
                     .await
                     .unwrap();
@@ -464,10 +477,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn refused_stream_is_unsent_and_post_replayable() {
-        for (code, expected) in [
-            (7, TransmissionState::Unsent),
-            (8, TransmissionState::InFlight),
-            (2, TransmissionState::InFlight),
+        for (early_hints, code, expected) in [
+            (false, 7, TransmissionState::Unsent),
+            // Whoever sent hints had begun on it, whatever they say later.
+            (true, 7, TransmissionState::InFlight),
+            (false, 8, TransmissionState::InFlight),
+            (false, 2, TransmissionState::InFlight),
         ] {
             let (client, mut peer) = tokio::io::duplex(4096);
             let account = account(Ok(Transport::origin(client.compat(), Protocol::Http2)));
@@ -475,7 +490,7 @@ mod tests {
                 .post("https://upload.test/")
                 .without_bearer_auth()
                 .send();
-            let ((), result) = tokio::join!(reset(&mut peer, code), request);
+            let ((), result) = tokio::join!(reset(&mut peer, early_hints, code), request);
             let error = result.err().expect("stream reset");
             assert!(
                 matches!(error.terminal(), Error::Network { transmission_state, .. } if *transmission_state == expected),
@@ -483,9 +498,73 @@ mod tests {
             );
             assert_eq!(
                 crate::request::transport_error_is_replayable(error.terminal(), false),
-                code == 7
+                expected == TransmissionState::Unsent
             );
         }
+    }
+
+    // A name that TLS cannot verify stays one. Peer panics on a second dial.
+    #[tokio::test(start_paused = true)]
+    async fn an_unusable_tls_setting_is_local_and_never_retried() {
+        let cause = TlsConnector::builder()
+            .platform_roots(false)
+            .build()
+            .unwrap()
+            .client_config("mail_internal.example", &[])
+            .err()
+            .expect("not a reference name");
+        let text = cause.to_string();
+        let account = account(Err(DriverError::with_source(
+            ErrorKind::TlsSetup,
+            io::Error::other(cause),
+        )));
+        let error = account
+            .get("https://mail_internal.example/")
+            .without_bearer_auth()
+            .retry(crate::RetryPolicy {
+                max_attempts: 3,
+                ..Default::default()
+            })
+            .send()
+            .await
+            .err()
+            .expect("TLS cannot be set up");
+        let Error::InvalidRequest { detail, .. } = &error else {
+            panic!("a setting is not a network failure: {error:?}");
+        };
+        assert!(detail.contains(&text), "{detail}");
+    }
+
+    // It fails in the same phase as an unusable setting, and can pass.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_session_without_entropy_stays_retryable() {
+        let cause = straumr_tls::tls::Error::Entropy(straumr_tls::rng::RngError::Unavailable);
+        let account = account(Err(DriverError::with_source(
+            ErrorKind::TlsSetup,
+            io::Error::other(cause),
+        )));
+        let error = account
+            .post("https://mail.test/send")
+            .without_bearer_auth()
+            .send()
+            .await
+            .err()
+            .expect("no session");
+        assert!(crate::request::transport_error_is_replayable(
+            error.terminal(),
+            false
+        ));
+    }
+
+    // The option itself needs a socket to observe, and is tested in straumr.
+    // Its connector shows in Debug what it was asked for.
+    #[test]
+    fn the_proxy_connector_is_asked_to_return_forward_refusals() {
+        let proxy = Proxy::parse("http://user:pass@proxy.test:8080").unwrap();
+        let tls = TlsPolicy::dangerously_accept_invalid_certificates();
+        let shown = format!("{:?}", proxied(&proxy, &tls));
+        assert!(shown.contains("forward: true"), "{shown}");
+        assert!(shown.contains("refusals: true"), "{shown}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -519,25 +598,237 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ems_refusal_survives_proxy_and_io_wrapping() {
-        let source = io::Error::other(straumr_tls::tls::Error::ExtendedMasterSecretRequired);
-        let error = DriverError::with_source(
-            ErrorKind::OriginTls,
-            straumr_proxy::Error::OriginTls(source),
+    // Through the client, which alone can say that nothing was sent.
+    #[tokio::test(start_paused = true)]
+    async fn handshake_refusals_are_unsent_and_keep_their_cause() {
+        use straumr_http::TlsPeer;
+        use straumr_tls::tls::{CertificateReason, Error as TlsError};
+        for (peer, cause, ems) in [
+            (
+                TlsPeer::Origin,
+                TlsError::ExtendedMasterSecretRequired,
+                true,
+            ),
+            (TlsPeer::Proxy, TlsError::ExtendedMasterSecretRequired, true),
+            (
+                TlsPeer::Origin,
+                TlsError::Certificate(CertificateReason::Expired.into()),
+                false,
+            ),
+            (
+                TlsPeer::Proxy,
+                TlsError::Certificate(CertificateReason::Expired.into()),
+                false,
+            ),
+        ] {
+            let text = cause.to_string();
+            let account = account(Err(DriverError::from_tls(peer, io::Error::other(cause))));
+            let error = account
+                .post("https://mail.test/")
+                .without_bearer_auth()
+                .send()
+                .await
+                .err()
+                .expect("TLS refused");
+            let Error::Tls {
+                message,
+                transmission_state: TransmissionState::Unsent,
+            } = error.terminal()
+            else {
+                panic!("expected an unsent TLS failure, got {error:?}");
+            };
+            assert!(ems || message.contains(&text), "{message}");
+            assert_eq!(is_extended_master_secret_required(&error), ems);
+            assert_eq!(is_extended_master_secret_required(&redact(error)), ems);
+        }
+    }
+
+    // TLS can fail after the handshake too, with the request already out.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_alert_after_the_request_is_in_flight() {
+        use std::{pin::Pin, task::*};
+        #[derive(Default)]
+        struct Alerting {
+            asked: bool,
+            reader: Option<Waker>,
+        }
+        impl tokio::io::AsyncRead for Alerting {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                use straumr_tls::tls::{AlertDescription, Error as TlsError};
+                if self.asked {
+                    let alert = TlsError::AlertReceived(AlertDescription::InternalError);
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, alert)));
+                }
+                self.reader = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+        impl tokio::io::AsyncWrite for Alerting {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.asked = true;
+                if let Some(reader) = self.reader.take() {
+                    reader.wake();
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut transport = Transport::origin(Alerting::default().compat(), Protocol::Http1);
+        transport.tls_peer = Some(straumr_http::TlsPeer::Origin);
+        let error = account(Ok(transport))
+            .post("https://mail.test/send")
+            .without_bearer_auth()
+            .send()
+            .await
+            .err()
+            .expect("the peer gave up");
+        let terminal = error.terminal();
+        assert!(
+            matches!(
+                terminal,
+                Error::Tls {
+                    transmission_state: TransmissionState::InFlight,
+                    ..
+                }
+            ),
+            "{error:?}"
         );
-        let error = redact(send_error(error));
-        assert!(is_extended_master_secret_required(&error));
+        assert!(!crate::request::transport_error_is_replayable(
+            terminal, false
+        ));
+    }
+
+    // The reader can be the response of another connection. Its TLS error is
+    // not this peer's, and part of the request may be out.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_upload_reader_is_no_tls_failure_of_this_peer() {
+        struct Failing;
+        impl tokio::io::AsyncRead for Failing {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<io::Result<()>> {
+                std::task::Poll::Ready(Err(io::Error::other(straumr_tls::tls::Error::BadRecordMac)))
+            }
+        }
+        for (read, sent) in [(&b""[..], false), (&b"ma"[..], true)] {
+            let (client, _peer) = tokio::io::duplex(2048);
+            let transport = Transport::origin(client.compat(), Protocol::Http1);
+            let client = Client::tokio(Config {
+                connector: Arc::new(Peer(Mutex::new(Some(Ok(transport))))),
+                ..Config::default()
+            });
+            let mut request =
+                straumr_http::Request::new(Method::POST, "https://mail.test/send").unwrap();
+            request.body = straumr_http::Body::tokio(read.chain(Failing), Some(4));
+            let error = client.send(request).await.expect_err("reader failed");
+            assert_eq!(error.kind(), ErrorKind::RequestBody);
+            let error = send_error(error);
+            // Half a message may have been acted on. Nothing at all was not.
+            let expected = if sent {
+                matches!(
+                    error,
+                    Error::Network {
+                        transmission_state: TransmissionState::InFlight,
+                        ..
+                    }
+                )
+            } else {
+                matches!(error, Error::InvalidRequest { .. })
+            };
+            assert!(expected, "sent {sent}: {error:?}");
+        }
+    }
+
+    // bifrost follows the redirect itself, so the driver truthfully calls the
+    // refused GET unprocessed. That must not say anything about the POST.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_hop_after_a_303_never_resends_the_post() {
+        async fn frame(peer: &mut DuplexStream) -> ([u8; 9], Vec<u8>) {
+            let mut head = [0; 9];
+            peer.read_exact(&mut head).await.unwrap();
+            let size = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut payload = vec![0; size as usize];
+            peer.read_exact(&mut payload).await.unwrap();
+            (head, payload)
+        }
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let account = account(Ok(Transport::origin(client.compat(), Protocol::Http2)));
+        let seen = Mutex::new(Vec::new());
+        let server = async {
+            use straumr_http_core::h2::hpack::{Decoder, HeaderList};
+            let mut decoder = Decoder::new(4096);
+            let mut fields = HeaderList::new(8192);
+            peer.read_exact(&mut [0; 24]).await.unwrap();
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            loop {
+                let (head, block) = frame(&mut peer).await;
+                if head[3] != 1 {
+                    continue;
+                }
+                decoder.decode(&block, &mut fields).unwrap();
+                let [method, path] = [":method", ":path"]
+                    .map(|name| String::from_utf8(fields.get(name).unwrap().to_vec()).unwrap());
+                seen.lock().unwrap().push(format!("{method} {path}"));
+                let answer = if head[8] == 1 {
+                    // :status 303 and location /done, as literals.
+                    let mut answer = vec![0, 0, 13, 1, 5, 0, 0, 0, 1];
+                    answer.extend(b"\x08\x03303\x0f\x1f\x05/done");
+                    answer
+                } else {
+                    vec![0, 0, 4, 3, 0, 0, 0, 0, head[8], 0, 0, 0, 7]
+                };
+                peer.write_all(&answer).await.unwrap();
+            }
+        };
+        let request = account
+            .post("https://mail.test/send")
+            .without_bearer_auth()
+            .retry(crate::RetryPolicy {
+                max_attempts: 2,
+                ..Default::default()
+            })
+            .send();
+        let error = tokio::select! {
+            () = server => unreachable!("the peer serves forever"),
+            result = request => result.err().expect("the GET was refused"),
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["POST /send", "GET /done", "GET /done"]
+        );
         assert!(matches!(
-            error,
-            Error::Tls {
+            error.terminal(),
+            Error::Network {
                 transmission_state: TransmissionState::Unsent,
                 ..
             }
         ));
+        let Error::AttemptHistory { evidence, .. } = &error else {
+            panic!("the answered POST was forgotten: {error:?}");
+        };
+        assert_eq!(evidence.verdict(), crate::CommitEvidence::MayHaveCommitted);
     }
 
-    struct RejectingProxy;
+    // Whether the refused login becomes an error or, as Dial asks of the
+    // proxy connector, leaves the response alone.
+    struct RejectingProxy {
+        as_response: bool,
+    }
 
     impl straumr_http::ForwardProxy for RejectingProxy {
         fn authorization(&self, _: &Method, _: &str) -> Option<http::HeaderValue> {
@@ -550,42 +841,65 @@ mod tests {
             &mut self,
             _: straumr_http_core::Status,
             _: &[&[u8]],
+            asked: straumr_http::Dispatch,
         ) -> straumr_http::Result<()> {
+            assert_eq!(asked, straumr_http::Dispatch::Sent);
+            if self.as_response {
+                return Ok(());
+            }
             Err(DriverError::new(ErrorKind::ProxyAuthenticationRejected))
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn forward_refusal_keeps_the_response_head() {
-        let (client, mut peer) = tokio::io::duplex(2048);
-        let mut transport = Transport::origin(client.compat(), Protocol::Http1);
-        transport.forward = Some(Box::new(Forward(Box::new(RejectingProxy))));
-        let account = account(Ok(transport));
-        let server = async {
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(peer.read_u8().await.unwrap());
+        for as_response in [true, false] {
+            let (client, mut peer) = tokio::io::duplex(2048);
+            let mut transport = Transport::origin(client.compat(), Protocol::Http1);
+            transport.forward = Some(Box::new(RejectingProxy { as_response }));
+            let account = account(Ok(transport));
+            let server = async {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(peer.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                assert!(head.starts_with("post http://mail.test/send http/1.1"));
+                assert!(head.contains("proxy-authorization: basic proxy"));
+                peer.write_all(
+                    b"HTTP/1.1 407 Refused\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            };
+            // The test connector synthesizes forwarding on the direct pool,
+            // so inspect the head before bifrost's route-specific 407 policy.
+            let request = account
+                .post("http://mail.test/send")
+                .without_bearer_auth()
+                .statuses_as_data([http::StatusCode::PROXY_AUTHENTICATION_REQUIRED])
+                .send();
+            let ((), response) = tokio::join!(server, request);
+            if as_response {
+                let response = response.unwrap();
+                assert_eq!(response.status.as_u16(), 407);
+                assert_eq!(response.headers[header::PROXY_AUTHENTICATE], "Basic");
+                continue;
             }
-            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
-            assert!(head.starts_with("get http://mail.test/inbox http/1.1"));
-            assert!(head.contains("proxy-authorization: basic proxy"));
-            peer.write_all(
-                b"HTTP/1.1 407 Refused\r\nProxy-Authenticate: Basic\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        };
-        // The test connector synthesizes forwarding on the direct pool,
-        // so inspect the head before bifrost's route-specific 407 policy.
-        let request = account
-            .get("http://mail.test/inbox")
-            .without_bearer_auth()
-            .statuses_as_data([http::StatusCode::PROXY_AUTHENTICATION_REQUIRED])
-            .send();
-        let ((), response) = tokio::join!(server, request);
-        let response = response.unwrap();
-        assert_eq!(response.status.as_u16(), 407);
-        assert_eq!(response.headers[header::PROXY_AUTHENTICATE], "Basic");
+            // As an error it must not pass for a CONNECT refusal, which
+            // would claim that the write never left.
+            let error = response.err().expect("login refused");
+            assert!(
+                matches!(
+                    error.terminal(),
+                    Error::Network {
+                        transmission_state: TransmissionState::InFlight,
+                        ..
+                    }
+                ),
+                "{error:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -687,7 +1001,7 @@ mod tests {
         };
         assert_eq!(
             source.downcast_ref::<DriverError>().unwrap().kind(),
-            ErrorKind::Limit
+            ErrorKind::Limit(LimitKind::InterimResponses)
         );
     }
 }

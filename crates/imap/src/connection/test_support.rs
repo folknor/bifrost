@@ -338,7 +338,7 @@ pub(crate) fn tls_peer() -> (
     use straumr_tls::{
         ec::{BoxedEcdsaPrivateKey, CurveId},
         rng::OsRng,
-        tls::{Config, Connection, SigningKey},
+        tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
 
@@ -356,9 +356,8 @@ pub(crate) fn tls_peer() -> (
     )
     .unwrap();
     let der = cert.to_der().to_vec();
-    let server = Config::builder()
-        .os_rng()
-        .identity(vec![der.clone()], SigningKey::Ecdsa(key))
+    let identity = Identity::new(vec![der.clone()], SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
         .unwrap();
     let connector = crate::tls::TlsConnector::builder()
@@ -366,5 +365,5 @@ pub(crate) fn tls_peer() -> (
         .add_root_certificate(crate::tls::RootCertificate::from_der(&der).unwrap())
         .build()
         .unwrap();
-    (connector, Connection::server(&server).unwrap(), der)
+    (connector, Connection::server(&server), der)
 }

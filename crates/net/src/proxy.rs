@@ -410,7 +410,7 @@ fn upgrade_destination(destination: &str) -> io::Result<Target> {
 fn tunnel_error(error: straumr_proxy::Error) -> io::Error {
     use straumr_proxy::Error;
     match error {
-        Error::AuthenticationRejected | Error::AuthenticationRequired => {
+        Error::AuthenticationRejected { .. } | Error::AuthenticationRequired => {
             io::Error::other(TunnelError::ProxyAuthenticationRequired)
         }
         Error::Refused { status } => io::Error::other(TunnelError::ProxyRefused {
@@ -431,9 +431,14 @@ async fn establish_connect<S: AsyncRead + AsyncWrite + Unpin>(
         match handshake.step() {
             Step::Send(bytes) => {
                 stream.write_all(bytes).await?;
-                stream.flush().await?;
-                handshake.sent(bytes.len());
+                let sent = bytes.len();
+                handshake.sent(sent);
             }
+            Step::Flush => {
+                stream.flush().await?;
+                handshake.flushed();
+            }
+            Step::Login => handshake.log_in().map_err(tunnel_error)?,
             Step::Receive(max) => {
                 let len = max.min(buf.len());
                 let n = stream.read(&mut buf[..len]).await?;
@@ -764,14 +769,58 @@ mod tests {
             server.write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 Connection established\r\n\r\ntunnel").await.unwrap();
         };
         let caller = async {
-            establish_connect(&mut client, &mut handshake)
+            let progress = establish_connect(&mut client, &mut handshake)
                 .await
                 .unwrap();
+            assert_eq!(progress, straumr_proxy::Progress::Open);
             let mut bytes = [0; 6];
             client.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"tunnel");
         };
         tokio::join!(peer, caller);
+    }
+
+    /// The transport holds what is written until it is flushed, as TLS can,
+    /// and the proxy wants Digest, which takes a second CONNECT.
+    #[tokio::test(start_paused = true)]
+    async fn connect_flushes_each_request_and_answers_a_digest_challenge() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let mut client = tokio::io::BufStream::new(client);
+        let proxy = Proxy::parse("http://user:pass@proxy.test").unwrap();
+        let target = Target::parse("https://mail.test").unwrap();
+        let mut handshake = Handshake::new(&proxy, &target).unwrap();
+        let peer = async {
+            for (login, reply) in [
+                (
+                    "Basic ",
+                    &b"HTTP/1.1 407 No\r\nProxy-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth\", algorithm=SHA-256\r\nContent-Length: 0\r\n\r\n"[..],
+                ),
+                ("Digest ", b"HTTP/1.1 200 OK\r\n\r\ntunnel"),
+            ] {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(server.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                let sent = format!("Proxy-Authorization: {login}");
+                assert!(request.contains(&sent), "{request}");
+                server.write_all(reply).await.unwrap();
+            }
+        };
+        let caller = async {
+            let progress = establish_connect(&mut client, &mut handshake)
+                .await
+                .unwrap();
+            assert_eq!(progress, straumr_proxy::Progress::Open);
+            let mut bytes = [0; 6];
+            client.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"tunnel");
+        };
+        // Paused time ends the wait at once if both sides are stuck.
+        let done = async { tokio::join!(peer, caller) };
+        tokio::time::timeout(std::time::Duration::from_secs(5), done)
+            .await
+            .expect("a request was never flushed");
     }
 
     #[tokio::test]

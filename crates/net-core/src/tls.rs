@@ -10,7 +10,7 @@ use std::{
 };
 
 use straumr_tls::{
-    tls::{self, Config, Connection, ProtocolVersion, RootCertStore, SigningKey},
+    tls::{self, ClientConfig, ClientPolicy, Connection, RootCertStore, SigningKey},
     x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -73,9 +73,10 @@ impl TlsError {
 
     fn protocol(source: tls::Error) -> Self {
         let kind = match source {
-            tls::Error::Config(_) => TlsErrorKind::Configuration,
             tls::Error::ExtendedMasterSecretRequired => TlsErrorKind::ExtendedMasterSecretRequired,
-            _ if source.is_certificate_error() => TlsErrorKind::Certificate,
+            // Only a refusal of the peer's certificate. A verifier that could
+            // not check says nothing about it.
+            _ if source.certificate().is_some() => TlsErrorKind::Certificate,
             _ => TlsErrorKind::Handshake,
         };
         Self {
@@ -87,10 +88,7 @@ impl TlsError {
     fn handshake(source: io::Error) -> Self {
         // io::Error::source skips the payload. Keep the typed TLS error
         // directly, and preserve socket errors (including timeouts) intact.
-        if let Some(e) = source
-            .get_ref()
-            .and_then(|e| e.downcast_ref::<tls::Error>())
-        {
+        if let Some(e) = tls::Error::of(&source) {
             return Self::protocol(e.clone());
         }
         Self {
@@ -136,7 +134,9 @@ impl fmt::Debug for Identity {
 }
 
 impl Identity {
-    /// Leaf-first certificate chain and matching PKCS#8 private key.
+    /// Leaf-first certificate chain and matching PKCS#8 private key, RSA or
+    /// ECDSA. Refuses a leaf that may not sign, and any certificate signed with
+    /// SHA-1 that is not self-signed.
     pub fn from_pem(cert_chain: &[u8], key: &[u8]) -> Result<Self, TlsError> {
         let mut certs = Vec::new();
         let mut rest = str::from_utf8(cert_chain).map_err(TlsError::config)?.trim();
@@ -158,24 +158,10 @@ impl Identity {
         let key = match key {
             AnyPrivateKey::Rsa(key) => SigningKey::Rsa(key),
             AnyPrivateKey::Ecdsa(key) => SigningKey::Ecdsa(key),
-            AnyPrivateKey::Ed25519(key) => SigningKey::Ed25519(key),
             _ => return Err(TlsError::config("unsupported TLS signing key")),
         };
-        let id = tls::Identity::new(certs, key);
-        id.check_key_matches_leaf().map_err(TlsError::config)?;
+        let id = tls::Identity::new(certs, key).map_err(TlsError::config)?;
         Ok(Self(Arc::new(id)))
-    }
-}
-
-// A platform verifier always includes SAN matching. Use the additional
-// verifier hook with the built-in path validator for the name exemption.
-struct ChainOnly(Config);
-
-impl tls::CertificateVerifier for ChainOnly {
-    fn verify(&self, peer: &tls::PeerCertificates<'_>) -> Result<(), tls::AlertDescription> {
-        self.0
-            .verify_server_path(peer.chain.as_slice())
-            .map_err(|_| tls::AlertDescription::BadCertificate)
     }
 }
 
@@ -217,7 +203,7 @@ impl TlsConnectorBuilder {
     }
 
     /// Any server with a trusted chain could impersonate the intended host.
-    /// Windows and macOS system trust enforce names and reject this setting.
+    /// Refused beside system trust on Windows and macOS.
     pub fn danger_accept_invalid_hostnames(mut self, enabled: bool) -> Self {
         self.invalid_names = enabled;
         self
@@ -244,23 +230,23 @@ impl TlsConnectorBuilder {
         self,
         load_roots: impl FnOnce(&mut RootCertStore) -> straumr_tls::NativeRoots,
     ) -> Result<TlsConnector, TlsError> {
-        let mut builder = Config::builder()
-            .os_rng()
-            .min_version(match self.min {
-                TlsVersion::Tlsv12 => ProtocolVersion::TLSv1_2,
-                TlsVersion::Tlsv13 => ProtocolVersion::TLSv1_3,
-            })
-            .require_extended_master_secret(self.require_ems);
+        let policy = match self.min {
+            TlsVersion::Tlsv12 => ClientPolicy::public(),
+            TlsVersion::Tlsv13 => ClientPolicy::public().tls13_only(),
+        };
+        let mut builder =
+            ClientConfig::builder(policy).require_extended_master_secret(self.require_ems);
         if let Some(id) = self.identity {
-            builder = builder.replace_identity(Arc::unwrap_or_clone(id.0));
+            builder = builder.identity(Arc::unwrap_or_clone(id.0));
         }
         if self.invalid_certs {
             builder = builder.dangerously_accept_invalid_certificates();
         } else if self.platform && cfg!(any(windows, target_os = "macos")) {
             if self.invalid_names {
-                // SystemTrust delegates to OS policy and straumr checks SAN
-                // before that policy runs. Never silently substitute a file
-                // bundle that omits enterprise trust and distrust settings.
+                // straumr could exempt the name under system trust too. No
+                // test here runs that path, so it stays refused. Never
+                // silently substitute a file bundle that omits enterprise
+                // trust and distrust settings.
                 return Err(TlsError::config(
                     "platform trust requires hostname verification",
                 ));
@@ -286,18 +272,11 @@ impl TlsConnectorBuilder {
             for root in self.roots {
                 roots.add_der(root.0).map_err(TlsError::config)?;
             }
-            builder = if self.invalid_names {
-                let validator = Config::builder()
-                    .os_rng()
-                    .roots(roots)
-                    .build()
-                    .map_err(TlsError::config)?;
-                builder
-                    .dangerously_accept_invalid_certificates()
-                    .certificate_verifier(Arc::new(ChainOnly(validator)))
-            } else {
-                builder.roots(roots)
-            };
+            builder = builder.roots(roots);
+            if self.invalid_names {
+                // After the roots: choosing the trust brings the name check back.
+                builder = builder.dangerously_accept_invalid_hostnames();
+            }
         }
         Ok(TlsConnector(Arc::new(
             builder.build().map_err(TlsError::config)?,
@@ -307,7 +286,7 @@ impl TlsConnectorBuilder {
 
 /// Shared policy for implicit TLS, STARTTLS and HTTP. Clones share trust and keys.
 #[derive(Clone)]
-pub struct TlsConnector(Arc<Config>);
+pub struct TlsConnector(Arc<ClientConfig>);
 
 impl fmt::Debug for TlsConnector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -334,7 +313,7 @@ impl TlsConnector {
     }
 
     /// Apply a DNS name or unbracketed IP and the HTTP driver's ALPN offer.
-    pub fn client_config(&self, host: &str, alpn: &[&[u8]]) -> Result<Config, TlsError> {
+    pub fn client_config(&self, host: &str, alpn: &[&[u8]]) -> Result<ClientConfig, TlsError> {
         let name = tls::ReferenceName::parse(host)
             .ok_or_else(|| TlsError::config(tls::ConfigError::InvalidServerName))?;
         let config = self.0.with_server_name(name);
@@ -390,6 +369,13 @@ impl<S> TlsStream<S> {
         self.0.get_ref()
     }
 
+    /// Whether accepted data still waits to be sent. A write returns its count
+    /// even if the transport had no room, and the next flush, write or read
+    /// sends the rest, so that call can wait on the peer too.
+    pub fn output_owed(&self) -> bool {
+        self.0.output_owed()
+    }
+
     /// Original leaf bytes for SASL channel binding.
     pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
         self.0
@@ -401,8 +387,19 @@ impl<S> TlsStream<S> {
 
 impl<S: Read + Write> TlsStream<S> {
     /// Flush the closing alert on a blocking stream. For Tokio use `shutdown`.
+    /// Sends output that is still [owed](Self::output_owed) first.
     pub fn close(&mut self) -> io::Result<()> {
         self.0.close()
+    }
+
+    /// As [`close`](Self::close), but without a word if output is still owed.
+    /// For giving up on a stream: what was held back must not go out after
+    /// the caller was told that sending it failed.
+    pub fn close_unless_owed(&mut self) -> io::Result<()> {
+        if self.output_owed() {
+            return Ok(());
+        }
+        self.close()
     }
 }
 

@@ -4,7 +4,7 @@ use crate::transport::smtp::{Certificate, CertificateStore, TlsVersion};
 use bifrost_net_core::{AccountId, BandwidthMeter};
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
-    tls::{Config, Connection, SigningKey},
+    tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
     x509::{CertSigner, DistinguishedName, Time, Validity},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, duplex};
@@ -35,9 +35,8 @@ async fn wrapper_and_starttls_refresh_capabilities_meter_plaintext_and_close() {
         &["mail.example"],
     )
     .unwrap();
-    let server = Config::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let server = ServerConfig::builder(ServerPolicy::public(), identity)
         .build()
         .unwrap();
     let tls = TlsParameters::builder("mail.example".to_owned())
@@ -62,10 +61,9 @@ async fn wrapper_and_starttls_refresh_capabilities_meter_plaintext_and_close() {
                     expect(&mut peer, UPGRADE).await;
                     peer.write_all(BANNER).await.unwrap();
                 }
-                let mut peer =
-                    straumr_tls::TlsStream::new_async(peer, Connection::server(&server).unwrap())
-                        .await
-                        .unwrap();
+                let mut peer = straumr_tls::TlsStream::new_async(peer, Connection::server(&server))
+                    .await
+                    .unwrap();
                 if implicit {
                     peer.write_all(BANNER).await.unwrap();
                 }

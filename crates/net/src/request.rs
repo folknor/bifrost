@@ -2844,8 +2844,9 @@ mod tests {
                 "the earlier attempt rides the body error: {error:?}"
             );
             // History Debug retains local messages, but the body URL lives in
-            // a foreign source that Debug deliberately omits. Inspect that source
-            // separately so both credential redaction paths still have bite.
+            // a foreign source that Debug deliberately omits, here and in the
+            // driver's own error. Walk the chain itself so both credential
+            // redaction paths still have bite.
             let rendered = format!("{error:?} {error}");
             assert_eq!(
                 rendered.contains("upload.test"),
@@ -2863,7 +2864,16 @@ mod tests {
                 assert!(message.contains("detail withheld"));
                 assert!(source.is_none());
             } else {
-                assert!(format!("{source:?}").contains("body-read.test"));
+                assert!(!rendered.contains("body-read.test"), "{rendered}");
+                let mut cause = source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static));
+                let mut retained = false;
+                while let Some(error) = cause {
+                    retained |= error.to_string().contains("body-read.test");
+                    cause = error.source();
+                }
+                assert!(retained, "the cause was lost: {source:?}");
             }
         }
     }

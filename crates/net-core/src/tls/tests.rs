@@ -2,6 +2,7 @@ use super::*;
 use std::error::Error as _;
 use straumr_tls::{
     ec::{BoxedEcdsaPrivateKey, CurveId},
+    tls::{CertificateReason, ProtocolVersion, ServerConfig, ServerPolicy},
     x509::{CertSigner, DistinguishedName, Time, Validity},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
@@ -23,14 +24,15 @@ fn leaf(seed: u8, until: u64) -> (BoxedEcdsaPrivateKey, Certificate) {
     (key, cert)
 }
 
-fn server(until: u64) -> (Config, Certificate) {
+fn server_with(until: u64, policy: ServerPolicy) -> (ServerConfig, Certificate) {
     let (key, cert) = leaf(1, until);
-    let config = Config::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
-        .build()
-        .unwrap();
+    let id = tls::Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
+    let config = ServerConfig::builder(policy, id).build().unwrap();
     (config, cert)
+}
+
+fn server(until: u64) -> (ServerConfig, Certificate) {
+    server_with(until, ServerPolicy::public())
 }
 
 fn private() -> TlsConnectorBuilder {
@@ -42,7 +44,7 @@ fn trusted(cert: &Certificate) -> TlsConnectorBuilder {
 }
 
 async fn pair(
-    config: &Config,
+    config: &ServerConfig,
     builder: TlsConnectorBuilder,
     name: &str,
 ) -> Result<
@@ -56,7 +58,7 @@ async fn pair(
     let connector = builder.build().unwrap();
     let (client, server) = tokio::join!(
         connector.connect(name, client),
-        straumr_tls::TlsStream::new_async(server, Connection::server(config).unwrap())
+        straumr_tls::TlsStream::new_async(server, Connection::server(config))
     );
     Ok((client?, server.expect("server handshake")))
 }
@@ -64,6 +66,7 @@ async fn pair(
 #[cfg(not(any(windows, target_os = "macos")))]
 #[test]
 fn platform_roots_allow_a_missing_bundle_but_not_an_unreadable_override() {
+    use straumr_tls::{RootSetting, RootsError};
     let empty = |_: &mut RootCertStore| straumr_tls::NativeRoots::default();
     let error = TlsConnector::builder()
         .build_with_native_roots(empty)
@@ -77,15 +80,23 @@ fn platform_roots_allow_a_missing_bundle_but_not_an_unreadable_override() {
     connector
         .client_config("mail.example", &[])
         .unwrap()
-        .verify_server_path(&[cert.to_der().to_vec()])
+        .server_policy()
+        .unwrap()
+        .verify_server_path(&[cert.to_der().to_vec()], &Time::utc(2026, 1, 1, 0, 0, 0))
         .unwrap();
 
-    for source in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+    for (setting, source) in [
+        (RootSetting::EnvFile, "SSL_CERT_FILE"),
+        (RootSetting::EnvDirs, "SSL_CERT_DIR"),
+    ] {
         let error = builder
             .clone()
             .build_with_native_roots(|roots| {
                 let mut report = empty(roots);
-                report.source_error = Some(format!("unreadable {source}"));
+                report.source_error = Some(RootsError::Unreadable {
+                    setting,
+                    source: Arc::new(io::ErrorKind::PermissionDenied.into()),
+                });
                 report
             })
             .unwrap_err();
@@ -137,16 +148,23 @@ async fn hostname_exemption_still_checks_expiry() {
     .await
     .unwrap_err();
     assert!(error.is_certificate_error(), "{error}");
+    // The exemption keeps the real reason, not a generic refusal.
+    let refusal = error.source().unwrap().downcast_ref::<tls::Error>();
+    assert_eq!(
+        refusal.unwrap().certificate().unwrap().reason(),
+        &CertificateReason::Expired
+    );
 }
 
 #[tokio::test]
 async fn tls13_minimum_refuses_tls12_and_default_accepts_it() {
     let (server, cert) = server(2099);
-    let legacy = server
-        .to_builder()
-        .max_version(ProtocolVersion::TLSv1_2)
-        .build()
-        .unwrap();
+    // The same key and name, so trusting `cert` covers both servers.
+    let (legacy, legacy_cert) = server_with(
+        2099,
+        ServerPolicy::public().versions(&[ProtocolVersion::TLSv1_2]),
+    );
+    assert_eq!(legacy_cert.to_der(), cert.to_der());
     let strict = trusted(&cert).min_version(TlsVersion::Tlsv13);
     let error = pair(&legacy, strict.clone(), "mail.example")
         .await
@@ -274,8 +292,7 @@ fn blocking_round_trip_and_clean_close() {
     let (client, peer) = duplex(8192);
     let worker = std::thread::spawn(move || {
         let mut peer =
-            straumr_tls::TlsStream::new(Blocking::new(peer), Connection::server(&server).unwrap())
-                .unwrap();
+            straumr_tls::TlsStream::new(Blocking::new(peer), Connection::server(&server)).unwrap();
         peer.write_all(b"220 hello").unwrap();
         let mut buf = Vec::new();
         peer.read_to_end(&mut buf).unwrap();
@@ -294,6 +311,73 @@ fn blocking_round_trip_and_clean_close() {
     client.flush().unwrap();
     client.close().unwrap();
     worker.join().unwrap();
+}
+
+/// Takes nothing while `full`, as a socket whose write timeout ran out.
+struct Congested {
+    inner: Blocking,
+    full: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Read for Congested {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl Write for Congested {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A write that the socket had no room for is owed: a flush delivers it, and
+/// giving up on the stream does not.
+#[test]
+fn output_that_is_owed_goes_out_with_a_flush_but_not_with_giving_up() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (give_up, delivered) in [(true, &b""[..]), (false, b"QUIT")] {
+        let (server, cert) = server(2099);
+        let (client, peer) = duplex(8192);
+        let worker = std::thread::spawn(move || {
+            let peer = Blocking::new(peer);
+            let mut peer = straumr_tls::TlsStream::new(peer, Connection::server(&server)).unwrap();
+            let (mut heard, mut byte) = (Vec::new(), [0]);
+            while let Ok(1) = peer.read(&mut byte) {
+                heard.push(byte[0]);
+            }
+            heard
+        });
+        let full = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = Congested {
+            inner: Blocking::new(client),
+            full: Arc::clone(&full),
+        };
+        let connector = trusted(&cert).build().unwrap();
+        let mut client = connector.connect_blocking("mail.example", stream).unwrap();
+        assert!(!client.output_owed());
+        full.store(true, SeqCst);
+        assert_eq!(client.write(b"QUIT").unwrap(), 4);
+        assert!(client.output_owed());
+        assert_eq!(
+            client.flush().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        full.store(false, SeqCst);
+        if !give_up {
+            client.flush().unwrap();
+            assert!(!client.output_owed());
+        }
+        client.close_unless_owed().unwrap();
+        drop(client);
+        assert_eq!(worker.join().unwrap(), delivered, "give up: {give_up}");
+    }
 }
 
 #[test]

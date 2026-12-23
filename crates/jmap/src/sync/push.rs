@@ -1505,7 +1505,7 @@ mod tests {
 
     fn sink_failed_mid_flush() -> crate::Error {
         crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
-            straumr_ws::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            std::io::Error::from(std::io::ErrorKind::BrokenPipe).into(),
         ))
     }
 

@@ -259,6 +259,26 @@ mod transcript_tests {
         assert_eq!(writes[1], None, "writes: {writes:?}");
     }
 
+    /// TLS returns from a write whose bytes the socket had no room for, and
+    /// the flush after it sends them. Unarmed, that flush would wait for ever
+    /// under `timeout(None)` on a relay that stopped reading.
+    #[test]
+    fn a_flush_that_still_has_output_to_send_is_bounded_by_the_ceiling() {
+        for configured in [None, Some(Duration::from_secs(30))] {
+            let (mut connection, transcript) = connection(configured);
+            transcript.owe_output();
+            within_blocking_send_ceiling(Some(Instant::now() + CEILING), || {
+                connection.command(Noop).unwrap();
+            });
+            let writes = transcript.take_write_timeouts();
+            assert_eq!(writes.len(), 4, "the write and the flush: {writes:?}");
+            for armed in writes.chunks(2) {
+                assert!(within_ceiling(&armed[..1]), "writes: {writes:?}");
+                assert_eq!(armed[1], configured, "writes: {writes:?}");
+            }
+        }
+    }
+
     /// Without a ceiling nothing extra is armed: the write keeps the socket
     /// option `set_timeout` installed, as it always did.
     #[test]

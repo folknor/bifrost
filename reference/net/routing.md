@@ -220,8 +220,10 @@ close after each request.
 
 `NetConfig::proxy` accepts an explicit `proxy::ProxyConfig` with HTTP and
 HTTPS proxy URLs, Basic credentials and a `NO_PROXY` bypass list including
-CIDR ranges. An empty explicit config means direct. For example, to proxy
-HTTPS except for local hosts, set these fields.
+CIDR ranges. An empty explicit config means direct. Percent-encode `/`, `?`
+and `#` in a password: a URL with an `@` behind its authority is refused, and
+`Net::new` fails with it. For example, to proxy HTTPS except for local hosts,
+set these fields.
 
 ```rust
 let mut proxy = bifrost_net::proxy::ProxyConfig::new();

@@ -49,6 +49,10 @@ struct TranscriptState {
     /// same reason as `read_timeouts`.
     #[cfg(test)]
     write_timeouts: Vec<Option<Duration>>,
+    /// Report output as still owed after a write, as TLS does when its socket
+    /// had no room.
+    #[cfg(test)]
+    owes_output: bool,
 }
 
 #[derive(Debug)]
@@ -97,8 +101,16 @@ impl Transcript {
                 read_timeouts: Vec::new(),
                 #[cfg(test)]
                 write_timeouts: Vec::new(),
+                #[cfg(test)]
+                owes_output: false,
             })),
         }
+    }
+
+    /// Every flush from now on has something left to send.
+    #[cfg(test)]
+    pub(super) fn owe_output(&self) {
+        self.shared.lock().expect("transcript lock").owes_output = true;
     }
 
     pub fn expect(self, client: impl AsRef<[u8]>, server: impl AsRef<[u8]>) -> Self {
@@ -279,6 +291,12 @@ impl TranscriptStream {
             .expect("transcript lock")
             .read_timeouts
             .push(duration);
+    }
+
+    #[cfg(test)]
+    pub(super) fn owes_output(&self) -> bool {
+        let state = self.transcript.shared.lock().expect("transcript lock");
+        state.owes_output
     }
 
     /// Records a write timeout the driver armed; see `record_read_timeout`.

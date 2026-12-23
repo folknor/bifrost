@@ -187,13 +187,15 @@ Windows and macOS delegate validation to the operating system.
 `CertificateStore::None` starts with an empty store. Add private trust
 anchors with `add_root_certificate` in either mode. Platform verifiers
 require self-issued extra roots. For mutual TLS, pass `identify_with` an
-`Identity::from_pem` with a leaf-first chain and matching PKCS#8 key.
+`Identity::from_pem` with a leaf-first chain and matching PKCS#8 key. The
+accepted keys are in [net/account.md "Shared clients and TLS
+trust"](../net/account.md#shared-clients-and-tls-trust).
 
 `dangerous_accept_invalid_certs(true)` disables server authentication.
 `dangerous_accept_invalid_hostnames(true)` alone verifies the server
 chain and validity dates but allows any name. This exemption requires
 file-based or explicit roots. With Windows or macOS system trust the
-builder rejects it because the platform verifier requires a matching name.
+builder rejects it.
 
 ## Credentials and TLS mode
 

@@ -116,7 +116,10 @@ timed-out attempt for the length of the stall.
 
 The configured timeout bounds one write that makes no progress, never the
 whole transfer, in both halves. The blocking half gets that from
-`SO_SNDTIMEO`, which is per `write(2)`. The async half re-arms its
+`SO_SNDTIMEO`, which is per `write(2)`. Over TLS a stalled write can cost
+that twice, once in the write and once in the flush that sends what the
+socket had no room for. Blocking teardown never sends such a remainder, so
+giving up on a message cannot submit it. The async half re-arms its
 `tokio::time::timeout` around each write that accepted bytes. One timer
 around a `write_all` of the whole body would make the bound a function of
 message size and link speed rather than peer health: a 12 MB message over a
@@ -193,7 +196,9 @@ and restores the outer one when it ends. Each wait reads it:
   restores the configured value, unbounded included, when the reply ends.
 - **Writes**: each `write(2)` is armed with the configured `SO_SNDTIMEO`
   clamped to the time left, and the configured value is put back after it,
-  so a later send without a ceiling never inherits a clamp.
+  so a later send without a ceiling never inherits a clamp. TLS counts data
+  as written that the socket had no room for and sends it with the flush, so
+  a flush with output still owed is armed the same way.
 - **Bandwidth admission** (`WireMetering::blocking_admit_within`): bounded.
   `BandwidthBudget` has no deadline-aware blocking admission, so under a
   ceiling the adapter drives reserve, wait and offer over the public

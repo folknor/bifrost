@@ -2712,7 +2712,7 @@ mod tests {
 
     #[cfg(feature = "websockets")]
     fn proxy_tunnel_handshake_error(tunnel_error: bifrost_net::proxy::TunnelError) -> crate::Error {
-        crate::Error::WebSocketHandshake(straumr_ws::Error::Io(std::io::Error::other(tunnel_error)))
+        crate::Error::WebSocketHandshake(std::io::Error::other(tunnel_error).into())
     }
 
     fn method_error(kind: &str) -> crate::Error {
@@ -2731,14 +2731,14 @@ mod tests {
     #[test]
     fn websocket_foreign_errors_never_enter_support_exports() {
         for error in [
-            crate::Error::WebSocketRuntime(straumr_ws::Error::Io(std::io::Error::other(
-                "Bearer echoed-credential",
-            ))),
-            crate::Error::WebSocketHandshake(straumr_ws::Error::Io(std::io::Error::other(
-                "Bearer echoed-credential",
-            ))),
+            crate::Error::WebSocketRuntime(
+                std::io::Error::other("Bearer echoed-credential").into(),
+            ),
+            crate::Error::WebSocketHandshake(
+                std::io::Error::other("Bearer echoed-credential").into(),
+            ),
             crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
-                straumr_ws::Error::Io(std::io::Error::other("Bearer echoed-credential")),
+                std::io::Error::other("Bearer echoed-credential").into(),
             )),
             crate::Error::WebSocketSetup(crate::WebSocketSetupError::Subprotocol(
                 "Bearer echoed-credential".to_string(),
@@ -4004,10 +4004,7 @@ mod tests {
     #[test]
     fn websocket_handshake_classifies_as_transport_network_unsent() {
         let ctx = JmapErrorContext::new(AccountOperation::PushSubscribe);
-        let err = websocket_handshake_error(
-            straumr_ws::Error::Io(std::io::Error::other("handshake aborted")),
-            ctx,
-        );
+        let err = websocket_handshake_error(std::io::Error::other("handshake aborted").into(), ctx);
         assert_eq!(
             err.kind(),
             &AccountErrorKind::Transport(TransportErrorKind::Network)
@@ -4173,7 +4170,7 @@ mod tests {
     fn a_frame_write_that_failed_mid_flush_is_an_in_flight_transport_failure() {
         let err = into_account_error(
             crate::Error::WebSocketSend(crate::client_ws::SendFailure::InFlight(
-                straumr_ws::Error::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe).into(),
             )),
             JmapErrorContext::new(AccountOperation::Send),
         );

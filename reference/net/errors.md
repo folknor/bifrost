@@ -17,7 +17,7 @@ status table, status-line parsing, and what diagnostics may export. The
 | `LocalHold { key, held, evidence }` | a hold gate refusal, same evidence ([admission.md](admission.md#provider-holds)) |
 | `Network { message, transmission_state, source }` | DNS, TCP reset, generic transport; acknowledged body failures convert to `Protocol(PartialResponse)` |
 | `Timeout { transmission_state }` | deadline expiry, state by phase ([request.md](request.md#timeouts-and-deadlines)) |
-| `Tls { message, transmission_state }` | handshake or certificate failure, `Unsent`; a synthetic acknowledged value converts as a partial response |
+| `Tls { message, transmission_state }` | handshake or certificate failure, `Unsent`, or a TLS failure after the request began, `InFlight`; a synthetic acknowledged value converts as a partial response |
 | `Status { code, body, headers }` | terminal non-retryable status, body capped at 4 KB |
 | `RetryBudgetExhausted { final_response, retry_after_history, stop_reason }` | retrying stopped: attempts spent, replay forbidden, or a server wait returned |
 | `RateLimited { final_response }` | a 429 stopped by budget or deadline; the hint is in `final_response.retry_after` |
@@ -31,6 +31,14 @@ status table, status-line parsing, and what diagnostics may export. The
 | `RedirectRejected`, `MalformedRedirect`, `RedirectLoop` | redirect refusals ([routing.md](routing.md#redirect-classification)) |
 | `HopPolicy`, `UnauthenticatedRedirectHop`, `UnexpectedResponse` | per-hop and consumer refusals ([routing.md](routing.md)) |
 | `ProxyAuthentication`, `ProxyAuthenticationResponse` | proxy 407s ([routing.md](routing.md#proxy-authentication-refusals)) |
+
+`wire::send_error` reports `Unsent` only when straumr's
+`Error::unprocessed()` says that nobody acted on the request: nothing of it
+was written, or an HTTP/2 server disowned it. Everything else is `InFlight`.
+A conversion that drops the state (`InvalidRequest`, `ProxyAuthentication`)
+applies only to an unsent request. The verdict covers one hop, because the
+walker follows redirects itself: a refused GET after a 303 is `Unsent`, and
+the ledger still holds the answered POST.
 
 `RetryStopReason::{AttemptBudget, ReplayForbidden, ServerWait}` says why
 retrying stopped; replay refusal wins over an exhausted budget.

@@ -315,10 +315,11 @@ the peer's response retains the attempt's transmission evidence.
 
 Transport retries need `Unsent` evidence or a replayable request; past
 `Unsent` an unreplayable request's side effect may already exist. `wire::send_error`
-trusts the driver's `Dispatch::NotSent` on the single hop. HTTP/2
-`REFUSED_STREAM` and a GOAWAY excluding the stream also prove
+trusts the driver's `Error::unprocessed()` on the single hop: nothing was
+written, or HTTP/2 `REFUSED_STREAM` or a GOAWAY excluding the stream proves
 non-processing (RFC 9113 section 8.7). Both map to `Network { Unsent }`
-even when the driver wrote bytes. Other failures after a possible write
+even when the driver wrote bytes, but not once the server sent an
+informational response to the request. Other failures after a possible write
 keep `InFlight`. Body errors after headers always keep `Acknowledged`.
 
 Status retries on an unreplayable request are allowed only for the proven

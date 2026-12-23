@@ -101,8 +101,11 @@ impl NetworkStream {
             Some(InnerNetworkStream::Tls(s)) => {
                 // Teardown must never park the pool on a stalled relay. The
                 // socket is about to close, so try the alert without waiting.
+                // After a write that timed out TLS can still hold the end of
+                // a message. Sending it now would submit what the caller was
+                // told had failed.
                 if s.get_ref().set_nonblocking(true).is_ok() {
-                    let _ = s.close();
+                    let _ = s.close_unless_owed();
                 }
                 s.get_ref().shutdown(how)
             }
@@ -343,6 +346,16 @@ impl NetworkStream {
             None => Err(not_connected()),
         }
     }
+
+    /// Whether a flush still has something to send, and so can wait.
+    fn output_owed(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(InnerNetworkStream::Tls(s)) => s.output_owed(),
+            #[cfg(test)]
+            Some(InnerNetworkStream::Transcript(s)) => s.owes_output(),
+            _ => false,
+        }
+    }
 }
 
 impl Read for NetworkStream {
@@ -425,7 +438,17 @@ impl Write for NetworkStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self.inner.as_mut() {
+        // TLS counts data as written that the socket had no room for, and
+        // sends the rest here. So this can wait as a write can, and is armed
+        // like one. With nothing owed it cannot, and a ceiling that is spent
+        // must not fail it: everything has gone out, and only the reply can
+        // say what became of it.
+        let clamped = ceiling::is_active() && self.output_owed();
+        if clamped {
+            let arm = ceiling::clamp_io(self.write_timeout, "SMTP write timed out")?;
+            self.arm_write_timeout(arm)?;
+        }
+        let flushed = match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(s)) => s.flush(),
             #[cfg(unix)]
             Some(InnerNetworkStream::Unix(s)) => s.flush(),
@@ -433,7 +456,11 @@ impl Write for NetworkStream {
             #[cfg(any(test, feature = "test-support"))]
             Some(InnerNetworkStream::Transcript(s)) => s.flush(),
             None => Err(not_connected()),
+        };
+        if clamped {
+            self.arm_write_timeout(self.write_timeout)?;
         }
+        flushed
     }
 }
 

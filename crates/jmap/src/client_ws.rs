@@ -1212,7 +1212,7 @@ mod tests {
     }
 
     fn io_error() -> straumr_ws::Error {
-        straumr_ws::Error::Io(std::io::Error::other("peer reset"))
+        std::io::Error::other("peer reset").into()
     }
 
     async fn decode(

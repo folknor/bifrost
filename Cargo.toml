@@ -54,11 +54,11 @@ async-stream = "0.3"
 # Linux bundle, `system-trust` asks Windows and macOS. `webpki-roots` stays off,
 # because a compiled-in root list would keep trusting a CA the administrator
 # removed.
-straumr-tls = { path = "../straumr/crates/straumr-tls", version = "0.1.0", default-features = false, features = ["native-roots", "system-trust", "public-suffix"] }
-straumr-http = { path = "../straumr/crates/straumr-http", version = "0.1.0", default-features = false, features = ["high-level-client", "tokio", "native-roots", "system-trust", "public-suffix"] }
-straumr-http-core = { path = "../straumr/crates/straumr-http-core", version = "0.1.0" }
-straumr-proxy = { path = "../straumr/crates/straumr-proxy", version = "0.1.0", default-features = false, features = ["http-connector", "tokio", "native-roots", "system-trust", "public-suffix"] }
-straumr-ws = { path = "../straumr/crates/straumr-ws", version = "0.1.0", default-features = false, features = ["tokio"] }
+straumr-tls = { path = "../straumr/crates/straumr-tls", version = "0.0.1", default-features = false, features = ["native-roots", "system-trust", "public-suffix"] }
+straumr-http = { path = "../straumr/crates/straumr-http", version = "0.0.1", default-features = false, features = ["high-level-client", "tokio", "native-roots", "system-trust", "public-suffix"] }
+straumr-http-core = { path = "../straumr/crates/straumr-http-core", version = "0.0.1" }
+straumr-proxy = { path = "../straumr/crates/straumr-proxy", version = "0.0.1", default-features = false, features = ["http-connector", "tokio", "native-roots", "system-trust", "public-suffix"] }
+straumr-ws = { path = "../straumr/crates/straumr-ws", version = "0.0.1", default-features = false, features = ["tokio"] }
 url = "2.5"
 socket2 = "0.6"
 httpdate = "1"

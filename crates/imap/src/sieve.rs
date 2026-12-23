@@ -1476,11 +1476,19 @@ fn metered_reader(
 }
 
 fn peer_read_error(error: std::io::Error) -> Error {
-    if error.kind() == std::io::ErrorKind::TimedOut {
-        Error::Timeout
-    } else {
-        Error::from(error)
+    // A connection that the system gave up on is ConnectionAborted from a TLS
+    // stream, with the timeout below it.
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = cause {
+        if current
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        {
+            return Error::Timeout;
+        }
+        cause = current.source();
     }
+    Error::from(error)
 }
 
 async fn read_line(stream: &mut SieveStream, timeout: Duration) -> Result<String, Error> {
@@ -2202,6 +2210,64 @@ mod tests {
     }
 
     use super::*;
+
+    /// Through a real TLS stream, which names a timeout of its socket by
+    /// another kind.
+    #[tokio::test]
+    async fn a_socket_timeout_under_tls_is_a_timeout() {
+        use std::io::ErrorKind;
+        struct Lost<S>(S, Option<ErrorKind>);
+        impl<S: AsyncRead + Unpin> AsyncRead for Lost<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.1 {
+                    Some(kind) => Poll::Ready(Err(kind.into())),
+                    None => Pin::new(&mut self.0).poll_read(cx, buf),
+                }
+            }
+        }
+        impl<S: AsyncWrite + Unpin> AsyncWrite for Lost<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        for (kind, expected) in [
+            (ErrorKind::TimedOut, true),
+            (ErrorKind::ConnectionReset, false),
+        ] {
+            let (connector, server, _) = crate::connection::test_support::tls_peer();
+            let (client, peer) = tokio::io::duplex(8192);
+            // The peer's side is the one that loses its socket.
+            let (client, peer) = tokio::join!(
+                connector.connect("mail.test", client),
+                straumr_tls::TlsStream::new_async(Lost(peer, None), server)
+            );
+            let (_client, mut peer) = (client.unwrap(), peer.unwrap());
+            peer.get_mut().1 = Some(kind);
+            let error = peer.read_u8().await.unwrap_err();
+            let timed_out = matches!(peer_read_error(error), Error::Timeout);
+            assert_eq!(timed_out, expected, "{kind:?}");
+        }
+    }
 
     fn no_status(line: &str) -> (Option<SieveResponseCode>, String) {
         match parse_status(&[Segment::Text(line.to_owned())])

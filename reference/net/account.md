@@ -86,6 +86,27 @@ platform roots, extra roots, client identity, minimum version (TLS 1.2 or
 1.3), certificate policy and Extended Master Secret policy. `connect` and
 `connect_blocking` wrap caller-owned streams. Callers set the deadline.
 
+The connector starts from straumr's public client policy, which decides
+more than the builder exposes:
+
+- Ed25519 and P-521 are not accepted, as a server's key or a client
+  identity's. Use RSA of at least 2048 bits, P-256 or P-384.
+- A client identity that could not be used fails when the identity or the
+  connector is built, not in the handshake: a leaf that may not sign, or a
+  certificate signed with SHA-1 that is not self-signed.
+- Over TLS 1.2 a client certificate is sent only if the server listed the
+  algorithms its chain is signed with, self-signed certificates aside. An
+  ECDSA certificate from an RSA authority is withheld from a server that
+  lists only ECDSA.
+- No session is resumed. Every connection does a full handshake.
+- With file-based or explicit roots, a stapled OCSP response that is
+  unreadable or refused rules out the certificate it belongs to. A server
+  can fail for that alone. With system trust on Windows and macOS the
+  platform judges a staple that straumr cannot verify.
+- An HTTPS request to a host name that TLS cannot verify, such as one with an
+  underscore, is `InvalidRequest` before any dial, and is not retried. A
+  WebSocket upgrade opens its tunnel first and reports a TLS failure.
+
 `NetConfig::root_certs` adds `tls::RootCertificate` values to platform trust.
 Use `from_der` or `from_pem` and chain `with_root_cert` for each private CA.
 `dangerous_accept_invalid_certs` bypasses verification for fixtures.

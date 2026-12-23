@@ -502,9 +502,12 @@ pub(crate) fn policy<E: Into<BoxError>>(e: E) -> Error {
 }
 
 fn io_error(default_kind: ErrorKind, error: io::Error) -> Error {
-    let kind = match error.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ErrorKind::Timeout,
-        _ => default_kind,
+    // A timeout that ended a TLS stream is ConnectionAborted, with the socket's
+    // timeout below it, so the outer kind alone would miss it.
+    let kind = if chain_has_io_timeout(&error) {
+        ErrorKind::Timeout
+    } else {
+        default_kind
     };
     Error::new(kind, Some(error))
 }
@@ -650,6 +653,27 @@ mod tests {
         assert!(network_timeout.is_timeout());
         assert_eq!(connection_timeout.kind(), &ErrorKind::Timeout);
         assert!(connection_timeout.is_timeout());
+
+        // As a TLS stream reports what its socket said.
+        for (below, expected) in [
+            (io::ErrorKind::TimedOut, ErrorKind::Timeout),
+            (io::ErrorKind::ConnectionReset, ErrorKind::Network),
+        ] {
+            #[derive(Debug)]
+            struct Below(io::Error);
+            impl std::fmt::Display for Below {
+                fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("the connection under TLS failed")
+                }
+            }
+            impl std::error::Error for Below {
+                fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                    Some(&self.0)
+                }
+            }
+            let error = io::Error::new(io::ErrorKind::ConnectionAborted, Below(below.into()));
+            assert_eq!(network(error).kind(), &expected);
+        }
     }
 
     #[test]
