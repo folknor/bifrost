@@ -737,10 +737,15 @@ impl AsyncSmtpConnection {
 
     /// Close the connection.
     ///
-    /// The TLS driver drains pending records and sends `close_notify` before
-    /// shutting down the socket. Bound both by the teardown budget.
+    /// The TLS driver sends `close_notify` before shutting down the socket,
+    /// bounded by the teardown budget. With output still owed the socket is
+    /// dropped without a word instead, so that giving up on a message cannot
+    /// submit it.
     pub(crate) async fn abort(&mut self) {
         self.stream.get_mut().set_state(ConnectionState::Broken);
+        if self.stream.get_mut().discard_if_output_owed() {
+            return;
+        }
         let _ = with_timeout(
             self.teardown_budget(),
             "SMTP shutdown timed out",

@@ -193,9 +193,8 @@ trust"](../net/account.md#shared-clients-and-tls-trust).
 
 `dangerous_accept_invalid_certs(true)` disables server authentication.
 `dangerous_accept_invalid_hostnames(true)` alone verifies the server
-chain and validity dates but allows any name. This exemption requires
-file-based or explicit roots. With Windows or macOS system trust the
-builder rejects it.
+chain and validity dates but allows any name, with system trust and with
+explicit roots.
 
 ## Credentials and TLS mode
 

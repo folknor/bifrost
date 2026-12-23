@@ -79,39 +79,6 @@ happen, plus one surface gap that matters if the consumer relies on it.
   collection's current `DAV:sync-token` to the cursor's on resume where the
   server's tokens are known to be ordered.
 
-- **A CONNECT 407 that lands as the total deadline expires does not latch.**
-  straumr wraps it in `TotalTimeout` with the refusal as its source
-  (`Error::behind_total`), and `send_error` in `crates/net/src/wire.rs` maps
-  every timeout to `Error::Timeout`, which drops the source. `Exchange::run`
-  latches only on `Error::ProxyAuthentication`, so the next request sends the
-  rejected password again, toward a lockout. Older than the move to straumr
-  0.0.1. Found by the review of that move.
-- **A proxy refusal from before `clear_proxy_rejections` can relatch through
-  a shared dial.** A request admitted after the clear can join a dial that
-  began before it, since `Clients::select` (`crates/net/src/wire.rs`) reuses
-  the proxy's client and straumr gives a failed dial's error to every waiter.
-  `Routing::reject` then latches the old refusal under the new epoch, so the
-  user's retry with corrected settings on the proxy side is blocked again.
-  The epoch test calls `Routing` directly and misses it. Reported by the
-  review of the move to straumr 0.0.1, not reproduced.
-- **A blocking SMTP read under a send ceiling leaves writes unbounded.**
-  `NetworkStream::read` (`crates/smtp/src/transport/smtp/client/net.rs`) arms
-  only the read timeout. A TLS read can have to write, to answer a KeyUpdate,
-  and under `timeout(None)` that write can wait for ever on a relay that does
-  not read. Older than straumr 0.0.1. From the same review, not reproduced.
-- **Aborting an async SMTP send over TLS may still submit it.**
-  `AsyncNetworkStream::poll_shutdown`
-  (`crates/smtp/src/transport/smtp/client/async_net.rs`) shuts the TLS stream
-  down, which sends ciphertext that was still pending when the send timed
-  out, the end of DATA included. The blocking half skips that with
-  `TlsStream::close_unless_owed`. The same test cannot simply go in
-  `poll_shutdown`, since the closing alert itself counts as owed between
-  polls. From reading, not reproduced; older than straumr 0.0.1.
-- **`Net::shared_build` panics without usable trust.** It expects the default
-  `NetConfig` to build (`crates/net/src/net.rs`), and that fails on a host
-  without a CA bundle or with an unreadable `SSL_CERT_FILE`. From the same
-  review.
-
 ## 2. Blocked on a live probe
 
 Nothing hermetic can settle these.
@@ -338,9 +305,6 @@ Narrow edge cases, audits with no known defect, and design work.
   it since straumr 0.0.1, so `connect_ws_inner`
   (`crates/jmap/src/client_ws.rs`), which reads only the outer kind, reports
   a network failure. Both are retried either way.
-- **An EMS refusal at the total deadline is only a timeout.** `send_error`
-  (`crates/net/src/wire.rs`) drops the TLS cause that straumr keeps on a
-  `TotalTimeout`, so `is_extended_master_secret_required` says no.
 - **Test gaps in the SMTP and TLS teardown.** No test runs
   `NetworkStream::flush` or `shutdown` over real TLS, since that variant
   holds a `TcpStream`: the ceiling test uses the transcript's own flag. The

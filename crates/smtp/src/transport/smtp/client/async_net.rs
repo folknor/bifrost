@@ -229,7 +229,8 @@ enum InnerAsyncNetworkStream {
     /// Test-only scripted in-process peer.
     #[cfg(any(test, feature = "test-support"))]
     Transcript(Box<dyn AsyncTokioStream>),
-    /// The handshake owns the socket or has failed.
+    /// The handshake owns the socket or has failed, or the stream was given
+    /// up with output still owed.
     None,
 }
 
@@ -482,6 +483,25 @@ impl AsyncNetworkStream {
             InnerAsyncNetworkStream::Transcript(_) => false,
             InnerAsyncNetworkStream::None => false,
         }
+    }
+
+    /// Drop a TLS stream that still holds output its socket had no room for,
+    /// and with it the socket. True if it did.
+    ///
+    /// After a write that timed out, that output can be the end of a message.
+    /// Shutting TLS down would send it, and so submit what the caller was told
+    /// had failed. Ask before the shutdown and not while polling it: the
+    /// closing alert is owed as well until it is sent.
+    pub(super) fn discard_if_output_owed(&mut self) -> bool {
+        let InnerAsyncNetworkStream::Tls(stream) = &self.inner else {
+            return false;
+        };
+        if !stream.output_owed() {
+            return false;
+        }
+        self.inner = InnerAsyncNetworkStream::None;
+        self.state = ConnectionState::Closed;
+        true
     }
 
     /// Leaf DER for RFC 5929 channel binding.

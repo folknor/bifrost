@@ -20,8 +20,7 @@ async fn expect(stream: &mut (impl AsyncRead + Unpin), bytes: &[u8]) {
     assert_eq!(buf, bytes);
 }
 
-#[tokio::test]
-async fn wrapper_and_starttls_refresh_capabilities_meter_plaintext_and_close() {
+fn endpoints() -> (ServerConfig, TlsParameters, straumr_tls::x509::Certificate) {
     let key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[7; 32]).unwrap();
     let cert = straumr_tls::x509::Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
@@ -45,6 +44,64 @@ async fn wrapper_and_starttls_refresh_capabilities_meter_plaintext_and_close() {
         .set_min_tls_version(TlsVersion::Tlsv13)
         .build()
         .unwrap();
+    (server, tls, cert)
+}
+
+/// The relay stops reading, the write of the body times out with the end of
+/// DATA still held by TLS, and the relay reads on only while the client gives
+/// up. It must not get the rest: the caller was told that the send failed.
+#[tokio::test(start_paused = true)]
+async fn giving_up_on_a_stalled_write_does_not_submit_the_message() {
+    let (server, tls, _) = endpoints();
+    let (stream, peer) = duplex(4096);
+    let (failed, stalled) = tokio::sync::oneshot::channel();
+    let relay = async {
+        let mut peer = straumr_tls::TlsStream::new_async(peer, Connection::server(&server))
+            .await
+            .unwrap();
+        peer.write_all(BANNER).await.unwrap();
+        expect(&mut peer, b"EHLO client.example\r\n").await;
+        peer.write_all(AFTER).await.unwrap();
+        peer.flush().await.unwrap();
+        stalled.await.unwrap();
+        let (mut heard, mut buf) = (Vec::new(), [0; 1024]);
+        while let Ok(n @ 1..) = peer.read(&mut buf).await {
+            heard.extend_from_slice(&buf[..n]);
+        }
+        heard
+    };
+    let client = async {
+        let mut stream = AsyncNetworkStream::from_duplex(stream);
+        stream
+            .upgrade_tls_until(tls, AsyncDeadline::new(None))
+            .await
+            .unwrap();
+        let mut connection = AsyncSmtpConnection::connect_impl(
+            stream,
+            &ClientId::Domain("client.example".to_owned()),
+            None,
+            TimeoutBudget::PerOperation(None),
+            Dialect::Smtp,
+        )
+        .await
+        .unwrap();
+        connection.timeout = Some(Duration::from_secs(1));
+        // One TLS record, longer than the pipe.
+        let mut body = vec![b'x'; 8000];
+        body.extend_from_slice(b"\r\n.\r\n");
+        let error = connection.write(&body).await.unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+        failed.send(()).unwrap();
+        connection.abort().await;
+        assert!(connection.has_broken());
+    };
+    let (heard, ()) = tokio::join!(relay, client);
+    assert_eq!(heard.len(), 0, "the relay got the message");
+}
+
+#[tokio::test]
+async fn wrapper_and_starttls_refresh_capabilities_meter_plaintext_and_close() {
+    let (server, tls, cert) = endpoints();
     for dialect in [Dialect::Smtp, Dialect::Lmtp] {
         let hello = if dialect == Dialect::Smtp {
             b"EHLO client.example\r\n"

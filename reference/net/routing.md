@@ -296,7 +296,10 @@ credentials are unaffected. Its limits:
 - The latch lives as long as the Net. New proxy settings mean a new, clear
   Net. `Net::clear_proxy_rejections` is the user-act door for retrying the
   same settings; a refusal from a request admitted before the clear does not
-  relatch.
+  relatch. The first request after it gets a new client for the proxy, so it
+  cannot join a dial from before the clear and inherit its refusal.
+- A refusal that arrives as the request's total deadline passes latches as
+  well, and is reported as `ProxyAuthentication`, not as a timeout.
 - It protects only callers reusing the Net, not a token source that builds a
   fresh Net per issuer call.
 

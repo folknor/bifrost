@@ -847,12 +847,14 @@ async fn mutation_answers_under_the_submitted_id_spelling() {
 }
 
 /// A STORE answer naming a message outside its operand is another client's
-/// change announced once on this session: the folder is woken. Rows for the
-/// operand itself, and rows without a UID, wake nothing.
+/// change announced once on this session: the folder is woken. So are FLAGS of
+/// the operand itself, since the STORE is silent about its own effect. The
+/// operand's bare MODSEQ, and rows without a UID, wake nothing.
 #[tokio::test]
-async fn a_store_answer_naming_another_message_wakes_the_folder() {
+async fn a_store_answer_reporting_another_clients_change_wakes_the_folder() {
     assert!(store_wakes("* 7 FETCH (UID 9 FLAGS (\\Seen))\r\n").await);
-    assert!(!store_wakes("* 3 FETCH (UID 3 FLAGS (\\Flagged))\r\n").await);
+    assert!(store_wakes("* 3 FETCH (UID 3 FLAGS (\\Flagged))\r\n").await);
+    assert!(!store_wakes("* 3 FETCH (UID 3 MODSEQ (12))\r\n").await);
     assert!(!store_wakes("* 7 FETCH (FLAGS (\\Seen))\r\n").await);
 }
 

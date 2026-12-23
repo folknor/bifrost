@@ -1297,6 +1297,8 @@ async fn run_destroy_mutation_group(
     }
     let outcome = match store {
         Ok(result) => {
+            // Only rows outside the operand: flags of a message about to be
+            // expunged matter to nobody.
             account
                 .observer(folder, conn.connection())
                 .fetches(&result.fetches, uid_set.as_sequence_set());
@@ -1790,9 +1792,9 @@ async fn store_flags(
             timeout,
         )
         .await?;
-    // Before any refusal exits: a row for a message outside this operand is
-    // another client's change the server announced here once.
-    observer.fetches(&result.fetches, set);
+    // Before any refusal exits: such a row is another client's change that the
+    // server announced here once. Every caller stores silently.
+    observer.silent_store(&result.fetches, set);
     // Every `store_flags` caller is a flag mutation.
     if let Some(error) = store_permission_error(&result, AccountOperation::UpdateFlags) {
         return Err(error);

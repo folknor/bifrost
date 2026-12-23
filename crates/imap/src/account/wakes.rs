@@ -3,7 +3,8 @@
 //! Two producers share one broadcast channel. Retention (`retained.rs`) wakes
 //! a folder whose waiter can claim a slot; that hint is unconditional. A data
 //! command wakes the folder it ran on when its own response reports a message
-//! the command did not name (`observed`): another client changed or removed
+//! the command did not name, or flags of one that a silent STORE did name
+//! (`observed`): another client changed or removed
 //! mail in that folder, the server announced it once on this session, and the
 //! next changes pass is the only reader that can turn it into a change. An
 //! enterprise Outlook user who marks a message read on their phone while the
@@ -326,6 +327,38 @@ impl Observer<'_> {
         self.wakes.observed(self.folder);
     }
 
+    /// FETCH rows a flag `UID STORE` with `.SILENT` returned. The server keeps
+    /// the command's own effect to itself there, so a row with FLAGS reports
+    /// what another client changed, for a UID inside `operand` too (RFC 3501
+    /// section 6.4.6). Without FLAGS a row inside it is the MODSEQ answer of
+    /// CONDSTORE. A server that echoes a silent STORE all the same costs one
+    /// extra `Updated` for our own change, which rereads correct flags;
+    /// taking the row for an echo loses the other client's change for good on
+    /// a server without CONDSTORE.
+    pub(crate) fn silent_store(&self, rows: &[FetchResponse], operand: &crate::types::SequenceSet) {
+        let operand = UidSet::from_expression(operand);
+        let mut seen = false;
+        for row in rows {
+            let Some(uid) = row.uid else {
+                continue;
+            };
+            if row.flags.is_some() {
+                seen = true;
+                if let Some(uidvalidity) = self.uidvalidity {
+                    self.wakes.flag_check(self.folder, uidvalidity, uid);
+                }
+            } else if operand
+                .as_ref()
+                .is_some_and(|operand| !operand.contains(uid))
+            {
+                seen = true;
+            }
+        }
+        if seen {
+            self.wakes.observed(self.folder);
+        }
+    }
+
     /// One row the caller already knows is outside its request: wakes the
     /// folder, and leaves a flag check when the row carries FLAGS.
     pub(crate) fn row(&self, row: &FetchResponse) {
@@ -464,6 +497,35 @@ mod tests {
         // Unspent, they return for the next pass.
         drop(checks);
         assert_eq!(wakes.take_flag_checks(&inbox, 5).uids().len(), 1);
+    }
+
+    /// A silent STORE says nothing of its own effect, so FLAGS for a UID it
+    /// names are another client's. The MODSEQ answer alone is its own.
+    #[test]
+    fn a_silent_store_row_with_flags_is_evidence_inside_the_operand_too() {
+        let wakes = Arc::new(ScopeWakes::new());
+        let inbox = folder("INBOX");
+        let observer = Observer {
+            wakes: &wakes,
+            folder: &inbox,
+            uidvalidity: Some(5),
+        };
+        let operand = crate::types::SequenceSet::new("3:4").unwrap();
+        let flagged = |uid| FetchResponse {
+            flags: Some(Vec::new()),
+            ..row(uid)
+        };
+        observer.silent_store(&[row(Some(4)), flagged(None)], &operand);
+        assert!(wakes.take_flag_checks(&inbox, 5).uids().is_empty());
+        observer.silent_store(
+            &[flagged(Some(3)), row(Some(4)), flagged(Some(9))],
+            &operand,
+        );
+        let checks = wakes.take_flag_checks(&inbox, 5);
+        assert_eq!(
+            checks.uids().iter().copied().collect::<Vec<_>>(),
+            vec![3, 9]
+        );
     }
 
     #[tokio::test(start_paused = true)]

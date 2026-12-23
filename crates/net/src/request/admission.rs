@@ -69,6 +69,7 @@ impl<'a> Exchange<'a> {
     }
 
     async fn admission_pass(&mut self, expiry_bounced: bool) -> Result<Attempt, Stop<'a>> {
+        self.account.net().check_usable()?;
         let deadline = self.clock.deadline();
         deadline.remaining()?;
         // A known-held mailbox must never queue for mailbox capacity or

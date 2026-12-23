@@ -299,6 +299,13 @@ impl TranscriptStream {
         state.owes_output
     }
 
+    /// A flush sends what was owed.
+    #[cfg(test)]
+    fn settle_output(&self) {
+        let mut state = self.transcript.shared.lock().expect("transcript lock");
+        state.owes_output = false;
+    }
+
     /// Records a write timeout the driver armed; see `record_read_timeout`.
     #[cfg(test)]
     pub(super) fn record_write_timeout(&self, duration: Option<Duration>) {
@@ -410,6 +417,8 @@ impl std::io::Write for TranscriptStream {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.settle_output();
         Ok(())
     }
 }

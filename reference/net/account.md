@@ -135,6 +135,13 @@ per trust class, and they share governor, meter, bandwidth registry and hold
 registry. Applications that need a custom `NetConfig` call `Net::new` and
 pass the result to the protocol clients.
 
+On a host whose trust store cannot be loaded (no CA bundle, an unreadable
+`SSL_CERT_FILE`), the shared constructors return a `Net` that refuses every
+request and tunnel with `InvalidRequest` and the reason, where `Net::new`
+returns that error itself. A user expects the account to show the problem,
+not the client to crash. Such a `Net` is not kept: the next call reads the
+store again, so reopening the account after a repair needs no restart.
+
 JMAP attaches each account to the `Net` supplied through
 `JmapAccountFactory::with_net`, or else to `Net::shared_for_tls`. Its
 `accept_invalid_certs` therefore governs HTTP as well as its WebSocket

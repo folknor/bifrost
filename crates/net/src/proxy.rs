@@ -177,6 +177,12 @@ pub(crate) struct Admission {
     epoch: u64,
 }
 
+impl Admission {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 impl Routing {
     pub(crate) fn new(config: Option<&ProxyConfig>) -> Result<Self, crate::Error> {
         let resolver = match config {
@@ -332,6 +338,7 @@ impl crate::AccountNet {
         Fut: std::future::Future<Output = io::Result<TunnelStream>>,
     {
         let connect = async {
+            self.inner.net.check_usable().map_err(io::Error::other)?;
             let uri = upgrade_destination(destination)?;
             let routing = &self.inner.net.inner.proxy;
             let Some(proxy) = routing.select(uri.clone()).await? else {

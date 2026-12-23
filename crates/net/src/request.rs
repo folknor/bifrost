@@ -1613,7 +1613,13 @@ impl Exchange<'_> {
                 .as_ref()
                 .and_then(|attempt| attempt.span_id.clone());
             let request = build_request(
-                account.net().inner.clients.select(admitted.route.as_ref()),
+                account.net().inner.clients.select(
+                    admitted.route.as_ref(),
+                    admitted
+                        .proxy
+                        .as_ref()
+                        .map_or(0, crate::proxy::Admission::epoch),
+                ),
                 &hop.method,
                 &hop.url,
                 &hop.headers,

@@ -613,6 +613,10 @@ outside the command's operand, the account wakes that folder:
 
 - a flag or destroy `UID STORE` FETCH row outside the operand, read before any
   refusal is mapped, on tagged OK and guarded NO
+- a flag `UID STORE` row with FLAGS inside the operand as well: every flag
+  STORE is `.SILENT`, so the server says nothing of the command's own effect
+  and such a row is another client's change. A server that echoes a silent
+  STORE anyway costs one extra `Updated` for our own change
 - a `UID MOVE` (or the fallback's `UID EXPUNGE`) or a destroy's `UID EXPUNGE`
   whose live VANISHED names a UID outside the operand, or that reported more
   sequence EXPUNGE frames than the operand has UIDs (an unrelated EXPUNGE
@@ -640,8 +644,8 @@ the selection it was read in.
 A UID-less FETCH row is ambiguous and wakes nothing. No MODSEQ is recorded
 from this evidence, since a misattributed cache entry corrupts a guard.
 CONDSTORE and QRESYNC passes read the change themselves. A Basic pass reads
-flags only from its SELECT's rows, so a FETCH row outside the operand with
-FLAGS, on an attributable selection, also leaves a pending flag check
+flags only from its SELECT's rows, so such a row (outside the operand, or in
+a silent flag STORE's answer) with FLAGS, on an attributable selection, also leaves a pending flag check
 (folder, UIDVALIDITY, UID), recorded before the wake:
 
 - Both Basic runners (the Basic walk and the NOMODSEQ downgrade) report

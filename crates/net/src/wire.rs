@@ -41,7 +41,14 @@ pub(crate) struct Clients {
     direct: Client,
     // Pool by actual proxy, including its credentials. A PAC result may
     // differ even for two paths at the same origin.
-    pools: Mutex<Vec<(Proxy, Client)>>,
+    pools: Mutex<Vec<ProxyPool>>,
+}
+
+struct ProxyPool {
+    proxy: Proxy,
+    /// The proxy latch's epoch when the client was made.
+    epoch: u64,
+    client: Client,
 }
 
 fn invalid(detail: impl ToString) -> Error {
@@ -108,7 +115,13 @@ impl Clients {
         })
     }
 
-    pub fn select(&self, route: Option<&Route>) -> Client {
+    /// `epoch` is that of the request's proxy admission, 0 without one. A
+    /// client from an earlier epoch is replaced: its dials can have begun
+    /// before the user cleared the latch, the driver gives a failed dial's
+    /// error to every request that waits on it, and the old refusal would
+    /// latch again under the new epoch. A client from a later epoch serves an
+    /// older request too, whose own refusal does not latch.
+    pub fn select(&self, route: Option<&Route>, epoch: u64) -> Client {
         let Some(route) = route else {
             return self.direct.clone();
         };
@@ -116,8 +129,11 @@ impl Clients {
             .pools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, client)) = pools.iter().find(|(proxy, _)| proxy == &route.proxy) {
-            return client.clone();
+        if let Some(index) = pools.iter().position(|pool| pool.proxy == route.proxy) {
+            if pools[index].epoch >= epoch {
+                return pools[index].client.clone();
+            }
+            pools.swap_remove(index);
         }
         let mut config = self.config.clone();
         config.connector = Arc::new(Dial {
@@ -128,7 +144,11 @@ impl Clients {
         // A forward exchange always closes. Never cache a caller's
         // Proxy-Authorization or grow the pool list without bound for PAC.
         if !route.forward && pools.len() < 32 {
-            pools.push((route.proxy.clone(), client.clone()));
+            pools.push(ProxyPool {
+                proxy: route.proxy.clone(),
+                epoch,
+                client: client.clone(),
+            });
         }
         client
     }
@@ -322,6 +342,22 @@ fn lacks_entropy(error: &straumr_http::Error) -> bool {
     false
 }
 
+fn is_proxy_login_refusal(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::ProxyAuthenticationRejected | ErrorKind::ProxyAuthenticationRequired
+    )
+}
+
+/// Whether the proxy refused the login as the total deadline passed. The
+/// driver reports the timeout then, with the refusal as its source.
+fn login_refused_at_deadline(error: &straumr_http::Error) -> bool {
+    error.kind() == ErrorKind::TotalTimeout
+        && std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<straumr_http::Error>())
+            .is_some_and(|cause| is_proxy_login_refusal(cause.kind()))
+}
+
 fn send_error(error: straumr_http::Error) -> Error {
     // The driver alone knows whether nobody acted on the request: nothing of
     // it was written, or an HTTP/2 server disowned it. An error that belongs
@@ -356,21 +392,30 @@ fn send_error(error: straumr_http::Error) -> Error {
         {
             invalid(describe(&error))
         }
-        ErrorKind::ProxyAuthenticationRejected | ErrorKind::ProxyAuthenticationRequired
-            if transmission_state == TransmissionState::Unsent =>
+        // A refusal that came with the deadline is still one. As a timeout it
+        // would not latch, and the retry would send the rejected directory
+        // password again, toward a lockout.
+        kind if transmission_state == TransmissionState::Unsent
+            && (is_proxy_login_refusal(kind) || login_refused_at_deadline(&error)) =>
         {
             Error::ProxyAuthentication
+        }
+        // Also when the deadline passed with it: no retry changes the peer.
+        _ if matches!(
+            error.tls(),
+            Some((_, straumr_tls::tls::Error::ExtendedMasterSecretRequired))
+        ) =>
+        {
+            Error::Tls {
+                message: EMS_REQUIRED.into(),
+                transmission_state,
+            }
         }
         ErrorKind::OriginCertificate
         | ErrorKind::OriginTls
         | ErrorKind::ProxyCertificate
         | ErrorKind::ProxyTls => Error::Tls {
-            message: match error.tls() {
-                Some((_, straumr_tls::tls::Error::ExtendedMasterSecretRequired)) => {
-                    EMS_REQUIRED.into()
-                }
-                _ => describe(&error),
-            },
+            message: describe(&error),
             transmission_state,
         },
         _ if error.is_timeout() => Error::Timeout { transmission_state },
@@ -596,6 +641,71 @@ mod tests {
                 ));
             }
         }
+    }
+
+    // The driver wraps what it found as the total deadline passed.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_at_the_total_deadline_is_no_mere_timeout() {
+        use straumr_http::TlsPeer;
+        use straumr_tls::tls::Error as TlsError;
+        async fn send(late: DriverError) -> Error {
+            account(Err(late))
+                .post("https://mail.test/")
+                .without_bearer_auth()
+                .send()
+                .await
+                .err()
+                .expect("refused")
+        }
+        let behind =
+            |kind| DriverError::with_source(ErrorKind::TotalTimeout, DriverError::new(kind));
+        for kind in [
+            ErrorKind::ProxyAuthenticationRequired,
+            ErrorKind::ProxyAuthenticationRejected,
+        ] {
+            let error = send(behind(kind)).await;
+            assert!(
+                matches!(error.terminal(), Error::ProxyAuthentication),
+                "{error:?}"
+            );
+        }
+        let ems = TlsError::ExtendedMasterSecretRequired;
+        let error = send(behind(ErrorKind::OriginTls).with_tls(TlsPeer::Origin, ems)).await;
+        assert!(is_extended_master_secret_required(&error), "{error:?}");
+        let error = send(behind(ErrorKind::Connect)).await;
+        assert!(
+            matches!(error.terminal(), Error::Timeout { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_cleared_proxy_latch_gets_a_client_without_older_dials() {
+        let clients = Clients::new(
+            &NetConfig::new(),
+            TlsConnector::builder()
+                .platform_roots(false)
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        let proxy = Proxy::parse("http://user:pass@proxy.test:8080").unwrap();
+        let route = Route {
+            key: Some(proxy.clone()),
+            proxy,
+            forward: false,
+        };
+        let epochs = || {
+            let pools = clients.pools.lock().unwrap();
+            pools.iter().map(|pool| pool.epoch).collect::<Vec<_>>()
+        };
+        clients.select(Some(&route), 0);
+        clients.select(Some(&route), 0);
+        assert_eq!(epochs(), [0]);
+        clients.select(Some(&route), 1);
+        assert_eq!(epochs(), [1], "the old client is not reused");
+        clients.select(Some(&route), 0);
+        assert_eq!(epochs(), [1], "a late request does not bring it back");
     }
 
     // Through the client, which alone can say that nothing was sent.

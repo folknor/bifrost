@@ -113,8 +113,7 @@ impl TlsParametersBuilder {
     ///
     /// You should think very carefully before using this method. If hostname
     /// verification is disabled, any valid certificate, including those from
-    /// other sites, is trusted. Windows and macOS require an explicit
-    /// root store for this exemption.
+    /// other sites, is trusted. The chain and its dates are still checked.
     pub fn dangerous_accept_invalid_hostnames(mut self, accept_invalid_hostnames: bool) -> Self {
         self.connector = self
             .connector

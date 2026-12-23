@@ -279,6 +279,27 @@ mod transcript_tests {
         }
     }
 
+    /// A TLS read can have to write, and under `timeout(None)` nothing else
+    /// bounds that on a relay that stopped reading.
+    #[test]
+    fn a_read_that_can_have_to_write_is_bounded_by_the_ceiling() {
+        for configured in [None, Some(Duration::from_secs(30))] {
+            let transcript = Transcript::new("220 smtp.example\r\n");
+            let mut stream = NetworkStream::from_transcript(transcript.clone());
+            stream.set_write_timeout(configured).unwrap();
+            transcript.take_write_timeouts();
+            transcript.owe_output();
+            let read = within_blocking_send_ceiling(Some(Instant::now() + CEILING), || {
+                std::io::Read::read(&mut stream, &mut [0; 64])
+            });
+            assert!(read.unwrap() > 0);
+            let writes = transcript.take_write_timeouts();
+            assert_eq!(writes.len(), 2, "one clamp and one restore: {writes:?}");
+            assert!(within_ceiling(&writes[..1]), "writes: {writes:?}");
+            assert_eq!(writes[1], configured, "writes: {writes:?}");
+        }
+    }
+
     /// Without a ceiling nothing extra is armed: the write keeps the socket
     /// option `set_timeout` installed, as it always did.
     #[test]

@@ -118,8 +118,8 @@ The configured timeout bounds one write that makes no progress, never the
 whole transfer, in both halves. The blocking half gets that from
 `SO_SNDTIMEO`, which is per `write(2)`. Over TLS a stalled write can cost
 that twice, once in the write and once in the flush that sends what the
-socket had no room for. Blocking teardown never sends such a remainder, so
-giving up on a message cannot submit it. The async half re-arms its
+socket had no room for. Teardown never sends such a remainder (see
+"Teardown"). The async half re-arms its
 `tokio::time::timeout` around each write that accepted bytes. One timer
 around a `write_all` of the whole body would make the bound a function of
 message size and link speed rather than peer health: a 12 MB message over a
@@ -193,7 +193,9 @@ and restores the outer one when it ends. Each wait reads it:
   armed, and the configured setting restored after it.
 - **Reads**: before each syscall the per-reply remaining budget is clamped,
   and an unconfigured read is armed with the time left; the reply reader
-  restores the configured value, unbounded included, when the reply ends.
+  restores the configured value, unbounded included, when the reply ends. A
+  TLS read can have to write, to answer a key update, so it arms the write
+  timeout as a write does.
 - **Writes**: each `write(2)` is armed with the configured `SO_SNDTIMEO`
   clamped to the time left, and the configured value is put back after it,
   so a later send without a ceiling never inherits a clamp. TLS counts data
@@ -286,9 +288,14 @@ remaining peer-time budget for the whole reply:
 ## Teardown
 
 Async `abort()` bounds shutdown by the smaller of the operation timeout
-and `TEARDOWN_TIMEOUT` (5s). The TLS stream drains pending output, sends
-`close_notify` and shuts down the transport. A stalled write can delay
-pool shutdown, so the cap applies even with `timeout(None)`.
+and `TEARDOWN_TIMEOUT` (5s). The TLS stream sends `close_notify` and shuts
+down the transport. A stalled write can delay pool shutdown, so the cap
+applies even with `timeout(None)`.
+
+In both halves, a TLS stream that still holds output its socket had no room
+for is closed without sending it, and without `close_notify`. That output
+can be the end of a message. A user who was told that a send failed or was
+cancelled expects it not to go out afterwards.
 
 Blocking `abort()` switches the socket to nonblocking mode for a
 best-effort `close_notify`. It shuts down the socket even if sending

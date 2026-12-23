@@ -601,7 +601,7 @@ mod cancellation_tests {
         let future = Dispatch::send(
             &*script,
             Request {
-                client: net.inner.clients.select(None),
+                client: net.inner.clients.select(None, 0),
                 method: http::Method::GET,
                 url: "https://cancel.test/".parse().unwrap(),
                 headers: HeaderMap::new(),

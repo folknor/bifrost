@@ -203,7 +203,6 @@ impl TlsConnectorBuilder {
     }
 
     /// Any server with a trusted chain could impersonate the intended host.
-    /// Refused beside system trust on Windows and macOS.
     pub fn danger_accept_invalid_hostnames(mut self, enabled: bool) -> Self {
         self.invalid_names = enabled;
         self
@@ -241,38 +240,34 @@ impl TlsConnectorBuilder {
         }
         if self.invalid_certs {
             builder = builder.dangerously_accept_invalid_certificates();
-        } else if self.platform && cfg!(any(windows, target_os = "macos")) {
-            if self.invalid_names {
-                // straumr could exempt the name under system trust too. No
-                // test here runs that path, so it stays refused. Never
-                // silently substitute a file bundle that omits enterprise
-                // trust and distrust settings.
-                return Err(TlsError::config(
-                    "platform trust requires hostname verification",
-                ));
-            }
-            let trust =
-                straumr_tls::SystemTrust::with_extra_roots(self.roots.into_iter().map(|r| r.0))
-                    .map_err(TlsError::config)?;
-            builder = builder.system_trust(&trust);
         } else {
-            let mut roots = RootCertStore::new();
-            if self.platform {
-                let native = load_roots(&mut roots);
-                // A minimal container often has no CA bundle and only the
-                // caller's private root, which is enough to connect. A source
-                // the administrator named explicitly must still be readable.
-                if let Some(reason) = native.source_error {
-                    return Err(TlsError::config(reason));
+            if self.platform && cfg!(any(windows, target_os = "macos")) {
+                // Never substitute a file bundle, not for the hostname
+                // exemption either: it would omit enterprise trust and
+                // distrust settings. No test here runs this path.
+                let trust =
+                    straumr_tls::SystemTrust::with_extra_roots(self.roots.into_iter().map(|r| r.0))
+                        .map_err(TlsError::config)?;
+                builder = builder.system_trust(&trust);
+            } else {
+                let mut roots = RootCertStore::new();
+                if self.platform {
+                    let native = load_roots(&mut roots);
+                    // A minimal container often has no CA bundle and only the
+                    // caller's private root, which is enough to connect. A source
+                    // the administrator named explicitly must still be readable.
+                    if let Some(reason) = native.source_error {
+                        return Err(TlsError::config(reason));
+                    }
+                    if native.loaded == 0 && self.roots.is_empty() {
+                        return Err(TlsError::config("no usable platform root certificate"));
+                    }
                 }
-                if native.loaded == 0 && self.roots.is_empty() {
-                    return Err(TlsError::config("no usable platform root certificate"));
+                for root in self.roots {
+                    roots.add_der(root.0).map_err(TlsError::config)?;
                 }
+                builder = builder.roots(roots);
             }
-            for root in self.roots {
-                roots.add_der(root.0).map_err(TlsError::config)?;
-            }
-            builder = builder.roots(roots);
             if self.invalid_names {
                 // After the roots: choosing the trust brings the name check back.
                 builder = builder.dangerously_accept_invalid_hostnames();

@@ -59,8 +59,8 @@ needed. The format otherwise follows
 - TLS comes from straumr-tls. TLS 1.0 and 1.1 are gone, and a TLS 1.2 server
   without Extended Master Secret is refused unless
   `require_extended_master_secret(false)` is set.
-- On Windows and macOS, accepting invalid hostnames cannot be combined with the
-  system trust store. Supply the roots explicitly instead.
+- Ed25519 and P-521 keys are not accepted, for servers or client identities.
+  Use RSA of at least 2048 bits, P-256 or P-384.
 
 ### bifrost-net
 
@@ -87,6 +87,12 @@ needed. The format otherwise follows
 #### Fixed
 
 - A request too large for the transport fails at once instead of being retried.
+- A proxy that refuses the login just as the request times out latches like any
+  other refusal, so the rejected password is not sent again.
+- After `Net::clear_proxy_rejections`, a connection attempt from before the
+  call can no longer block the route again.
+- The shared `Net` constructors no longer panic on a host without usable
+  certificate trust. Requests fail with the reason instead.
 
 ### bifrost-dav-core
 
@@ -172,6 +178,8 @@ needed. The format otherwise follows
 
 - ManageSieve reads the capabilities the server sends after STARTTLS instead of
   asking again, so a leftover reply cannot hide a failed login.
+- A flag change by another client that the server reports in the answer to our
+  own flag change on the same message is no longer lost.
 - Message search is bounded to UID windows.
 - An ESEARCH answer that may omit matches on the search page says so.
 - Folder repair can continue after yielding the session to an open or a slow
@@ -211,6 +219,8 @@ needed. The format otherwise follows
 
 - Bracketed IPv6 server addresses connect.
 - Malformed custom envelope parameters are rejected.
+- Giving up on an async send over TLS no longer sends the rest of the message.
+- A blocking send deadline also bounds what a TLS read has to write.
 
 ### bifrost-sync
 

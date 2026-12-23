@@ -356,6 +356,17 @@ impl NetworkStream {
             _ => false,
         }
     }
+
+    /// Whether a read can have to write, and so wait on a peer that does not
+    /// read: TLS answers a key update there, and sends what it still owes.
+    fn read_can_write(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(InnerNetworkStream::Tls(_)) => true,
+            #[cfg(test)]
+            Some(InnerNetworkStream::Transcript(s)) => s.owes_output(),
+            _ => false,
+        }
+    }
 }
 
 impl Read for NetworkStream {
@@ -376,6 +387,11 @@ impl Read for NetworkStream {
         if let Some(left) = ceiling::clamp_io(self.peer_remaining, MESSAGE)? {
             self.set_read_timeout(Some(left))?;
         }
+        let clamped = ceiling::is_active() && self.read_can_write();
+        if clamped {
+            let arm = ceiling::clamp_io(self.write_timeout, MESSAGE)?;
+            self.arm_write_timeout(arm)?;
+        }
         let started = std::time::Instant::now();
         let result = match self.inner.as_mut() {
             Some(InnerNetworkStream::Tcp(s)) => s.read(buf),
@@ -388,6 +404,11 @@ impl Read for NetworkStream {
         };
         if let Some(left) = &mut self.peer_remaining {
             *left = left.saturating_sub(started.elapsed());
+        }
+        if clamped {
+            // This only fails on a socket that is gone. A reply that was read
+            // from it still says what became of the message, so keep that.
+            let _ = self.arm_write_timeout(self.write_timeout);
         }
         let read = result?;
         grant.finish(read);
