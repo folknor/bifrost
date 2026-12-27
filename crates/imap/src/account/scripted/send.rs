@@ -843,3 +843,76 @@ async fn sent_filing_reconciles_the_stale_role_before_appending() {
         bifrost_types::SentCopy::Filed { .. }
     ));
 }
+
+#[tokio::test]
+async fn folder_policy_files_only_to_the_preferred_exact_name_after_one_submission() {
+    use bifrost_types::{FolderRole, SentCopy, SentCopyNotFiled};
+    let names = ["Projects/Sent", "A", "Sendt"];
+    let roles = crate::FolderRolePolicy::default().without_guessing(FolderRole::Sent);
+    for (target, peer) in [
+        ("Sendt", SentPeer::Reply("OK filed")),
+        ("Sendt", SentPeer::Reply("NO [OVERQUOTA] full")),
+        ("", SentPeer::Silent),
+    ] {
+        let policy = if target.is_empty() {
+            roles.clone()
+        } else {
+            roles
+                .clone()
+                .with_exact_name(FolderRole::Sent, "Sendt")
+                .with_exact_name(FolderRole::Sent, "A")
+        };
+        let folders = FolderRegistry::from_list(
+            names
+                .map(|name| crate::types::MailboxInfo {
+                    name: crate::types::MailboxName::new(name).unwrap(),
+                    delimiter: Some('/'),
+                    ..Default::default()
+                })
+                .into(),
+        )
+        .with_folder_roles(policy);
+        let refused = matches!(peer, SentPeer::Reply("NO [OVERQUOTA] full"));
+        let sent = send_through_folder_peers(
+            SendCall::Raw {
+                raw: RAW_WITH_BCC,
+                wire: RAW_ON_THE_WIRE,
+                mail_from: "user@example.com",
+                save_to_sent: Some(true),
+            },
+            &[
+                ("a@example.com", "250 recipient\r\n"),
+                ("b@example.com", "250 recipient\r\n"),
+            ],
+            false,
+            peer,
+            folders,
+            target,
+        )
+        .await;
+        let receipt = sent.outcome.unwrap();
+        assert_eq!(receipt.id, correlation("imapmsgid1:r1@example.com"));
+        if target.is_empty() {
+            assert!(matches!(
+                receipt.sent_copy,
+                SentCopy::NotFiled {
+                    reason: SentCopyNotFiled::NoSentFolder,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(sent.appended.unwrap(), RAW_WITH_BCC.as_bytes());
+            if refused {
+                assert!(matches!(
+                    receipt.sent_copy,
+                    SentCopy::NotFiled {
+                        reason: SentCopyNotFiled::AppendFailed,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(receipt.sent_copy, SentCopy::Filed { .. }));
+            }
+        }
+    }
+}

@@ -26,9 +26,9 @@ mod sieve;
 mod types;
 
 pub use account::{
-    FolderObservation, ImapAccountConfig, ImapAccountFactory, ImapMessageRef, ImapMessageView,
-    ImapPoller, InvalidImapRef, ManageSieveConfig, RawMessage, SmtpSubmissionConfig,
-    SubmissionCredentials, SubmissionTls, UidListing, UidPage, UidScan,
+    FolderObservation, FolderRolePolicy, ImapAccountConfig, ImapAccountFactory, ImapMessageRef,
+    ImapMessageView, ImapPoller, InvalidImapRef, ManageSieveConfig, RawMessage,
+    SmtpSubmissionConfig, SubmissionCredentials, SubmissionTls, UidListing, UidPage, UidScan,
 };
 /// Shared TLS policy for IMAP, ManageSieve and SMTP submission.
 pub use bifrost_net_core::tls;

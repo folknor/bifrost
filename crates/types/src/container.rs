@@ -79,9 +79,33 @@ pub enum ContainerKind {
     Label,
 }
 
-/// Canonical role a container plays in ratatoskr's UI. `None` (encoded
-/// as `Option<FolderRole>::None`) means the container is a user-created
-/// container without a system role.
+/// The first recognized SPECIAL-USE attribute on an IMAP LIST response.
+/// A protocol INBOX has no implicit attribute here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ImapSpecialUse {
+    All,
+    Archive,
+    Drafts,
+    Sent,
+    Junk,
+    Trash,
+    Flagged,
+    Important,
+}
+
+/// IMAP LIST metadata independent of the account's effective folder role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapMailbox {
+    /// Full decoded mailbox name, including the hierarchy prefix. Use the
+    /// container id for identity since different wire names can decode alike.
+    pub full_name: String,
+    /// The server's declaration, even for shared or non-selectable folders.
+    pub declared_use: Option<ImapSpecialUse>,
+}
+
+/// Canonical role a container plays in ratatoskr's UI. A system container
+/// can lack a canonical role, for instance an IMAP All mailbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FolderRole {
@@ -240,6 +264,8 @@ pub struct Container {
     pub kind: ContainerKind,
     /// Canonical role, when the container plays one.
     pub role: Option<FolderRole>,
+    /// IMAP mailbox metadata. Other protocols leave this absent.
+    pub imap: Option<ImapMailbox>,
     /// Wire-level provenance.
     provenance: Provenance,
     /// Display name as the protocol surfaces it.
@@ -307,6 +333,13 @@ pub struct Container {
 }
 
 impl Container {
+    /// Attach the mailbox facts the IMAP server reported.
+    #[must_use]
+    pub fn with_imap(mut self, mailbox: ImapMailbox) -> Self {
+        self.imap = Some(mailbox);
+        self
+    }
+
     /// Wire metadata, including the native id.
     pub fn provenance(&self) -> &Provenance {
         &self.provenance
@@ -342,6 +375,7 @@ impl Container {
             id,
             kind,
             role,
+            imap: None,
             provenance,
             name,
             parent,

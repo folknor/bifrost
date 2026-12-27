@@ -61,7 +61,7 @@ struct SelectionObservation {
 }
 
 /// The mutable, LIST-sourced projection of one folder.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct FolderListing {
     pub(crate) selectable: bool,
     pub(crate) delimiter: Option<char>,
@@ -628,6 +628,7 @@ pub(crate) fn shared_folder_is_selectable(
 
 #[derive(Default)]
 pub(crate) struct FolderRegistry {
+    pub(super) roles: FolderRolePolicy,
     by_name: RwLock<HashMap<MailboxName, Arc<FolderEntry>>>,
     /// Set once at open. Ownership must survive a folder's incarnations: a
     /// shared folder deleted and created again has no superseded entry to
@@ -726,62 +727,167 @@ fn role_from_special_use(role: crate::types::mailbox::SpecialUse) -> Option<Fold
     }
 }
 
-fn folder_role_from_attributes(attributes: &[MailboxAttribute]) -> Option<FolderRole> {
-    crate::types::mailbox::SpecialUse::from_attributes(attributes).and_then(role_from_special_use)
+/// Account-wide IMAP folder classification. Defaults to SPECIAL-USE followed
+/// by the built-in English name table. INBOX always has its protocol role.
+#[derive(Clone, Debug, Default)]
+pub struct FolderRolePolicy {
+    disabled: std::collections::HashSet<FolderRole>,
+    names: Vec<(String, FolderRole)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum RoleRank {
+    Declared,
+    Exact(usize),
+    Guessed,
+}
+
+impl FolderRolePolicy {
+    /// Suppress the built-in leaf-name fallback for this role.
+    #[must_use]
+    pub fn without_guessing(mut self, role: FolderRole) -> Self {
+        self.disabled.insert(role);
+        self
+    }
+
+    /// Assign a personal folder by its full, case-sensitive decoded name.
+    /// SPECIAL-USE takes priority. Earlier names win for write targets and
+    /// the first assignment wins if you give one name several roles.
+    /// Assigning the protocol Inbox role has no effect.
+    #[must_use]
+    pub fn with_exact_name(mut self, role: FolderRole, name: impl Into<String>) -> Self {
+        if role != FolderRole::Inbox {
+            self.names.push((name.into(), role));
+        }
+        self
+    }
+
+    fn resolve(
+        &self,
+        name: &str,
+        listing: &FolderListing,
+        personal: bool,
+    ) -> Option<(FolderRole, RoleRank)> {
+        use crate::types::mailbox::SpecialUse;
+        if name.eq_ignore_ascii_case("INBOX") {
+            return Some((FolderRole::Inbox, RoleRank::Declared));
+        }
+        if let Some(attr) = SpecialUse::from_attributes(&listing.attributes) {
+            // A user expects an All mailbox called Sent to stay All, even
+            // though no unified role describes it.
+            return role_from_special_use(attr).map(|role| (role, RoleRank::Declared));
+        }
+        if personal
+            && let Some((index, (_, role))) = self
+                .names
+                .iter()
+                .enumerate()
+                .find(|(_, (exact, _))| exact == name)
+        {
+            return Some((*role, RoleRank::Exact(index)));
+        }
+        let role = role_from_special_use(SpecialUse::classify(&[], name, listing.delimiter)?)?;
+        (!self.disabled.contains(&role)).then_some((role, RoleRank::Guessed))
+    }
+
+    pub(super) fn personal_role(&self, name: &str, listing: &FolderListing) -> Option<FolderRole> {
+        self.resolve(name, listing, true).map(|(role, _)| role)
+    }
+
+    pub(super) fn target(
+        &self,
+        entries: Vec<Arc<FolderEntry>>,
+        role: FolderRole,
+    ) -> Option<MailboxName> {
+        entries
+            .iter()
+            .filter(|entry| entry.shared_owner.is_none())
+            .filter_map(|entry| self.role_candidate(&entry.name, &entry.listing(), role))
+            .min_by(|left, right| {
+                // Even equal decoded names can have distinct wire addresses.
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp_account_order(right.1))
+            })
+            .map(|(_, name)| name.clone())
+    }
+
+    // Decide eligibility and rank from the same LIST announcement.
+    fn role_candidate<'a>(
+        &self,
+        name: &'a MailboxName,
+        listing: &FolderListing,
+        role: FolderRole,
+    ) -> Option<(RoleRank, &'a MailboxName)> {
+        if !listing.selectable {
+            return None;
+        }
+        let (effective, rank) = self.resolve(name.as_str(), listing, true)?;
+        (effective == role).then_some((rank, name))
+    }
+}
+
+impl FolderListing {
+    pub(super) fn declared_use(&self) -> Option<bifrost_types::ImapSpecialUse> {
+        use crate::types::mailbox::SpecialUse;
+        use bifrost_types::ImapSpecialUse;
+        Some(match SpecialUse::from_attributes(&self.attributes)? {
+            SpecialUse::Inbox => return None,
+            SpecialUse::All => ImapSpecialUse::All,
+            SpecialUse::Archive => ImapSpecialUse::Archive,
+            SpecialUse::Drafts => ImapSpecialUse::Drafts,
+            SpecialUse::Sent => ImapSpecialUse::Sent,
+            SpecialUse::Junk => ImapSpecialUse::Junk,
+            SpecialUse::Trash => ImapSpecialUse::Trash,
+            SpecialUse::Flagged => ImapSpecialUse::Flagged,
+            SpecialUse::Important => ImapSpecialUse::Important,
+        })
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn folder_role(
     attributes: &[MailboxAttribute],
     name: &str,
     delimiter: Option<char>,
 ) -> Option<FolderRole> {
-    // Recognized attributes without a unified role still suppress name fallback:
-    // a server's All mailbox named Sent must not receive enterprise Sent copies.
-    crate::types::mailbox::SpecialUse::classify(attributes, name, delimiter)
-        .and_then(role_from_special_use)
+    FolderRolePolicy::default().personal_role(
+        name,
+        &FolderListing {
+            selectable: true,
+            delimiter,
+            attributes: attributes.to_vec(),
+        },
+    )
 }
 
-// Enterprise users expect Sent copies and Trash moves to stay in their own mailbox.
-// All account role consumers share this resolver, including capability discovery.
-pub(crate) fn role_folder_from_entries(
-    entries: Vec<std::sync::Arc<FolderEntry>>,
-    role: FolderRole,
-) -> Option<MailboxName> {
-    entries
-        .iter()
-        .filter(|entry| entry.shared_owner.is_none())
-        .filter_map(|entry| role_candidate(&entry.name, &entry.listing(), role))
-        .min_by(|left, right| {
-            // Distinct wire addresses can decode to the same display name.
-            // Use the stable mailbox order last so registry iteration cannot
-            // decide which address represents the role.
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.cmp_account_order(right.1))
-        })
-        .map(|(_, name)| name.clone())
-}
-
-/// Eligibility and rank of one personal entry for `role`, decided from ONE
-/// listing snapshot so selectability, role and rank describe the same
-/// announcement. Rank 0 is a SPECIAL-USE match, 1 the name fallback.
-fn role_candidate<'a>(
-    name: &'a MailboxName,
-    listing: &FolderListing,
-    role: FolderRole,
-) -> Option<(u8, &'a MailboxName)> {
-    if !listing.selectable
-        || folder_role(&listing.attributes, name.as_str(), listing.delimiter) != Some(role)
-    {
-        return None;
-    }
-    let rank = u8::from(folder_role_from_attributes(&listing.attributes) != Some(role));
-    Some((rank, name))
+// The push and scope paths need only protocol INBOX, independent of policy.
+pub(crate) fn inbox_from_entries(entries: Vec<Arc<FolderEntry>>) -> Option<MailboxName> {
+    FolderRolePolicy::default().target(entries, FolderRole::Inbox)
 }
 
 impl FolderRegistry {
+    pub(super) fn with_folder_roles(mut self, roles: FolderRolePolicy) -> Self {
+        self.roles = roles;
+        self
+    }
+
+    /// Shared mailboxes can have local Drafts and Trash, but personal
+    /// preferences must never authorize a write there.
+    pub(super) fn own_role(&self, name: &MailboxName) -> Option<FolderRole> {
+        let entry = self.get(name);
+        let listing = entry.as_ref().map(|e| e.listing()).unwrap_or_default();
+        self.roles
+            .resolve(
+                name.as_str(),
+                &listing,
+                entry.is_some_and(|e| e.shared_owner.is_none()),
+            )
+            .map(|(role, _)| role)
+    }
+
     pub(crate) fn role_folder(&self, role: FolderRole) -> Option<MailboxName> {
-        role_folder_from_entries(self.entries(), role)
+        self.roles.target(self.entries(), role)
     }
 
     /// The role folder together with the entry it resolved to, read from one
@@ -789,7 +895,7 @@ impl FolderRegistry {
     /// registry states.
     pub(crate) fn role_entry(&self, role: FolderRole) -> Option<Arc<FolderEntry>> {
         let entries = self.entries();
-        let name = role_folder_from_entries(entries.clone(), role)?;
+        let name = self.roles.target(entries.clone(), role)?;
         entries.into_iter().find(|entry| entry.name == name)
     }
 
@@ -1181,6 +1287,31 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn folder_policy_applies_to_local_draft_and_trash_checks_without_assigning_shares() {
+        let roles = FolderRolePolicy::default()
+            .without_guessing(FolderRole::Trash)
+            .without_guessing(FolderRole::Drafts)
+            .with_exact_name(FolderRole::Drafts, "#user/alice/Plans")
+            .with_exact_name(FolderRole::Drafts, "Plans")
+            .with_exact_name(FolderRole::Trash, "Bin");
+        let personal = ["Drafts", "Trash", "Plans", "Bin"].map(|name| MailboxInfo {
+            name: mailbox(name),
+            ..Default::default()
+        });
+        let shared = mailbox("#user/alice/Plans");
+        let registry =
+            FolderRegistry::from_lists(personal.into(), vec![shared_entry(&shared, None)])
+                .with_folder_roles(roles);
+        assert_eq!(registry.own_role(&shared), None);
+        for (name, role) in [("Plans", FolderRole::Drafts), ("Bin", FolderRole::Trash)] {
+            assert_eq!(registry.own_role(&mailbox(name)), Some(role));
+            assert_eq!(registry.role_folder(role), Some(mailbox(name)));
+        }
+        assert_eq!(registry.own_role(&mailbox("Drafts")), None);
+        assert_eq!(registry.own_role(&mailbox("Trash")), None);
     }
 
     fn mailbox(name: &str) -> MailboxName {
@@ -2297,7 +2428,7 @@ mod role_resolution_tests {
         };
         // An unselectable SPECIAL-USE Sent never qualifies, whatever it is called.
         assert_eq!(
-            role_candidate(
+            FolderRolePolicy::default().role_candidate(
                 &name,
                 &listing(false, vec![MailboxAttribute::Sent]),
                 FolderRole::Sent
@@ -2305,20 +2436,28 @@ mod role_resolution_tests {
             None
         );
         assert_eq!(
-            role_candidate(
+            FolderRolePolicy::default().role_candidate(
                 &name,
                 &listing(true, vec![MailboxAttribute::Sent]),
                 FolderRole::Sent
             ),
-            Some((0, &name))
+            Some((RoleRank::Declared, &name))
         );
         let sent = MailboxName::new("Sent").unwrap();
         assert_eq!(
-            role_candidate(&sent, &listing(true, Vec::new()), FolderRole::Sent),
-            Some((1, &sent))
+            FolderRolePolicy::default().role_candidate(
+                &sent,
+                &listing(true, Vec::new()),
+                FolderRole::Sent
+            ),
+            Some((RoleRank::Guessed, &sent))
         );
         assert_eq!(
-            role_candidate(&name, &listing(true, Vec::new()), FolderRole::Sent),
+            FolderRolePolicy::default().role_candidate(
+                &name,
+                &listing(true, Vec::new()),
+                FolderRole::Sent
+            ),
             None
         );
     }

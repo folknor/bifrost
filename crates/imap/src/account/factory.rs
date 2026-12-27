@@ -72,6 +72,8 @@ pub struct ImapAccountConfig {
     pub imap: ImapConfig,
     pub credentials: Credentials,
     pub auth_policy: AuthPolicy,
+    /// Folder classification and write targets, fixed for the life of this open.
+    pub folder_roles: super::FolderRolePolicy,
     /// Maximum physical IMAP sessions this account holds at once, clamped to
     /// at least one: pooled data sessions, push (IDLE) sessions, replacement
     /// dials, and sessions still finishing their LOGOUT. Push capacity is
@@ -111,6 +113,7 @@ impl ImapAccountConfig {
             imap,
             credentials,
             auth_policy,
+            folder_roles: super::FolderRolePolicy::default(),
             pool_cap: 4,
             idle_connection_budget: 2,
             idle_timeout: Duration::from_secs(29 * 60),
@@ -546,11 +549,10 @@ impl ImapAccountFactory {
             let contact_cursor_folders = dav_cursor_folders(contacts.as_ref()).await;
             let calendar_cursor_folders = dav_cursor_folders(calendars.as_ref()).await;
             let submission = open_submission(&cfg, meter.clone(), bandwidth_budget.clone())?;
-            let registry = Arc::new(FolderRegistry::from_discovery(
-                folders,
-                shared_entries,
-                namespaces,
-            ));
+            let registry = Arc::new(
+                FolderRegistry::from_discovery(folders, shared_entries, namespaces)
+                    .with_folder_roles(cfg.folder_roles.clone()),
+            );
             let mut caps = capabilities::build_capabilities_for_registry(
                 &profile,
                 &registry,

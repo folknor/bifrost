@@ -693,6 +693,25 @@ pub(super) async fn send_through_peers(
     save_to_sent_default: bool,
     sent: SentPeer,
 ) -> SentThrough {
+    send_through_folder_peers(
+        call,
+        rcpts,
+        save_to_sent_default,
+        sent,
+        sent_registry(),
+        "Sent",
+    )
+    .await
+}
+
+pub(super) async fn send_through_folder_peers(
+    call: SendCall,
+    rcpts: &'static [(&'static str, &'static str)],
+    save_to_sent_default: bool,
+    sent: SentPeer,
+    folders: FolderRegistry,
+    target: &'static str,
+) -> SentThrough {
     use bifrost_smtp::transport::smtp::extension::ClientId;
     use bifrost_smtp::transport::smtp::{PoolConfig, ScriptedConnector, Transcript};
 
@@ -755,7 +774,7 @@ pub(super) async fn send_through_peers(
 
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 LITERAL+ UIDPLUS")).await;
     let mut parts = ImapAccountParts {
-        folders: Arc::new(sent_registry()),
+        folders: Arc::new(folders),
         ..scripted_account_parts(conn, 1)
     };
     parts.submission = Some(Arc::new(submission));
@@ -771,8 +790,8 @@ pub(super) async fn send_through_peers(
         };
         let header = read_line(&mut server).await;
         assert!(
-            header.contains(" APPEND \"Sent\" (\\Seen) {"),
-            "expected a Seen APPEND to Sent, got {header}"
+            header.contains(&format!(" APPEND \"{target}\" (\\Seen) {{")),
+            "expected a Seen APPEND to {target}, got {header}"
         );
         let tag = tag_of(&header).to_owned();
         let size = header

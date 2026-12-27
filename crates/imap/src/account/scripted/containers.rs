@@ -515,3 +515,90 @@ async fn cursor_discovery_reconciles_stale_folders_before_emitting_scopes() {
         .collect();
     assert_eq!(scopes, vec![push_folder("New")]);
 }
+
+#[tokio::test]
+async fn folder_policy_survives_relist_and_preserves_declarations_and_full_names() {
+    use bifrost_types::{FolderRole as Role, ImapSpecialUse as Declared};
+    let roles = crate::FolderRolePolicy::default()
+        .without_guessing(Role::Sent)
+        .without_guessing(Role::Trash)
+        .without_guessing(Role::Spam)
+        .with_exact_name(Role::Sent, "Trash")
+        .with_exact_name(Role::Sent, "Bin")
+        .with_exact_name(Role::Sent, "Sendt")
+        .with_exact_name(Role::Sent, "A")
+        .with_exact_name(Role::Sent, "INBOX");
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let account = scripted_sync_account(
+        conn,
+        1,
+        false,
+        None,
+        FolderRegistry::default().with_folder_roles(roles),
+    );
+    let script = tokio::spawn(async move {
+        for extra in ["* LIST (\\Sent) \"/\" Z\r\n", ""] {
+            let list = read_line(&mut server).await;
+            assert!(list.contains("LIST"));
+            respond(
+                &mut server,
+                &format!(
+                    "* LIST () \"/\" INBOX\r\n\
+                 * LIST () \"/\" Projects/Sent\r\n\
+                 * LIST () \"/\" Projects/Junk\r\n\
+                 * LIST () \"/\" Projects/Trash\r\n\
+                 * LIST () \"/\" Projects/Drafts\r\n\
+                 * LIST () \"/\" Projects/Sendt\r\n\
+                 * LIST () \"/\" Sendt\r\n\
+                 * LIST () \"/\" A\r\n\
+                 * LIST (\\All) \"/\" Trash\r\n\
+                 * LIST (\\Trash) \"/\" Bin\r\n\
+                 * LIST (\\Junk) \"/\" Spam\r\n\
+                 {extra}{} OK LIST done\r\n",
+                    tag_of(&list)
+                ),
+            )
+            .await;
+        }
+        server
+    });
+    for expected in ["Z", "Sendt"] {
+        account.folders.mark_personal_stale();
+        let list = crate::account::containers::containers_list(account.clone())
+            .await
+            .unwrap();
+        let check = |name: &str, role, declared| {
+            let c = list
+                .containers
+                .iter()
+                .find(|c| c.imap.as_ref().unwrap().full_name == name)
+                .unwrap();
+            assert_eq!(c.name, name.rsplit('/').next().unwrap());
+            assert_eq!(c.role, role, "{name}");
+            assert_eq!(c.imap.as_ref().unwrap().declared_use, declared);
+        };
+        check("INBOX", Some(Role::Inbox), None);
+        check("Sendt", Some(Role::Sent), None);
+        check("A", Some(Role::Sent), None);
+        check("Projects/Drafts", Some(Role::Drafts), None);
+        for name in [
+            "Projects/Sent",
+            "Projects/Junk",
+            "Projects/Trash",
+            "Projects/Sendt",
+        ] {
+            check(name, None, None);
+        }
+        check("Trash", None, Some(Declared::All));
+        check("Bin", Some(Role::Trash), Some(Declared::Trash));
+        check("Spam", Some(Role::Spam), Some(Declared::Junk));
+        if expected == "Z" {
+            check("Z", Some(Role::Sent), Some(Declared::Sent));
+        }
+        assert_eq!(
+            account.folders.role_folder(Role::Sent).unwrap().as_str(),
+            expected
+        );
+    }
+    let _server = script.await.unwrap();
+}

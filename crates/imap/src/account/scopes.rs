@@ -74,10 +74,7 @@ pub(super) fn ordered_folders(
         .into_iter()
         .filter(|entry| entry.selectable())
         .collect();
-    let inbox = super::folder_registry::role_folder_from_entries(
-        entries.clone(),
-        bifrost_types::container::FolderRole::Inbox,
-    );
+    let inbox = super::folder_registry::inbox_from_entries(entries.clone());
     entries.sort_by(|left, right| {
         (Some(&right.name) == inbox.as_ref())
             .cmp(&(Some(&left.name) == inbox.as_ref()))

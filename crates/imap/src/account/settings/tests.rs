@@ -1,5 +1,5 @@
 use super::*;
-use crate::account::folder_registry::role_folder_from_entries;
+use crate::account::FolderRolePolicy;
 use crate::types::{MailboxAttribute, MailboxInfo};
 
 #[tokio::test]
@@ -50,7 +50,8 @@ fn role_and_quota_folder_choices_are_deterministic() {
         role_entry("Special", Some('/'), vec![MailboxAttribute::Sent]),
     ];
     assert_eq!(
-        role_folder_from_entries(entries, FolderRole::Sent)
+        FolderRolePolicy::default()
+            .target(entries, FolderRole::Sent)
             .as_ref()
             .map(MailboxName::as_str),
         Some("Special"),
@@ -95,14 +96,15 @@ fn role_folder_ties_use_wire_octets_and_mode_after_display_name() {
         [canonical.clone(), noncanonical.clone()],
         [noncanonical.clone(), canonical.clone()],
     ] {
-        let selected = role_folder_from_entries(
-            names
-                .into_iter()
-                .map(|name| role_entry_with_name(name, Some('/'), vec![MailboxAttribute::Sent]))
-                .collect(),
-            FolderRole::Sent,
-        )
-        .expect("a Sent folder");
+        let selected = FolderRolePolicy::default()
+            .target(
+                names
+                    .into_iter()
+                    .map(|name| role_entry_with_name(name, Some('/'), vec![MailboxAttribute::Sent]))
+                    .collect(),
+                FolderRole::Sent,
+            )
+            .expect("a Sent folder");
         assert_eq!(selected, noncanonical);
     }
 
@@ -114,14 +116,15 @@ fn role_folder_ties_use_wire_octets_and_mode_after_display_name() {
         [utf8.clone(), legacy.clone()],
         [legacy.clone(), utf8.clone()],
     ] {
-        let selected = role_folder_from_entries(
-            names
-                .into_iter()
-                .map(|name| role_entry_with_name(name, Some('/'), vec![MailboxAttribute::Sent]))
-                .collect(),
-            FolderRole::Sent,
-        )
-        .expect("a Sent folder");
+        let selected = FolderRolePolicy::default()
+            .target(
+                names
+                    .into_iter()
+                    .map(|name| role_entry_with_name(name, Some('/'), vec![MailboxAttribute::Sent]))
+                    .collect(),
+                FolderRole::Sent,
+            )
+            .expect("a Sent folder");
         assert_eq!(selected, legacy);
     }
 }

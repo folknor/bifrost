@@ -1,7 +1,7 @@
 //! Mailbox container projection and hierarchy edits.
 
+use super::FolderRolePolicy;
 use super::error::{folder_err, op_err, pim_malformed};
-use super::folder_registry::folder_role;
 use super::{ImapAccount, factory};
 use crate::connection::ImapConnection;
 use crate::types::{Capability, MailboxAttribute, MailboxName, MailboxRights, StatusItem};
@@ -437,17 +437,11 @@ fn containers_snapshot(account: &ImapAccount) -> Vec<Container> {
         .folders
         .entries()
         .into_iter()
-        .map(|entry| {
-            let display_name = leaf_name(account, &entry.name);
-            container_from_folder_entry(&entry, display_name)
-        })
+        .map(|entry| container_from_folder_entry(&entry, &account.folders.roles))
         .collect()
 }
 
-/// Project one registry entry onto a `Container`. Pure over the entry plus
-/// the already-resolved display name (the only piece that needs the
-/// account, for INBOX aliasing), so the namespace / owner / rights
-/// projection is unit-pinnable without a live connection.
+/// One LIST snapshot supplies the display name, role and declared use.
 ///
 /// A shared/other-user folder is namespaced by its owning mailbox. IMAP has
 /// no separate per-owner id space - the full mailbox path IS the native id
@@ -457,8 +451,12 @@ fn containers_snapshot(account: &ImapAccount) -> Vec<Container> {
 /// `discover_cursor_scopes` emits for the same folder.
 fn container_from_folder_entry(
     entry: &super::folder_registry::FolderEntry,
-    display_name: String,
+    roles: &FolderRolePolicy,
 ) -> Container {
+    let listing = entry.listing();
+    let full_name = entry.name.as_str();
+    let display_name =
+        crate::types::mailbox::SpecialUse::leaf_name(full_name, listing.delimiter).to_owned();
     let native = entry.name.account_id();
     let namespace = if entry.shared_owner.is_some() {
         ContainerNamespace::Shared
@@ -471,7 +469,7 @@ fn container_from_folder_entry(
         entry
             .shared_owner
             .is_none()
-            .then(|| folder_role(&entry.attributes(), entry.name.as_str(), entry.delimiter()))
+            .then(|| roles.personal_role(full_name, &listing))
             .flatten(),
         Provenance {
             provider: ProtocolKind::Imap,
@@ -479,12 +477,16 @@ fn container_from_folder_entry(
             native: native.clone(),
         },
         display_name,
-        parent_id(entry.delimiter(), &native),
+        parent_id(listing.delimiter, &native),
     )
+    .with_imap(bifrost_types::ImapMailbox {
+        full_name: full_name.to_owned(),
+        declared_use: listing.declared_use(),
+    })
     // IMAP mailboxes carry no container color, and IMAP is folder-shaped
     // (special-use maps into `role`), so `style` and `system` keep their
     // `Container::new` defaults.
-    .with_selectable(entry.selectable())
+    .with_selectable(listing.selectable)
     .with_namespace(namespace)
     .with_owner(entry.shared_owner.clone())
     .with_owner_local_id(entry.shared_owner.as_ref().map(|_| native.clone()))

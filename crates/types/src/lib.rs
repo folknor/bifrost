@@ -111,8 +111,8 @@ pub use compose::{
 // Container / label / mutation-target types.
 pub use container::{
     Container, ContainerContentClass, ContainerId, ContainerKind, ContainerList,
-    ContainerNamespace, ContainerRights, ContainerStyle, FolderRole, Label, MutationTarget,
-    Provenance,
+    ContainerNamespace, ContainerRights, ContainerStyle, FolderRole, ImapMailbox, ImapSpecialUse,
+    Label, MutationTarget, Provenance,
 };
 
 // Address book and contact-card primitives.

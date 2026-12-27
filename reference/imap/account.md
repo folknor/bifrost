@@ -633,24 +633,45 @@ establishment and connection-level BYE stay account failures.
 
 ## Account roles
 
-The registry owns role resolution. `types/mailbox.rs::SpecialUse` owns
-SPECIAL-USE classification and one name fallback table; the registry alone
-maps categories to `FolderRole` and picks targets. Rules:
+Set `ImapAccountConfig::folder_roles` before opening an account. The
+registry applies the same `FolderRolePolicy` on every LIST refresh. Each
+personal folder keeps its effective `Container::role`, even when several
+folders have that role. See [container metadata](../types/mail.md#provenance-and-container-vocabulary)
+for the server's declaration.
 
-- Only selectable personal entries are eligible: shared folders never receive
-  the account's Sent copies, drafts or Trash moves, which an enterprise user
-  expects in their own mailbox. Containers in shared namespaces have no role.
-- SPECIAL-USE (`\Sent`, `\Drafts`, `\Archive`, `\Trash`, `\Junk`) beats name
-  fallback (INBOX, Sent, Drafts, Archive, Trash, Spam, and the aliases Sent
-  Items, Sent Mail, Deleted Items, Junk E-mail, Junk Mail); stable mailbox
-  identity breaks ties. All, Flagged and Important have no role but still
-  suppress name fallback.
-- INBOX is exclusively the case-insensitive top-level name, even when another
-  folder claims a custom `\Inbox` attribute.
-- Name fallback reads the leaf split at the LIST delimiter
-  (`folder_registry::leaf_name`, shared with the Drafts probe). A NIL
-  delimiter is a flat namespace: `Projects/Sent` is a literal name and cannot
-  capture Sent copies.
+The registry applies these rules in order.
+
+1. Only the case-insensitive top-level INBOX has the Inbox role. A custom
+   `\Inbox` attribute and configured names cannot change it.
+2. The first recognized SPECIAL-USE attribute wins. The registry maps
+   `\Sent`, `\Drafts`, `\Archive`, `\Trash` and `\Junk` to their canonical
+   roles. All, Flagged and Important suppress further matches and have
+   no canonical role.
+3. `with_exact_name(role, name)` matches the full decoded name of a
+   personal folder, case-sensitively. The first assignment wins.
+4. By default `SpecialUse` matches the leaf at the LIST delimiter,
+   ignoring ASCII case. A NIL delimiter leaves the full name intact.
+   `without_guessing(role)` disables that match for one role, so a project
+   folder named `Projects/Sent` can remain ordinary mail.
+
+The built-in names follow the English conventions in the table.
+
+| Category | Names |
+| --- | --- |
+| Sent | Sent, Sent Items, Sent Mail, Sent Messages |
+| Drafts | Drafts, Draft |
+| Trash | Trash, Deleted, Deleted Items, Deleted Messages |
+| Spam | Spam, Junk, Junk E-mail, Junk Mail, Bulk Mail |
+| Archive | Archive, Archives |
+| All | All, All Mail |
+| Flagged | Flagged, Starred |
+| Important | Important |
+
+For a write, the registry chooses a selectable personal folder in the
+same order. Configured names compete in insertion order. Stable mailbox
+identity breaks ties. A missing Sent target gives `NoSentFolder` when
+filing a copy. Shared containers have no account role. An enterprise user
+expects copies, new drafts and Trash moves in their own mailbox.
 
 The capability accessor picks `draft_create` from the current registry with
 the same Drafts resolver as APPEND, without I/O, so a refresh that adds or

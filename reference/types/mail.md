@@ -125,6 +125,14 @@ of `provenance().kind`, which records the wire classification, so a consumer
 can present a native label as a folder without changing its protocol
 identity. `Container::new` keeps its arguments and every metadata builder.
 
+IMAP sets `Container::imap` through `with_imap`. `ImapMailbox::full_name`
+records the decoded LIST name including its hierarchy. Keep using the
+container id for identity since two wire names can decode alike.
+`declared_use` records the first recognized SPECIAL-USE attribute, including
+on shared folders. An absent declaration can still yield an effective
+[account role](../imap/account.md#account-roles). Other providers leave
+`imap` empty.
+
 Use `Container::selectable` to skip opening a container and still show it
 in the hierarchy. It defaults to `true`. A provider can set it with
 `with_selectable` when discovery determines whether the container can open.

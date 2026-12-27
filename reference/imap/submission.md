@@ -263,8 +263,8 @@ Without a Drafts folder, `draft_create` is `Unsupported` with
 `MissingMailboxRole`.
 
 `draft_send` and `draft_discard` require the handle's folder to have the
-Drafts role, by the registry's SPECIAL-USE or name classification (shared
-folders included) or the resolved Drafts folder. Other handles get
+Drafts role under the [account policy](account.md#account-roles). Shared
+folders qualify by declaration or allowed leaf-name match. Other handles get
 `Request(Malformed)` before fetch, submission or deletion, and the `\Draft`
 flag alone is not enough: an enterprise user expects draft actions never to
 send and delete an ordinary message passed as a draft. `draft_discard` uses

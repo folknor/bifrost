@@ -833,10 +833,7 @@ fn choose_assignment(
 fn first_inbox_folder(
     entries: Vec<std::sync::Arc<super::folder_registry::FolderEntry>>,
 ) -> Option<crate::types::MailboxName> {
-    super::folder_registry::role_folder_from_entries(
-        entries,
-        bifrost_types::container::FolderRole::Inbox,
-    )
+    super::folder_registry::inbox_from_entries(entries)
 }
 
 /// Every subscribed folder scope, sorted and deduplicated.

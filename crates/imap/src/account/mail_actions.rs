@@ -1,7 +1,6 @@
 //! Direct mail mutations and composed thread actions over the shared mutation engine.
 
 use super::containers::folder_from_container;
-use super::folder_registry::folder_role;
 use super::message_targets::{
     ThreadScope, group_by_folder, is_native_thread, resolve_thread_members, resolved_targets,
 };
@@ -456,21 +455,7 @@ pub(crate) fn delete_thread(
             // Trash, which must delete in that mailbox and never be moved
             // across into the user's personal Trash. The single resolver still
             // picks the move TARGET below; this test only decides in-place.
-            let entry = account.folders.get(&folder);
-            let attributes = entry
-                .as_deref()
-                .map(super::folder_registry::FolderEntry::attributes)
-                .unwrap_or_default();
-            let own_role = folder_role(
-                &attributes,
-                folder.as_str(),
-                entry
-                    .as_deref()
-                    .and_then(super::folder_registry::FolderEntry::delimiter),
-            );
-            if own_role == Some(FolderRole::Trash)
-                || account.folders.role_folder(FolderRole::Trash).as_ref() == Some(&folder)
-            {
+            if account.folders.own_role(&folder) == Some(FolderRole::Trash) {
                 return remove_from_container_inner(
                     &account,
                     MutationTarget::Thread(thread),

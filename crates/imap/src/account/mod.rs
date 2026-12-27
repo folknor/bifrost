@@ -71,6 +71,7 @@ mod wakes;
 
 // pub: consumers register this factory with bifrost-sync without naming ImapAccount.
 pub use factory::{ImapAccountConfig, ImapAccountFactory};
+pub use folder_registry::FolderRolePolicy;
 // pub: the UID polling surface, reached through
 // `ImapAccountFactory::open_with_poller`.
 pub use envelope::WireView as ImapMessageView;

@@ -718,21 +718,7 @@ async fn require_draft_folder(
     op: AccountOperation,
 ) -> Result<(), AccountError> {
     super::containers::reconcile_if_stale(account, op).await?;
-    let entry = account.folders.get(&id.folder);
-    let attributes = entry
-        .as_deref()
-        .map(super::folder_registry::FolderEntry::attributes)
-        .unwrap_or_default();
-    let role = super::folder_registry::folder_role(
-        &attributes,
-        id.folder.as_str(),
-        entry
-            .as_deref()
-            .and_then(super::folder_registry::FolderEntry::delimiter),
-    );
-    if role == Some(FolderRole::Drafts)
-        || account.folders.role_folder(FolderRole::Drafts).as_ref() == Some(&id.folder)
-    {
+    if account.folders.own_role(&id.folder) == Some(FolderRole::Drafts) {
         Ok(())
     } else {
         Err(pim_malformed(

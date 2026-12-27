@@ -1,4 +1,5 @@
 use super::*;
+use crate::account::folder_registry::folder_role;
 use crate::account::folder_registry::{FolderRegistry, SharedFolderEntry};
 use crate::types::{MailboxAttribute, MailboxInfo};
 use bifrost_types::FolderRole;
@@ -32,7 +33,7 @@ fn container_projection_namespaces_shared_folder_and_leaves_personal_alone() {
     let shared = registry
         .get(&MailboxName::new("Shared/alice/Reports").expect("valid mailbox"))
         .expect("shared entry");
-    let container = container_from_folder_entry(&shared, "Reports".to_owned());
+    let container = container_from_folder_entry(&shared, &registry.roles);
     assert_eq!(container.namespace, ContainerNamespace::Shared);
     assert_eq!(
         container.owner,
@@ -52,7 +53,7 @@ fn container_projection_namespaces_shared_folder_and_leaves_personal_alone() {
     let personal = registry
         .get(&MailboxName::new("INBOX").expect("valid mailbox"))
         .expect("personal entry");
-    let container = container_from_folder_entry(&personal, "INBOX".to_owned());
+    let container = container_from_folder_entry(&personal, &registry.roles);
     assert_eq!(container.namespace, ContainerNamespace::Personal);
     assert!(container.owner.is_none());
     assert!(container.owner_local_id.is_none());
@@ -73,7 +74,7 @@ fn container_selectability_follows_live_registry() {
         FolderRegistry::from_lists(vec![row(vec![MailboxAttribute::NonExistent])], Vec::new());
     let selectable = || {
         let entry = registry.get(&name).unwrap();
-        container_from_folder_entry(&entry, "Parent".into()).selectable
+        container_from_folder_entry(&entry, &registry.roles).selectable
     };
     assert!(!selectable());
     registry.apply_mailbox_event(row(Vec::new()));
@@ -84,7 +85,7 @@ fn container_selectability_follows_live_registry() {
     let registry = registry_with_shared(Some("l"));
     let name = MailboxName::new("Shared/alice/Reports").unwrap();
     let entry = registry.get(&name).unwrap();
-    assert!(!container_from_folder_entry(&entry, "Reports".into()).selectable);
+    assert!(!container_from_folder_entry(&entry, &registry.roles).selectable);
 }
 
 // The rights projection has to survive the case where the personal
@@ -114,7 +115,7 @@ fn shared_container_keeps_its_rights_when_the_personal_list_overlaps() {
     );
 
     let entry = registry.get(&path).expect("entry present");
-    let container = container_from_folder_entry(&entry, "Reports".to_owned());
+    let container = container_from_folder_entry(&entry, &registry.roles);
     assert_eq!(container.namespace, ContainerNamespace::Shared);
     let rights = container.rights.expect("MYRIGHTS reaches the container");
     // `lr` is a read-only share: readable, but no insert / delete / flag.
@@ -132,7 +133,7 @@ fn container_native_id_matches_discovered_cursor_scope() {
     let registry = registry_with_shared(Some("lr"));
     for entry in registry.entries() {
         let scope = super::super::folder_scope(&entry.name);
-        let container = container_from_folder_entry(&entry, "n/a".to_owned());
+        let container = container_from_folder_entry(&entry, &registry.roles);
         assert_eq!(
             scope,
             bifrost_types::CursorScope::Folder(bifrost_types::FolderId(

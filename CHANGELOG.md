@@ -6,6 +6,15 @@ runtime. Internal work stays in the git history.
 
 ## Unreleased
 
+### bifrost-imap and bifrost-types
+
+- Set `ImapAccountConfig::folder_roles` to disable guesses per role or
+  assign exact personal folder names in priority order. The same policy
+  selects Sent, Drafts and Trash targets. Set the field to `Default::default()`
+  in existing struct literals to keep the built-in name matching.
+- Read the full decoded LIST name and the server's SPECIAL-USE declaration
+  from `Container::imap`, independently of the effective role.
+
 ### bifrost-mime
 
 - Inspect defects, transfer recovery, header separation, multipart closure

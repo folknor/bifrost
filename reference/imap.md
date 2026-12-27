@@ -13,7 +13,7 @@ Consumers construct `ImapAccountFactory` and use it through
 `Arc<dyn bifrost_types::AccountFactory>`. The crate root exports:
 
 - the factory and configuration: `ImapAccountFactory`, `ImapAccountConfig`,
-  `ImapConfig`, `ManageSieveConfig`, `SmtpSubmissionConfig`,
+  `ImapConfig`, `FolderRolePolicy`, `ManageSieveConfig`, `SmtpSubmissionConfig`,
   `SubmissionCredentials`, `SubmissionTls`, `Credentials` and `AuthPolicy`
 - the UID polling surface: `ImapPoller`, `ImapMessageRef`, `InvalidImapRef`,
   `ImapMessageView` (the account's `WireView`), `FolderObservation`,
