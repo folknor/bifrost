@@ -26,11 +26,11 @@ impl TransferEncoding {
     }
 }
 
-pub(super) fn decode_transfer(
+pub(super) fn decode_transfer<'a>(
     encoding: TransferEncoding,
-    body: &[u8],
+    body: &'a [u8],
     defects: &mut Vec<Defect>,
-) -> Vec<u8> {
+) -> std::borrow::Cow<'a, [u8]> {
     match encoding {
         TransferEncoding::SevenBit
         | TransferEncoding::EightBit
@@ -39,10 +39,10 @@ pub(super) fn decode_transfer(
             if matches!(encoding, TransferEncoding::Unknown) {
                 defects.push(Defect::UnknownTransferEncoding);
             }
-            body.to_vec()
+            body.into()
         }
-        TransferEncoding::Base64 => decode_base64(body, defects),
-        TransferEncoding::QuotedPrintable => decode_quoted_printable(body, defects),
+        TransferEncoding::Base64 => decode_base64(body, defects).into(),
+        TransferEncoding::QuotedPrintable => decode_quoted_printable(body, defects).into(),
     }
 }
 
@@ -54,19 +54,24 @@ fn decode_base64(body: &[u8], defects: &mut Vec<Defect>) -> Vec<u8> {
     use base64::Engine;
     let mut clean = Vec::with_capacity(body.len());
     let mut malformed = false;
+    let mut padding = 0;
     for byte in body {
         match *byte {
-            b'=' => {}
+            b'=' => padding += 1,
             byte if byte.is_ascii_whitespace() => {}
-            byte if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') => clean.push(byte),
+            byte if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/') => {
+                malformed |= padding != 0;
+                clean.push(byte);
+            }
             _ => malformed = true,
         }
     }
-    if clean.len() % 4 != 0 {
+    let remainder = clean.len() % 4;
+    if remainder == 1 {
         malformed = true;
-        if clean.len() % 4 == 1 {
-            clean.pop();
-        }
+        clean.pop();
+    } else if padding != 0 && padding != (4 - remainder) % 4 {
+        malformed = true;
     }
     let decoded = FORGIVING_BASE64.decode(&clean).unwrap_or_else(|_| {
         malformed = true;

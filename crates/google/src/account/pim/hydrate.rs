@@ -234,6 +234,9 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> bifrost_mime::
         PartBody::Leaf(bytes)
     };
     MimePart {
+        defects: Vec::new(),
+        original_content_type: None,
+        decoded_len: None,
         content_id: content_id_value(&part.headers),
         headers,
         content_type,

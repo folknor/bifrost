@@ -78,6 +78,7 @@ fn is_truncation(defect: &Defect) -> bool {
     matches!(
         defect,
         Defect::Truncated
+            | Defect::UnclosedMultipart
             | Defect::DepthExceeded
             | Defect::PartCountExceeded
             | Defect::HeaderBlockTooLarge

@@ -27,6 +27,42 @@ declarations are not checked through it. (The wire scan reads serialized
 bytes through it as one reading among several, below.) The address grammar is the one
 exception: its strict entry point is how bifrost-smtp constructs mailboxes.
 
+## Reading individual parts
+
+`parse_message_with_limits` reports the defects of each entity on
+`MimePart::defects`. Each `ParsedMessage::defects` includes the root and
+all its descendants. A user who receives a damaged attachment expects to
+keep the other files. Check the part and its enclosing containers before
+saving a file.
+
+`MimePart::transfer_outcome()` describes transfer decoding. `Whole`
+includes a valid empty body and base64 with correct or omitted padding.
+`Recovered` means the parser kept bytes despite a malformed escape,
+damaged base64 or ambiguous encoding. `Lost` means recovery produced
+no bytes. For an unknown encoding, `Unsupported` leaves the bytes raw
+and the effective type is `application/octet-stream`.
+`declared_content_type()` preserves the type before that substitution,
+including the `message/rfc822` default in a multipart digest.
+
+The parser decodes with the first transfer field. Different labels yield
+`ConflictingTransferEncoding`. A continuation line resembling a transfer
+field yields `FoldedTransferEncoding`. The parser still unfolds it into
+the previous field. `has_header_separator()` distinguishes an empty part
+from a block of headers without a separating blank line.
+
+`multipart_closed()` reports whether an expanded multipart has a closing
+delimiter. `UnclosedMultipart` marks its absence. The last child may be
+incomplete unless `PartCountExceeded` on that multipart means the parser
+omitted later siblings. `Truncated` marks the input byte limit on the root.
+Check `HeaderBlockTooLarge` before relying on a part's headers.
+
+Set `MimeLimits::opaque_rfc822` to keep a forwarded message as a
+transfer-decoded leaf. By default the parser expands it and shares the
+enclosing depth and part limits. Identity decodings and multipart segments
+borrow the input during parsing. The parser keeps at most one segment
+beyond the remaining part count to detect overflow. Nested forwards share
+their raw bytes where the encoding allows.
+
 ## Address parsing
 
 `src/address.rs` holds the workspace's only address-list grammar: a
@@ -509,7 +545,7 @@ charset label was empty. The `boundary` parameter is never RFC 2047-decoded:
 a delimiter is its literal value. `ContentType::boundary_spellings` gives the
 literal and, for an encoded-word-shaped boundary, the decoded spelling. The
 inbound tree parser and the wire scan split through one walker
-(`wire::split_body`). The parser takes the first reading that opens a part:
+(`wire::split_segments`). The parser takes the first reading that opens a part:
 literal under RFC 2046 delimiters (optional `--`, then only space or tab),
 decoded spelling under them, then each spelling under lenient delimiters
 (`--b` plus any run of whitespace or `-`). A malformed line such as `--b-`

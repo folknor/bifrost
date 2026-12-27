@@ -669,6 +669,19 @@ pub(crate) fn split_body<'a>(
     boundary: &[u8],
     delimiters: Delimiters,
 ) -> (Vec<&'a [u8]>, bool) {
+    split_segments(body, boundary, delimiters, None)
+}
+
+/// For inbound parsing retain the line break until header splitting. A
+/// blank line immediately before a delimiter can terminate the headers of
+/// an empty part. Keep at most one more slice than the remaining budget
+/// so the parser knows when to report overflow. Scan on for the close.
+pub(crate) fn split_segments<'a>(
+    body: &'a [u8],
+    boundary: &[u8],
+    delimiters: Delimiters,
+    remaining: Option<usize>,
+) -> (Vec<&'a [u8]>, bool) {
     let mut parts = Vec::new();
     let mut part_start: Option<usize> = None;
     let mut index = 0;
@@ -687,13 +700,15 @@ pub(crate) fn split_body<'a>(
         if let Some(close) = found {
             if let Some(start) = part_start.take() {
                 let mut stop = index;
-                if stop > start && body[stop - 1] == b'\n' {
+                if remaining.is_none() && stop > start && body[stop - 1] == b'\n' {
                     stop -= 1;
                     if stop > start && body[stop - 1] == b'\r' {
                         stop -= 1;
                     }
                 }
-                parts.push(&body[start..stop.max(start)]);
+                if remaining.is_none_or(|limit| parts.len() <= limit) {
+                    parts.push(&body[start..stop.max(start)]);
+                }
             }
             if close {
                 return (parts, true);
@@ -702,7 +717,9 @@ pub(crate) fn split_body<'a>(
         }
         index = next;
     }
-    if let Some(start) = part_start {
+    if let Some(start) = part_start
+        && remaining.is_none_or(|limit| parts.len() <= limit)
+    {
         parts.push(&body[start..]);
     }
     (parts, false)

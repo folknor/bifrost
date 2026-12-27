@@ -38,7 +38,9 @@ pub use params::{
     ContentType, decode_rfc2231_params, parameter_is_repeated, parse_content_type,
     parse_disposition,
 };
-pub use parse::{MimePart, ParsedMessage, PartBody, parse_message, parse_message_with_limits};
+pub use parse::{
+    MimePart, ParsedMessage, PartBody, TransferOutcome, parse_message, parse_message_with_limits,
+};
 pub use render::{
     ComposedMessage, RenderedMessage, SubmissionEnvelope, format_rfc5322_date, generate_message_id,
     message_id_domain, render_rfc5322, send_request_to_rfc5322,

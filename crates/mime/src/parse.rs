@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use bytes::Bytes;
 
 use super::charset::decode_charset;
@@ -5,7 +7,7 @@ use super::header::{HeaderMap, split_headers};
 use super::limits::{Defect, MimeLimits};
 use super::params::{ContentType, parse_content_type, parse_disposition};
 use super::transfer::{TransferEncoding, decode_transfer};
-use super::wire::{Delimiters, split_body};
+use super::wire::{Delimiters, split_segments};
 
 /// Transfer-decoded contents of a MIME entity.
 #[derive(Debug, Clone)]
@@ -19,8 +21,29 @@ pub enum PartBody {
     },
 }
 
+/// Result of transfer decoding alone, independent of MIME framing and limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransferOutcome {
+    /// No detected transfer damage. Includes a valid empty payload.
+    Whole,
+    /// The decoder recovered bytes from malformed or ambiguous input.
+    Recovered,
+    /// Malformed or ambiguous input yielded no bytes.
+    Lost,
+    /// The raw payload is available without transfer decoding.
+    Unsupported,
+}
+
 #[derive(Debug, Clone)]
 pub struct MimePart {
+    /// Only this entity's defects, excluding descendants.
+    pub defects: Vec<Defect>,
+    /// Bytes after transfer decoding and before parsing nested entities.
+    /// None for synthetic trees built from a provider's parsed parts.
+    pub decoded_len: Option<usize>,
+    /// Original type when an unknown encoding forces octet-stream.
+    pub original_content_type: Option<ContentType>,
     pub headers: HeaderMap,
     pub content_type: ContentType,
     pub encoding: TransferEncoding,
@@ -32,6 +55,69 @@ pub struct MimePart {
 }
 
 impl MimePart {
+    /// Includes the implicit message/rfc822 type inside multipart/digest.
+    pub fn declared_content_type(&self) -> &ContentType {
+        self.original_content_type
+            .as_ref()
+            .unwrap_or(&self.content_type)
+    }
+
+    pub fn has_header_separator(&self) -> bool {
+        !self.defects.contains(&Defect::MissingHeaderSeparator)
+    }
+
+    /// None for leaves, including containers the parser did not expand.
+    pub fn multipart_closed(&self) -> Option<bool> {
+        self.is_multipart()
+            .then(|| !self.defects.contains(&Defect::UnclosedMultipart))
+    }
+
+    /// Check header and framing defects separately before saving a file.
+    pub fn transfer_outcome(&self) -> TransferOutcome {
+        if self.encoding == TransferEncoding::Unknown {
+            return TransferOutcome::Unsupported;
+        }
+        if !self.defects.iter().any(|defect| {
+            matches!(
+                defect,
+                Defect::MalformedBase64
+                    | Defect::MalformedQuotedPrintable
+                    | Defect::ConflictingTransferEncoding
+                    | Defect::FoldedTransferEncoding
+            )
+        }) {
+            return TransferOutcome::Whole;
+        }
+        if self.decoded_len == Some(0) {
+            TransferOutcome::Lost
+        } else {
+            TransferOutcome::Recovered
+        }
+    }
+
+    fn collect_defects(&self, out: &mut Vec<Defect>) {
+        out.extend_from_slice(&self.defects);
+        match &self.body {
+            PartBody::Multipart(children) => {
+                for child in children {
+                    child.collect_defects(out);
+                }
+            }
+            PartBody::Embedded { message, .. } => out.extend_from_slice(&message.defects),
+            PartBody::Leaf(_) => {}
+        }
+    }
+
+    fn into_message(self) -> ParsedMessage {
+        let mut defects = Vec::new();
+        self.collect_defects(&mut defects);
+        ParsedMessage {
+            headers: self.headers.clone(),
+            root: self,
+            defects,
+        }
+    }
+
     pub fn text(&self) -> Option<String> {
         self.text_with(&MimeLimits::default(), &mut Vec::new())
     }
@@ -84,27 +170,19 @@ pub fn parse_message(raw: &[u8]) -> ParsedMessage {
 }
 
 pub fn parse_message_with_limits(raw: &[u8], limits: MimeLimits) -> ParsedMessage {
-    let mut defects = Vec::new();
-    let raw = if raw.len() > limits.max_input_bytes {
-        defects.push(Defect::Truncated);
-        &raw[..limits.max_input_bytes]
-    } else {
-        raw
-    };
-    let mut count = 0;
-    let root = parse_entity(
-        raw,
+    let mut root = parse_entity(
+        &raw[..raw.len().min(limits.max_input_bytes)],
         ContentType::text_plain_us_ascii(),
         0,
-        &mut count,
+        &mut 0,
         &limits,
-        &mut defects,
+        None,
+        false,
     );
-    ParsedMessage {
-        headers: root.headers.clone(),
-        root,
-        defects,
+    if raw.len() > limits.max_input_bytes {
+        root.defects.insert(0, Defect::Truncated);
     }
+    root.into_message()
 }
 
 fn parse_entity(
@@ -113,18 +191,34 @@ fn parse_entity(
     depth: usize,
     count: &mut usize,
     limits: &MimeLimits,
-    defects: &mut Vec<Defect>,
+    backing: Option<&Bytes>,
+    framed: bool,
 ) -> MimePart {
     *count += 1;
-    let (headers, body) = split_headers(raw, limits, defects);
+    let mut defects = Vec::new();
+    let (headers, body) = split_headers(raw, limits, &mut defects);
+    // Let the header scanner see the blank line of a legal empty part.
+    // For nonempty parts the delimiter owns one final line break. Keep
+    // the same trimming for the final child of an unclosed multipart.
+    let body = if framed {
+        body.strip_suffix(b"\r\n")
+            .or_else(|| body.strip_suffix(b"\n"))
+            .unwrap_or(body)
+    } else {
+        body
+    };
     let mut content_type = headers
         .get("Content-Type")
         .map(parse_content_type)
         .unwrap_or(default_type);
-    let encoding = headers
-        .get("Content-Transfer-Encoding")
-        .map(TransferEncoding::from_token)
-        .unwrap_or(TransferEncoding::SevenBit);
+    let encoding = {
+        let mut labels = headers.get_all("Content-Transfer-Encoding").map(str::trim);
+        let first = labels.next().unwrap_or("7bit");
+        if labels.any(|label| !label.eq_ignore_ascii_case(first)) {
+            defects.push(Defect::ConflictingTransferEncoding);
+        }
+        TransferEncoding::from_token(first)
+    };
     let (disposition, disposition_params) = headers
         .get("Content-Disposition")
         .map(parse_disposition)
@@ -144,28 +238,35 @@ fn parse_entity(
         .map(|value| value.trim().trim_matches(['<', '>']).to_owned())
         .filter(|value| !value.is_empty());
     let description = headers.get_decoded("Content-Description");
-    let decoded = decode_transfer(encoding, &body, defects);
-    if matches!(encoding, TransferEncoding::Unknown) {
-        content_type = ContentType {
-            ty: "application".into(),
-            subtype: "octet-stream".into(),
-            params: Vec::new(),
-        };
-    }
+    let decoded = decode_transfer(encoding, body, &mut defects);
+    let decoded_len = Some(decoded.len());
+    // Only identity decodings still refer to an enclosing embedded message.
+    let backing = backing.filter(|_| matches!(decoded, Cow::Borrowed(_)));
+    let original_content_type = (encoding == TransferEncoding::Unknown).then(|| {
+        std::mem::replace(
+            &mut content_type,
+            ContentType {
+                ty: "application".into(),
+                subtype: "octet-stream".into(),
+                params: Vec::new(),
+            },
+        )
+    });
     let is_multipart = content_type.ty == "multipart";
     let body = if is_multipart {
         let spellings = content_type.boundary_spellings();
         if !spellings.is_empty() {
             if depth >= limits.max_depth {
                 defects.push(Defect::DepthExceeded);
-                PartBody::Leaf(decoded)
+                PartBody::Leaf(decoded.into_owned())
             } else if *count >= limits.max_parts {
                 defects.push(Defect::PartCountExceeded);
-                PartBody::Leaf(decoded)
+                PartBody::Leaf(decoded.into_owned())
             } else {
-                let (segments, closed) = split_multipart(&decoded, &spellings);
+                let (segments, closed) =
+                    split_multipart(&decoded, &spellings, limits.max_parts - *count);
                 if !closed {
-                    defects.push(Defect::Truncated);
+                    defects.push(Defect::UnclosedMultipart);
                 }
                 let child_default = if content_type.subtype == "digest" {
                     ContentType::message_rfc822()
@@ -179,21 +280,25 @@ fn parse_entity(
                         break;
                     }
                     children.push(parse_entity(
-                        &segment,
+                        segment,
                         child_default.clone(),
                         depth + 1,
                         count,
                         limits,
-                        defects,
+                        backing,
+                        true,
                     ));
                 }
                 PartBody::Multipart(children)
             }
         } else {
             defects.push(Defect::MissingBoundary);
-            PartBody::Leaf(decoded)
+            PartBody::Leaf(decoded.into_owned())
         }
-    } else if content_type.ty == "message" && content_type.subtype == "rfc822" {
+    } else if !limits.opaque_rfc822
+        && content_type.ty == "message"
+        && content_type.subtype == "rfc822"
+    {
         // The embedded message shares the ENCLOSING depth and part budget. A
         // fresh budget per nesting level (which a plain `parse_message` call
         // here would give it) means a chain of `message/rfc822` wrappers
@@ -201,34 +306,36 @@ fn parse_entity(
         // hostile mail rather than a bounded parse.
         if depth >= limits.max_depth {
             defects.push(Defect::DepthExceeded);
-            PartBody::Leaf(decoded)
+            PartBody::Leaf(decoded.into_owned())
         } else if *count >= limits.max_parts {
             defects.push(Defect::PartCountExceeded);
-            PartBody::Leaf(decoded)
+            PartBody::Leaf(decoded.into_owned())
         } else {
-            let mut inner_defects = Vec::new();
+            let raw = match (backing, decoded) {
+                (Some(parent), Cow::Borrowed(slice)) => parent.slice_ref(slice),
+                (_, data) => Bytes::from(data.into_owned()),
+            };
             let inner = parse_entity(
-                &decoded,
+                &raw,
                 ContentType::text_plain_us_ascii(),
                 depth + 1,
                 count,
                 limits,
-                &mut inner_defects,
+                Some(&raw),
+                false,
             );
-            defects.extend(inner_defects.iter().cloned());
             PartBody::Embedded {
-                raw: Bytes::from(decoded),
-                message: Box::new(ParsedMessage {
-                    headers: inner.headers.clone(),
-                    root: inner,
-                    defects: inner_defects,
-                }),
+                raw,
+                message: Box::new(inner.into_message()),
             }
         }
     } else {
-        PartBody::Leaf(decoded)
+        PartBody::Leaf(decoded.into_owned())
     };
     MimePart {
+        defects,
+        decoded_len,
+        original_content_type,
         headers,
         content_type,
         encoding,
@@ -260,14 +367,18 @@ fn sanitize_filename(value: &str) -> String {
 /// expects its content, not an empty body. When nothing opens a part, the
 /// lenient literal reading stands, keeping its close flag (`--b--` alone is
 /// an empty, closed multipart, not a truncated one).
-fn split_multipart(body: &[u8], spellings: &[String]) -> (Vec<Vec<u8>>, bool) {
+fn split_multipart<'a>(
+    body: &'a [u8],
+    spellings: &[String],
+    remaining: usize,
+) -> (Vec<&'a [u8]>, bool) {
     let readings = [Delimiters::Strict, Delimiters::Lenient]
         .into_iter()
         .flat_map(|delimiters| spellings.iter().map(move |spelling| (spelling, delimiters)));
     let mut fallback = None;
     let mut chosen = None;
     for (spelling, delimiters) in readings {
-        let split = split_body(body, spelling.as_bytes(), delimiters);
+        let split = split_segments(body, spelling.as_bytes(), delimiters, Some(remaining));
         if !split.0.is_empty() {
             chosen = Some(split);
             break;
@@ -276,32 +387,7 @@ fn split_multipart(body: &[u8], spellings: &[String]) -> (Vec<Vec<u8>>, bool) {
             fallback = Some(split);
         }
     }
-    let (parts, closed) = chosen.or(fallback).unwrap_or_default();
-    let last = parts.len().saturating_sub(1);
-    let parts = parts
-        .into_iter()
-        .enumerate()
-        .map(|(index, part)| {
-            // With no close delimiter, nothing owns the final line break, so
-            // the last part drops it as a truncated part always has.
-            if !closed && index == last {
-                trim_final_newline(part.to_vec())
-            } else {
-                part.to_vec()
-            }
-        })
-        .collect();
-    (parts, closed)
-}
-
-fn trim_final_newline(mut value: Vec<u8>) -> Vec<u8> {
-    if value.ends_with(b"\n") {
-        value.pop();
-        if value.ends_with(b"\r") {
-            value.pop();
-        }
-    }
-    value
+    chosen.or(fallback).unwrap_or_default()
 }
 
 #[cfg(test)]

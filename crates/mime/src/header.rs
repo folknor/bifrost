@@ -13,6 +13,7 @@ use super::words::decode_encoded_words;
 pub struct HeaderMap {
     entries: Vec<HeaderEntry>,
     malformed_lines: bool,
+    folded_encoding: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -552,22 +553,22 @@ fn find_structural_angle(raw: &str, start: usize, target: u8) -> Option<usize> {
     None
 }
 
-pub(super) fn split_headers(
-    raw: &[u8],
+pub(super) fn split_headers<'a>(
+    raw: &'a [u8],
     limits: &MimeLimits,
     defects: &mut Vec<Defect>,
-) -> (HeaderMap, Vec<u8>) {
+) -> (HeaderMap, &'a [u8]) {
     // The separator is looked for across the WHOLE input, not just the first
     // `max_header_bytes`: an oversized header block caps what is PARSED, and
     // must not also throw away the body sitting behind it.
     let (header_bytes, body) = if let Some((header_end, body_start)) = find_separator(raw) {
-        (&raw[..header_end], raw[body_start..].to_vec())
+        (&raw[..header_end], &raw[body_start..])
     } else {
         defects.push(Defect::MissingHeaderSeparator);
         if looks_like_header(raw) {
-            (raw, Vec::new())
+            (raw, &[][..])
         } else {
-            (&[][..], raw.to_vec())
+            (&[][..], raw)
         }
     };
     let header_bytes = if header_bytes.len() > limits.max_header_bytes {
@@ -579,6 +580,9 @@ pub(super) fn split_headers(
     let headers = parse_header_block(header_bytes);
     if headers.malformed_lines {
         defects.push(Defect::MalformedHeaderLine);
+    }
+    if headers.folded_encoding {
+        defects.push(Defect::FoldedTransferEncoding);
     }
     (headers, body)
 }
@@ -674,6 +678,13 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
             // Unfold only CRLF. Whitespace inside a folded quoted value is
             // part of the value, and a skipped line breaks the association.
             if let Some(previous) = map.entries.last_mut().filter(|_| can_continue) {
+                // A display reader still unfolds this line. A caller saving
+                // a file needs to know its transfer label may be hidden.
+                if let Some(colon) = line.iter().position(|&b| b == b':') {
+                    map.folded_encoding |= line[..colon]
+                        .trim_ascii()
+                        .eq_ignore_ascii_case(b"Content-Transfer-Encoding");
+                }
                 append_header_text(previous, line);
             } else {
                 map.malformed_lines = true;

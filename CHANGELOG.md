@@ -6,6 +6,17 @@ runtime. Internal work stays in the git history.
 
 ## Unreleased
 
+### bifrost-mime
+
+- Inspect defects, transfer recovery, header separation, multipart closure
+  and the original media type on each `MimePart`. Struct literals need
+  `defects`, `decoded_len` and `original_content_type`.
+- Set `MimeLimits::opaque_rfc822` to keep forwarded messages as files.
+  The default remains recursive. Multipart parsing now bounds segment
+  storage by the part limit and borrows identity-encoded bodies.
+- Correct padding no longer reports malformed base64. A missing multipart
+  close reports `UnclosedMultipart`. `Truncated` means the input byte limit.
+
 ## 0.2.0
 
 ### All crates

@@ -1,6 +1,9 @@
 /// Caps that keep parsing hostile messages bounded.
 #[derive(Debug, Clone, Copy)]
 pub struct MimeLimits {
+    /// Keep message/rfc822 as a transfer-decoded leaf. Its contents use
+    /// none of the enclosing message's depth or part budget.
+    pub opaque_rfc822: bool,
     pub max_input_bytes: usize,
     pub max_depth: usize,
     pub max_parts: usize,
@@ -11,6 +14,7 @@ pub struct MimeLimits {
 impl Default for MimeLimits {
     fn default() -> Self {
         Self {
+            opaque_rfc822: false,
             max_input_bytes: 64 * 1024 * 1024,
             max_depth: 20,
             max_parts: 1000,
@@ -24,7 +28,13 @@ impl Default for MimeLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Defect {
+    /// The message exceeded max_input_bytes.
     Truncated,
+    /// The parser found no closing delimiter for this multipart.
+    UnclosedMultipart,
+    ConflictingTransferEncoding,
+    /// A continuation line resembles a transfer encoding field.
+    FoldedTransferEncoding,
     DepthExceeded,
     PartCountExceeded,
     HeaderBlockTooLarge,

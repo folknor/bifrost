@@ -25,10 +25,10 @@ fn parse_nested_multipart_mixed_related_tree() {
 }
 
 #[test]
-fn parse_missing_close_delimiter_records_truncated() {
+fn parse_missing_close_delimiter_records_unclosed() {
     let message =
         parse_message(b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nbody");
-    assert!(message.defects.contains(&Defect::Truncated));
+    assert!(message.defects.contains(&Defect::UnclosedMultipart));
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn malformed_delimiter_lines_never_override_conforming_framing() {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].text().as_deref(), Some("real"));
     assert_eq!(parts[1].text().as_deref(), Some("second"));
-    assert!(!parsed.defects.contains(&Defect::Truncated));
+    assert!(!parsed.defects.contains(&Defect::UnclosedMultipart));
     // The tree and the wire scan read the same framing from the same bytes.
     assert_eq!(
         crate::wire::split_body(raw.as_bytes(), b"b", crate::wire::Delimiters::Strict)
@@ -116,7 +116,7 @@ fn malformed_delimiters_recover_content_when_nothing_conforms() {
     };
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0].text().as_deref(), Some("shown"));
-    assert!(!parsed.defects.contains(&Defect::Truncated));
+    assert!(!parsed.defects.contains(&Defect::UnclosedMultipart));
 }
 
 #[test]
@@ -290,4 +290,151 @@ fn text_over_limit_truncates_on_char_boundary() {
         Some("æ")
     );
     assert!(defects.contains(&Defect::TextTruncated));
+}
+
+#[test]
+fn part_integrity_tracks_each_transfer_and_separator() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\nContent-Transfer-Encoding: base64\r\n\r\nYQ==\r\n\
+        --b\r\nContent-Transfer-Encoding: base64\r\n\r\nY*WI=\r\n\
+        --b\r\nContent-Transfer-Encoding: base64\r\n\r\n====\r\n\
+        --b\r\nContent-Transfer-Encoding: base64\r\n\r\n\
+        --b\r\nContent-Transfer-Encoding: base64\r\n\
+        --b\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=ZZ\r\n\
+        --b\r\n\r\n--b--\r\n";
+    let message = parse_message(raw);
+    let PartBody::Multipart(parts) = &message.root.body else {
+        panic!()
+    };
+    assert!(message.root.defects.is_empty());
+    assert_eq!(message.root.multipart_closed(), Some(true));
+    assert_eq!(parts.len(), 7);
+    assert_eq!(parts[0].transfer_outcome(), TransferOutcome::Whole);
+    assert_eq!(parts[0].bytes().unwrap(), b"a");
+    assert_eq!(parts[1].transfer_outcome(), TransferOutcome::Recovered);
+    assert_eq!(parts[1].bytes().unwrap(), b"ab");
+    assert_eq!(parts[2].transfer_outcome(), TransferOutcome::Lost);
+    assert_eq!(parts[3].transfer_outcome(), TransferOutcome::Whole);
+    assert!(parts[3].has_header_separator());
+    assert!(!parts[4].has_header_separator());
+    assert_eq!(parts[5].transfer_outcome(), TransferOutcome::Recovered);
+    assert!(parts[6].has_header_separator());
+    assert_eq!(
+        message.defects,
+        [
+            Defect::MalformedBase64,
+            Defect::MalformedBase64,
+            Defect::MissingHeaderSeparator,
+            Defect::MalformedQuotedPrintable,
+        ]
+    );
+}
+
+#[test]
+fn part_integrity_classifies_padding_and_ambiguous_labels() {
+    for (data, expected) in [
+        ("YQ==", TransferOutcome::Whole),
+        ("YWI=", TransferOutcome::Whole),
+        ("YWI", TransferOutcome::Whole),
+        ("YWJj", TransferOutcome::Whole),
+        ("YWI==", TransferOutcome::Recovered),
+        ("YW=I", TransferOutcome::Recovered),
+        ("YWJjY", TransferOutcome::Recovered),
+        ("Y", TransferOutcome::Lost),
+        ("=", TransferOutcome::Lost),
+        ("", TransferOutcome::Whole),
+    ] {
+        let raw = format!("Content-Transfer-Encoding: base64\n\n{data}");
+        assert_eq!(
+            parse_message(raw.as_bytes()).root.transfer_outcome(),
+            expected,
+            "{data}"
+        );
+    }
+    let first = "Content-Transfer-Encoding: base64";
+    let same = format!("{first}\nContent-Transfer-Encoding: BASE64\n\nYQ==");
+    assert!(parse_message(same.as_bytes()).root.defects.is_empty());
+    let conflict = format!("{first}\nContent-Transfer-Encoding: binary\n\nYQ==");
+    let part = parse_message(conflict.as_bytes()).root;
+    assert_eq!(part.defects, [Defect::ConflictingTransferEncoding]);
+    assert_eq!(part.bytes().unwrap(), b"a");
+    assert_eq!(part.transfer_outcome(), TransferOutcome::Recovered);
+    let folded = format!("Subject: file\n {first}\n\nYQ==");
+    let part = parse_message(folded.as_bytes()).root;
+    assert_eq!(part.defects, [Defect::FoldedTransferEncoding]);
+    assert_eq!(part.transfer_outcome(), TransferOutcome::Recovered);
+}
+
+#[test]
+fn part_integrity_distinguishes_unclosed_container_and_input_limit() {
+    let raw = b"Content-Type: multipart/mixed; boundary=b\n\n\
+        --b\nContent-Type: multipart/mixed; boundary=i\n\n--i\n\nx\n\
+        --b\n\nok\n--b--\n";
+    let message = parse_message(raw);
+    let PartBody::Multipart(parts) = &message.root.body else {
+        panic!()
+    };
+    assert_eq!(message.root.multipart_closed(), Some(true));
+    assert_eq!(parts[0].multipart_closed(), Some(false));
+    assert_eq!(parts[1].multipart_closed(), None);
+    assert_eq!(message.defects, [Defect::UnclosedMultipart]);
+    let cut = parse_message_with_limits(
+        raw,
+        MimeLimits {
+            max_input_bytes: raw.len() - 5,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        cut.root.defects,
+        [Defect::Truncated, Defect::UnclosedMultipart]
+    );
+}
+
+#[test]
+fn part_integrity_opaque_forward_reserves_later_sibling_budget() {
+    let raw = b"Content-Type: multipart/digest; boundary=b\n\n\
+        --b\n\nContent-Type: multipart/mixed; boundary=i\n\n--i\n\nx\n\
+        --b\nContent-Transfer-Encoding: x-unknown\n\ny\n--b--\n";
+    let limits = MimeLimits {
+        opaque_rfc822: true,
+        max_parts: 3,
+        ..Default::default()
+    };
+    let parsed = parse_message_with_limits(raw, limits);
+    let PartBody::Multipart(parts) = &parsed.root.body else {
+        panic!()
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0].bytes().unwrap(),
+        b"Content-Type: multipart/mixed; boundary=i\n\n--i\n\nx"
+    );
+    assert_eq!(parts[1].declared_content_type().essence(), "message/rfc822");
+    assert_eq!(parts[1].content_type.essence(), "application/octet-stream");
+    assert_eq!(parts[1].transfer_outcome(), TransferOutcome::Unsupported);
+    assert_eq!(parsed.defects, [Defect::UnknownTransferEncoding]);
+}
+
+#[test]
+fn part_integrity_split_bounds_storage_and_still_finds_close() {
+    let body = format!("{}--b--\n", "--b\n".repeat(50_000));
+    let (parts, closed) = split_multipart(body.as_bytes(), &["b".into()], 2);
+    assert_eq!(parts.len(), 3);
+    assert!(closed);
+}
+
+#[test]
+fn part_integrity_uses_decoded_length_before_container_expansion() {
+    for (body, outcome) in [
+        ("====", TransferOutcome::Lost),
+        ("YQ==!", TransferOutcome::Recovered),
+    ] {
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=b\nContent-Transfer-Encoding: base64\n\n{body}"
+        );
+        let parsed = parse_message(raw.as_bytes());
+        assert_eq!(parsed.root.transfer_outcome(), outcome);
+        assert_eq!(parsed.root.multipart_closed(), Some(false));
+    }
 }

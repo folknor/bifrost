@@ -378,6 +378,7 @@ fn is_incomplete_defect(defect: &Defect) -> bool {
     matches!(
         defect,
         Defect::Truncated
+            | Defect::UnclosedMultipart
             | Defect::TextTruncated
             | Defect::DepthExceeded
             | Defect::PartCountExceeded
