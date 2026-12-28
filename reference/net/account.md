@@ -86,6 +86,11 @@ platform roots, extra roots, client identity, minimum version (TLS 1.2 or
 1.3), certificate policy and Extended Master Secret policy. `connect` and
 `connect_blocking` wrap caller-owned streams. Callers set the deadline.
 
+A connector with neither platform roots nor extra roots still builds. It
+trusts nobody, so every handshake that checks certificates fails as one with
+an unknown issuer. A Net whose platform trust cannot be read relies on this to
+exist and refuse each request with the reason.
+
 The connector starts from straumr's public client policy, which decides
 more than the builder exposes:
 

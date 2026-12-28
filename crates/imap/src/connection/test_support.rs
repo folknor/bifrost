@@ -336,13 +336,15 @@ pub(crate) fn tls_peer() -> (
     Vec<u8>,
 ) {
     use straumr_tls::{
-        ec::{BoxedEcdsaPrivateKey, CurveId},
-        rng::OsRng,
+        straumr_crypto::{
+            ec::{CurveId, EcdsaPrivateKey},
+            rng::OsRng,
+        },
         tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
         x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
     };
 
-    let key = BoxedEcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
+    let key = EcdsaPrivateKey::try_generate(CurveId::P256, &mut OsRng).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("mail.test"),

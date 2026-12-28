@@ -54,11 +54,11 @@ async-stream = "0.3"
 # Linux bundle, `system-trust` asks Windows and macOS. `webpki-roots` stays off,
 # because a compiled-in root list would keep trusting a CA the administrator
 # removed.
-straumr-tls = { version = "0.0.1", default-features = false, features = ["native-roots", "system-trust", "public-suffix"] }
-straumr-http = { version = "0.0.1", default-features = false, features = ["high-level-client", "tokio", "native-roots", "system-trust", "public-suffix"] }
-straumr-http-core = "0.0.1"
-straumr-proxy = { version = "0.0.1", default-features = false, features = ["http-connector", "tokio", "native-roots", "system-trust", "public-suffix"] }
-straumr-ws = { version = "0.0.1", default-features = false, features = ["tokio"] }
+straumr-tls = { version = "0.0.2", default-features = false, features = ["native-roots", "system-trust", "public-suffix"] }
+straumr-http = { version = "0.0.2", default-features = false, features = ["high-level-client", "tokio", "native-roots", "system-trust", "public-suffix"] }
+straumr-http-core = "0.0.2"
+straumr-proxy = { version = "0.0.2", default-features = false, features = ["http-connector", "tokio", "native-roots", "system-trust", "public-suffix"] }
+straumr-ws = { version = "0.0.2", default-features = false, features = ["tokio"] }
 url = "2.5"
 socket2 = "0.6"
 httpdate = "1"
@@ -78,7 +78,7 @@ percent-encoding = "2.3"
 
 # Parsing
 nom = "8"
-caldata = "0.19.1"
+caldata = "0.20.0"
 
 # Time
 jiff = { version = "1.0.2", features = ["serde"] }

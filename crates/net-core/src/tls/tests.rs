@@ -1,14 +1,14 @@
 use super::*;
 use std::error::Error as _;
 use straumr_tls::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    straumr_crypto::ec::{CurveId, EcdsaPrivateKey},
     tls::{CertificateReason, ProtocolVersion, ServerConfig, ServerPolicy},
     x509::{CertSigner, DistinguishedName, Time, Validity},
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
-fn leaf(seed: u8, until: u64) -> (BoxedEcdsaPrivateKey, Certificate) {
-    let key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[seed; 32]).unwrap();
+fn leaf(seed: u8, until: u64) -> (EcdsaPrivateKey, Certificate) {
+    let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[seed; 32]).unwrap();
     let cert = Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("mail.example"),
@@ -179,10 +179,10 @@ async fn mutual_tls_and_channel_binding_use_the_correct_leaf() {
     let (server, cert) = server(2099);
     let validity = cert.validity().unwrap();
     let issuer = DistinguishedName::common_name("Enterprise CA");
-    let ca_key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[2; 32]).unwrap();
+    let ca_key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[2; 32]).unwrap();
     let signer = CertSigner::Ecdsa(&ca_key);
     let ca = Certificate::self_signed_general(&signer, &issuer, &validity, 2, true, &[]).unwrap();
-    let key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[3; 32]).unwrap();
+    let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[3; 32]).unwrap();
     let client_cert = Certificate::issue_general(
         &signer,
         &issuer,
@@ -198,7 +198,7 @@ async fn mutual_tls_and_channel_binding_use_the_correct_leaf() {
     roots.add_der(ca.to_der().to_vec()).unwrap();
     let server = server
         .to_builder()
-        .client_auth(tls::ClientAuth::new(roots, true))
+        .client_auth(tls::ClientAuth::new(roots, true).unwrap())
         .build()
         .unwrap();
     let id = Identity::from_pem(

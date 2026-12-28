@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use http::{HeaderMap, Method, header};
 use straumr_http::{
     Client, Config, Connector, ErrorKind, IdlePool, LimitKind, LocalKind, NonZeroDuration,
-    Protocol, TlsPolicy,
+    ProtocolPolicy, TlsPolicy,
 };
 use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver};
 
@@ -19,9 +19,7 @@ use crate::{
     upload::UploadBody,
 };
 
-// Match RequestDeadline's far future. Duration::MAX saturates to the
-// last representable instant in straumr, then Tokio overflows rounding
-// that instant up to a millisecond.
+// Match RequestDeadline's far future: a limit so late that it never decides.
 const DRIVER_HORIZON: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
 
 pub(crate) struct Request {
@@ -72,28 +70,39 @@ impl Clients {
                 timeout,
                 max_per_host,
             });
+        let positive = |setting, time| {
+            NonZeroDuration::new(time).ok_or_else(|| invalid(format!("{setting} must not be zero")))
+        };
+        let connect_timeout = net.connect_timeout.unwrap_or(DRIVER_HORIZON);
+        // Without PINGs there is no answer to wait for, so any timeout will do.
+        let (ping_interval, ping_timeout) =
+            match NonZeroDuration::new(net.http2_keep_alive_interval) {
+                Some(interval) => (
+                    interval,
+                    positive("http2_keep_alive_timeout", net.http2_keep_alive_timeout)?,
+                ),
+                None => (NonZeroDuration::MAX, NonZeroDuration::MAX),
+            };
         let config = Config {
             connector: Arc::new(Dial {
                 proxy: None,
                 tls: tls.clone(),
             }),
-            protocol: Protocol::Http2,
+            // Cleartext stays HTTP/1.1. HTTP/2 there would be prior knowledge.
+            protocol: ProtocolPolicy::NegotiateHttp2OverTls,
             redirects: straumr_http::Redirect::Manual,
             decode: false,
             // No driver ceiling on streaming or diagnostic drains. The
             // exchange enforces its own limits while delivering each chunk.
             wire_limit: straumr_http::WireBytes(u64::MAX),
-            body_limit: u64::MAX,
+            decoded_limit: straumr_http::DecodedBytes(u64::MAX),
             head_timeout: DRIVER_HORIZON,
             idle_timeout: DRIVER_HORIZON,
             total_timeout: DRIVER_HORIZON,
-            connect_timeout: net
-                .connect_timeout
-                .unwrap_or(DRIVER_HORIZON)
-                .min(DRIVER_HORIZON),
-            tcp_keepalive: Some(net.tcp_keepalive),
-            ping_interval: NonZeroDuration::new(net.http2_keep_alive_interval),
-            ping_timeout: net.http2_keep_alive_timeout,
+            connect_timeout: positive("connect_timeout", connect_timeout.min(DRIVER_HORIZON))?,
+            tcp_keepalive: net.tcp_keepalive,
+            ping_interval,
+            ping_timeout,
             idle_pool,
             // Bound live pumps separately from idle retention. Keep room
             // for foreground calls alongside unread streaming responses.
@@ -160,15 +169,13 @@ struct Dial {
 }
 
 impl Connector for Dial {
-    fn connect(&self, mut target: straumr_http::Target) -> straumr_http::Connect {
-        // Http2 is prior knowledge on cleartext. Offer it only over ALPN.
-        if target.origin.url().scheme() == "http" {
-            target.protocol = Protocol::Http1;
-        }
-        let Some(proxy) = &self.proxy else {
-            return straumr_http::Direct(self.tls.clone()).connect(target);
-        };
-        proxied(proxy, &self.tls).connect(target)
+    fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
+        Box::pin(async move {
+            match &self.proxy {
+                Some(proxy) => proxied(proxy, &self.tls).connect(target).await,
+                None => straumr_http::Direct(self.tls.clone()).connect(target).await,
+            }
+        })
     }
 }
 
@@ -431,14 +438,14 @@ fn send_error(error: straumr_http::Error) -> Error {
 mod tests {
     use super::*;
     use crate::{AccountId, AccountSpec, Net};
-    use straumr_http::{Error as DriverError, Transport};
+    use straumr_http::{Error as DriverError, Protocol, Transport, TransportRoute};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio_util::compat::TokioAsyncReadCompatExt;
 
     struct Peer(Mutex<Option<straumr_http::Result<Transport>>>);
 
     impl Connector for Peer {
-        fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect {
+        fn connect(&self, _: straumr_http::Target) -> straumr_http::Connect<'_> {
             let transport = self.0.lock().unwrap().take().expect("unexpected redial");
             Box::pin(async move { transport })
         }
@@ -556,8 +563,7 @@ mod tests {
             .build()
             .unwrap()
             .client_config("mail-.example", &[])
-            .err()
-            .expect("not a reference name");
+            .expect_err("not a reference name");
         let text = cause.to_string();
         let account = account(Err(DriverError::with_source(
             ErrorKind::TlsSetup,
@@ -583,7 +589,9 @@ mod tests {
     // It fails in the same phase as an unusable setting, and can pass.
     #[tokio::test(start_paused = true)]
     async fn a_tls_session_without_entropy_stays_retryable() {
-        let cause = straumr_tls::tls::Error::Entropy(straumr_tls::rng::RngError::Unavailable);
+        let cause = straumr_tls::tls::Error::Entropy(
+            straumr_tls::straumr_crypto::rng::RngError::Unavailable,
+        );
         let account = account(Err(DriverError::with_source(
             ErrorKind::TlsSetup,
             io::Error::other(cause),
@@ -606,7 +614,7 @@ mod tests {
     #[test]
     fn the_proxy_connector_is_asked_to_return_forward_refusals() {
         let proxy = Proxy::parse("http://user:pass@proxy.test:8080").unwrap();
-        let tls = TlsPolicy::dangerously_accept_invalid_certificates();
+        let tls = TlsPolicy::disabled();
         let shown = format!("{:?}", proxied(&proxy, &tls));
         assert!(shown.contains("forward: true"), "{shown}");
         assert!(shown.contains("refusals: true"), "{shown}");
@@ -686,6 +694,22 @@ mod tests {
             matches!(error.terminal(), Error::Timeout { .. }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn zero_times_are_refused_except_where_they_turn_pings_off() {
+        let build = |connect, interval, timeout| {
+            let mut config = NetConfig::new();
+            config.connect_timeout = Some(Duration::from_secs(connect));
+            config.http2_keep_alive_interval = Duration::from_secs(interval);
+            config.http2_keep_alive_timeout = Duration::from_secs(timeout);
+            let tls = TlsConnector::builder().platform_roots(false).build();
+            Clients::new(&config, tls.unwrap())
+        };
+        assert!(build(0, 30, 10).is_err());
+        assert!(build(10, 30, 0).is_err());
+        let config = build(10, 0, 0).unwrap().config;
+        assert_eq!(config.ping_interval.get(), Duration::MAX);
     }
 
     #[test]
@@ -985,7 +1009,7 @@ mod tests {
         for as_response in [true, false] {
             let (client, mut peer) = tokio::io::duplex(2048);
             let mut transport = Transport::origin(client.compat(), Protocol::Http1);
-            transport.forward = Some(Box::new(RejectingProxy { as_response }));
+            transport.route = TransportRoute::Forward(Box::new(RejectingProxy { as_response }));
             let account = account(Ok(transport));
             let server = async {
                 let mut head = Vec::new();

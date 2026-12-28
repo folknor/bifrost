@@ -671,7 +671,7 @@ impl Client {
         // bandwidth admission can extend a single message past 60 seconds.
         const MAX_MESSAGE: u64 = 64 * 1024 * 1024;
         let limits = straumr_ws::Limits::new()
-            .with_max_frame(MAX_MESSAGE)
+            // Also the limit of a frame: most peers send a message as one.
             .with_max_message(MAX_MESSAGE)
             // One serialized request at a time, bounded by the session's
             // maxSizeRequest. Do not impose another 32 MiB limit here.
@@ -731,7 +731,13 @@ impl Client {
         }
         let authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
         let target = &parsed[url::Position::BeforePath..url::Position::AfterQuery];
-        let result = straumr_ws::tokio::connect_with(stream, authority, target, &handshake).await;
+        // The client's own timeout in `connect_ws` bounds the whole upgrade.
+        // `connect_with` would add a fixed one that a longer setting cannot lift.
+        let clock = Arc::new(straumr_ws::tokio::TokioClock::current());
+        let unbounded = straumr_ws::Cutoff::after(clock, std::time::Duration::MAX);
+        let result =
+            straumr_ws::tokio::connect_until(stream, authority, target, &handshake, &unbounded)
+                .await;
         let (stream, protocol) = match result {
             Ok(opened) => opened,
             Err(straumr_ws::Error::Response(straumr_ws::ResponseRejected::InvalidProtocol)) => {
@@ -2419,7 +2425,7 @@ mod bandwidth_tests {
         let mut ws = straumr_ws::tokio::WebSocket::from_upgraded(
             MeteredStream::new(stream, budget).with_meter_sink(Some(observed.sink_handle())),
             &[],
-            straumr_ws::Connection::client(),
+            straumr_ws::Connection::try_client().unwrap(),
         );
         let start = Instant::now();
         let mut send = Box::pin(ws.send(Message::text("x".repeat(64))));
@@ -2454,7 +2460,7 @@ mod bandwidth_tests {
         let ws = straumr_ws::tokio::WebSocket::from_upgraded(
             MeteredStream::new(stream, budget.clone()),
             &[],
-            straumr_ws::Connection::client(),
+            straumr_ws::Connection::try_client().unwrap(),
         );
         let pending = Arc::new(PendingRequests::new());
         let mut decoded = Box::pin(frame_stream(ws, pending, 0, |_| {}));

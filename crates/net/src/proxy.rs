@@ -187,8 +187,8 @@ impl Routing {
     pub(crate) fn new(config: Option<&ProxyConfig>) -> Result<Self, crate::Error> {
         let resolver = match config {
             Some(c) => Resolver::explicit(&straumr_proxy::ProxyConfig {
-                http: c.http.clone(),
-                https: c.https.clone(),
+                http: c.http.as_str().into(),
+                https: c.https.as_str().into(),
                 no_proxy: c.no_proxy.clone(),
                 ..Default::default()
             })
@@ -196,7 +196,10 @@ impl Routing {
                 field: "proxy",
                 detail: e.to_string(),
             })?,
-            None => Resolver::builder().refresh(None).build(),
+            // Keep the first successful reading for the life of the Net.
+            None => Resolver::builder()
+                .refresh(std::time::Duration::MAX)
+                .build(),
         };
         Ok(Self {
             resolver,
@@ -417,9 +420,9 @@ fn upgrade_destination(destination: &str) -> io::Result<Target> {
 fn tunnel_error(error: straumr_proxy::Error) -> io::Error {
     use straumr_proxy::Error;
     match error {
-        Error::AuthenticationRejected { .. } | Error::AuthenticationRequired => {
-            io::Error::other(TunnelError::ProxyAuthenticationRequired)
-        }
+        Error::AuthenticationRejected { .. }
+        | Error::AuthenticationRequired
+        | Error::LoginDenied(_) => io::Error::other(TunnelError::ProxyAuthenticationRequired),
         Error::Refused { status } => io::Error::other(TunnelError::ProxyRefused {
             status: status.as_u16(),
         }),

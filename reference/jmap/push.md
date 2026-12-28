@@ -11,8 +11,9 @@ and reconnect rules. WebSocket error classification is on
 The WebSocket transport calls `AccountNet::connect_tunnel` for the session
 URL. For `wss`, it applies the owning Net's `upgrade_tls_connector` to the
 tunnel. It wraps the resulting stream in `bifrost_net::MeteredStream` and
-calls `straumr_ws::tokio::connect_with` with a fresh nonce and the `jmap`
-subprotocol. The Host header includes any non-default port. TLS takes the
+calls `straumr_ws::tokio::connect_until` with a fresh nonce and the `jmap`
+subprotocol. It gives the library no deadline of its own, so the client's
+timeout alone bounds the upgrade. The Host header includes any non-default port. TLS takes the
 host alone, without IPv6 brackets. The request target includes the query.
 The client rejects userinfo, fragments and redirects.
 

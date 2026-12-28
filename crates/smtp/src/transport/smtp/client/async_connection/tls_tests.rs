@@ -3,7 +3,7 @@ use super::*;
 use crate::transport::smtp::{Certificate, CertificateStore, TlsVersion};
 use bifrost_net_core::{AccountId, BandwidthMeter};
 use straumr_tls::{
-    ec::{BoxedEcdsaPrivateKey, CurveId},
+    straumr_crypto::ec::{CurveId, EcdsaPrivateKey},
     tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
     x509::{CertSigner, DistinguishedName, Time, Validity},
 };
@@ -21,7 +21,7 @@ async fn expect(stream: &mut (impl AsyncRead + Unpin), bytes: &[u8]) {
 }
 
 fn endpoints() -> (ServerConfig, TlsParameters, straumr_tls::x509::Certificate) {
-    let key = BoxedEcdsaPrivateKey::from_bytes(CurveId::P256, &[7; 32]).unwrap();
+    let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[7; 32]).unwrap();
     let cert = straumr_tls::x509::Certificate::self_signed_general(
         &CertSigner::Ecdsa(&key),
         &DistinguishedName::common_name("mail.example"),

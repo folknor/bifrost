@@ -10,8 +10,9 @@ use std::{
 };
 
 use straumr_tls::{
-    tls::{self, ClientConfig, ClientPolicy, Connection, RootCertStore, SigningKey},
-    x509::{AnyPrivateKey, Certificate, Pkcs8ReadOptions},
+    straumr_crypto::keys::{AnyPrivateKey, PrivateKeyReadOptions},
+    tls::{self, ClientConfig, ClientPolicy, Connection, RootCertStore, SigningKey, Trust},
+    x509::Certificate,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -134,8 +135,8 @@ impl fmt::Debug for Identity {
 }
 
 impl Identity {
-    /// Leaf-first certificate chain and matching PKCS#8 private key, RSA or
-    /// ECDSA. Refuses a leaf that may not sign, and any certificate signed with
+    /// Leaf-first certificate chain and matching unencrypted private key, RSA or
+    /// ECDSA, as PKCS#8, PKCS#1 or SEC 1. Refuses a leaf that may not sign, and any certificate signed with
     /// SHA-1 that is not self-signed.
     pub fn from_pem(cert_chain: &[u8], key: &[u8]) -> Result<Self, TlsError> {
         let mut certs = Vec::new();
@@ -150,9 +151,9 @@ impl Identity {
             certs.push(cert.to_der().to_vec());
             rest = tail.trim_start();
         }
-        let key = AnyPrivateKey::from_pkcs8_pem(
+        let key = AnyPrivateKey::from_pem(
             str::from_utf8(key).map_err(TlsError::config)?,
-            Pkcs8ReadOptions::new(),
+            PrivateKeyReadOptions::new(),
         )
         .map_err(TlsError::config)?;
         let key = match key {
@@ -162,6 +163,17 @@ impl Identity {
         };
         let id = tls::Identity::new(certs, key).map_err(TlsError::config)?;
         Ok(Self(Arc::new(id)))
+    }
+}
+
+/// Refuses every server. straumr takes an empty root store for a mistake, but
+/// here it is a setting: without platform or extra roots the connector still
+/// builds, and each handshake fails as one with an unknown issuer.
+struct TrustsNobody;
+
+impl tls::CertificateVerifier for TrustsNobody {
+    fn verify(&self, _: &tls::PeerCertificates<'_>) -> Result<(), tls::VerifierError> {
+        Err(tls::CertificateReason::UnknownIssuer.into())
     }
 }
 
@@ -233,22 +245,17 @@ impl TlsConnectorBuilder {
             TlsVersion::Tlsv12 => ClientPolicy::public(),
             TlsVersion::Tlsv13 => ClientPolicy::public().tls13_only(),
         };
-        let mut builder =
-            ClientConfig::builder(policy).require_extended_master_secret(self.require_ems);
-        if let Some(id) = self.identity {
-            builder = builder.identity(Arc::unwrap_or_clone(id.0));
-        }
-        if self.invalid_certs {
-            builder = builder.dangerously_accept_invalid_certificates();
+        let trust = if self.invalid_certs {
+            Trust::dangerously_accept_invalid_certificates()
         } else {
-            if self.platform && cfg!(any(windows, target_os = "macos")) {
+            let trust = if self.platform && cfg!(any(windows, target_os = "macos")) {
                 // Never substitute a file bundle, not for the hostname
                 // exemption either: it would omit enterprise trust and
                 // distrust settings. No test here runs this path.
-                let trust =
+                let system =
                     straumr_tls::SystemTrust::with_extra_roots(self.roots.into_iter().map(|r| r.0))
                         .map_err(TlsError::config)?;
-                builder = builder.system_trust(&trust);
+                Trust::system(&system)
             } else {
                 let mut roots = RootCertStore::new();
                 if self.platform {
@@ -266,12 +273,22 @@ impl TlsConnectorBuilder {
                 for root in self.roots {
                     roots.add_der(root.0).map_err(TlsError::config)?;
                 }
-                builder = builder.roots(roots);
-            }
+                if roots.is_empty() {
+                    Trust::platform_verifier(Arc::new(TrustsNobody))
+                } else {
+                    Trust::roots(roots).map_err(TlsError::config)?
+                }
+            };
             if self.invalid_names {
-                // After the roots: choosing the trust brings the name check back.
-                builder = builder.dangerously_accept_invalid_hostnames();
+                trust.dangerously_accept_invalid_hostnames()
+            } else {
+                trust
             }
+        };
+        let mut builder =
+            ClientConfig::builder(policy, trust).require_extended_master_secret(self.require_ems);
+        if let Some(id) = self.identity {
+            builder = builder.identity(Arc::unwrap_or_clone(id.0));
         }
         Ok(TlsConnector(Arc::new(
             builder.build().map_err(TlsError::config)?,

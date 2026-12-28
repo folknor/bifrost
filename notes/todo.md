@@ -295,9 +295,7 @@ Narrow edge cases, audits with no known defect, and design work.
   unchecked, so `RequestBuilder::timeout(Duration::MAX)` can panic, while
   `tightened` beside it uses `checked_add` with `far_future`.
   `HeaderClock::bound` in `crates/net/src/upload.rs` adds the response-header
-  timeout the same way. While there,
-  recheck the comment on `DRIVER_HORIZON` in `crates/net/src/wire.rs`:
-  straumr-time now treats `Duration::MAX` as no limit.
+  timeout the same way.
 - **CONNECT over an HTTPS proxy misreports failures after the TLS handshake.**
   `establish_connect` (`crates/net/src/proxy.rs`) passes I/O errors on as
   they are. A TLS alert from the proxy there is no `TunnelError::ProxyTls`,
@@ -311,11 +309,17 @@ Narrow edge cases, audits with no known defect, and design work.
   net-core test of `close_unless_owed` does not check that a clean close
   sends the alert, and the upload-reader test in `wire.rs` sets no
   `tls_peer`.
-- **Test gaps in `crates/net/src/wire.rs`.** No test pins that `Dial` forces
-  HTTP/1 for cleartext origins, without which a forward proxy gets CONNECT,
-  or that its TLS factory passes the requested host name; straumr#35 would
-  make the first testable without a socket. `tests::account` builds its `Net`
-  on platform trust, so the module fails on a host without a CA bundle.
+- **Test gaps in `crates/net/src/wire.rs`.** No test pins that `Clients::new`
+  asks for HTTP/1 on cleartext origins, without which a forward proxy gets
+  CONNECT. `tests::account` builds its `Net` on platform trust, so the module
+  fails on a host without a CA bundle.
+- **One parameter without a value makes a whole CalDAV resource unreadable.**
+  Since caldata 0.20 a line such as `X-FOO;BAR;TYPE=1:x` is a tokenizer error
+  where `BAR;TYPE` used to pass for a parameter name, and `parse_vevents`
+  (`crates/caldav/src/ical.rs`) fails the resource for any such line, also one
+  of a property it does not read. A user would expect the event with that
+  property left out. Decide which lines may be skipped (never one the
+  projection or a writer depends on) and how a patch keeps the raw line.
 
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
