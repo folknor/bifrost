@@ -984,8 +984,8 @@ pub struct EventPatch {
 /// An Outlook user editing a meeting's title expects its schedule untouched,
 /// neither cleared nor refused, so [`Set`](Self::Set) of such a value is no
 /// edit at all. A `Set` carrying a rule or dates is a schedule write, which a
-/// provider may still refuse (or, for Graph, recognise as an echo of what it
-/// holds); one marked [`incomplete`](EventRecurrence::incomplete) is refused
+/// provider may still refuse (or, for Graph and CalDAV, recognise as an echo of
+/// what it holds); one marked [`incomplete`](EventRecurrence::incomplete) is refused
 /// unless so recognised. An editor should leave `recurrence` out when the user
 /// did not touch the schedule.
 ///

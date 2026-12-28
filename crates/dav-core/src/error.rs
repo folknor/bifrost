@@ -218,6 +218,36 @@ pub fn changed_elsewhere_error(
     .expect("valid account error classification")
 }
 
+/// Answer a caller's version for an update that writes nothing, so that no
+/// request carries it as a precondition. The read that showed there is nothing
+/// to write has to be of that version: another read could speak for a
+/// different one. RFC 4791 section 5.3.4 and RFC 6352 section 6.3.2.3 require
+/// a strong entity tag on the GET of an item; on a server that sends none the
+/// guard cannot be kept, and the caller is told so.
+pub fn verify_unwritten_version(
+    expected: &str,
+    read: Option<&bifrost_types::ServerVersion>,
+    operation: AccountOperation,
+    protocol: DavProtocol,
+) -> Result<(), AccountError> {
+    use bifrost_types::EntityTag;
+
+    match read.and_then(bifrost_types::ServerVersion::entity_tag) {
+        Some(tag @ EntityTag::Strong(_)) => {
+            if tag.clone().normalized() == EntityTag::parse(expected).normalized() {
+                Ok(())
+            } else {
+                Err(changed_elsewhere_error(
+                    operation,
+                    "the item changed since the version the caller read",
+                    protocol,
+                ))
+            }
+        }
+        _ => Err(unsupported_error(operation, protocol)),
+    }
+}
+
 /// A server response whose body will not decode into what the request asked
 /// for.
 ///

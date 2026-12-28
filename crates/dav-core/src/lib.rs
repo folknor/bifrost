@@ -56,7 +56,7 @@ pub use error::{
     DavProtocol, changed_elsewhere_error, filter_unsupported, item_status_error, local_error,
     match_limit_exceeded, missing_field_error, names_dav_condition, not_found_error, parse_error,
     response_read_error, should_fallback_discovery, status_error, transport_error,
-    unsupported_error, worse_recovery,
+    unsupported_error, verify_unwritten_version, worse_recovery,
 };
 pub use etag::{
     EntityTag, PutCondition, StrongTag, normalize_http_etag, prepare_if_match, response_etag,

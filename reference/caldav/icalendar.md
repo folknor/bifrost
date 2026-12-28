@@ -377,10 +377,14 @@ Replacement matching is case-insensitive and limited to depth-zero VEVENT
 properties, so VALARM properties survive; new properties go before the first
 nested component.
 
-The patch rewrites each property it carries: summary, description, location,
-start and end, status, TRANSP, CLASS, recurrence and attendees. Untouched
+The patch rewrites each property whose field it changes: summary, description,
+location, start and end, status, TRANSP, CLASS, recurrence and attendees. A
+field that restates what the event shows keeps its line, parameters included
+(see "Echoes and empty values" below), and `patch_to_ical` returns `None` when
+the unfolded lines come out as stored. The guards read the patch without those
+fields, `Rule` and `End` excepted. Untouched
 properties (organizer included) and non-VEVENT components such as VTIMEZONE
-stay. A `visibility` resolving to `Default` strips CLASS, as create writes
+stay. Changing `visibility` to `Default` strips CLASS, as create writes
 none. Override VEVENTs survive scalar patches.
 
 ORGANIZER and ATTENDEE values project as the shared `CalendarAddress`.
@@ -429,9 +433,20 @@ its own body always has both.
 A consumer's read-modify-write echoes the projection back, and an echo
 changes nothing:
 
+- **Text**: unchanged when both sides encode alike, so a CRLF from a form
+  equals the stored break and an empty text equals an absent one. A stored
+  value the writer would refuse is kept, not refused.
+- **Status, availability, visibility**: unchanged when equal to what the event
+  shows, or when the line to write reads back as that (`Tentative` availability
+  over `TRANSP:OPAQUE`). A stored value outside the shared model stays when it
+  is sent back as `Unknown` or, for CLASS, `Default`: an Outlook user saving an
+  event doesn't expect its restriction removed. `Busy` over an absent `TRANSP`
+  is written.
 - **Empty end**: leaves the stored DTEND and DURATION untouched; it may stand
   for a DURATION the projection could not resolve. A patch cannot clear an
   end.
+- **Echoed end over a stored `DTEND`**: keeps the line, by the rule for a
+  start below, also when the start moves.
 - **Echoed end over an unchanged start**: keeps the stored `DURATION` rather
   than materializing a `DTEND`, so a nominal day keeps following DST. An
   explicit end change removes DURATION before emitting DTEND. A kept DURATION
@@ -440,12 +455,24 @@ changes nothing:
 - **Stated length equal to the stored one**: keeps the stored `DURATION`, also
   when the start moves, unless it has a time part and the start becomes a date.
   A stored `DTEND` is kept while the start keeps its line.
-- **Echoed start** (`start_is_echo`): keeps the stored `DTSTART` line
-  verbatim. An echo is a zoneless instant restated as the same instant, a
-  zoned one with the same TZID, wall clock and instant, a start under a
+- **Echoed start** (`bound_is_echo`): keeps the stored `DTSTART` line
+  verbatim. An echo equals the stored line's own reading, or is a zoneless
+  instant restated as the same instant, a
+  zoned one with the same TZID, wall clock and instant (also spelled as an
+  explicit instant in that zone, read by the resource's definition), a start
+  under a
   constant-offset zone restated by the zoneless spelling of the same wall
   clock and instant, or an unchanged floating time or date. Echoes are judged
-  against the stored line, so a same-instant UTC restatement is written.
+  against the stored line, so a same-instant UTC restatement is written, and
+  so is an instant that only meets a stored time in a spring-forward gap, since
+  later occurrences differ.
+- **Echoed schedule**: a `Set` whose rule parts and dates equal a complete
+  projection's, in any order, keeps the recurrence lines while the start keeps its line, so a
+  series with edited occurrences can be saved from a whole form. Its keys are
+  on the clock of the start sent with it, so a start that is an echo on another
+  clock makes the `Set` a write. Beside a moved start it is a write too. A
+  `Rule` or `End` equal to the stored rule over a kept start rewrites nothing,
+  but keeps its refusals.
 - **`is_all_day`** naming the event's current mode rewrites neither bound; a
   flip over an event with no DTSTART leaves it alone.
 
@@ -547,10 +574,10 @@ replace only that body. `Rule` and `End` refuse a second RRULE, any EXRULE or
 any override VEVENT the same way.
 
 The input is checked too, before I/O: a recurrence marked `incomplete` (copied
-from a partial read) is refused (`refuse_partial_recurrence`) on patch and on
-create, even with no rule and no dates. Replayed onto a repaired or different
+from a partial read) is refused (`refuse_partial_recurrence`) on patch when it
+holds a rule or dates, and on create even without. Replayed onto a repaired or different
 series, the copy would delete the dates the read lost; Google and JMAP refuse
-the same write. No echo is inferred from equal projections, since two
+the same write. No echo is inferred from equal partial projections, since two
 resources can project the same partial recurrence over different hidden
 dates.
 

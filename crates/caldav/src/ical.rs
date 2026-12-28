@@ -14,7 +14,7 @@ use bifrost_types::{
     AttendeeRole, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
     EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRecurrence,
     EventReminder, EventStatus, EventTime, EventTimeKind, EventVisibility, ProtocolKind,
-    ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    RecurrenceEdit, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
 use caldata::LineReader;
 use jiff::tz::{Offset, TimeZone};
@@ -621,10 +621,21 @@ impl From<WriteError> for PatchError {
     }
 }
 
+/// The resource body with `patch` applied, or `None` when the patch asks for
+/// nothing the event does not already say.
+///
+/// A field in the patch is no edit by itself: an Outlook user's form sends
+/// every field back, and saving it unedited should leave the server's event,
+/// its version and its other clients alone. Each field is compared with what
+/// the event shows, and an unchanged one keeps its stored line, parameters
+/// included, also when another field changed. It is judged here because the
+/// bounds and the schedule can only be compared through the stored lines and
+/// the resource's zones. The guards below read the reduced patch, so a value
+/// merely sent back is not refused as an edit either.
 pub(crate) fn patch_to_ical(
     current: &CalendarEvent,
     patch: &EventPatch,
-) -> Result<String, PatchError> {
+) -> Result<Option<String>, PatchError> {
     let mut merged = patch_event(current, patch);
     // Every event this crate patches was projected by `project_event`, which
     // always sets `raw_ical`: the only callers hand in `current` straight from
@@ -642,13 +653,6 @@ pub(crate) fn patch_to_ical(
     // The splice keeps every VTIMEZONE, so the body written is read by the same
     // definitions: the writer encodes through them too.
     let zones = vtimezone::Zones::of(raw_ical);
-    // An override is a VEVENT carrying a top-level `RECURRENCE-ID`, the same
-    // test `events_from_ical` applies when it mints an override's id - so one
-    // nested inside a VALARM or a skipped component is not an override here
-    // either.
-    if patch.changes_recurrence() && blocks.iter().any(is_override_block) {
-        return Err(PatchError::RecurrenceOverride);
-    }
     // The VEVENT `event_from_ical` projected, by the same selection: the event
     // carries the `RECURRENCE-ID` of the override it was read from, and none
     // when it is the master.
@@ -694,13 +698,14 @@ pub(crate) fn patch_to_ical(
     // carries, so the pair orders by instant and an unchanged end compares
     // equal to the stored one.
     let stored_start_tzid = master_start.timezone().map(str::to_owned);
-    let stored_end_tzid = match pick_datetime(
+    let stored_dtend = pick_datetime(
         &master
             .props
             .iter()
             .filter(|prop| prop.name == "DTEND")
             .collect::<Vec<_>>(),
-    ) {
+    );
+    let stored_end_tzid = match stored_dtend {
         Some(dtend) => dtend.text_param("TZID"),
         None => stored_start_tzid.clone(),
     };
@@ -745,6 +750,68 @@ pub(crate) fn patch_to_ical(
                 reason: ZONE_DEFINITION,
             }));
         }
+    }
+
+    // A start restated as stored keeps its line (see `bound_is_echo`), and an
+    // `is_all_day` naming the mode the event already has changes neither
+    // bound, so neither is re-encoded.
+    let start_echo = bound_is_echo(&current_start, &merged.start, &zones);
+    let mode_flip = patch
+        .is_all_day
+        .is_some_and(|all_day| all_day != current.start.is_all_day());
+    // An absent start on a mode-only patch is a stored omission. An explicit
+    // empty start still goes through the writer's validation.
+    let start_written = (patch.start.is_some() || patch.is_all_day.is_some())
+        && !start_echo
+        && (patch.start.is_some() || !merged.start.value().is_empty());
+    let stored_offset = current_start
+        .timezone()
+        .and_then(|name| zones.zone(name))
+        .as_ref()
+        .and_then(constant_offset)
+        .filter(|_| !current_start.is_all_day());
+    // A restated schedule changes nothing only over a start that keeps its
+    // line: beside a moved start it is how the caller says the series'
+    // exceptions move too. Its keys are on the clock of the start sent with
+    // it, so equal keys name the same meetings only when that is the stored
+    // clock: the same one, or the offset spelling a constant zone is handed
+    // out in, which is an echo only on the same wall clock.
+    let keys_on_stored_clock = patch.start.is_none()
+        || series_clock(&merged.start, &zones).same_clock(&master_series)
+        || (start_echo && stored_offset.is_some());
+    let schedule_kept = !start_written
+        && keys_on_stored_clock
+        && matches!(&patch.recurrence, Some(RecurrenceEdit::Set(asked))
+            if schedule_is_echo(asked, &current.recurrence, stored_offset));
+    // What the patch really changes. A status or an availability is also
+    // unchanged when the line it would write reads back as what the event
+    // shows: a tentative hold over `TRANSP:OPAQUE` has no other spelling here,
+    // and writing it would put the same line on every save.
+    let changed = EventPatch {
+        title: changed_text(patch.title.as_ref(), current.title.as_deref()),
+        description: changed_text(patch.description.as_ref(), current.description.as_deref()),
+        location: changed_text(patch.location.as_ref(), current.location.as_deref()),
+        status: patch.status.filter(|asked| {
+            *asked != current.status
+                && event_status(Some(ical_event_status(*asked))) != current.status
+        }),
+        availability: patch.availability.filter(|asked| {
+            *asked != current.availability
+                && event_availability(Some(transparency(*asked))) != current.availability
+        }),
+        visibility: patch
+            .visibility
+            .filter(|asked| *asked != current.visibility),
+        recurrence: patch.recurrence.clone().filter(|_| !schedule_kept),
+        ..patch.clone()
+    };
+    let patch = &changed;
+    // An override is a VEVENT carrying a top-level `RECURRENCE-ID`, the same
+    // test `events_from_ical` applies when it mints an override's id - so one
+    // nested inside a VALARM or a skipped component is not an override here
+    // either.
+    if patch.changes_recurrence() && blocks.iter().any(is_override_block) {
+        return Err(PatchError::RecurrenceOverride);
     }
     // A replacement is built from the projected RRULE and RDATE / EXDATE
     // lists, so a value the reader had to drop, or an RRULE past the first
@@ -803,26 +870,10 @@ pub(crate) fn patch_to_ical(
         )?;
         replace_names.push("LOCATION");
     }
-    // A start restated as stored keeps its line (see `start_is_echo`), and an
-    // `is_all_day` naming the mode the event already has changes neither
-    // bound, so neither is re-encoded.
-    let start_echo = start_is_echo(&current_start, &merged.start, &zones);
-    let mode_flip = patch
-        .is_all_day
-        .is_some_and(|all_day| all_day != current.start.is_all_day());
-    // An absent start on a mode-only patch is a stored omission. An explicit
-    // empty start still goes through the writer's validation.
-    let start_written = (patch.start.is_some() || patch.is_all_day.is_some())
-        && !start_echo
-        && (patch.start.is_some() || !merged.start.value().is_empty());
-    let stored_dtend = master
-        .props
-        .iter()
-        .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"));
     let stored_duration = master
         .props
         .iter()
-        .filter(|_| !stored_dtend)
+        .filter(|_| stored_dtend.is_none())
         .find(|prop| prop.name.eq_ignore_ascii_case("DURATION"));
     let states_duration = stored_duration.is_some();
     // A stated length is written unless the body already gives the event that
@@ -832,7 +883,7 @@ pub(crate) fn patch_to_ical(
     if let Some(asked) = merged.end.duration() {
         let line = duration_line(asked, &merged.start);
         let held = current.duration == Some(asked);
-        let kept = if stored_dtend {
+        let kept = if stored_dtend.is_some() {
             held && !start_written && !mode_flip
         } else {
             held && !(merged.start.is_all_day()
@@ -846,7 +897,7 @@ pub(crate) fn patch_to_ical(
         }
         if !kept {
             match length_as_dtend(asked, &merged.start, stored_end_tzid.as_deref(), &zones)
-                .filter(|_| stored_dtend && current.duration.is_some())
+                .filter(|_| stored_dtend.is_some() && current.duration.is_some())
             {
                 Some(end) => merged_end = end,
                 None => length = Some(asked),
@@ -909,6 +960,28 @@ pub(crate) fn patch_to_ical(
     let duration_kept = states_duration
         && current_end.as_ref() == Some(&merged_end)
         && (current_start == merged.start || start_echo);
+    // An end restated as shown keeps its line too: a DTEND wherever the start
+    // goes, a DURATION only beside a start that stays. Judged on the bound as
+    // sent, since an unflipped mode converts nothing.
+    let end_echo = !mode_flip
+        && patch
+            .end
+            .as_ref()
+            .and_then(EventEnd::bound)
+            .cloned()
+            .map(bind_end)
+            .is_some_and(|asked| match stored_dtend {
+                Some(dtend) => {
+                    bound_is_echo(&event_time_from_property(dtend, &zones), &asked, &zones)
+                }
+                None => {
+                    states_duration
+                        && !start_written
+                        && current_end
+                            .as_ref()
+                            .is_some_and(|stored| bound_is_echo(stored, &asked, &zones))
+                }
+            });
     let mut end_written = WrittenEnd::Kept;
     if let Some(length) = length {
         replacements.extend(duration_line(length, &merged.start)?);
@@ -921,7 +994,7 @@ pub(crate) fn patch_to_ical(
         // body with no DTEND and no DURATION, and ALSO for a DURATION it
         // cannot resolve, so neither an echoed `None` (merged here as the
         // empty time) nor an explicit empty end may delete either.
-        if !merged_end.value().is_empty() && !duration_kept {
+        if !merged_end.value().is_empty() && !duration_kept && !end_echo {
             push_end_after(&mut replacements, &merged.start, &merged_end, &zones)?;
             replace_names.extend(["DTEND", "DURATION"]);
             end_written = WrittenEnd::Bound(&merged_end);
@@ -956,6 +1029,15 @@ pub(crate) fn patch_to_ical(
         } else {
             (&master_series, &current_start)
         };
+        // A rule or an end equal to the stored one over a kept start leaves
+        // the RRULE line as it is, once it has passed the checks every named
+        // rule edit passes.
+        let rule_kept = |rule: &RecurrenceRule, text: &str| {
+            !start_written
+                && stored_rule.is_some_and(|(prop, _)| {
+                    same_rule(rule.as_str(), &prop.value) || same_rule(text, &prop.value)
+                })
+        };
         if let Some(rule) = rule_edit {
             let fixed_clock = fixed.as_ref().map(FixedStart::clock);
             let keys = fixed_clock
@@ -964,25 +1046,29 @@ pub(crate) fn patch_to_ical(
             let clock = fixed_clock.as_ref().unwrap_or(written_clock);
             refuse_unsynchronized_rule(rule, anchor, clock)?;
             let text = rule_text_on_clock(rule, anchor, &keys, clock, true)?;
-            replacements.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
-            replace_names.push("RRULE");
+            if !rule_kept(rule, &text) {
+                replacements.push(format!("RRULE:{}", plain_value("recurrence rrule", &text)?));
+                replace_names.push("RRULE");
+            }
         } else if let Some(end) = end_edit {
             let (prop, &line_number) = stored_rule.ok_or(PatchError::UnrepresentableRecurrence)?;
             let rule = end
                 .applied_to(&prop.value)
                 .map_err(|_| PatchError::UnrepresentableRecurrence)?;
             let text = rule_text_on_clock(&rule, anchor, written_clock, written_clock, true)?;
-            let line = LineReader::from_slice(raw_ical.as_bytes())
-                .flatten()
-                .find(|line| line.number() == line_number)
-                .ok_or(PatchError::NoSpliceableVevent)?;
-            let header = line
-                .as_str()
-                .strip_suffix(&prop.value)
-                .filter(|header| header.ends_with(':'))
-                .ok_or(PatchError::NoSpliceableVevent)?;
-            replacements.push(format!("{header}{text}"));
-            replace_names.push("RRULE");
+            if !rule_kept(&rule, &text) {
+                let line = LineReader::from_slice(raw_ical.as_bytes())
+                    .flatten()
+                    .find(|line| line.number() == line_number)
+                    .ok_or(PatchError::NoSpliceableVevent)?;
+                let header = line
+                    .as_str()
+                    .strip_suffix(&prop.value)
+                    .filter(|header| header.ends_with(':'))
+                    .ok_or(PatchError::NoSpliceableVevent)?;
+                replacements.push(format!("{header}{text}"));
+                replace_names.push("RRULE");
+            }
         } else {
             push_recurrence_on(
                 &mut replacements,
@@ -1129,7 +1215,114 @@ pub(crate) fn patch_to_ical(
             BoundsRefusal::Unreadable => PatchError::NoSpliceableVevent,
         })?
     };
-    define_written_zones(body, target, &replace_names)
+    let body = define_written_zones(body, target, &replace_names)?;
+    // An edit can still come out as the stored lines (an end equal to the
+    // start of an event with no end, a `Clear` with nothing to clear). Compared
+    // unfolded, since the splice normalizes line endings and refolds.
+    Ok((!same_logical_lines(raw_ical, &body)).then_some(body))
+}
+
+/// A text field's edit, `None` when it would show what `shown` does. Line
+/// break spellings are one break, and an empty text is no text, as the writer
+/// reads both.
+fn changed_text(asked: Option<&Option<String>>, shown: Option<&str>) -> Option<Option<String>> {
+    let encoded = |value: Option<&str>| {
+        value
+            .filter(|value| !value.is_empty())
+            .map(bifrost_dav_core::content_line::escape_text)
+    };
+    asked
+        .filter(|asked| encoded(asked.as_deref()) != encoded(shown))
+        .cloned()
+}
+
+/// Whether a `Set` restates the schedule the event shows. Only two complete
+/// readings prove it: an incomplete one can hide different dates behind equal
+/// lists. `recurrence_id` is read-side identity and never written. Under a
+/// start zone of one constant `offset` a local cutoff is the UTC one the writer
+/// turns it into.
+fn schedule_is_echo(
+    asked: &EventRecurrence,
+    shown: &EventRecurrence,
+    offset: Option<Offset>,
+) -> bool {
+    let on_clock = |rule: &str| {
+        offset
+            .zip(rule.parse::<RecurrenceRule>().ok())
+            .and_then(|(offset, rule)| rule_on_fixed_clock(&rule, offset).ok())
+    };
+    !asked.incomplete
+        && !shown.incomplete
+        && same_set(&asked.rdate, &shown.rdate)
+        && same_set(&asked.exdate, &shown.exdate)
+        && match (&asked.rrule, &shown.rrule) {
+            (Some(asked), Some(shown)) => {
+                same_rule(asked, shown)
+                    || on_clock(asked)
+                        .zip(on_clock(shown))
+                        .is_some_and(|(asked, shown)| same_rule(&asked, &shown))
+            }
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+/// Whether two lists hold the same values: added and excluded dates are sets,
+/// which a form may sort.
+fn same_set<T: PartialEq>(left: &[T], right: &[T]) -> bool {
+    left.iter().all(|value| right.contains(value)) && right.iter().all(|value| left.contains(value))
+}
+
+/// Whether two RRULE values are one rule: the same text, or valid rules with
+/// the same parts in any order. RFC 5545 values ignore case, the members of a
+/// `BY` part are a set, and a count or an
+/// interval compares as a number (`09` is 9); an extension part's value may be
+/// an identifier and compares exactly.
+fn same_rule(left: &str, right: &str) -> bool {
+    let parts = |rule: &str| {
+        rule.parse::<RecurrenceRule>().ok()?;
+        let mut parts = rule
+            .split(';')
+            .map(|part| {
+                let (name, value) = part.split_once('=').unwrap_or((part, ""));
+                let name = name.trim().to_ascii_uppercase();
+                let standard = matches!(name.as_str(), "FREQ" | "UNTIL" | "WKST");
+                let number = matches!(name.as_str(), "COUNT" | "INTERVAL")
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten();
+                let value = if let Some(number) = number {
+                    number.to_string()
+                } else if name.starts_with("BY") {
+                    let mut members = value
+                        .split(',')
+                        .map(|member| member.trim().to_ascii_uppercase())
+                        .collect::<Vec<_>>();
+                    members.sort();
+                    members.dedup();
+                    members.join(",")
+                } else if standard {
+                    value.trim().to_ascii_uppercase()
+                } else {
+                    value.to_owned()
+                };
+                (name, value)
+            })
+            .collect::<Vec<_>>();
+        parts.sort();
+        Some(parts)
+    };
+    left == right || parts(left).is_some_and(|left| Some(left) == parts(right))
+}
+
+/// Whether two bodies hold the same content lines, however each is folded and
+/// its lines are ended.
+fn same_logical_lines(left: &str, right: &str) -> bool {
+    let lines = |body: &str| {
+        LineReader::from_slice(body.as_bytes())
+            .map(|line| line.ok().map(|line| line.as_str().to_owned()))
+            .collect::<Option<Vec<_>>>()
+    };
+    lines(left).is_some_and(|left| Some(left) == lines(right))
 }
 
 /// Give every zone this patch wrote a bound or recurrence value under a
@@ -1480,7 +1673,7 @@ fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
 /// the bound is projected as the offset the definition states, which every
 /// writer here takes as it is: a create puts it on UTC when its rule keeps its
 /// days there and on a generated fixed zone otherwise, and a patch of this
-/// same resource echoes it against the stored line (`start_is_echo`). The
+/// same resource echoes it against the stored line (`bound_is_echo`). The
 /// recurrence keys stay on the same wall clock, since the offset is constant.
 ///
 /// A tz-database name the resource redefines with one constant offset is
@@ -1493,7 +1686,7 @@ fn consumer_bound(time: EventTime, zones: &vtimezone::Zones) -> EventTime {
 /// from where the server puts them. An Outlook user expects the meetings at
 /// their scheduled times, so the exact offset wins over the name; the stored
 /// line keeps the TZID, and a patch echo of the offset keeps it
-/// (`start_is_echo`). The test is from the bound onward, not over all time,
+/// (`bound_is_echo`). The test is from the bound onward, not over all time,
 /// so a definition this crate wrote itself (a finite transition table, which
 /// reads as constant for `Asia/Kolkata`, whose tz-database history is not)
 /// keeps its label and a zone insertion does not see the bound change.
@@ -1712,7 +1905,13 @@ pub(crate) fn rsvp_patch(
     attendee_index: usize,
 ) -> EventPatch {
     let mut attendees = current.attendees.clone();
-    attendees[attendee_index].status = status;
+    // `Unknown` is written as `NEEDS-ACTION`, here and in the reply. Named so
+    // here, or a stored PARTSTAT nobody recognizes would read as already
+    // holding the answer and stay beside a reply that says otherwise.
+    attendees[attendee_index].status = match status {
+        RsvpStatus::Unknown => RsvpStatus::NeedsAction,
+        status => status,
+    };
     EventPatch {
         attendees: Some(attendees),
         ..EventPatch::default()
@@ -3106,21 +3305,27 @@ fn check_written_bounds(
     }
 }
 
-/// Whether `merged` restates the stored start `stored`, so a patch keeps the
-/// stored `DTSTART` line as it is rather than rewriting it.
+/// Whether `merged` restates the stored bound `stored`, so a patch keeps the
+/// stored `DTSTART` or `DTEND` line as it is rather than rewriting it.
 ///
-/// Per clock: a zoneless explicit instant (`Z`, or a legacy offset such as
+/// A bound equal to the stored line's own reading always does, a malformed one
+/// included. Otherwise, per clock: a zoneless explicit instant (`Z`, or a legacy offset such as
 /// `DTSTART:20260601T003000+0100`) is echoed by the same instant supplied
 /// without a zone, however spelled; a zoned start by the same TZID spelling,
-/// wall clock and instant (a second pass differs by instant alone); a floating
+/// wall clock and instant (a second pass differs by instant alone, a time in a
+/// spring-forward gap by wall clock alone), given as a wall clock or as an
+/// explicit instant that the resource's zone puts on both; a floating
 /// time or a date by the same value in the same mode. An Outlook user who
 /// saves an untouched start changes nothing, so neither the stored spelling
 /// nor the rule kept beside it is put at risk: before this, the legacy offset
 /// echo was rewritten in UTC and, with a kept `RRULE` not proven alike there,
 /// refused as a move.
-fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zones) -> bool {
+fn bound_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zones) -> bool {
     if stored.value().is_empty() || stored.is_all_day() != merged.is_all_day() {
         return false;
+    }
+    if stored == merged {
+        return true;
     }
     if stored.is_all_day() {
         return stored.value() == merged.value();
@@ -3131,13 +3336,13 @@ fn start_is_echo(stored: &EventTime, merged: &EventTime, zones: &vtimezone::Zone
             .map(str::to_owned)
     };
     match (zone(stored), zone(merged)) {
-        // A zoned start given as an explicit instant is not an echo even when
-        // it matches the tz-database projection: the resource's own
-        // definition may read the stored line as another instant, so it is
-        // written and checked against that definition.
+        // An explicit instant is judged by the resource's own reading of the
+        // stored line, never the tz database's, which can disagree. Where the
+        // definition cannot be read there is no instant to match, and the
+        // bound is written and checked.
         (Some(from), Some(to)) => {
             from == to
-                && merged.instant().is_none()
+                && (merged.instant().is_none() || stored.resolved_instant().is_some())
                 && event_naive_local(stored, zones).is_some()
                 && event_naive_local(stored, zones) == event_naive_local(merged, zones)
                 && stored.resolved_instant() == merged.resolved_instant()
@@ -4327,7 +4532,15 @@ fn physical_lines(text: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bifrost_types::RecurrenceEdit;
+
+    /// Test shim: the body the server holds after the patch, so an unwritten
+    /// one is the stored body. The tests of what is written call
+    /// `super::patch_to_ical`.
+    fn patch_to_ical(current: &CalendarEvent, patch: &EventPatch) -> Result<String, PatchError> {
+        super::patch_to_ical(current, patch).map(|body| {
+            body.unwrap_or_else(|| current.raw_ical.clone().expect("a projected event"))
+        })
+    }
 
     /// Test shim: the production writer refuses unwritable values; the older
     /// tests feed writable ones and read the body. The refusal tests call
@@ -4346,6 +4559,468 @@ mod tests {
         data: &str,
     ) -> CalendarEvent {
         event_from_ical(uri, calendar_id, etag, data, None).expect("valid iCalendar projects")
+    }
+
+    /// What a form that shows every field sends back, changed nowhere.
+    fn whole_form(shown: &CalendarEvent, end: Option<EventEnd>) -> EventPatch {
+        EventPatch {
+            title: Some(shown.title.clone()),
+            description: Some(shown.description.clone()),
+            location: Some(shown.location.clone()),
+            start: Some(shown.start.clone()),
+            end,
+            is_all_day: Some(shown.is_all_day()),
+            status: Some(shown.status),
+            availability: Some(shown.availability),
+            visibility: Some(shown.visibility),
+            attendees: Some(shown.attendees.clone()),
+            recurrence: Some(RecurrenceEdit::Set(shown.recurrence.clone())),
+            ..EventPatch::default()
+        }
+    }
+
+    /// A form sent back unedited writes nothing, and one with a new title
+    /// writes that title and no other line. Ablation: judging any one field by
+    /// presence fails the body that carries it.
+    #[test]
+    fn an_unedited_form_changes_no_line() {
+        let vevent = |lines: &str| {
+            format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\n{lines}END:VEVENT\nEND:VCALENDAR\n")
+        };
+        for body in [
+            // Parameters, a stored control character, values this crate would
+            // spell differently, and a reminder new lines would move past.
+            vevent(
+                "SUMMARY;LANGUAGE=en:Plan\nDESCRIPTION;ALTREP=\"cid:a\":one\\Ntwo\n\
+                 LOCATION:bell\u{7}\nDTSTART;X-A=1:20260602T120000Z\n\
+                 DTEND;X-A=1:20260602T130000Z\nSTATUS:X-HELD\nTRANSP:X-ODD\n\
+                 CLASS:X-SECRET\nATTENDEE;X-A=1;PARTSTAT=X-B:mailto:ada@x.test\n\
+                 BEGIN:VALARM\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\n",
+            ),
+            vevent("SUMMARY:\nDTSTART:20260602T120000Z\n"),
+            vevent("DTSTART;VALUE=DATE:20260602\nDTEND;VALUE=DATE:20260604\n"),
+            vevent("DTSTART:20260602T120000\nDTEND:garbage\n"),
+            vevent("DTSTART;TZID=Nowhere:20260602T120000\nDTEND;TZID=Nowhere:20260602T130000\n"),
+            vevent(
+                "DTSTART;TZID=W. Europe Standard Time:20260602T120000\n\
+                 DTEND;TZID=America/New_York:20260602T130000\n",
+            ),
+            vevent(
+                "DTSTART;TZID=Europe/Oslo:20260327T090000\nDURATION:P1D\n\
+                 RRULE:FREQ=WEEKLY;BYDAY=FR\nEXDATE;X-A=1;TZID=Europe/Oslo:20260403T090000\n\
+                 RDATE:20260404T070000Z\n",
+            ),
+            // An edited occurrence refuses a new schedule, not the shown one.
+            vevent(
+                "SUMMARY:Series\nDTSTART;TZID=Etc/GMT-1:20260602T003000\n\
+                 RRULE:FREQ=WEEKLY;BYDAY=TU\nEND:VEVENT\nBEGIN:VEVENT\nUID:u1\n\
+                 RECURRENCE-ID;TZID=Etc/GMT-1:20260609T003000\n\
+                 DTSTART;TZID=Etc/GMT-1:20260609T013000\n",
+            ),
+            // A zone only this resource defines is shown as its offset.
+            vevent(
+                "SUMMARY:Series\nDTSTART;TZID=Office:20260602T003000\n\
+                 RRULE:FREQ=WEEKLY;BYDAY=TU\nEND:VEVENT\nBEGIN:VEVENT\nUID:u1\n\
+                 RECURRENCE-ID;TZID=Office:20260609T003000\n\
+                 DTSTART;TZID=Office:20260609T013000\n",
+            )
+            .replacen(
+                "BEGIN:VEVENT",
+                "BEGIN:VTIMEZONE\nTZID:Office\nBEGIN:STANDARD\nDTSTART:19700101T000000\n\
+                 TZOFFSETFROM:+0530\nTZOFFSETTO:+0530\nEND:STANDARD\nEND:VTIMEZONE\n\
+                 BEGIN:VEVENT",
+                1,
+            ),
+        ] {
+            let shown = parse_event(
+                "/cal/one.ics".into(),
+                CalendarId("/cal/".into()),
+                None,
+                &body,
+            );
+            for end in [shown.restated_end(), shown.end.clone().map(EventEnd::At)] {
+                let form = whole_form(&shown, end);
+                assert_eq!(super::patch_to_ical(&shown, &form), Ok(None), "{body}");
+                let renamed = EventPatch {
+                    title: Some(Some("Renamed".into())),
+                    ..form
+                };
+                let written = super::patch_to_ical(&shown, &renamed)
+                    .expect("writable")
+                    .expect("a new title");
+                let lines = |body: &str| {
+                    LineReader::from_slice(body.as_bytes())
+                        .flatten()
+                        .map(|line| line.as_str().to_owned())
+                        .collect::<Vec<_>>()
+                };
+                let mut kept = lines(&body);
+                if let Some(title) = shown.title.as_ref() {
+                    let at = kept
+                        .iter()
+                        .position(|line| line.starts_with("SUMMARY") && line.ends_with(title))
+                        .expect("the stored title");
+                    kept.remove(at);
+                }
+                let mut left = lines(&written);
+                let at = left
+                    .iter()
+                    .position(|line| line == "SUMMARY:Renamed")
+                    .expect("the new title");
+                left.remove(at);
+                assert_eq!(left, kept, "{body}");
+            }
+        }
+    }
+
+    /// The same times spelled as instants in the event's zone are the stored
+    /// times, so a nominal `P1D` is not turned into a fixed end. A time that
+    /// only shares the instant, inside a spring-forward gap, repeats at
+    /// another hour and is an edit. Ablation: without the wall clock
+    /// comparison the gap start is dropped.
+    #[test]
+    fn a_respelled_time_is_unchanged_only_on_the_stored_wall_clock() {
+        let instant = |value: &str| {
+            EventTime::parse(value.to_owned(), Some("Europe/Oslo".to_owned())).expect("a time")
+        };
+        let respelled = |start: &str, end: Option<&str>| EventPatch {
+            start: Some(instant(start)),
+            end: end.map(|end| instant(end).into()),
+            ..EventPatch::default()
+        };
+        for end in [
+            "DURATION:P1D",
+            "DTEND;X-A=1;TZID=Europe/Oslo:20260602T090000",
+        ] {
+            let stored = recurrence_edit_fixture(
+                "DTSTART;X-A=1;TZID=Europe/Oslo:20260601T090000",
+                &format!("{end}\r\nRRULE:FREQ=WEEKLY\r\n"),
+            );
+            assert_eq!(
+                super::patch_to_ical(
+                    &stored,
+                    &respelled("2026-06-01T07:00:00Z", Some("2026-06-02T07:00:00Z")),
+                ),
+                Ok(None),
+                "{end}"
+            );
+        }
+        let gap = recurrence_edit_fixture(
+            "DTSTART;TZID=Europe/Oslo:20260329T023000",
+            "RRULE:FREQ=WEEKLY\r\n",
+        );
+        let moved = super::patch_to_ical(&gap, &respelled("2026-03-29T01:30:00Z", None))
+            .expect("writable")
+            .expect("an edit");
+        assert!(moved.contains("DTSTART;TZID=Europe/Oslo:20260329T033000\r\n"));
+    }
+
+    /// A restated schedule is unchanged only when its keys are on the stored
+    /// clock and its rule means the same; a moved start makes it an edit.
+    #[test]
+    fn a_restated_schedule_is_unchanged_only_when_it_names_the_same_meetings() {
+        let stored = recurrence_edit_fixture(
+            "DTSTART:20260601T090000Z",
+            "RRULE:FREQ=DAILY;COUNT=9;X-CAL=AbC\r\nEXDATE:20260602T090000Z\r\n",
+        );
+        let set = |rrule: &str, start: Option<&str>| EventPatch {
+            start: start.map(|start| EventTime::parse(start.to_owned(), None).expect("a time")),
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some(rrule.to_owned()),
+                ..stored.recurrence.clone()
+            })),
+            ..EventPatch::default()
+        };
+        let shown = "FREQ=DAILY;COUNT=9;X-CAL=AbC";
+        let dates = |exdate: &[&str]| EventPatch {
+            recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                exdate: exdate.iter().map(|key| key.parse().unwrap()).collect(),
+                ..stored.recurrence.clone()
+            })),
+            ..EventPatch::default()
+        };
+        for (patch, unchanged) in [
+            (set(shown, None), true),
+            (set("count=9;freq=daily;X-CAL=AbC", None), true),
+            (set("FREQ=DAILY;COUNT=9;X-CAL=abc", None), false),
+            (set("FREQ=DAILY;COUNT=8;X-CAL=AbC", None), false),
+            (set(shown, Some("2026-06-01T09:00:00Z")), true),
+            (set(shown, Some("2026-06-01T10:00:00Z")), false),
+            (dates(&[]), false),
+            (
+                dates(&["2026-06-02T09:00:00", "2026-06-03T09:00:00"]),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                super::patch_to_ical(&stored, &patch)
+                    .expect("writable")
+                    .is_none(),
+                unchanged,
+                "{patch:?}"
+            );
+        }
+        for (recurrence, unchanged) in [
+            (RecurrenceEdit::Rule(shown.parse().unwrap()), true),
+            (RecurrenceEdit::Rule("FREQ=DAILY".parse().unwrap()), false),
+            (
+                RecurrenceEdit::End(bifrost_types::RecurrenceEnd::count(9).unwrap()),
+                true,
+            ),
+            (
+                RecurrenceEdit::End(bifrost_types::RecurrenceEnd::never()),
+                false,
+            ),
+        ] {
+            let patch = EventPatch {
+                recurrence: Some(recurrence),
+                ..EventPatch::default()
+            };
+            assert_eq!(
+                super::patch_to_ical(&stored, &patch)
+                    .expect("writable")
+                    .is_none(),
+                unchanged,
+                "{patch:?}"
+            );
+        }
+    }
+
+    /// A cutoff or a count in another spelling is the stored one, whichever
+    /// edit names it, and a rule edit equal to the stored rule is still
+    /// refused where that rule could not be written. Ablation: judging the
+    /// rule before its checks lets both refusals through.
+    #[test]
+    fn an_equal_rule_is_kept_only_after_its_checks() {
+        let edit = |recurrence| EventPatch {
+            recurrence: Some(recurrence),
+            ..EventPatch::default()
+        };
+        let set = |rrule: &str| {
+            edit(RecurrenceEdit::Set(EventRecurrence {
+                rrule: Some(rrule.to_owned()),
+                ..EventRecurrence::default()
+            }))
+        };
+        let rule = |rrule: &str| edit(RecurrenceEdit::Rule(rrule.parse().expect("a rule")));
+        let nine = edit(RecurrenceEdit::End(
+            bifrost_types::RecurrenceEnd::count(9).unwrap(),
+        ));
+        let fixed = "DTSTART;TZID=Etc/GMT-1:20260601T090000";
+        let utc = "DTSTART:20260601T090000Z";
+        let cutoff = "RRULE;X-A=1:FREQ=WEEKLY;UNTIL=20260608T080000Z\r\nSUMMARY:Meeting\r\n";
+        let local = "FREQ=WEEKLY;UNTIL=20260608T090000";
+        let count = "RRULE;X-A=1:FREQ=WEEKLY;COUNT=09\r\nSUMMARY:Meeting\r\n";
+        for (start, stored, patch, expected) in [
+            (fixed, cutoff, set(local), Ok(None)),
+            (fixed, cutoff, rule(local), Ok(None)),
+            (utc, count, nine, Ok(None)),
+            (utc, count, set("FREQ=WEEKLY;COUNT=9"), Ok(None)),
+            (
+                utc,
+                "RRULE;X-A=1:FREQ=WEEKLY;BYDAY=MO,WE\r\nSUMMARY:Meeting\r\n",
+                rule("FREQ=WEEKLY;BYDAY=WE,MO"),
+                Ok(None),
+            ),
+            (
+                utc,
+                "RRULE:FREQ=WEEKLY;BYDAY=TU\r\n",
+                rule("FREQ=WEEKLY;BYDAY=TU"),
+                Err(PatchError::Write(UNSYNCHRONIZED_RULE)),
+            ),
+            (
+                utc,
+                "RRULE:FREQ=WEEKLY;UNTIL=20260608T090000\r\n",
+                rule(local),
+                Err(PatchError::Write(RULE_REPRESENTATION)),
+            ),
+            (
+                utc,
+                "RRULE:FREQ=WEEKLY;UNTIL=20260608T090000\r\n",
+                edit(RecurrenceEdit::End(
+                    bifrost_types::RecurrenceEnd::until(RecurrenceUntil::DateTime {
+                        date: civil::date(2026, 6, 8),
+                        hour: 9,
+                        minute: 0,
+                        second: 0,
+                        utc: false,
+                    })
+                    .unwrap(),
+                )),
+                Err(PatchError::Write(RULE_REPRESENTATION)),
+            ),
+        ] {
+            let event = recurrence_edit_fixture(start, stored);
+            assert_eq!(super::patch_to_ical(&event, &patch), expected, "{patch:?}");
+        }
+    }
+
+    /// The same start on another clock moves nothing, but the exclusion sent
+    /// with it then names 08:00Z, so the schedule is not the stored one and an
+    /// edited occurrence refuses it. Ablation: without the clock comparison
+    /// the changed exclusion passes as unchanged.
+    #[test]
+    fn a_schedule_on_another_clock_is_not_the_stored_one() {
+        let stored = recurrence_edit_fixture(
+            "DTSTART:20260601T090000Z",
+            "RRULE:FREQ=DAILY\r\nEXDATE:20260602T090000Z,20260604T090000Z\r\nEND:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID:20260603T090000Z\r\n\
+             DTSTART:20260603T100000Z\r\n",
+        );
+        // Sorted the other way round, as a form may.
+        let mut schedule = stored.recurrence.clone();
+        schedule.exdate.reverse();
+        let restated = |start: &str| {
+            let patch = EventPatch {
+                start: Some(EventTime::parse(start.to_owned(), None).expect("a time")),
+                recurrence: Some(RecurrenceEdit::Set(schedule.clone())),
+                ..EventPatch::default()
+            };
+            super::patch_to_ical(&stored, &patch)
+        };
+        assert_eq!(restated("2026-06-01T09:00:00+00:00"), Ok(None));
+        assert_eq!(
+            restated("2026-06-01T10:00:00+01:00"),
+            Err(PatchError::RecurrenceOverride)
+        );
+    }
+
+    /// Two readings prove a schedule unchanged only when both are complete, so
+    /// an equal one marked on either side stays a write, refused here.
+    #[test]
+    fn an_incomplete_schedule_is_never_the_stored_one() {
+        let restated = |exdate: &str, incomplete| {
+            let stored = recurrence_edit_fixture(
+                "DTSTART:20260601T090000Z",
+                &format!(
+                    "RRULE:FREQ=DAILY\r\n{exdate}END:VEVENT\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                     RECURRENCE-ID:20260603T090000Z\r\nDTSTART:20260603T100000Z\r\n"
+                ),
+            );
+            let patch = EventPatch {
+                recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+                    incomplete,
+                    ..stored.recurrence.clone()
+                })),
+                ..EventPatch::default()
+            };
+            super::patch_to_ical(&stored, &patch)
+        };
+        let refused = Err(PatchError::RecurrenceOverride);
+        assert_eq!(restated("", false), Ok(None));
+        assert_eq!(restated("", true), refused, "the schedule sent");
+        assert_eq!(restated("EXDATE:broken\r\n", false), refused, "the stored");
+    }
+
+    /// A restated end keeps its line beside a moved start when it is a DTEND.
+    /// A DURATION would move with the start, and an all-day flip changes both
+    /// bounds, so there the end is written.
+    #[test]
+    fn a_restated_end_is_written_when_its_line_would_say_another() {
+        let edit = |end: &str, start: &str, is_all_day| {
+            let stored = recurrence_edit_fixture("DTSTART:20260601T090000Z", end);
+            let patch = EventPatch {
+                start: Some(EventTime::parse(start.to_owned(), None).expect("a time")),
+                end: stored.end.clone().map(EventEnd::At),
+                is_all_day,
+                ..EventPatch::default()
+            };
+            super::patch_to_ical(&stored, &patch)
+                .expect("writable")
+                .expect("an edit")
+        };
+        let dtend = "DTEND;X-A=1:20260603T100000Z\r\n";
+        let later = "2026-06-01T09:30:00Z";
+        assert!(edit(dtend, later, None).contains(dtend));
+        let fixed = edit("DURATION:PT1H\r\n", later, None);
+        assert!(fixed.contains("DTEND:20260601T100000Z\r\n"), "{fixed}");
+        let days = edit(dtend, "2026-06-01T09:00:00Z", Some(true));
+        assert!(days.contains("DTEND;VALUE=DATE:20260603\r\n"), "{days}");
+    }
+
+    /// A rule equal to the stored text is written when the start moves to a
+    /// clock on which its cutoff has another spelling.
+    #[test]
+    fn an_equal_rule_follows_a_start_onto_another_clock() {
+        let rule = "FREQ=WEEKLY;UNTIL=20260608T090000";
+        let stored =
+            recurrence_edit_fixture("DTSTART:20260601T090000", &format!("RRULE:{rule}\r\n"));
+        let patch = EventPatch {
+            start: Some(
+                EventTime::parse("2026-06-01T09:00:00", Some("Etc/GMT-1".into())).expect("a time"),
+            ),
+            recurrence: Some(RecurrenceEdit::Rule(rule.parse().expect("a rule"))),
+            ..EventPatch::default()
+        };
+        let written = super::patch_to_ical(&stored, &patch)
+            .expect("writable")
+            .expect("an edit");
+        assert!(written.contains("RRULE:FREQ=WEEKLY;UNTIL=20260608T080000Z\r\n"));
+    }
+
+    /// Text that encodes as the stored text is unchanged: a form's CRLF, and
+    /// an empty field over a missing one. An end equal to the start of an event
+    /// with no end is written as no end, which is the stored event.
+    #[test]
+    fn another_spelling_of_the_same_value_is_unchanged() {
+        let stored = recurrence_edit_fixture(
+            "DTSTART:20260601T090000Z",
+            "SUMMARY;LANGUAGE=en:one\\ntwo\r\nUID:u1\r\n",
+        );
+        for patch in [
+            title_patch("one\r\ntwo"),
+            EventPatch {
+                location: Some(Some(String::new())),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                status: Some(EventStatus::Unknown),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                end: Some(stored.start.clone().into()),
+                ..EventPatch::default()
+            },
+            EventPatch {
+                recurrence: Some(RecurrenceEdit::Clear),
+                ..EventPatch::default()
+            },
+        ] {
+            assert_eq!(super::patch_to_ical(&stored, &patch), Ok(None), "{patch:?}");
+        }
+    }
+
+    /// An answer of `Unknown` is written as `NEEDS-ACTION`, so a stored value
+    /// nobody recognizes, which also reads as `Unknown`, is not that answer.
+    #[test]
+    fn an_unknown_answer_replaces_an_unrecognized_one() {
+        let stored = recurrence_edit_fixture(
+            "DTSTART:20260601T090000Z",
+            "ATTENDEE;PARTSTAT=X-ODD:mailto:me@x.test\r\n",
+        );
+        let written = super::patch_to_ical(&stored, &rsvp_patch(&stored, RsvpStatus::Unknown, 0))
+            .expect("writable")
+            .expect("another value");
+        assert!(written.contains("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@x.test\r\n"));
+    }
+
+    /// A value iCalendar has no word for is no edit when the line it would
+    /// write is the one stored; a pick the event does not show is written.
+    #[test]
+    fn a_status_is_written_only_when_it_would_read_differently() {
+        let stored = recurrence_edit_fixture("DTSTART:20260601T090000Z", "TRANSP:OPAQUE\r\n");
+        let bare = recurrence_edit_fixture("DTSTART:20260601T090000Z", "");
+        let patch = |availability| EventPatch {
+            availability: Some(availability),
+            ..EventPatch::default()
+        };
+        let written = |event, availability| {
+            super::patch_to_ical(event, &patch(availability)).expect("writable")
+        };
+        assert_eq!(written(&stored, EventAvailability::Tentative), None);
+        assert!(written(&stored, EventAvailability::Free).is_some());
+        let busy = written(&bare, EventAvailability::Busy).expect("a pick");
+        assert!(busy.contains("TRANSP:OPAQUE\r\n"));
     }
 
     #[test]
@@ -6070,7 +6745,8 @@ mod tests {
                 ..EventPatch::default()
             },
         )
-        .expect("patch echo");
+        .expect("patch echo")
+        .expect("a new title");
         let readback = project(&patched);
         assert_eq!(readback.start, original.start);
         assert_eq!(readback.end, original.end);
@@ -8542,8 +9218,8 @@ mod tests {
     }
 
     /// A bare CR inside a text value is kept by the reader, projects into the
-    /// model as a carriage return, and is written back as a LINE BREAK when the
-    /// field is echoed through a patch: it must not vanish (a title "one\rtwo"
+    /// model as a carriage return, keeps its line when the field is echoed, and is
+    /// written back as a LINE BREAK when the field is edited: it must not vanish (a title "one\rtwo"
     /// became "onetwo") and must not reach the wire raw, where a reader that
     /// does split on a bare CR would see a new content line.
     #[test]
@@ -8558,10 +9234,14 @@ mod tests {
         assert_eq!(current.title.as_deref(), Some("one\rtwo"));
         assert_eq!(current.description.as_deref(), Some("ab\rc"));
 
-        let echo = title_patch("one\rtwo");
-        let patched = patch_to_ical(&current, &echo).expect("splices");
+        assert_eq!(
+            super::patch_to_ical(&current, &title_patch("one\rtwo")),
+            Ok(None)
+        );
+        let edit = title_patch("one\rtwo three");
+        let patched = patch_to_ical(&current, &edit).expect("splices");
         assert!(
-            patched.contains("SUMMARY:one\\ntwo\r\n"),
+            patched.contains("SUMMARY:one\\ntwo three\r\n"),
             "the CR is a break, not a deletion: {patched:?}"
         );
         assert!(

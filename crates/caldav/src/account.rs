@@ -911,9 +911,24 @@ impl Account for CalDavAccount {
                 AccountOperation::EventUpdate,
             )
             .await?;
-            let body = patch_to_ical(&current, &patch)
+            // `None` when the patch says only what the event already does, as
+            // a form that sends every field back does.
+            let content = patch_to_ical(&current, &patch)
                 .map_err(|error| patch_error(AccountOperation::EventUpdate, error))?;
             let Some(target_calendar) = relocation else {
+                let Some(body) = content else {
+                    // Saving a form nobody edited leaves the server's event,
+                    // its version and its other clients alone.
+                    if let Some(expected) = expected_etag {
+                        bifrost_dav_core::verify_unwritten_version(
+                            expected,
+                            current.version.as_ref(),
+                            AccountOperation::EventUpdate,
+                            bifrost_dav_core::DavProtocol::CalDav,
+                        )?;
+                    }
+                    return Ok(bifrost_types::EventUpdated::identified(event));
+                };
                 let (written, _) =
                     bifrost_dav_core::collection::DavCollectionClient::<CalDavDialect>::new(
                         client.collection_dispatch(),
@@ -943,10 +958,10 @@ impl Account for CalDavAccount {
                 };
                 return Ok(bifrost_types::EventUpdated::identified(id));
             };
-            // A content patch riding along with the move needs a write of its
-            // own; a move-only patch does not, and must not be charged a
-            // partial-failure verdict for a leg it never needed.
-            let content = patch_changes_content(&patch).then_some(body);
+            // An edit riding along with the move needs a write of its own. A
+            // move whose fields say what the event already shows does not, and
+            // must not be charged a partial-failure verdict for a leg it never
+            // needed.
             let source = RelocationSource {
                 url: &url,
                 etag: current
@@ -1103,8 +1118,14 @@ impl Account for CalDavAccount {
                 }
             };
             let patch = rsvp_patch(&current, status, attendee_index);
-            let body = patch_to_ical(&current, &patch)
-                .map_err(|error| failure(patch_error(AccountOperation::EventRsvp, error), false))?;
+            let Some(body) = patch_to_ical(&current, &patch)
+                .map_err(|error| failure(patch_error(AccountOperation::EventRsvp, error), false))?
+            else {
+                // The event already holds this answer. A server that sends
+                // replies itself does so when PARTSTAT changes (RFC 6638
+                // section 3.2.2.3), so a PUT would tell the organizer nothing.
+                return Ok(());
+            };
             client
                 .put_event(
                     &url,
@@ -1570,27 +1591,6 @@ fn rsvp_error(error: AccountError, event: &EventId, write: bool) -> AccountError
         .partial_commit(record)
         .try_build()
         .expect("valid scheduling record")
-}
-
-/// Whether the patch changes anything other than which collection the event
-/// lives in.
-///
-/// Derived by zeroing the relocation field and comparing against an empty
-/// patch, rather than enumerating the content fields: a field added to
-/// `EventPatch` is then covered automatically, where a hand-listed check would
-/// silently stop noticing it.
-///
-/// Comparing SERIALIZED bytes is not equivalent - the writers re-emit, so a
-/// move-only patch can compare unequal to the fetched body and earn a redundant
-/// write plus the partial-failure verdict that rides on it. Twin of
-/// `bifrost-carddav`'s `patch_changes_content`.
-fn patch_changes_content(patch: &EventPatch) -> bool {
-    let content = EventPatch {
-        calendar_id: None,
-        expected_version: None,
-        ..patch.clone()
-    };
-    content != EventPatch::default()
 }
 
 /// Derive the parent collection URL of an event resource URL.
@@ -2357,14 +2357,24 @@ mod tests {
         const PROBE: Method = Method::OPTIONS;
         const POST: Method = Method::POST;
         const PUT: Method = Method::PUT;
-        for (agent, feature, outcome, expected) in [
-            ("", auto, ok, vec![PROBE, PUT]),
-            (";SCHEDULE-AGENT=server", auto, stale, vec![PROBE, PUT]),
-            ("", "calendar-schedule", ok, vec![PROBE, POST, PUT]),
-            (";SCHEDULE-AGENT=Client", "", stale, vec![POST, PUT]),
-            (";SCHEDULE-AGENT=NONE", "", denied, vec![]),
-            (";SCHEDULE-AGENT=X-OTHER", "", denied, vec![]),
-            ("", "", denied, vec![PROBE]),
+        let open = "NEEDS-ACTION";
+        for (agent, feature, held, outcome, expected) in [
+            ("", auto, open, ok, vec![PROBE, PUT]),
+            (
+                ";SCHEDULE-AGENT=server",
+                auto,
+                open,
+                stale,
+                vec![PROBE, PUT],
+            ),
+            ("", "calendar-schedule", open, ok, vec![PROBE, POST, PUT]),
+            (";SCHEDULE-AGENT=Client", "", open, stale, vec![POST, PUT]),
+            (";SCHEDULE-AGENT=NONE", "", open, denied, vec![]),
+            (";SCHEDULE-AGENT=X-OTHER", "", open, denied, vec![]),
+            ("", "", open, denied, vec![PROBE]),
+            // The event already holds the answer: only a reply is sent.
+            ("", auto, "ACCEPTED", ok, vec![PROBE]),
+            ("", "calendar-schedule", "ACCEPTED", ok, vec![PROBE, POST]),
         ] {
             let mut get = response(
                 StatusCode::OK,
@@ -2372,7 +2382,7 @@ mod tests {
                     "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
                      UID:rsvp\r\nDTSTART:20260601T120000Z\r\n\
                      ORGANIZER{agent}:mailto:boss@example.test\r\n\
-                     ATTENDEE;SCHEDULE-AGENT=CLIENT;PARTSTAT=NEEDS-ACTION:mailto:me@example.test\r\n\
+                     ATTENDEE;SCHEDULE-AGENT=CLIENT;PARTSTAT={held}:mailto:me@example.test\r\n\
                      END:VEVENT\r\nEND:VCALENDAR\r\n"
                 ),
             );

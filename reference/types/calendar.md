@@ -283,7 +283,9 @@ also yields `None` for `Rule` and `End`, so presence checks use
 `changes_recurrence`, and those two edits are read as the next section
 states.
 
-A `Set` with a rule or dates is a schedule write, and every provider reads
+A `Set` with a rule or dates is a schedule write, except on CalDAV when it
+restates the complete schedule the event shows
+([Echoes](../caldav/icalendar.md#echoes-and-empty-values)). Every provider reads
 `incomplete` on it. One marked `incomplete` is refused `Unsupported` before
 any I/O on Google, CalDAV and JMAP. Graph reads the stored series first and
 refuses it unless it matches that series as an echo or an end-only range

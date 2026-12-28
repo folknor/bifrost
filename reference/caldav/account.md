@@ -201,6 +201,14 @@ filter anyway. `estimated_total` stays the server's candidate count.
 - **`event_update`**: fetches the resource, applies `EventPatch` through the
   splice, and PUTs with the precondition from
   [dav-core/writes.md](../dav-core/writes.md#validators-and-preconditions).
+  Every field is compared with what the event shows
+  ([icalendar.md](icalendar.md#echoes-and-empty-values)), so a form that sends
+  the whole event back edits only what the user changed. An update that changes
+  nothing sends no PUT, and beside a move it is a move-only patch. A caller
+  version is then answered by the strong tag of the GET
+  (`verify_unwritten_version`): another tag is `ConcurrencyConflict`, and a
+  weak or missing one, which RFC 4791 section 5.3.4 doesn't allow, is
+  `Unsupported`.
   Capabilities advertise `MutationConcurrency::ExpectedVersion` for it and
   `event_delete_if_version`. A recurrence-qualified id updates its override
   ([icalendar.md](icalendar.md#event-ids-and-vevent-selection)).
@@ -218,13 +226,12 @@ recurrence key.
 A `calendar_id` that differs from the event's own collection
 (`event_calendar_url`) relocates the resource through
 [dav-core/writes.md "Relocation"](../dav-core/writes.md#relocation); a patch
-restating the current calendar is an ordinary GET plus PUT. "Differs" is
+restating the current calendar is an ordinary update in place. "Differs" is
 `same_dav_url`, so a restated id in another spelling is not a move (a MOVE
 onto its own collection would earn a spurious 412 from `Overwrite: F`).
-Whether content changed is decided by zeroing `calendar_id` on the patch and
-comparing against `EventPatch::default()`, not by comparing bytes: the writers
-re-emit, so a byte comparison would read a move-only patch as an edit, and a
-field added to `EventPatch` is covered automatically. Moving the edits along
+Whether content changed is the writer's answer: `patch_to_ical` returns no body
+when every field says what the event shows, and the relocation then has no
+content write after it to fail. Moving the edits along
 keeps the recurrence-replacement guard sound, since the guard inspected the
 body that is replaced.
 
@@ -252,7 +259,8 @@ An Outlook user expects each RSVP to send one answer. The organizer's
 - **SERVER or absent**. The client sends OPTIONS to the event URL. With
   `calendar-auto-schedule` in the DAV response header, the client only
   PUTs the updated event. The server sends the reply when `PARTSTAT`
-  changes. A failed PUT has no prior submission to record. With
+  changes. A failed PUT has no prior submission to record. An answer the
+  event already holds sends no PUT, since the server would send nothing. With
   `calendar-access` or `calendar-schedule` alone, the client uses the
   explicit outbox. A failed or inconclusive probe stops before any write.
 - **CLIENT**. The client uses the explicit outbox.
@@ -265,7 +273,9 @@ invited address as `Originator` and the organizer as `Recipient`.
 The outbox POST and the local PUT are separate operations. The PUT requires
 HTTP 200, 201 or 204 from the outbox. When a schedule-response body is
 present, the organizer's entry must report successful submission. See
-draft-desruisseaux-caldav-sched-04 section 6.1.4. A recipient refusal stops
+draft-desruisseaux-caldav-sched-04 section 6.1.4. An answer the event already
+holds is sent again, since the user asked for it, and needs no PUT. A recipient
+refusal stops
 the RSVP before the PUT. A temporary delivery failure (5.1) permits retry.
 A missing, ambiguous, pending or unreadable result requires reconciliation
 scoped to the event, as does an inconclusive HTTP status such as 202. The

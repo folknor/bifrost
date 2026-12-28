@@ -1080,6 +1080,7 @@ mod tests {
                                 etag,
                             )
                         }),
+                        title: Some(Some("Renamed".into())),
                         ..Default::default()
                     },
                 )
@@ -2532,6 +2533,87 @@ mod tests {
             .map(|_| ())
     }
 
+    /// A form sent back unedited reads the event and writes nothing, in
+    /// place or beside a move, and still answers the caller's version.
+    #[tokio::test]
+    async fn an_unedited_event_form_writes_nothing() {
+        use bifrost_types::account::Account as _;
+
+        let personal = "https://dav.example.test/cal/personal/";
+        let url = "https://dav.example.test/cal/work/one.ics";
+        let conflict = AccountErrorKind::ConcurrencyConflict;
+        let unsupported = AccountErrorKind::Unsupported(AccountOperation::EventUpdate);
+        for (tag, expected, move_to, outcome) in [
+            (Some("\"a\""), None, None, Ok("GET")),
+            (None, None, None, Ok("GET")),
+            (Some("\"a\""), Some("a"), None, Ok("GET")),
+            (Some("\"b\""), Some("a"), None, Err(&conflict)),
+            (Some("W/\"a\""), Some("a"), None, Err(&unsupported)),
+            (None, Some("a"), None, Err(&unsupported)),
+            (Some("\"a\""), None, Some(personal), Ok("GET MOVE")),
+        ] {
+            let script = dav_script(
+                std::iter::once(tagged(StatusCode::OK, MOVED_ICS, tag))
+                    .chain(move_to.map(|_| tagged(StatusCode::CREATED, "", None))),
+            );
+            let client = Arc::new(CalDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = crate::account::CalDavAccount::for_tests(
+                client,
+                "https://dav.example.test/cal/work/",
+            );
+            let shown = crate::ical::event_from_ical(
+                url.into(),
+                bifrost_types::CalendarId("https://dav.example.test/cal/work/".into()),
+                None,
+                MOVED_ICS,
+                None,
+            )
+            .expect("the event reads");
+            let result = account
+                .event_update(
+                    bifrost_types::EventId(url.into()),
+                    bifrost_types::EventPatch {
+                        calendar_id: move_to
+                            .map(|calendar: &str| bifrost_types::CalendarId(calendar.into())),
+                        expected_version: expected.map(|tag: &str| {
+                            bifrost_types::ServerVersion::etag(
+                                bifrost_types::Protocol::CalDav,
+                                bifrost_types::ObjectType::CalendarEvent,
+                                tag,
+                            )
+                        }),
+                        end: shown.restated_end(),
+                        title: Some(shown.title),
+                        start: Some(shown.start),
+                        status: Some(shown.status),
+                        availability: Some(shown.availability),
+                        visibility: Some(shown.visibility),
+                        attendees: Some(shown.attendees),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let methods = transcripts(&script)
+                .iter()
+                .map(|request| request.method.as_str().to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            match outcome {
+                Ok(requests) => {
+                    let _ = result.expect("nothing to write");
+                    assert_eq!(methods, requests);
+                }
+                Err(kind) => {
+                    assert_eq!(result.unwrap_err().kind(), kind);
+                    assert_eq!(methods, "GET");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn redirected_move_edit_reconciles_without_losing_the_committed_move() {
         let destination = "https://dav.example.test/cal/personal/one.ics";
@@ -2724,7 +2806,7 @@ mod tests {
     /// event must not be charged a second write or the partial-failure verdict
     /// that would come with it.
     ///
-    /// The second half matters as much as the first: a patch that RESTATES the
+    /// The second half matters as much as the first: an edit that RESTATES the
     /// event's current calendar is not a move and must still take the ordinary
     /// GET-plus-PUT path. A guard that treated any `calendar_id` as a
     /// relocation would pass the first assertion and break every ordinary
@@ -2832,7 +2914,13 @@ mod tests {
         let account =
             crate::account::CalDavAccount::for_tests(client, "https://dav.example.test/cal/work/");
         let updated = account
-            .event_update(event(), patch_to("https://dav.example.test/cal/work/"))
+            .event_update(
+                event(),
+                bifrost_types::EventPatch {
+                    title: Some(Some("Renamed".into())),
+                    ..patch_to("https://dav.example.test/cal/work/")
+                },
+            )
             .await
             .expect("restating the current calendar is not a move");
         assert_eq!(updated.id(), Some(&event()));
