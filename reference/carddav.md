@@ -410,21 +410,28 @@ client.
   or containing the reserved `PREF`, is refused with `LabelUnsupported`. Both
   are `UnsupportedReason::DataRepresentation`, so a user can correct the
   fields without losing address text or changing the preferred entry.
-- **ORG and TITLE** (`vcard/jobs.rs`): the first non-empty TITLE in the same
-  group as the current ORG (ungrouped lines share a default group) fills that
-  organization's title. Other titles become organizations with empty names,
-  so each job title survives an edit. An ORG without any text shows nothing.
+- **ORG and TITLE** (`vcard/jobs.rs`): each group is read by itself, and
+  lines without one count as a group. Its only ORG and its only non-empty TITLE
+  are one organization in either order, listed where the ORG stands. In any
+  other group an ORG takes the first non-empty TITLE between it and the next
+  ORG. Other non-empty titles become organizations with empty names, so each job title
+  survives an edit. The exception is an ORG without any text: it shows nothing
+  and takes no title, but counts as an ORG, since a client can write one for a
+  job without a company.
   - **Edits** follow the shared list rule, with an id made from both lines. A
-    changed list is written ahead of END in the submitted order, after any
-    read-only row, and each of the two lines on its own: one whose text is
-    unchanged is written byte for byte, and a changed one keeps its group and
+    changed list is written ahead of END, or of a last line that is cut off, in
+    the submitted order. Read-only rows stay where they are. Each of the two
+    lines is written on its own: one whose text is unchanged is written byte
+    for byte unless its group changes or it is cut off, and a changed one keeps
+    its group and
     the parameters that still fit. `SORT-AS` spells the old name and goes, and
     so do `ENCODING` and `CHARSET`, and on a TITLE that was a URI and is no
     longer one `VALUE` and `MEDIATYPE`. A
     line the row gains takes the group only.
-  - **A title that would join the organization before it** changes its group:
-    a grouped one loses it, and an ungrouped one gets `standalone`, or
-    `standalone2` and so on when other properties use that name.
+  - **A title that would join an organization it doesn't belong to**, or part a
+    read-only row, changes its group: a grouped one loses it, or, where that
+    doesn't help or it has none, it gets `standalone`, or `standalone2` and so
+    on when that name is taken.
   - **Components**: `ContactOrganization.name` joins the non-empty components
     with `;`, so the writer can't tell a literal semicolon from a separator,
     and an edit of a name is best effort. Components still there at either end
@@ -433,8 +440,12 @@ client.
     texts as before are corrections in place, and otherwise each text becomes
     a component, in the empty ones first. A department doesn't become the
     company because the company was removed.
-  - **`DERIVED`** on either line makes the row read-only. An edit that would
-    make two such lines read as one job is refused.
+  - **`DERIVED`** on either line makes the row read-only. A company that would
+    join the title of such a row, or part its two lines, moves with its own
+    title to a group no other job has. A label on the old group stays behind.
+    An edit that would make the lines of two such rows read as one job is
+    refused, also where moving another of the user's jobs between them could
+    prevent it: that could take a job the user did not touch off its label.
 - **NOTE** (`vcard/note.rs`): the last line with text is the note shown, and an
   edit changes or removes that line alone, keeping its group and the
   parameters that still fit, as on a TITLE.

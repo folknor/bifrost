@@ -1,11 +1,11 @@
 //! Reads the ORG and TITLE lines of a card as organizations, and writes a
 //! submitted list of them onto those lines.
 //!
-//! A row is an ORG line with the TITLE that belongs to it. Which one does is
-//! decided by the lines before it, so [`Jobs`] answers that for the reader and
-//! the writer both, and the writer reads its own result back. Each of the two
-//! lines is kept or rewritten on its own: a user who corrects a job title
-//! expects the company's label and language in other clients to stay.
+//! A row is an ORG line with the TITLE that belongs to it. [`partners`] decides
+//! which one does, for the reader and the writer both, and the writer reads its
+//! own result back. Each of the two lines is kept or rewritten on its own: a
+//! user who corrects a job title expects the company's label and language in
+//! other clients to stay.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,10 +20,9 @@ use super::{
     split_components,
 };
 
-/// The group of a title that would otherwise join the organization before it.
+/// The group of a line that would otherwise join a job it is not part of.
 const STANDALONE: &str = "standalone";
 
-#[derive(Default)]
 struct Job {
     name: String,
     title: Option<String>,
@@ -35,12 +34,69 @@ struct Job {
     read_only: bool,
 }
 
-/// The organizations of a card, from its ORG and TITLE lines in order.
+/// What decides the pairing of an ORG or TITLE line.
+#[derive(Clone)]
+struct Slot {
+    org: bool,
+    /// Lowercased. Lines without one count as a group.
+    group: Option<String>,
+    has_text: bool,
+}
+
+/// The line that makes a job with each line, if any.
+///
+/// Each group is read by itself. Its only ORG and its only TITLE are one job
+/// in either order, since a client can store the title first. In any other
+/// group an ORG takes the first TITLE between it and the next ORG. A title
+/// ahead of an ORG is not taken there: it can as well be a job without a
+/// company, and showing it as one loses nothing. An ORG without text takes no
+/// title, but counts: a client can write one for a job without a company.
+fn partners(slots: &[Slot]) -> Vec<Option<usize>> {
+    let mut groups = HashMap::<_, Vec<usize>>::new();
+    for (at, slot) in slots.iter().enumerate() {
+        if slot.org || slot.has_text {
+            groups.entry(&slot.group).or_default().push(at);
+        }
+    }
+    let mut partners = vec![None; slots.len()];
+    for members in groups.values() {
+        let mut join = |org: usize, title: usize| {
+            partners[org] = Some(title);
+            partners[title] = Some(org);
+        };
+        if let &[title, org] = members.as_slice()
+            && !slots[title].org
+            && slots[org].org
+        {
+            if slots[org].has_text {
+                join(org, title);
+            }
+            continue;
+        }
+        let mut open = None;
+        for &at in members {
+            if slots[at].org {
+                open = slots[at].has_text.then_some(at);
+            } else if let Some(org) = open.take() {
+                join(org, at);
+            }
+        }
+    }
+    partners
+}
+
+struct JobLine {
+    index: usize,
+    slot: Slot,
+    text: String,
+    stored: String,
+    read_only: bool,
+}
+
+/// The ORG and TITLE lines of a card, in order.
 #[derive(Default)]
 pub(super) struct Jobs {
-    rows: Vec<Job>,
-    /// The row that takes a title in the same group, with that group.
-    open: Option<(usize, Option<String>)>,
+    lines: Vec<JobLine>,
 }
 
 fn group_of(logical: &str) -> Option<String> {
@@ -50,74 +106,84 @@ fn group_of(logical: &str) -> Option<String> {
 impl Jobs {
     /// Read a line. Every property but ORG and TITLE is passed over.
     pub(super) fn read(&mut self, index: usize, logical: &str, line: &ContentLine) {
-        match line.name.as_str() {
-            "ORG" => {
-                self.open = None;
-                let name = split_components(line)
-                    .into_iter()
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(";");
-                if name.is_empty() {
-                    return;
-                }
-                self.open = Some((self.rows.len(), group_of(logical)));
-                self.rows.push(Job {
-                    name,
-                    org: Some(index),
-                    stored: [logical.to_string(), String::new()],
-                    read_only: is_derived(line),
-                    ..Job::default()
-                });
-            }
-            "TITLE" => {
-                let title = line.text(&line.value);
-                if title.is_empty() {
-                    return;
-                }
-                let at = match self.open.take() {
-                    Some((at, group)) if group == group_of(logical) => at,
-                    open => {
-                        // Unmatched and additional titles are rows of their
-                        // own, so that an edit keeps each.
-                        self.open = open;
-                        self.rows.push(Job::default());
-                        self.rows.len() - 1
-                    }
-                };
-                let row = &mut self.rows[at];
-                row.title = Some(title);
-                row.title_line = Some(index);
-                row.stored[1] = logical.to_string();
-                row.read_only |= is_derived(line);
-            }
-            _ => {}
-        }
+        let org = line.name == "ORG";
+        let text = if org {
+            split_components(line)
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(";")
+        } else if line.name == "TITLE" {
+            line.text(&line.value)
+        } else {
+            return;
+        };
+        self.lines.push(JobLine {
+            index,
+            slot: Slot {
+                org,
+                group: group_of(logical),
+                has_text: !text.is_empty(),
+            },
+            text,
+            stored: logical.to_string(),
+            read_only: is_derived(line),
+        });
     }
 
-    /// The rows as the shared card shows them. The id is minted from both
-    /// lines, so it no longer resolves once another client replaced either.
-    pub(super) fn organizations(&self, owner: &str) -> Vec<ContactOrganization> {
-        let mut ids = EntryIds::new(owner);
-        self.rows
+    /// The jobs, each where its ORG stands, or its title when it has none.
+    /// Titles left over are rows of their own, so that an edit keeps each.
+    fn rows(&self) -> Vec<Job> {
+        let slots = self
+            .lines
             .iter()
-            .map(|row| {
-                let id = ids.mint(&row.stored.join("\n"));
-                ContactOrganization {
-                    id: Some(if row.read_only { id.read_only() } else { id }),
-                    name: row.name.clone(),
-                    title: row.title.clone(),
+            .map(|line| line.slot.clone())
+            .collect::<Vec<_>>();
+        let partners = partners(&slots);
+        self.lines
+            .iter()
+            .zip(partners)
+            .filter(|(line, partner)| line.slot.has_text && (line.slot.org || partner.is_none()))
+            .map(|(line, partner)| {
+                let (org, title) = if line.slot.org {
+                    (Some(line), partner.map(|at| &self.lines[at]))
+                } else {
+                    (None, Some(line))
+                };
+                let stored =
+                    |line: Option<&JobLine>| line.map_or_else(String::new, |l| l.stored.clone());
+                Job {
+                    name: org.map_or_else(String::new, |line| line.text.clone()),
+                    title: title.map(|line| line.text.clone()),
+                    org: org.map(|line| line.index),
+                    title_line: title.map(|line| line.index),
+                    stored: [stored(org), stored(title)],
+                    read_only: org.into_iter().chain(title).any(|line| line.read_only),
                 }
             })
             .collect()
     }
 
-    fn lines(&self) -> Vec<[Option<usize>; 2]> {
-        self.rows
-            .iter()
-            .map(|row| [row.org, row.title_line])
-            .collect()
+    /// The rows as the shared card shows them.
+    pub(super) fn organizations(&self, owner: &str) -> Vec<ContactOrganization> {
+        organizations(&self.rows(), owner)
     }
+}
+
+/// The id is minted from both lines, so it no longer resolves once another
+/// client replaced either.
+fn organizations(rows: &[Job], owner: &str) -> Vec<ContactOrganization> {
+    let mut ids = EntryIds::new(owner);
+    rows.iter()
+        .map(|row| {
+            let id = ids.mint(&row.stored.join("\n"));
+            ContactOrganization {
+                id: Some(if row.read_only { id.read_only() } else { id }),
+                name: row.name.clone(),
+                title: row.title.clone(),
+            }
+        })
+        .collect()
 }
 
 /// What a submitted list does to the ORG and TITLE lines of a card. `None`
@@ -144,7 +210,8 @@ pub(super) fn edit_organizations(
             content.insert(index, line);
         }
     }
-    let shown = card.organizations(owner);
+    let rows = card.rows();
+    let shown = organizations(&rows, owner);
     // A form sends CRLF, and an empty text for a field left blank.
     let new = new
         .iter()
@@ -163,8 +230,7 @@ pub(super) fn edit_organizations(
         return Ok(None);
     }
 
-    let replaced = card
-        .rows
+    let replaced = rows
         .iter()
         .filter(|row| !row.read_only)
         .flat_map(|row| [row.org, row.title_line])
@@ -175,55 +241,99 @@ pub(super) fn edit_organizations(
     let (before, after): (Vec<_>, Vec<_>) = (0..groups.len())
         .filter(|index| content.contains_key(index) && !replaced.contains(index))
         .partition(|index| *index < at);
-    let mut result = Jobs::default();
-    for index in before {
-        result.read(index, &groups[index].logical, &content[&index]);
-    }
 
     let pairs = pair(&shown, &new);
-    // The groups the card still uses after the edit, but for titles alone.
+    // The groups of the lines that stay, but for titles alone.
     let used = groups
         .iter()
         .enumerate()
         .filter(|(index, group)| !replaced.contains(index) && !property_is(&group.logical, "TITLE"))
-        .map(|(index, _)| index)
-        .chain(
-            new.iter()
-                .zip(&pairs)
-                .filter(|(row, _)| !row.name.is_empty())
-                .filter_map(|(_, pair)| pair.map(|index| &card.rows[index]))
-                .filter_map(|job| job.org.or(job.title_line)),
-        )
-        .filter_map(|index| group_of(&groups[index].logical))
+        .filter_map(|(_, group)| group_of(&group.logical))
         .collect::<HashSet<_>>();
 
-    let mut writer = RowWriter {
-        lines: LineWriter::new(version),
-        open: result.open.as_ref().map(|(_, group)| group.clone()),
-        next: groups.len(),
-        standalone: free_group(&used),
-        groups,
-        content: &content,
-    };
-    let mut written = Vec::new();
+    let mut planned = Vec::new();
     for (row, pair) in new.iter().zip(pairs) {
         let stored = match pair {
-            Some(index) if card.rows[index].read_only => {
+            Some(index) if rows[index].read_only => {
                 if shown[index].likeness(row) == Some(Likeness::Exact) {
                     continue;
                 }
                 // What the user made of it is written beside it.
                 None
             }
-            pair => pair.map(|index| &card.rows[index]),
+            pair => pair.map(|index| &rows[index]),
         };
-        written.push(writer.row(row, stored)?);
+        let org = stored.and_then(|job| job.org);
+        let same_name = org.is_some() && stored.is_some_and(|job| job.name == row.name);
+        // An ORG without any text shows no organization.
+        let has_org = same_name || row.name.split(';').any(|part| !part.is_empty());
+        if !has_org && row.title.is_none() {
+            continue;
+        }
+        // The group is what holds the two lines together, and a client's own
+        // label on them. A line the row gains takes it, and nothing else.
+        let title_line = stored.and_then(|job| job.title_line);
+        let prefix = org
+            .or(title_line)
+            .and_then(|index| line_group_prefix(&groups[index].logical))
+            .map(str::to_string);
+        planned.push(PlannedRow {
+            row,
+            org,
+            title_line,
+            same_name,
+            has_org,
+            prefix: prefix.clone(),
+            stored_prefix: prefix,
+            step: 0,
+            displaced: false,
+        });
+    }
+    let kept = |indices: &[usize]| {
+        card.lines
+            .iter()
+            .filter(|line| indices.contains(&line.index))
+            .map(|line| (Line::Kept(line.index), line.slot.clone()))
+            .collect::<Vec<_>>()
+    };
+    place(
+        &mut planned,
+        &kept(&before),
+        &kept(&after),
+        &rows
+            .iter()
+            .filter(|row| row.read_only)
+            .filter_map(|row| Some((row.org?, row.title_line?)))
+            .collect::<Vec<_>>(),
+        &used,
+    );
+
+    let mut writer = RowWriter {
+        lines: LineWriter::new(version),
+        groups,
+        content: &content,
+    };
+    let mut next = groups.len();
+    let mut written = Vec::new();
+    for row in &planned {
+        writer.row(row)?;
+        written.push([row.has_org, row.row.title.is_some()].map(|has| {
+            has.then(|| {
+                next += 1;
+                next - 1
+            })
+        }));
     }
     let out = writer.lines.out;
 
+    let mut result = Jobs::default();
+    for index in before {
+        result.read(index, &groups[index].logical, &content[&index]);
+    }
     // A line that stays can change its meaning with the lines around it, and
     // only lines an update cannot change stay. Joining two of them would show
-    // a job the contact never had.
+    // a job the contact never had. Where only another of the user's jobs could
+    // still hold them apart, that job is not moved off its label to do it.
     for (index, group) in logical_line_groups(&out).enumerate() {
         if let Some(line) = read_line(&group.logical, version) {
             result.read(groups.len() + index, &group.logical, &line);
@@ -232,8 +342,7 @@ pub(super) fn edit_organizations(
     for index in &after {
         result.read(*index, &groups[*index].logical, &content[index]);
     }
-    let (last, first): (Vec<_>, Vec<_>) = card
-        .rows
+    let (last, first): (Vec<_>, Vec<_>) = rows
         .iter()
         .filter(|row| row.read_only)
         .map(|row| [row.org, row.title_line])
@@ -246,10 +355,15 @@ pub(super) fn edit_organizations(
         });
     let expected = first
         .into_iter()
-        .chain(written.into_iter().filter(|lines| *lines != [None, None]))
+        .chain(written)
         .chain(last)
         .collect::<Vec<_>>();
-    if result.lines() != expected {
+    let result = result
+        .rows()
+        .iter()
+        .map(|row| [row.org, row.title_line])
+        .collect::<Vec<_>>();
+    if result != expected {
         return Err(VCardWriteError {
             field: "organization",
             reason: "separates derived properties, which cannot be changed",
@@ -258,22 +372,173 @@ pub(super) fn edit_organizations(
     Ok(Some(ListEdit { replaced, out }))
 }
 
-/// A group name that puts a title with no line but such titles. One that an
-/// earlier edit wrote is used again, so an update made twice writes the same.
-fn free_group(used: &HashSet<String>) -> String {
+/// A submitted row that is written, and the group it is written in.
+struct PlannedRow<'a> {
+    row: &'a ContactOrganization,
+    /// The lines it had.
+    org: Option<usize>,
+    title_line: Option<usize>,
+    same_name: bool,
+    has_org: bool,
+    prefix: Option<String>,
+    stored_prefix: Option<String>,
+    /// How many groups a title without a company was moved on from.
+    step: usize,
+    /// Whether a company was moved out of its group.
+    displaced: bool,
+}
+
+/// A line of the edited card: one that stays, or one of a planned row.
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Kept(usize),
+    Org(usize),
+    Title(usize),
+}
+
+fn standalone_groups() -> impl Iterator<Item = String> {
     std::iter::once(STANDALONE.to_string())
         .chain((2..).map(|number| format!("{STANDALONE}{number}")))
-        .find(|name| !used.contains(name))
-        .unwrap_or_default()
+}
+
+impl PlannedRow<'_> {
+    /// Move a title on to the next group it can have: its own, then none, then
+    /// a name of its own. A name an earlier edit gave a title is used again,
+    /// so an update made twice writes the same.
+    fn advance(&mut self, used: &HashSet<String>) {
+        self.step += 1;
+        let own = self.stored_prefix.as_deref().map(str::to_ascii_lowercase);
+        self.prefix = own
+            .is_some()
+            .then_some(None)
+            .into_iter()
+            .chain(
+                standalone_groups()
+                    .filter(|name| !used.contains(name) && own.as_ref() != Some(name))
+                    .map(Some),
+            )
+            .nth(self.step - 1)
+            .flatten();
+    }
+
+    fn group(&self) -> Option<String> {
+        self.prefix.as_deref().map(str::to_ascii_lowercase)
+    }
+}
+
+/// Choose the groups in which the planned rows read back as submitted, moving
+/// a row only when its own group makes it part of another job.
+///
+/// A title without a company leaves a group where it would get one. A company
+/// leaves only for a line that stays, and then for a group of its own, so that
+/// it drives out no title there and is tied to no other job. The titles are
+/// then placed afresh, since one may have left because of that company.
+///
+/// `used` holds the groups that no row is moved to. A title is moved to no
+/// company's group either.
+fn place(
+    planned: &mut [PlannedRow<'_>],
+    before: &[(Line, Slot)],
+    after: &[(Line, Slot)],
+    kept_jobs: &[(usize, usize)],
+    used: &HashSet<String>,
+) {
+    // A group that only replaced lines had is free again, so that an update
+    // made twice writes the same.
+    let mut occupied = before
+        .iter()
+        .chain(after)
+        .filter_map(|(_, slot)| slot.group.clone())
+        .chain(planned.iter().filter_map(PlannedRow::group))
+        .collect::<HashSet<_>>();
+    loop {
+        // Only where the companies are now, which is what a repeated update
+        // finds.
+        let reserved = planned
+            .iter()
+            .filter(|row| row.has_org)
+            .filter_map(PlannedRow::group)
+            .chain(used.iter().cloned())
+            .collect::<HashSet<_>>();
+        let mut lines = before.to_vec();
+        for (at, row) in planned.iter().enumerate() {
+            let slot = |org| Slot {
+                org,
+                group: row.group(),
+                has_text: true,
+            };
+            if row.has_org {
+                lines.push((Line::Org(at), slot(true)));
+            }
+            if row.row.title.is_some() {
+                lines.push((Line::Title(at), slot(false)));
+            }
+        }
+        lines.extend_from_slice(after);
+        let (lines, slots): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
+        let partners = partners(&slots);
+        let partner = |at: usize| partners[at].map(|at| lines[at]);
+
+        let joined = lines.iter().enumerate().find_map(|(at, line)| match *line {
+            Line::Title(row) if !planned[row].has_org && partner(at).is_some() => Some(row),
+            _ => None,
+        });
+        if let Some(row) = joined {
+            planned[row].advance(&reserved);
+            continue;
+        }
+
+        // The rows that make a line that stays part of another job.
+        let mut wrong = Vec::new();
+        for (at, line) in lines.iter().enumerate() {
+            let Line::Kept(index) = *line else {
+                continue;
+            };
+            if let Some(Line::Org(row)) = partner(at) {
+                wrong.push(row);
+            } else if let Some((_, title)) = kept_jobs.iter().find(|(org, _)| *org == index)
+                && partner(at) != Some(Line::Kept(*title))
+            {
+                let here =
+                    (0..planned.len()).filter(|row| planned[*row].group() == slots[at].group);
+                wrong.extend(here);
+            }
+        }
+        // A second title is enough to part two lines, so titles go first.
+        let titles = wrong
+            .iter()
+            .copied()
+            .filter(|row| !planned[*row].has_org)
+            .collect::<HashSet<_>>();
+        if !titles.is_empty() {
+            for row in titles {
+                planned[row].advance(&reserved);
+            }
+            continue;
+        }
+        wrong.retain(|row| !planned[*row].displaced);
+        if wrong.is_empty() {
+            return;
+        }
+        for row in wrong {
+            if planned[row].displaced {
+                continue;
+            }
+            let own =
+                standalone_groups().find(|name| !used.contains(name) && !occupied.contains(name));
+            occupied.extend(own.clone());
+            planned[row].displaced = true;
+            planned[row].prefix = own;
+        }
+        for row in planned.iter_mut().filter(|row| !row.has_org) {
+            row.step = 0;
+            row.prefix.clone_from(&row.stored_prefix);
+        }
+    }
 }
 
 struct RowWriter<'a> {
     lines: LineWriter,
-    /// The group of the last ORG, while it has no title.
-    open: Option<Option<String>>,
-    /// The index the next line is read back with.
-    next: usize,
-    standalone: String,
     groups: &'a [LineGroup<'a>],
     content: &'a HashMap<usize, ContentLine>,
 }
@@ -286,46 +551,51 @@ fn named(prefix: Option<&str>, property: &str) -> String {
 }
 
 impl RowWriter<'_> {
-    fn row(
-        &mut self,
-        row: &ContactOrganization,
-        stored: Option<&Job>,
-    ) -> Result<[Option<usize>; 2], VCardWriteError> {
-        let org = stored.and_then(|job| job.org);
-        let title_line = stored.and_then(|job| job.title_line);
-        // The group is what holds the two lines together, and a client's own
-        // label on them. A line the row gains takes it, and nothing else.
-        let mut prefix = org
-            .or(title_line)
-            .and_then(|index| line_group_prefix(&self.groups[index].logical))
-            .map(str::to_string);
-        let same_name = org.filter(|_| stored.is_some_and(|job| job.name == row.name));
-        // An ORG without any text shows no organization.
-        let has_org = same_name.is_some() || row.name.split(';').any(|part| !part.is_empty());
-        let mut written = [None, None];
-        if has_org {
-            self.org(row, org, same_name.is_some(), prefix.as_deref())?;
-            self.open = Some(prefix.as_deref().map(str::to_ascii_lowercase));
-            written[0] = Some(self.advance());
+    fn row(&mut self, planned: &PlannedRow<'_>) -> Result<(), VCardWriteError> {
+        let regrouped = planned.prefix != planned.stored_prefix;
+        let prefix = planned.prefix.as_deref();
+        if planned.has_org {
+            self.org(
+                planned.row,
+                planned.org,
+                planned.same_name,
+                regrouped,
+                prefix,
+            )?;
         }
-        let Some(title) = row.title.as_deref() else {
-            return Ok(written);
-        };
-        let joins = self.open == Some(prefix.as_deref().map(str::to_ascii_lowercase));
-        let regrouped = !has_org && joins;
-        if regrouped {
-            prefix = prefix.is_none().then(|| self.standalone.clone());
-        } else if joins {
-            self.open = None;
+        if let Some(title) = planned.row.title.as_deref() {
+            self.title(title, planned.title_line, regrouped, prefix)?;
         }
-        self.title(title, title_line, regrouped, prefix.as_deref())?;
-        written[1] = Some(self.advance());
-        Ok(written)
+        Ok(())
     }
 
-    fn advance(&mut self) -> usize {
-        self.next += 1;
-        self.next - 1
+    /// Write a stored line as it is, but for a group it was moved to.
+    fn stored(&mut self, index: usize, regrouped: bool, prefix: Option<&str>) {
+        let group = &self.groups[index];
+        if !regrouped {
+            group.push_verbatim(&mut self.lines.out);
+            return;
+        }
+        // The old group can be folded.
+        let mut skip = line_group_prefix(&group.logical).map_or(0, |stored| stored.len() + 1);
+        let mut moved = false;
+        for (at, line) in group.physical.iter().enumerate() {
+            let text = if at == 0 {
+                line
+            } else {
+                line.strip_prefix([' ', '\t']).unwrap_or(line)
+            };
+            if moved {
+                self.lines.out.push_str(line);
+            } else if skip >= text.len() {
+                skip -= text.len();
+                continue;
+            } else {
+                self.lines.out.push_str(&named(prefix, &text[skip..]));
+                moved = true;
+            }
+            self.lines.out.push_str("\r\n");
+        }
     }
 
     fn org(
@@ -333,6 +603,7 @@ impl RowWriter<'_> {
         row: &ContactOrganization,
         stored: Option<usize>,
         same: bool,
+        regrouped: bool,
         prefix: Option<&str>,
     ) -> Result<(), VCardWriteError> {
         const FIELD: &str = "organization name";
@@ -345,7 +616,7 @@ impl RowWriter<'_> {
         };
         let (group, line) = (&self.groups[index], &self.content[&index]);
         if same && !group.dangling {
-            group.push_verbatim(&mut self.lines.out);
+            self.stored(index, regrouped, prefix);
             return Ok(());
         }
         let mut parts = components(line, self.lines.version, 1);
@@ -375,30 +646,7 @@ impl RowWriter<'_> {
         let (group, line) = (&self.groups[index], &self.content[&index]);
         let old = line.text(&line.value);
         if old == title && !group.dangling {
-            if !regrouped {
-                group.push_verbatim(&mut self.lines.out);
-                return Ok(());
-            }
-            // Another group and the same line. The old one can be folded.
-            let mut skip = line_group_prefix(&group.logical).map_or(0, |stored| stored.len() + 1);
-            let mut moved = false;
-            for (at, line) in group.physical.iter().enumerate() {
-                let text = if at == 0 {
-                    line
-                } else {
-                    line.strip_prefix([' ', '\t']).unwrap_or(line)
-                };
-                if moved {
-                    self.lines.out.push_str(line);
-                } else if skip >= text.len() {
-                    skip -= text.len();
-                    continue;
-                } else {
-                    self.lines.out.push_str(&named(prefix, &text[skip..]));
-                    moved = true;
-                }
-                self.lines.out.push_str("\r\n");
-            }
+            self.stored(index, regrouped, prefix);
             return Ok(());
         }
         let head = Head::new(
@@ -487,7 +735,7 @@ fn rename(parts: &[Component], new: &str) -> Vec<Component> {
 mod tests {
     use super::super::{contact_from_vcard, vcard_from_patch};
     use super::*;
-    use bifrost_types::{ContactCard, ContactPatch};
+    use bifrost_types::{ContactCard, ContactEntryId, ContactPatch};
 
     fn read(source: &str) -> ContactCard {
         contact_from_vcard("/ab/1.vcf".into(), None, None, source).expect("card")
@@ -655,20 +903,21 @@ mod tests {
         assert_eq!(
             edit(
                 "4.0",
-                "standalone.TEL:1\r\nORG:Acme\r\nx.ORG:Beta\r\nTITLE:B",
-                |rows| {
-                    rows.remove(1);
-                }
+                "standalone.TEL:1\r\nORG:Acme\r\nORG:\r\nTITLE:B",
+                |rows| rows[0].name = "Apex".into()
             ),
-            ["standalone.TEL:1", "ORG:Acme", "standalone2.TITLE:B"]
+            [
+                "standalone.TEL:1",
+                "ORG:",
+                "ORG:Apex",
+                "standalone2.TITLE:B"
+            ]
         );
         assert_eq!(
             edit(
                 "4.0",
-                "x.ORG:Acme\r\ny.ORG:Beta\r\nx.TITLE;X-A=1:B\r\nx.X-ABLabel:L",
-                |rows| {
-                    rows.remove(1);
-                }
+                "x.ORG:Acme\r\nx.TITLE:A\r\nx.TITLE;X-A=1:B\r\nx.X-ABLabel:L",
+                |rows| rows[0].title = None
             ),
             ["x.X-ABLabel:L", "x.ORG:Acme", "TITLE;X-A=1:B"]
         );
@@ -676,10 +925,8 @@ mod tests {
         assert_eq!(
             edit(
                 "3.0",
-                &format!("x.ORG:Acme\r\ny.ORG:Beta\r\nx.{encoded}"),
-                |rows| {
-                    rows.remove(1);
-                }
+                &format!("x.ORG:Acme\r\nx.TITLE:A\r\nx.{encoded}"),
+                |rows| rows[0].title = None
             ),
             ["x.ORG:Acme", encoded]
         );
@@ -705,10 +952,8 @@ mod tests {
             assert_eq!(
                 edit(
                     "4.0",
-                    &format!("x.ORG:Acme\r\ny.ORG:Beta\r\n{title}"),
-                    |rows| {
-                        rows.remove(1);
-                    }
+                    &format!("x.ORG:Acme\r\nx.TITLE:A\r\n{title}"),
+                    |rows| rows[0].title = None
                 ),
                 ["x.ORG:Acme", "TITLE:B"]
             );
@@ -809,7 +1054,10 @@ mod tests {
     fn a_derived_line_is_never_written() {
         let derived = "ORG;DERIVED=TRUE:Acme";
         let title = "TITLE;DERIVED=TRUE:Director";
-        let source = card("4.0", &format!("{derived}\r\nx.ORG:Beta\r\n{title}"));
+        let source = card(
+            "4.0",
+            &format!("{derived}\r\nORG:Beta\r\nTITLE:Chair\r\n{title}"),
+        );
         let current = read(&source);
         assert_eq!(current.organizations.len(), 3);
         let patch = |rows: &[ContactOrganization]| ContactPatch {
@@ -833,5 +1081,274 @@ mod tests {
                 &format!("{derived}\r\nORG:Acme\r\nTITLE:Chair")
             )))
         );
+    }
+
+    #[test]
+    fn a_group_with_one_company_and_one_title_is_one_job() {
+        let rows = |body: &str| values(&read(&card("4.0", body)).organizations);
+        let job = |name: &str, title: &str| {
+            let title = (!title.is_empty()).then(|| title.to_string());
+            (name.to_string(), title)
+        };
+        for (body, expected) in [
+            ("TITLE:A\r\nORG:Acme", vec![job("Acme", "A")]),
+            ("Item1.TITLE:A\r\nitem1.ORG:Acme", vec![job("Acme", "A")]),
+            (
+                "x.TITLE:A\r\nORG:Beta\r\nx.ORG:Acme\r\nTITLE:B",
+                vec![job("Beta", "B"), job("Acme", "A")],
+            ),
+            // More of either and only the order can tell.
+            (
+                "TITLE:A\r\nORG:Acme\r\nTITLE:B",
+                vec![job("", "A"), job("Acme", "B")],
+            ),
+            (
+                "TITLE:A\r\nTITLE:B\r\nORG:Acme",
+                vec![job("", "A"), job("", "B"), job("Acme", "")],
+            ),
+            (
+                "TITLE:A\r\nORG:Acme\r\nORG:Beta",
+                vec![job("", "A"), job("Acme", ""), job("Beta", "")],
+            ),
+            // Another client's job without a company.
+            (
+                "TITLE:A\r\nORG:\r\nORG:Acme",
+                vec![job("", "A"), job("Acme", "")],
+            ),
+            (
+                "ORG:Acme\r\nORG:\r\nTITLE:A",
+                vec![job("Acme", ""), job("", "A")],
+            ),
+            ("TITLE:A\r\nORG:", vec![job("", "A")]),
+            ("x.TITLE:A\r\nORG:Acme", vec![job("", "A"), job("Acme", "")]),
+        ] {
+            assert_eq!(rows(body), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_title_stored_first_is_edited_with_its_company() {
+        let body = "item1.TITLE;LANGUAGE=en:A\r\nitem1.ORG;SORT-AS=\"acme\":Acme;R";
+        assert_eq!(
+            edit("4.0", body, |rows| rows[0].title = Some("B".into())),
+            [
+                "item1.ORG;SORT-AS=\"acme\":Acme;R",
+                "item1.TITLE;LANGUAGE=en:B"
+            ]
+        );
+        // A new company does not take the title of a job without one.
+        assert_eq!(
+            edit("4.0", "TITLE:A", |rows| rows.push(ContactOrganization {
+                id: None,
+                name: "Acme".into(),
+                title: None,
+            })),
+            ["standalone.TITLE:A", "ORG:Acme"]
+        );
+    }
+
+    /// A company that has to leave its group drives no title out of another.
+    #[test]
+    fn a_company_leaves_a_derived_title_alone() {
+        let derived = "x.TITLE;DERIVED=TRUE:Researcher";
+        let remove = |body: &str, at: usize| {
+            edit("4.0", body, |rows| {
+                rows.remove(at);
+            })
+        };
+        assert_eq!(
+            remove(
+                &format!("{derived}\r\nx.ORG;X-A=1:Acme\r\nx.ORG:Beta\r\nTITLE:Lecturer"),
+                2
+            ),
+            [derived, "standalone.ORG;X-A=1:Acme", "TITLE:Lecturer"]
+        );
+        // The title had to leave only while the company was there.
+        assert_eq!(
+            edit(
+                "4.0",
+                &format!("{derived}\r\nx.TITLE:Lecturer\r\nx.ORG:Acme\r\nx.ORG:Beta"),
+                |rows| {
+                    rows.remove(3);
+                    rows.swap(1, 2);
+                }
+            ),
+            [derived, "standalone.ORG:Acme", "x.TITLE:Lecturer"]
+        );
+        // A company that holds two derived lines apart stays, whatever happens
+        // in another group.
+        let other = "y.TITLE;DERIVED=TRUE:Lecturer";
+        let acme = "x.ORG;DERIVED=TRUE:Acme";
+        let body = [
+            derived,
+            acme,
+            other,
+            "x.ORG:Beta",
+            "y.ORG:Society",
+            "y.TITLE:Chair",
+        ];
+        assert_eq!(
+            edit("4.0", &body.join("\r\n"), |rows| rows[4].title = None),
+            [derived, acme, other, "x.ORG:Beta", "standalone.ORG:Society"]
+        );
+    }
+
+    /// Each company that has to leave gets a group of its own, and the same one
+    /// when the update is made again.
+    #[test]
+    fn a_company_that_leaves_shares_its_group_with_no_other_job() {
+        let researcher = "x.TITLE;DERIVED=TRUE:Researcher";
+        let lecturer = "y.TITLE;DERIVED=TRUE:Lecturer";
+        let body = [
+            researcher, "x.ORG:A", "x.ORG:B", lecturer, "y.ORG:C", "y.ORG:D",
+        ];
+        assert_eq!(
+            edit("4.0", &body.join("\r\n"), |rows| {
+                rows.remove(5);
+                rows.remove(2);
+                rows.swap(1, 2);
+            }),
+            [
+                researcher,
+                lecturer,
+                "standalone.ORG:A",
+                "standalone2.ORG:C"
+            ]
+        );
+        let new = |name: &str, title: Option<&str>| ContactOrganization {
+            id: None,
+            name: name.into(),
+            title: title.map(Into::into),
+        };
+        let pair = ["TITLE;DERIVED=TRUE:Researcher", "ORG:Acme"];
+        assert_eq!(
+            edit("4.0", &pair.join("\r\n"), |rows| {
+                rows.push(new("Beta", Some("Engineer")));
+                rows.push(new("", Some("Lecturer")));
+            }),
+            [
+                pair[0],
+                pair[1],
+                "standalone.ORG:Beta",
+                "standalone.TITLE:Engineer",
+                "standalone2.TITLE:Lecturer"
+            ]
+        );
+        assert_eq!(
+            edit("4.0", pair[0], |rows| rows.push(new("Acme", None))),
+            [pair[0], "standalone.ORG:Acme"]
+        );
+        // The group a company left is free for a title, the first time too.
+        let kept = "standalone.TITLE;DERIVED=TRUE:Researcher";
+        let body = [kept, "standalone.ORG:A", "standalone.ORG:B", "ORG:C"];
+        assert_eq!(
+            edit("4.0", &body.join("\r\n"), |rows| {
+                rows.remove(2);
+                rows.push(new("", Some("Lecturer")));
+            }),
+            [
+                kept,
+                "standalone2.ORG:A",
+                "ORG:C",
+                "standalone.TITLE:Lecturer"
+            ]
+        );
+    }
+
+    /// Every short card, under each kind of edit: the rows read back as
+    /// submitted, the same update changes nothing more, and only two rows that
+    /// can't be changed can refuse an edit.
+    #[test]
+    fn any_arrangement_of_lines_can_be_edited() {
+        const LINES: [&str; 5] = [
+            "ORG:",
+            "ORG:o",
+            "ORG;DERIVED=TRUE:o",
+            "TITLE:t",
+            "TITLE;DERIVED=TRUE:t",
+        ];
+        const LENGTH: u32 = 3;
+        let writable =
+            |row: &ContactOrganization| !row.id.as_ref().is_some_and(ContactEntryId::is_read_only);
+        // The rows of the lines that stay do not take part in the order.
+        let split = |rows: &[ContactOrganization]| {
+            let (edited, stay): (Vec<_>, Vec<_>) = rows.iter().cloned().partition(writable);
+            let mut stay = values(&stay);
+            stay.sort();
+            (values(&edited), stay)
+        };
+        for number in 0..10_usize.pow(LENGTH) {
+            let picks = (0..LENGTH).map(|at| number / 10_usize.pow(at) % 10);
+            let lines = picks
+                .enumerate()
+                .map(|(at, pick)| {
+                    let group = if pick < 5 { "" } else { "x." };
+                    let line = LINES[pick % 5];
+                    if line == "ORG:" {
+                        format!("{group}{line}")
+                    } else {
+                        format!("{group}{line}{at}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            let source = card("4.0", &lines.join("\r\n"));
+            let current = read(&source);
+            let shown = &current.organizations;
+            let mut forms = vec![shown.iter().rev().cloned().collect::<Vec<_>>()];
+            for (at, row) in shown.iter().enumerate().filter(|(_, row)| writable(row)) {
+                let mut form = shown.clone();
+                form.remove(at);
+                forms.push(form);
+                if row.title.is_some() && !row.name.is_empty() {
+                    let mut form = shown.clone();
+                    form[at].title = None;
+                    forms.push(form.clone());
+                    form[at] = row.clone();
+                    form[at].name.clear();
+                    forms.push(form);
+                }
+            }
+            for (name, title) in [("new", None), ("", Some("new")), ("new", Some("new"))] {
+                let mut form = shown.clone();
+                form.insert(
+                    0,
+                    ContactOrganization {
+                        id: None,
+                        name: name.into(),
+                        title: title.map(Into::into),
+                    },
+                );
+                forms.push(form);
+            }
+            for form in forms {
+                let patch = ContactPatch {
+                    organizations: Some(form.clone()),
+                    ..ContactPatch::default()
+                };
+                match vcard_from_patch(&current, &source, &patch) {
+                    Ok(written) => {
+                        let written = written.unwrap_or_else(|| source.clone());
+                        assert_eq!(
+                            split(&read(&written).organizations),
+                            split(&form),
+                            "{source} to {written}"
+                        );
+                        let again = vcard_from_patch(&read(&written), &written, &patch);
+                        assert_eq!(again, Ok(None), "{source} to {written}");
+                    }
+                    Err(_) => assert!(
+                        ["", "x."].iter().any(|group| {
+                            let has = |line: &str| {
+                                lines
+                                    .iter()
+                                    .any(|l| l.starts_with(&format!("{group}{line}")))
+                            };
+                            has("ORG;") && has("TITLE;")
+                        }) && shown.iter().filter(|row| !writable(row)).count() > 1,
+                        "{source} to {form:?}"
+                    ),
+                }
+            }
+        }
     }
 }

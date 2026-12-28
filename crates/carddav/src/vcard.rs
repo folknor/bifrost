@@ -2404,10 +2404,8 @@ mod tests {
         assert_eq!(cleared, source.replace(note, ""));
     }
 
-    /// A TITLE with no ORG above it used to be dropped on read, which also
-    /// meant an `organizations` patch - which strips every ORG/TITLE line and
-    /// re-emits only what the model holds - deleted a title the model had
-    /// never seen. It round-trips now, and emits no invented empty ORG line.
+    /// A TITLE on a card without an ORG is shown, and writing it back invents
+    /// no empty ORG line.
     #[test]
     fn a_standalone_title_survives_read_and_write() {
         let contact = parse_contact(
@@ -2424,8 +2422,6 @@ mod tests {
         );
         assert_eq!(contact.organizations[0].name, "");
 
-        // The write half: an organizations patch strips every ORG/TITLE line
-        // and re-emits the model, so a title the model never saw was deleted.
         let source = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nTITLE:Programmer\r\nEND:VCARD\r\n";
         let written = vcard_from_patch(
             &contact,
