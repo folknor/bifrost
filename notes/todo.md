@@ -106,6 +106,10 @@ Nothing hermetic can settle these.
   Contacts sorts it, whether `unstructuredName` alone would be stored and
   split better, which parts `displayName` shows and with what commas, and that
   a contact linked to a profile can be renamed.
+- **Google contact notes: verify `contentType` against live People.** Check
+  that a note sent as `TEXT_HTML` is stored and shown as HTML, that one sent as
+  `TEXT_PLAIN` over it shows its text as typed, and which type Google Contacts
+  gives a note written there.
 - **vCard 2.1 writes: verify against another client.** An edit of a 2.1 card
   writes 2.1 forms, checked against the specification and bifrost's own reader
   only (`reference/carddav.md` "Writing a vCard 2.1 card"). Edit such a card on

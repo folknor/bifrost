@@ -62,10 +62,33 @@ unchanged list leaves both the body and `updatePersonFields`. In addition:
 - **The contact's own preference** can be hidden behind a profile's. It stays
   until the user picks another entry, and then only that one has it.
 - **A renamed organization** loses `phoneticName`, `symbol` and `domain`.
-- **An edited address** loses `countryCode` with its country, `poBox` with its
-  locality, and `extendedAddress` with a street that shares no word with the
-  old one. The user isn't shown the last two as parts, so they stay beside a
-  correction.
+- **A job without a company** shows an empty `name`, as on CardDAV and Graph. An
+  empty name or title of a shown job is never written.
+- **An address** shows `poBox`, `extendedAddress` and `streetAddress` in that
+  order as `street`, as CardDAV does, without empty lines. An edited address keeps each line in its
+  member, and a line of no known member goes into `streetAddress`. If the lines
+  no longer follow that order they all go there, as on a new address.
+  `countryCode` goes with the country.
+- **An emptied row**, a job without name and title or an address without street,
+  parts and text, is removed with what it didn't show, since the user would have
+  no row left to remove that with. The old `formatted` text sent back beside
+  emptied parts doesn't keep the address. A stored entry that would show such a
+  row, such as a department alone, isn't shown and stays.
+
+`account/contacts/note.rs` reads and writes `notes` as the contact's own
+biography (a `CONTACT` source, or no source):
+
+- **A profile's biography** is not shown. It is what the person says about
+  themselves, and a user who clears their note expects an empty box, not that
+  text.
+- **An unchanged note**, or an empty one where there is none, leaves both the
+  body and `updatePersonFields`. An empty note clears.
+- **An HTML note** (`contentType` `TEXT_HTML`) is shown with its tags. A changed
+  one stays HTML while it still has tags and every one was in the old text, so
+  correcting a word keeps the formatting. Any other new text is `TEXT_PLAIN`, so
+  a newly pasted `<ada@example.test>` stays visible. This is best effort: a note that
+  stays HTML reads the new words as HTML too. What People does with a resent
+  `contentType` is unverified.
 
 People merges the names of every source into one array without a promised
 order, so `account/contacts/name.rs` picks one for reads and writes alike. A

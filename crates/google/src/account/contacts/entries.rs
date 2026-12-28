@@ -12,13 +12,15 @@
 //! <https://developers.google.com/people/api/rest/v1/people/updateContact>
 
 use bifrost_types::contact::entries::{
-    AddressChange, ContactEntry, ContactEntryId, EntryIds, address_id, pair, settled, unchanged,
+    AddressChange, ContactEntry, ContactEntryId, EntryIds, address_id, pair, pair_lines, settled,
+    unchanged,
 };
 use bifrost_types::{ContactAddress, ContactEmail, ContactOrganization, ContactPhone};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::people_kind;
+use super::source::{is_own, is_primary};
 use crate::people::types::{EmailAddress, FieldMetadata, Organization, PeopleAddress, PhoneNumber};
 
 pub(super) trait Entry: Clone + Serialize {
@@ -35,6 +37,13 @@ pub(super) trait Entry: Clone + Serialize {
     /// What an edit means by the row.
     fn settle(row: &Self::Row) -> Self::Row {
         row.clone()
+    }
+    /// Whether the row says nothing. A stored entry that shows such a row is
+    /// hidden instead, and a submitted one is a row the user emptied, which is
+    /// no entry: what it did not show would otherwise stay stored where the
+    /// user can neither see nor remove it.
+    fn is_blank(_row: &Self::Row) -> bool {
+        false
     }
 }
 
@@ -56,14 +65,9 @@ fn row<E: Entry>(entry: &E, ids: &mut EntryIds<'_>) -> Option<E::Row> {
     } else {
         id.read_only()
     };
-    let primary = metadata.and_then(|metadata| metadata.primary);
-    entry.show(id, primary.unwrap_or(false))
-}
-
-fn is_own(metadata: Option<&FieldMetadata>) -> bool {
-    metadata
-        .and_then(|metadata| metadata.source_member("type"))
-        .is_none_or(|kind| kind == "CONTACT")
+    entry
+        .show(id, is_primary(metadata.as_ref()))
+        .filter(|row| !E::is_blank(row))
 }
 
 /// The rows a list shows. `owner` is the person's resource name.
@@ -77,7 +81,7 @@ pub(super) fn shown<E: Entry>(owner: &str, entries: Option<&[E]>) -> Vec<E::Row>
 }
 
 pub(super) fn created<E: Entry>(rows: &[E::Row]) -> Option<Vec<E>> {
-    super::non_empty(rows.iter().map(|row| {
+    super::non_empty(rows.iter().filter(|row| !E::is_blank(row)).map(|row| {
         let mut entry = E::new(row);
         *entry.metadata() = FieldMetadata::for_preference(E::is_primary(row));
         entry
@@ -94,7 +98,11 @@ pub(super) fn patch<E: Entry>(
     let Some(new) = new else {
         return false;
     };
-    let new = new.iter().map(E::settle).collect::<Vec<_>>();
+    let new = new
+        .iter()
+        .map(E::settle)
+        .filter(|row| !E::is_blank(row))
+        .collect::<Vec<_>>();
     let mut ids = EntryIds::new(owner);
     let mut hidden = Vec::new();
     let mut stored = Vec::new();
@@ -266,27 +274,27 @@ impl Entry for PeopleAddress {
     }
 
     fn show(&self, id: ContactEntryId, primary: bool) -> Option<ContactAddress> {
-        let mut row = ContactAddress {
+        let mut row = without_empty_parts(ContactAddress {
             id: None,
             kind: people_kind(self.kind.clone(), self.formatted_type.clone()),
             formatted: self.formatted_value.clone(),
-            street: self
-                .street_address
-                .as_deref()
-                .map(|street| street.lines().map(ToString::to_string).collect())
-                .unwrap_or_default(),
+            street: [&self.po_box, &self.extended_address, &self.street_address]
+                .into_iter()
+                .flat_map(|member| lines(member.as_deref()))
+                .map(ToString::to_string)
+                .collect(),
             locality: self.city.clone(),
             region: self.region.clone(),
             postal_code: self.postal_code.clone(),
             country: self.country.clone(),
             is_primary: primary,
-        };
+        });
         row.id = Some(address_id(id, &row));
         Some(row)
     }
 
     fn new(row: &ContactAddress) -> Self {
-        let row = row.clone();
+        let row = without_empty_parts(row.clone());
         Self {
             formatted_value: row.formatted,
             street_address: (!row.street.is_empty()).then(|| row.street.join("\n")),
@@ -303,7 +311,6 @@ impl Entry for PeopleAddress {
         let change = AddressChange::between(old, new);
         let Self {
             formatted_value,
-            street_address,
             city,
             region,
             postal_code,
@@ -314,31 +321,34 @@ impl Entry for PeopleAddress {
         // People composes the text again from the parts when there is none.
         self.formatted_value = formatted_value;
         if change.street {
-            self.street_address = street_address;
+            place(self, &new.street);
         }
         self.city = city;
         self.region = region;
         self.postal_code = postal_code;
         self.country = country;
         self.kind = kind;
-        // The user was not shown these as parts, so they stay beside a
-        // correction, and go when the place they are in does.
-        for (stale, member) in [
-            (change.country, "countryCode"),
-            (change.locality, "poBox"),
-            (
-                change.street && !share_a_word(&old.street, &new.street),
-                "extendedAddress",
-            ),
-        ] {
-            if stale {
-                self.extra.remove(member);
-            }
+        if change.country {
+            self.extra.remove("countryCode");
         }
     }
 
     fn settle(row: &ContactAddress) -> ContactAddress {
-        settled(row)
+        let mut row = settled(&without_empty_parts(row.clone()));
+        // The shared rule keeps the text of an address left without parts. A
+        // user who emptied them all expects the address gone, not its old text.
+        if !has_parts(&row)
+            && let (Some(id), Some(formatted)) = (&row.id, &row.formatted)
+            && id.observed(1, &[formatted]) == Some(true)
+            && !shows_what_was_read(id, &row)
+        {
+            row.formatted = None;
+        }
+        row
+    }
+
+    fn is_blank(row: &ContactAddress) -> bool {
+        !has_parts(row) && row.formatted.as_deref().is_none_or(str::is_empty)
     }
 
     fn is_primary(row: &ContactAddress) -> bool {
@@ -346,17 +356,82 @@ impl Entry for PeopleAddress {
     }
 }
 
-/// Whether one street can be a correction of the other.
-fn share_a_word(old: &[String], new: &[String]) -> bool {
-    let words = |lines: &[String]| {
-        lines
-            .iter()
-            .flat_map(|line| line.split_whitespace())
-            .map(str::to_lowercase)
-            .collect::<Vec<_>>()
+/// The lines a member of the street shows. An empty one says nothing, and
+/// could not be told from the end of the member before it.
+fn lines(text: Option<&str>) -> impl Iterator<Item = &str> {
+    text.unwrap_or_default()
+        .lines()
+        .filter(|line| !line.is_empty())
+}
+
+/// The address with one spelling for a part that holds nothing, so that a
+/// form's empty box is no change of an absent part.
+fn without_empty_parts(mut row: ContactAddress) -> ContactAddress {
+    for part in [
+        &mut row.formatted,
+        &mut row.locality,
+        &mut row.region,
+        &mut row.postal_code,
+        &mut row.country,
+    ] {
+        part.take_if(|part| part.is_empty());
+    }
+    row.street.retain(|line| !line.is_empty());
+    row
+}
+
+fn has_parts(row: &ContactAddress) -> bool {
+    let filled = |part: &Option<String>| part.as_deref().is_some_and(|part| !part.is_empty());
+    row.street.iter().any(|line| !line.is_empty())
+        || [&row.locality, &row.region, &row.postal_code, &row.country]
+            .into_iter()
+            .any(filled)
+}
+
+/// Whether the address is spelled as it was when `id` was read.
+fn shows_what_was_read(id: &ContactEntryId, row: &ContactAddress) -> bool {
+    let now = address_id(ContactEntryId::new(&[]), row);
+    let seen = |id: &ContactEntryId| {
+        id.as_str()
+            .split_once('-')
+            .map(|(_, seen)| seen.to_string())
     };
-    let old = words(old);
-    words(new).iter().any(|word| old.contains(word))
+    seen(id) == seen(&now)
+}
+
+/// Put the new street lines into the po box, extended address and street the
+/// old ones came from. The reader shows the three in that order, as CardDAV
+/// does, so where the lines no longer follow it they all go into the street.
+fn place(address: &mut PeopleAddress, new: &[String]) {
+    const STREET: usize = 2;
+    let members = [
+        &mut address.po_box,
+        &mut address.extended_address,
+        &mut address.street_address,
+    ];
+    let (from, old): (Vec<_>, Vec<_>) = members
+        .iter()
+        .enumerate()
+        .flat_map(|(at, member)| lines(member.as_deref()).map(move |line| (at, line.to_string())))
+        .unzip();
+    let mut to = pair_lines(&old, new)
+        .into_iter()
+        .map(|pair| pair.map_or(STREET, |index| from[index]))
+        .collect::<Vec<_>>();
+    if !to.is_sorted() {
+        to.fill(STREET);
+    }
+    for (at, member) in members.into_iter().enumerate() {
+        let placed = to
+            .iter()
+            .zip(new)
+            .filter(|(to, _)| **to == at)
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>();
+        if !lines(member.as_deref()).eq(placed.iter().copied()) {
+            *member = Some(placed.join("\n")).filter(|text| !text.is_empty());
+        }
+    }
 }
 
 impl Entry for Organization {
@@ -373,33 +448,49 @@ impl Entry for Organization {
     fn show(&self, id: ContactEntryId, _primary: bool) -> Option<ContactOrganization> {
         Some(ContactOrganization {
             id: Some(id),
-            name: self.name.clone()?,
-            title: self.title.clone(),
+            // A job can have a title alone.
+            name: self.name.clone().unwrap_or_default(),
+            title: filled(self.title.as_deref()),
         })
     }
 
     fn new(row: &ContactOrganization) -> Self {
         Self {
-            name: Some(row.name.clone()),
-            title: row.title.clone(),
+            name: filled(Some(&row.name)),
+            title: filled(row.title.as_deref()),
             ..Self::default()
         }
     }
 
     fn edit(&mut self, old: &ContactOrganization, new: &ContactOrganization) {
+        self.name = filled(Some(&new.name));
         if old.name != new.name {
-            self.name = Some(new.name.clone());
             // They say which company it is, as the name does.
             for member in ["phoneticName", "symbol", "domain"] {
                 self.extra.remove(member);
             }
         }
-        self.title.clone_from(&new.title);
+        self.title = filled(new.title.as_deref());
     }
 
     fn is_primary(_row: &ContactOrganization) -> bool {
         false
     }
+
+    fn settle(row: &ContactOrganization) -> ContactOrganization {
+        ContactOrganization {
+            title: filled(row.title.as_deref()),
+            ..row.clone()
+        }
+    }
+
+    fn is_blank(row: &ContactOrganization) -> bool {
+        row.name.is_empty() && row.title.as_deref().is_none_or(str::is_empty)
+    }
+}
+
+fn filled(text: Option<&str>) -> Option<String> {
+    text.filter(|text| !text.is_empty()).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -527,19 +618,37 @@ mod tests {
                 ("postalCode", "0150"),
             ),
             (
-                |row| row.street = vec!["3 High St".into()],
+                |row| row.street[2] = "3 High St".into(),
                 vec!["formattedValue"],
                 ("streetAddress", "3 High St"),
             ),
             (
                 |row| row.street = vec!["90 River Road".into()],
-                vec!["formattedValue", "extendedAddress"],
+                vec!["formattedValue", "poBox", "extendedAddress"],
                 ("streetAddress", "90 River Road"),
             ),
             (
                 |row| row.locality = Some("Bergen".into()),
-                vec!["formattedValue", "poBox"],
+                vec!["formattedValue"],
                 ("city", "Bergen"),
+            ),
+            (
+                |row| row.street[1] = "Suite 5".into(),
+                vec!["formattedValue"],
+                ("extendedAddress", "Suite 5"),
+            ),
+            (
+                |row| {
+                    row.street.remove(1);
+                },
+                vec!["formattedValue", "extendedAddress"],
+                ("poBox", "12"),
+            ),
+            // Shown again in the order the user gave them.
+            (
+                |row| row.street.swap(1, 2),
+                vec!["formattedValue", "poBox", "extendedAddress"],
+                ("streetAddress", "12\n1 High St\nSuite 4"),
             ),
             (
                 |row| row.country = Some("Sweden".into()),
@@ -561,6 +670,61 @@ mod tests {
                 edited::<PeopleAddress>(&stored, |rows| change(&mut rows[0])),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn an_address_shows_every_street_line() {
+        let stored: Vec<PeopleAddress> = serde_json::from_value(json!([{
+            "streetAddress": "1 High St\nFloor 2", "poBox": "12", "extendedAddress": "Suite 4"
+        }]))
+        .expect("entries");
+        let rows = shown("people/c1", Some(&stored));
+        assert_eq!(rows[0].street, ["12", "Suite 4", "1 High St", "Floor 2"]);
+
+        // A form can empty a line in place, and the update can be repeated.
+        let mut rows = rows;
+        rows[0].street[1].clear();
+        let mut entries = Some(stored);
+        assert!(patch("people/c1", &mut entries, Some(&rows)));
+        assert_eq!(
+            serde_json::to_value(&entries).expect("json"),
+            json!([{"streetAddress": "1 High St\nFloor 2", "poBox": "12"}])
+        );
+        patch("people/c1", &mut entries, Some(&rows));
+        assert_eq!(
+            serde_json::to_value(&entries).expect("json"),
+            json!([{"streetAddress": "1 High St\nFloor 2", "poBox": "12"}])
+        );
+    }
+
+    /// The last part goes with the text composed of it, and an address that
+    /// was text alone keeps it, whichever way a form spells an empty part.
+    #[test]
+    fn an_emptied_address_is_removed() {
+        let empty = |row: &mut ContactAddress| {
+            row.street = vec![String::new()];
+            row.locality = Some(String::new());
+        };
+        let text = json!([{"formattedValue": "Reception", "type": "work"}]);
+        assert_eq!(
+            edited::<PeopleAddress>(&text, |rows| empty(&mut rows[0])),
+            None
+        );
+        let hidden = json!({"type": "home", "countryCode": "NO"});
+        for part in ["poBox", "city"] {
+            let stored = json!([{"formattedValue": "12", part: "12"}, hidden]);
+            assert_eq!(
+                edited::<PeopleAddress>(&stored, |rows| empty(&mut rows[0])),
+                Some(json!([hidden]))
+            );
+            // The same update again, once it is stored.
+            let entries: Vec<PeopleAddress> = serde_json::from_value(stored).expect("entries");
+            let mut rows = shown("people/c1", Some(&entries));
+            empty(&mut rows[0]);
+            let mut left = serde_json::from_value::<Option<Vec<PeopleAddress>>>(json!([hidden]))
+                .expect("entries");
+            assert!(!patch("people/c1", &mut left, Some(&rows)));
         }
     }
 
@@ -602,6 +766,58 @@ mod tests {
         assert_eq!(
             edited::<Organization>(&stored, |rows| rows[0].name = "Acme Ltd".into()),
             Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_job_can_have_a_title_alone() {
+        let hidden = json!({"name": "", "department": "Payroll"});
+        let stored = json!([{"title": "Clerk", "department": "Sales"}, hidden]);
+        let entries: Vec<Organization> = serde_json::from_value(stored.clone()).expect("entries");
+        let rows = shown("people/c1", Some(&entries));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].title.as_deref()),
+            ("", Some("Clerk"))
+        );
+        let send =
+            |change: fn(&mut Vec<ContactOrganization>)| edited::<Organization>(&stored, change);
+        assert_eq!(send(|_| {}), None);
+        assert_eq!(
+            send(|rows| rows[0].title = Some("Manager".into())),
+            Some(json!([{"title": "Manager", "department": "Sales"}, hidden]))
+        );
+        assert_eq!(
+            send(|rows| rows[0].name = "Acme".into()),
+            Some(json!([{"name": "Acme", "title": "Clerk", "department": "Sales"}, hidden]))
+        );
+        // A form's empty box is an absent title, and no empty name is written.
+        let named = json!([{"name": "Acme"}]);
+        assert_eq!(
+            edited::<Organization>(&named, |rows| rows[0].title = Some(String::new())),
+            None
+        );
+        assert_eq!(
+            edited::<Organization>(&json!([{"name": "", "title": "Clerk"}]), |rows| {
+                rows[0].title = Some("Manager".into());
+            }),
+            Some(json!([{"title": "Manager"}]))
+        );
+        // Emptied, it is removed with what it did not show.
+        assert_eq!(
+            send(|rows| rows[0].title = Some(String::new())),
+            Some(json!([hidden]))
+        );
+        let row = |name: &str, title: &str| ContactOrganization {
+            id: None,
+            name: name.into(),
+            title: Some(title.into()),
+        };
+        let new: Vec<Organization> =
+            created(&[row("", "Clerk"), row("", ""), row("Acme", "")]).expect("rows");
+        assert_eq!(
+            serde_json::to_value(new).expect("json"),
+            json!([{"title": "Clerk"}, {"name": "Acme"}])
         );
     }
 }

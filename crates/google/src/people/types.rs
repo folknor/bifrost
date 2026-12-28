@@ -96,6 +96,8 @@ pub(crate) struct Name {
     pub(crate) given_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) family_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<FieldMetadata>,
     #[serde(flatten)]
     pub(crate) extra: Map<String, Value>,
 }
@@ -141,6 +143,10 @@ pub(crate) struct PhoneNumber {
 pub(crate) struct PeopleAddress {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) formatted_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) po_box: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) extended_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) street_address: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,10 +228,19 @@ pub(crate) struct Photo {
     pub(crate) metadata: Option<FieldMetadata>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Biography {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) content_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<FieldMetadata>,
+    /// What the shared contact does not show, kept because an update replaces
+    /// the whole array.
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

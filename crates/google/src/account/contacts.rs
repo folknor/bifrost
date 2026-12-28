@@ -16,6 +16,8 @@ use serde_json::Value;
 
 mod entries;
 mod name;
+mod note;
+mod source;
 
 use crate::client::GmailClient;
 use crate::people::api::{
@@ -1071,11 +1073,7 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
         phones: entries::shown(&native, person.phone_numbers.as_deref()),
         organizations: entries::shown(&native, person.organizations.as_deref()),
         addresses: entries::shown(&native, person.addresses.as_deref()),
-        notes: person
-            .biographies
-            .unwrap_or_default()
-            .into_iter()
-            .find_map(|bio| bio.value),
+        notes: note::shown(person.biographies.as_deref()).map(str::to_owned),
         photo_url: contact_photo_url(person.photos.unwrap_or_default()),
         // People serves photos only as URLs; the bytes are never fetched.
         photo: bifrost_types::ContactPhotoState::NotRead,
@@ -1129,11 +1127,11 @@ fn person_from_create(contact: &ContactCreate) -> Person {
         organizations: entries::created(&contact.organizations),
         addresses: entries::created(&contact.addresses),
         photos: None,
-        biographies: contact.notes.as_ref().map(|notes| {
-            vec![Biography {
-                value: Some(notes.clone()),
-            }]
-        }),
+        biographies: contact
+            .notes
+            .as_deref()
+            .and_then(note::whole)
+            .map(|note| vec![note]),
         memberships: contact_group_filter(contact.address_book_id.as_ref()).map(|group| {
             vec![Membership {
                 contact_group_membership: Some(ContactGroupMembership {
@@ -1169,13 +1167,10 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
         patch.organizations.as_deref(),
     );
     let addresses = entries::patch(&owner, &mut person.addresses, patch.addresses.as_deref());
-    if let Some(notes) = &patch.notes {
-        person.biographies = notes.as_ref().map(|notes| {
-            vec![Biography {
-                value: Some(notes.clone()),
-            }]
-        });
-    }
+    let notes = patch
+        .notes
+        .as_ref()
+        .is_some_and(|new| note::patch(&mut person.biographies, new.as_deref()));
     // What is not written stays out of the body: it holds a linked profile's
     // entries as well.
     if !emails {
@@ -1190,7 +1185,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
     if !addresses {
         person.addresses = None;
     }
-    if patch.notes.is_none() {
+    if !notes {
         person.biographies = None;
     }
     field_mask([
@@ -1199,7 +1194,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
         phones,
         organizations,
         addresses,
-        patch.notes.is_some(),
+        notes,
     ])
 }
 
@@ -1910,6 +1905,7 @@ mod tests {
                 display_name: Some("Ada Lovelace".to_string()),
                 given_name: None,
                 family_name: None,
+                metadata: None,
                 extra: serde_json::Map::new(),
             }]),
             email_addresses: Some(vec![
@@ -1967,6 +1963,7 @@ mod tests {
             }]),
             biographies: Some(vec![Biography {
                 value: Some("notes".to_string()),
+                ..Biography::default()
             }]),
             memberships: None,
         };
@@ -2020,9 +2017,11 @@ mod tests {
                 country: Some("UK".to_string()),
                 is_primary: false,
             }],
+            notes: Some(String::new()),
             ..ContactCreate::default()
         });
 
+        assert!(payload.biographies.is_none());
         let name = &payload.names.unwrap()[0];
         assert_eq!(name.display_name.as_deref(), None);
         assert_eq!(name.given_name.as_deref(), Some("Ada"));
@@ -2240,7 +2239,8 @@ mod tests {
             "emailAddresses": [{"value": "a@x", "displayName": "Accounts"}],
             "phoneNumbers": [{"value": "1", "canonicalForm": "+1"}],
             "organizations": [{"name": "Acme", "department": "Payroll"}],
-            "addresses": [{"formattedValue": "Oslo", "poBox": "1"}]
+            "addresses": [{"formattedValue": "Oslo", "poBox": "1"}],
+            "biographies": [{"value": "<b>Met</b>", "contentType": "TEXT_HTML"}]
         }))
         .expect("person");
         let mut card = contact_from_person(person.clone(), ContactCorpus::Main);
@@ -2249,6 +2249,7 @@ mod tests {
             phones: Some(card.phones.clone()),
             organizations: Some(card.organizations.clone()),
             addresses: Some(card.addresses.clone()),
+            notes: Some(card.notes.clone()),
             ..ContactPatch::default()
         };
         assert_eq!(
@@ -2291,6 +2292,7 @@ mod tests {
             etag: Some("etag".to_string()),
             biographies: Some(vec![Biography {
                 value: Some("notes".to_string()),
+                ..Biography::default()
             }]),
             ..Person::default()
         };
@@ -3011,6 +3013,7 @@ mod tests {
                 display_name: Some("No Email".to_string()),
                 given_name: None,
                 family_name: None,
+                metadata: None,
                 extra: serde_json::Map::new(),
             }]),
             ..Person::default()
@@ -3022,6 +3025,7 @@ mod tests {
                 display_name: Some("Ada Lovelace".to_string()),
                 given_name: None,
                 family_name: None,
+                metadata: None,
                 extra: serde_json::Map::new(),
             }]),
             email_addresses: Some(vec![

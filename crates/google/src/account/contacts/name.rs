@@ -10,7 +10,8 @@
 use bifrost_types::contact::name::{NameEdit, NamePart, NamePartKind, edit};
 use serde_json::{Map, Value};
 
-use crate::people::types::Name;
+use super::source::{self, is_own, is_primary};
+use crate::people::types::{FieldMetadata, Name};
 
 /// The slots of a People name, each with the member that spells its sound.
 const SLOTS: [(&str, &str, NamePartKind); 5] = [
@@ -51,21 +52,7 @@ pub(super) fn shown_in_directory(names: Option<&[Name]>) -> Option<&str> {
 }
 
 fn pick(names: Option<&[Name]>) -> Option<&Name> {
-    names
-        .unwrap_or_default()
-        .iter()
-        .filter(|name| is_own(name) && has_display(name))
-        // The source id settles two CONTACT sources the same way on every
-        // read, so the name edited is the one the user was shown.
-        .min_by_key(|name| {
-            let name = *name;
-            (
-                source(name, "type").is_none(),
-                !is_primary(name),
-                source(name, "id").unwrap_or_default(),
-            )
-        })
-        .or_else(|| primary(names))
+    source::own(names, metadata, has_display).or_else(|| primary(names))
 }
 
 fn primary(names: Option<&[Name]>) -> Option<&Name> {
@@ -74,10 +61,12 @@ fn primary(names: Option<&[Name]>) -> Option<&Name> {
         .iter()
         .filter(|name| has_display(name));
     let first = names.next()?;
-    if is_primary(first) {
+    if is_primary(metadata(first)) {
         return Some(first);
     }
-    names.find(|name| is_primary(name)).or(Some(first))
+    names
+        .find(|name| is_primary(metadata(name)))
+        .or(Some(first))
 }
 
 fn has_display(name: &Name) -> bool {
@@ -86,25 +75,8 @@ fn has_display(name: &Name) -> bool {
         .is_some_and(|name| !name.trim().is_empty())
 }
 
-/// Whether the name is the saved contact's rather than a profile's.
-fn is_own(name: &Name) -> bool {
-    source(name, "type").is_none_or(|kind| kind == "CONTACT")
-}
-
-fn source<'a>(name: &'a Name, member: &str) -> Option<&'a str> {
-    name.extra
-        .get("metadata")?
-        .get("source")?
-        .get(member)?
-        .as_str()
-}
-
-fn is_primary(name: &Name) -> bool {
-    name.extra
-        .get("metadata")
-        .and_then(|metadata| metadata.get("primary"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+fn metadata(name: &Name) -> Option<&FieldMetadata> {
+    name.metadata.as_ref()
 }
 
 /// An undivided name, or none when it is blank.
@@ -113,6 +85,7 @@ pub(super) fn whole(display_name: &str) -> Option<Name> {
         display_name: None,
         given_name: Some(display_name.to_string()),
         family_name: None,
+        metadata: None,
         extra: Map::new(),
     })
 }
@@ -122,7 +95,11 @@ pub(super) fn whole(display_name: &str) -> Option<Name> {
 /// <https://developers.google.com/people/api/rest/v1/people/updateContact>
 pub(super) fn patch(names: Option<&[Name]>, new: Option<&str>) -> NamePatch {
     let Some(replacement) = new.and_then(whole) else {
-        return if names.unwrap_or_default().iter().any(is_own) {
+        return if names
+            .unwrap_or_default()
+            .iter()
+            .any(|name| is_own(metadata(name)))
+        {
             NamePatch::Clear
         } else {
             NamePatch::Unchanged
@@ -136,7 +113,7 @@ pub(super) fn patch(names: Option<&[Name]>, new: Option<&str>) -> NamePatch {
         return NamePatch::Unchanged;
     }
     let renamed = stored
-        .filter(|name| is_own(name))
+        .filter(|name| is_own(metadata(name)))
         .and_then(|name| rename(name, new));
     NamePatch::Set(Box::new(renamed.unwrap_or(replacement)))
 }
@@ -154,8 +131,9 @@ fn rename(stored: &Name, new: &str) -> Option<Name> {
     };
     let mut name = stored.clone();
     name.display_name = None;
-    // Composed by People, about the entry, or free text of the old name.
-    for member in ["displayNameLastFirst", "unstructuredName", "metadata"] {
+    name.metadata = None;
+    // Composed by People, or free text of the old name.
+    for member in ["displayNameLastFirst", "unstructuredName"] {
         name.extra.remove(member);
     }
     // Spacing the user corrected can sit inside a part.
