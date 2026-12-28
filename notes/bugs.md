@@ -586,5 +586,224 @@ client replacing flags from a view without the marker.
 empty, without trimming, while the writer, JMAP and Google count a name of only
 spaces as no name. A card with a blank FN and `N:Doe;Jane;;;` shows a blank name
 instead of "Jane Doe", and a form that sends the blank name back clears N, so
-the stored name is lost. It takes a server or client that writes a blank FN
-beside a filled N.
+the stored name is lost: `vcard_from_patch` reads an all-space name as a clear,
+not as the name the card shows, so this save writes although the user edited
+nothing. Reading such an FN as absent fixes both. It takes a server or client
+that writes a blank FN beside a filled N.
+
+## BUG-1247 - A Google contact list may hide emails and phones past the hundredth
+
+**Reported by:** the contact list edit work (spar finding). Read from the
+documentation and the code.
+
+People's `Person` schema says that for `people.connections.list` and
+`otherContacts.list` the email addresses, and the phone numbers, are limited to
+100. `page_from_people` and `contact_from_person`
+(`crates/google/src/account/contacts.rs`) report no truncation. An update reads
+the whole person, and a row missing from the submitted list is a removal, so a
+form that edits a list it got from a listing and sends it back removes the
+entries it never saw. It takes a contact with more than 100 emails or phones. A
+fix could re-read a person whose listed count is at the limit. Whether another
+read returns the rest was not checked.
+
+## BUG-1252 - CardDAV does not read the detailed address parts of RFC 9554
+
+**Reported by:** the contact list edit work (lateral). Read from code.
+
+`address_from_adr` (`crates/carddav/src/vcard.rs`) reads the first seven ADR
+components only. RFC 9554 section 2.1 adds room, apartment, street number and
+name, building, block, district and others after the country, and tells readers
+to ignore the plain street when they are there. A card that leaves the plain
+street empty shows an address without a street, and one that fills both shows
+the plain one. An edit of the street removes the new parts. It takes a server
+or client that writes them.
+
+## BUG-1253 - CardDAV shows alternative representations of one value as separate rows
+
+**Reported by:** the contact list edit work (lateral). Read from code.
+
+Lines that share an ALTID are one property (RFC 6350 section 5.4), but each
+EMAIL, TEL or ADR line becomes a row, so a translated address shows twice, and
+editing one leaves the other spelling the old value. The crate reads no ALTID.
+It takes a card with ALTID on one of these properties.
+
+## BUG-1254 - A contact can carry several primary entries, which JMAP refuses and Google sends
+
+**Reported by:** the contact list edit work (scout and lateral). Read from code.
+
+`mark_lowest_preference_primary` (`crates/carddav/src/vcard.rs`) marks every
+EMAIL, TEL or ADR line that shares the lowest PREF, and each TYPE=PREF line is
+primary too. JMAP refuses a create or update with competing primaries, so
+copying such a card from CardDAV to JMAP fails. Google sends each as
+`sourcePrimary` (`created` and `patch` in
+`crates/google/src/account/contacts/entries.rs`), though People documents at
+most one to a source. Its answer is unverified. A reader that reports one
+primary is the natural fix. The writer must then keep the other lines' stored
+preference. It takes a card with two equally preferred lines, or a caller that
+marks two rows.
+
+## BUG-1255 - A new `tel:` URI with parameters is escaped on CardDAV
+
+**Reported by:** the contact list edit work (scout and lateral). Read from code.
+
+`append_phone` (`crates/carddav/src/vcard.rs`) writes a new phone as TEXT, so
+`tel:+1;ext=5` goes out as `TEL:tel:+1\;ext=5`, without `VALUE=uri`. A client
+that reads the value as a URI sees the backslash. An edited line that already
+has `VALUE=uri` is written right (`rewrite_text` in `vcard/entries.rs`). It
+takes copying a contact with such a number to CardDAV.
+
+## BUG-1258 - Repeating a Google contact update can replace two entries and lose their hidden details
+
+**Reported by:** the Google contact reading work (spar finding). Read from code.
+
+When the fields of an update are stored and its photo then fails,
+`fields_then_photo_error` (`crates/google/src/account/contacts.rs`) says the
+whole update can be repeated unless the contact was renamed. An entry's id is
+made from its stored text, so on the repeat the edited rows' ids name nothing.
+If two entries were edited to the same visible row (two jobs both titled Manager
+with no company, different departments), `pair`
+(`crates/types/src/contact/entries.rs`) declines to choose, and both are written
+as new entries without the departments. Emails, phones and addresses behave the
+same. It takes two entries edited to equal text and a failed photo in one
+update.
+
+## BUG-1259 - A Google linked-profile row can be copied into the contact, or make an unchanged list write
+
+**Reported by:** the Google contact reading work (spar findings). Read from code.
+
+Both are in `patch` (`crates/google/src/account/contacts/entries.rs`).
+
+- An id is made from the entry's stored text. If a profile's entry changes
+  between the read and the update, the untouched row's read-only id names
+  nothing, `pair` never matches a read-only entry by value, and the old row is
+  stored as a new entry of the contact. The user did not change it. It takes a
+  profile edit in between and a form that sends that list back.
+  `edit_organizations` (`crates/carddav/src/vcard/jobs.rs`) writes an
+  unresolved row as new in the same way, for a `DERIVED` line that the server
+  changed.
+- The merged rows are compared, so a list sent without a profile's row counts
+  as changed. The contact's own entries go back as they were (or an empty list),
+  the update needs a writable contact and an ETag, and a request is made for no
+  change. Removal of a read-only row is meant to have no effect.
+
+## BUG-1260 - A Google directory card takes the first organization, whichever that is
+
+**Reported by:** the Google contact reading work (scout lateral). Read from code.
+
+`person_to_directory_card` (`crates/google/src/account/contacts.rs`) takes
+company, title and department from `organizations[0]` of the merged person, with
+no regard to `primary` or `current`, and People promises no order
+(`contacts/entries.rs` and `contacts/name.rs` both rely on that). A directory
+result can show a former or secondary job. Phones keep People's order too. It
+takes a directory profile with several organizations.
+
+## BUG-1261 - JMAP hides a job title or organization without a company name, and writes an empty one
+
+**Reported by:** the JMAP contact reading and Google contact reading work (scout
+and lateral). Read from code.
+
+`rows` (`crates/jmap/src/sync/contacts/merge.rs`) shows an organization only
+when it has a string `name`, and a title only through the organization its
+`organizationId` names. RFC 9553 allows an organization with only `units`
+(section 2.2.3) and a title naming no organization (section 2.2.5, as in its own
+example, and as a converted vCard can have). Neither shows, so the job title is
+missing. CardDAV, Graph and Google show a title alone as an organization with an
+empty name.
+
+The writers do the reverse with such a row: `organization_object`
+(`sync/contacts.rs`) and `patch_organizations` (`merge.rs`) write an
+`Organization` with `name: ""`, on create, on a new row and on a cleared name.
+Contacts copied from those three providers carry such rows. What a server does
+with the empty name was not checked. A reader fix has to come with a writer that
+writes a title alone as an unlinked `Title`.
+
+## BUG-1262 - JMAP shows each part of an ordered address as its own line, and drops a repeated city or country
+
+**Reported by:** the JMAP contact reading work (spar finding and scout lateral).
+Read from code.
+
+`addresses` (`crates/jmap/src/sync/contacts.rs`) makes every component without a
+field of its own a street line and shows no separator. In an ordered address a
+house number and a street name are then two lines, and a Tokyo block and number
+written "2-7-2" read as "2-7" and "2". With no `full` there is no text form
+either. A text composed from the ordered components would fix the display, but
+`formatted` is compared on edits (`settled`, `Listed::edit`), so a composed one
+has to be told from a stored one.
+
+Separately, `locality`, `region`, `postcode` and `country` show the first
+component of their kind only. A second one is not shown, and clearing the field
+removes them all (`edit_components` in `contacts/merge.rs`).
+`reference/jmap/calendar-contacts.md` "Card projection" states what is shown. It
+takes a card with such components.
+
+## BUG-1263 - A cleared JMAP address can survive with its old text, or empty
+
+**Reported by:** the Google and JMAP contact reading work (spar findings). Read
+from code.
+
+`reference/jmap/calendar-contacts.md` "Editing a contact" says an address
+cleared of everything it showed is removed. Three cases are not
+(`crates/jmap/src/sync/contacts/merge.rs`, `settled` in
+`crates/types/src/contact/entries.rs`):
+
+- A form empties the only part, such as the city, to `None` and sends the old
+  `formatted` text back. `settled` drops that text only while the row still has
+  a part, so `full` stays and the address keeps showing it.
+- The form sends `Some("")` for the emptied part instead. The component is
+  written with an empty value, and the address stays.
+- The stored `components` array also holds a value that is no component.
+  `has_place` counts the array, so what is left shows nothing and remains. It
+  takes a malformed card.
+
+Google handles the first two in its own `settle` and `without_empty_parts`
+(`crates/google/src/account/contacts/entries.rs`).
+
+## BUG-1264 - Removing a JMAP employer deletes a job title the user never saw
+
+**Reported by:** the JMAP contact reading work (spar finding). Read from code.
+
+The removal loop of `patch_organizations`
+(`crates/jmap/src/sync/contacts/merge.rs`) deletes whichever title the
+organization shows at the time of the write. Unlike a title edit it does not
+compare it with the one the row's id observed. Read employer `o` with title
+`t1`, let another client replace `t1` with `t2`, then send the list without `o`:
+`t2` is deleted, where other titles nobody was shown are unlinked and kept. It
+takes an update without `expected_version` and that concurrent change.
+
+## BUG-1265 - CalDAV writes an event update that changes nothing
+
+**Reported by:** the CardDAV unchanged-fields work (lateral). Read from code.
+
+`event_update` (`crates/caldav/src/account.rs`) renders and PUTs without
+comparing with what was fetched, and `patch_changes_content` looks only at which
+fields the patch has. A form that sends every field back writes on every save,
+and a move with unchanged fields becomes a MOVE plus a content write that can
+fail half done. CardDAV no longer does this (`vcard_from_patch` answers `None`),
+and the doc comment calling its own function the twin of one there is stale.
+`patch_to_ical` was not checked for what it does to lines nobody changed, nor
+what a scheduling server does with such a PUT. A skipped write has to answer
+`expected_version` from the fetch, as CardDAV does.
+
+## BUG-1266 - CardDAV refuses an update that sends back a stored value it could not write
+
+**Reported by:** the CardDAV unchanged-fields work (spar finding). Read from
+code.
+
+`check_patch` (`crates/carddav/src/vcard.rs`) encodes every field of the patch
+before the card is fetched, so a control character in a stored value, such as a
+quoted-printable `=01` in a NOTE, TITLE or EMAIL, refuses the whole save, also
+when the user edited another field and the value would have been left alone.
+`contact_update` promises refusal before any I/O and only the fetch shows that
+the value is unchanged, so the two have to be weighed. It takes an old card with
+such a character and a form that sends every field.
+
+## BUG-1267 - A CardDAV TITLE ahead of its ORG shows as a separate job
+
+**Reported by:** the CardDAV unchanged-fields work (spar finding). Read from
+code.
+
+`Jobs::read` (`crates/carddav/src/vcard/jobs.rs`) gives an ORG only a title that
+comes after it, so `TITLE:Engineer` followed by `ORG:Acme` shows one
+organization without a name and one without a title. vCard gives the order of
+properties no meaning. The writer reads cards through the same function. It
+takes a server or client that writes TITLE first; how many do was not checked.

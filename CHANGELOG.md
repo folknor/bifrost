@@ -42,10 +42,24 @@ runtime. Internal work stays in the git history.
 - Renaming a contact also updates the structured name other clients show and
   sort by, and clearing the name clears it. A name of only spaces counts as no
   name.
+- Saving a contact nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save in place with an `expected_version`
+  is a `ConcurrencyConflict` when the server's version differs, and
+  `Unsupported` when the server states no strong one.
+- Editing an organization or job title keeps the labels, languages and empty
+  company or department parts that other clients stored with it. Organizations
+  have an `id` now: keep it on the rows you send back.
+- Changing or clearing the note leaves the contact's other notes, so an earlier
+  one can show after a clear. Unchanged notes and photos are left alone.
 
 ### bifrost-jmap
 
 - A contact whose card states its name only in parts shows that name.
+- A contact with a district, a separator or an unknown part in an address no
+  longer fails to read, nor the whole list or search page with it. A part
+  without a field of its own shows as a street line.
+- A role, such as leading a project, no longer shows as the job title, and
+  editing the job title no longer overwrites it.
 - Editing a contact keeps extra job titles, notes and media, including photos
   stored as blobs. Clearing a note or photo URL removes only the one shown.
 - Contact edits skip unchanged fields. Except for a move alone, they read
@@ -181,6 +195,17 @@ runtime. Internal work stays in the git history.
 
 - A contact shows the name you saved for it, not one from the person's Google
   profile, in whatever order Google sends them.
+- A contact's `notes` is the note you saved, not text from the person's Google
+  profile. An unchanged note is left alone, and correcting a word in a formatted
+  (HTML) note keeps the formatting.
+- A job title without a company shows as an organization with an empty name.
+  An organization sent with neither is removed.
+- A PO box and an extended address, such as a suite, show as lines of an
+  address's `street` before the street itself, and an edit keeps each in its
+  place. An address sent with nothing in it is removed.
+- Read Google contacts again before editing them. A note, job or address read
+  by an earlier version can hold a profile's text or miss these lines, and
+  sending it back stores that.
 - An error about one event names that event as its scope instead of the whole
   calendar.
 

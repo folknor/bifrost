@@ -305,6 +305,24 @@ Not defects.
   already tells a kept start from a moved one (`keeps_start`), and each
   provider would need the same test.
 
+- **Give the shared organization a company and a list of units.**
+  `ContactOrganization.name` joins the components of a vCard ORG with `;`, so an
+  edit cannot tell the company from a department, nor a literal semicolon from a
+  separator, and `rename` (`crates/carddav/src/vcard/jobs.rs`) has to guess which
+  component a changed text belongs to. JMAP has units and Google a department of
+  their own.
+- **Give the shared note an id, as list rows have.** `notes` is one text, so a
+  form cannot tell which note it shows. CardDAV and JMAP edit only that one: a
+  clear sent twice without `expected_version` removes the next note too, and one
+  another client added in between is removed instead of the one the user saw. A
+  vCard note marked `DERIVED` refuses a clear with no sign of that on the read.
+- **Share the street-line placement rule.** `edit_street`
+  (`crates/carddav/src/vcard/entries.rs`) and `place`
+  (`crates/google/src/account/contacts/entries.rs`) state one rule twice: a
+  paired line keeps its member, another goes to the street, and all go to the
+  street when the order breaks. It belongs beside `pair_lines`
+  (`crates/types/src/contact/entries.rs`).
+
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
@@ -313,6 +331,11 @@ Narrow edge cases, audits with no known defect, and design work.
   `contact_search_criteria` (`crates/carddav/src/account.rs`) two doc comments
   run together, both opening "The digest a `contact_search` page cursor is bound
   to". The first omits the candidate plan; merge them.
+
+- **Stale citation in the CardDAV reference.** `reference/carddav.md` "Contact
+  doors" names `partition_hydrated_vcards` as what sends an unreadable card to
+  `failed_ids`. That function is test-only; the listing goes through dav-core's
+  `hydrated_page`.
 
 - **Some tests outside bifrost-net read the host trust store.**
   `net_local_hold_paces_without_recording_an_engine_hold`
