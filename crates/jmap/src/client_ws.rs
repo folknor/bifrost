@@ -696,6 +696,7 @@ impl Client {
         // same session URL. Only Host includes brackets and a non-default port.
         let net = self.transport().websocket_net();
         let tcp = net.connect_tunnel(parsed.as_str()).await.map_err(|e| {
+            // Net says so of a connection that ended below the proxy's TLS too.
             if e.kind() == std::io::ErrorKind::TimedOut {
                 upgrade_timeout()
             } else {
@@ -712,7 +713,13 @@ impl Client {
                 connector
                     .connect(host.trim_matches(['[', ']']), tcp)
                     .await
-                    .map_err(crate::Error::from_tls)?,
+                    .map_err(|e| {
+                        if e.is_timeout() {
+                            upgrade_timeout()
+                        } else {
+                            crate::Error::from_tls(e)
+                        }
+                    })?,
             )
         } else {
             tcp
@@ -747,6 +754,9 @@ impl Client {
                 return Err(crate::Error::from_subprotocol(
                     "invalid WebSocket subprotocol",
                 ));
+            }
+            Err(straumr_ws::Error::Io(e)) if bifrost_net::tls::is_timeout(&e) => {
+                return Err(upgrade_timeout());
             }
             Err(error) => return Err(crate::Error::WebSocketHandshake(error)),
         };
@@ -2258,6 +2268,108 @@ mod tests {
             error,
             crate::Error::WebSocketSetup(crate::WebSocketSetupError::Tls(_))
         ));
+    }
+
+    /// The system gives up on the connection. Whatever phase that ends, it is
+    /// the timeout that the client's own limit would report.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_timed_out_is_an_upgrade_timeout_in_every_phase() {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+        use std::io::ErrorKind::{ConnectionReset, TimedOut};
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        struct Broken(std::io::ErrorKind);
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Err(self.0.into()))
+            }
+        }
+        impl AsyncWrite for Broken {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for (phase, url, proxy, kind, expected) in [
+            ("upgrade", "ws://jmap.invalid/ws", "", TimedOut, "timeout"),
+            (
+                "origin TLS",
+                "wss://jmap.invalid/ws",
+                "",
+                TimedOut,
+                "timeout",
+            ),
+            (
+                "proxy TLS",
+                "wss://jmap.invalid/ws",
+                "https://proxy.invalid",
+                TimedOut,
+                "timeout",
+            ),
+            (
+                "CONNECT",
+                "wss://jmap.invalid/ws",
+                "http://proxy.invalid",
+                TimedOut,
+                "timeout",
+            ),
+            (
+                "upgrade reset",
+                "ws://jmap.invalid/ws",
+                "",
+                ConnectionReset,
+                "websocket_handshake",
+            ),
+            (
+                "origin TLS reset",
+                "wss://jmap.invalid/ws",
+                "",
+                ConnectionReset,
+                "tls",
+            ),
+        ] {
+            let script = ScriptedDispatch::new([]);
+            script.push_upgrade_stream(Broken(kind));
+            let mut config = bifrost_net::NetConfig::default();
+            // No certificate arrives. This leaves the roots of the host unread.
+            config.dangerous_accept_invalid_certs = true;
+            let mut proxies = bifrost_net::proxy::ProxyConfig::default();
+            proxies.https = proxy.into();
+            config.proxy = Some(proxies);
+            let client = client_with_websocket_url(
+                url,
+                crate::client::Authorization::Basic("dTpw".into()),
+                Some(scripted_net(&script, config)),
+            );
+            let error = client.connect_ws().await.err().expect(phase);
+            assert_eq!(upgrade_error_kind(&error), expected, "{phase}: {error:?}");
+            if let crate::Error::Transport(error) = &error {
+                assert!(matches!(
+                    error.net(),
+                    Some(bifrost_net::Error::Timeout {
+                        transmission_state: bifrost_net::TransmissionState::Unsent
+                    })
+                ));
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -12,15 +12,12 @@ use straumr_http::{
     Client, Config, Connector, ErrorKind, IdlePool, LimitKind, LocalKind, NonZeroDuration,
     ProtocolPolicy, TlsPolicy,
 };
-use straumr_proxy::{HttpConnector, Proxy, ProxyConnector, Resolver};
+use straumr_proxy::{HttpConnector, Network, Proxy, ProxyConnector, Resolver, SystemNetwork};
 
 use crate::{
     ByteStream, Error, NetConfig, TransmissionState, proxy::Route, tls::TlsConnector,
     upload::UploadBody,
 };
-
-// Match RequestDeadline's far future: a limit so late that it never decides.
-const DRIVER_HORIZON: Duration = Duration::from_secs(30 * 365 * 24 * 3600);
 
 pub(crate) struct Request {
     pub client: Client,
@@ -36,6 +33,8 @@ pub(crate) type Response = http::Response<ByteStream>;
 pub(crate) struct Clients {
     config: Config,
     tls: TlsPolicy,
+    /// What dials the proxies. Tests put a scripted one here.
+    network: Arc<dyn Network>,
     direct: Client,
     // Pool by actual proxy, including its credentials. A PAC result may
     // differ even for two paths at the same origin.
@@ -73,7 +72,7 @@ impl Clients {
         let positive = |setting, time| {
             NonZeroDuration::new(time).ok_or_else(|| invalid(format!("{setting} must not be zero")))
         };
-        let connect_timeout = net.connect_timeout.unwrap_or(DRIVER_HORIZON);
+        let connect_timeout = net.connect_timeout.unwrap_or(Duration::MAX);
         // Without PINGs there is no answer to wait for, so any timeout will do.
         let (ping_interval, ping_timeout) =
             match NonZeroDuration::new(net.http2_keep_alive_interval) {
@@ -84,10 +83,7 @@ impl Clients {
                 None => (NonZeroDuration::MAX, NonZeroDuration::MAX),
             };
         let config = Config {
-            connector: Arc::new(Dial {
-                proxy: None,
-                tls: tls.clone(),
-            }),
+            connector: Arc::new(straumr_http::Direct(tls.clone())),
             // Cleartext stays HTTP/1.1. HTTP/2 there would be prior knowledge.
             protocol: ProtocolPolicy::NegotiateHttp2OverTls,
             redirects: straumr_http::Redirect::Manual,
@@ -96,10 +92,12 @@ impl Clients {
             // exchange enforces its own limits while delivering each chunk.
             wire_limit: straumr_http::WireBytes(u64::MAX),
             decoded_limit: straumr_http::DecodedBytes(u64::MAX),
-            head_timeout: DRIVER_HORIZON,
-            idle_timeout: DRIVER_HORIZON,
-            total_timeout: DRIVER_HORIZON,
-            connect_timeout: positive("connect_timeout", connect_timeout.min(DRIVER_HORIZON))?,
+            // Off, since net times headers and body reads itself. A request
+            // brings what is left of its own total.
+            head_timeout: Duration::MAX,
+            idle_timeout: Duration::MAX,
+            total_timeout: Duration::MAX,
+            connect_timeout: positive("connect_timeout", connect_timeout)?,
             tcp_keepalive: net.tcp_keepalive,
             ping_interval,
             ping_timeout,
@@ -119,6 +117,7 @@ impl Clients {
         Ok(Self {
             config,
             tls,
+            network: Arc::new(SystemNetwork),
             direct,
             pools: Mutex::default(),
         })
@@ -146,8 +145,9 @@ impl Clients {
         }
         let mut config = self.config.clone();
         config.connector = Arc::new(Dial {
-            proxy: Some(route.proxy.clone()),
+            proxy: route.proxy.clone(),
             tls: self.tls.clone(),
+            network: Arc::clone(&self.network),
         });
         let client = Client::tokio(config);
         // A forward exchange always closes. Never cache a caller's
@@ -164,28 +164,29 @@ impl Clients {
 }
 
 struct Dial {
-    proxy: Option<Proxy>,
+    proxy: Proxy,
     tls: TlsPolicy,
+    network: Arc<dyn Network>,
 }
 
 impl Connector for Dial {
     fn connect(&self, target: straumr_http::Target) -> straumr_http::Connect<'_> {
         Box::pin(async move {
-            match &self.proxy {
-                Some(proxy) => proxied(proxy, &self.tls).connect(target).await,
-                None => straumr_http::Direct(self.tls.clone()).connect(target).await,
-            }
+            proxied(&self.proxy, &self.tls, &self.network)
+                .connect(target)
+                .await
         })
     }
 }
 
-fn proxied(proxy: &Proxy, tls: &TlsPolicy) -> HttpConnector {
+fn proxied(proxy: &Proxy, tls: &TlsPolicy, network: &Arc<dyn Network>) -> HttpConnector {
     // A fresh connector has no second password latch or backoff.
     // The HTTP deadline bounds setup.
     let routes = ProxyConnector::new(Resolver::routes(vec![straumr_proxy::Route::Proxy(
         proxy.clone(),
     )]))
-    .with_timeout(DRIVER_HORIZON)
+    .with_network(Arc::clone(network))
+    .with_timeout(Duration::MAX)
     .with_proxy_tls(tls.clone())
     .with_origin_tls(tls.clone());
     // The proxy connector normally consumes a forward 407 as a login error.
@@ -246,7 +247,7 @@ impl Request {
             request.expect_continue = true;
         }
         request.headers = self.headers;
-        request.timeout = self.timeout.map(|timeout| timeout.min(DRIVER_HORIZON));
+        request.timeout = self.timeout;
         if let Some(body) = self.body {
             request.body = straumr_http::Body::tokio(body, Some(length));
         }
@@ -456,6 +457,9 @@ mod tests {
     fn account(transport: straumr_http::Result<Transport>) -> crate::AccountNet {
         let mut config = NetConfig::new();
         config.proxy = Some(Default::default());
+        // No TLS runs here. This keeps the roots of the host, which it may
+        // not have, from being read.
+        config.dangerous_accept_invalid_certs = true;
         let mut net = Net::new(config).unwrap();
         let clients = &mut Arc::get_mut(&mut net.inner).unwrap().clients;
         let mut config = clients.config.clone();
@@ -609,15 +613,99 @@ mod tests {
         ));
     }
 
-    // The option itself needs a socket to observe, and is tested in straumr.
-    // Its connector shows in Debug what it was asked for.
-    #[test]
-    fn the_proxy_connector_is_asked_to_return_forward_refusals() {
-        let proxy = Proxy::parse("http://user:pass@proxy.test:8080").unwrap();
-        let tls = TlsPolicy::disabled();
-        let shown = format!("{:?}", proxied(&proxy, &tls));
-        assert!(shown.contains("forward: true"), "{shown}");
-        assert!(shown.contains("refusals: true"), "{shown}");
+    /// Hands out one stream, for the proxy alone.
+    struct ProxyWire(Mutex<Option<DuplexStream>>);
+
+    impl Network for ProxyWire {
+        fn lookup(&self, _: straumr_proxy::Lookup) -> straumr_proxy::Looking {
+            Box::pin(async { Ok(straumr_proxy::Found::ByName) })
+        }
+        fn connect(&self, dial: straumr_proxy::Dial) -> straumr_proxy::Dialling {
+            assert_eq!((dial.host(), dial.port()), ("proxy.test", 8080));
+            let stream = self.0.lock().unwrap().take().expect("one connection");
+            Box::pin(async { Ok(straumr_proxy::NetworkStream::new(stream.compat())) })
+        }
+    }
+
+    /// Everything from the settings to the connector is that of production.
+    /// Only the socket to the proxy is not.
+    fn through_proxy(url: &str, forward: bool) -> (Request, DuplexStream) {
+        let tls = TlsConnector::builder().platform_roots(false).build();
+        let mut clients = Clients::new(&NetConfig::new(), tls.unwrap()).unwrap();
+        let (stream, peer) = tokio::io::duplex(4096);
+        clients.network = Arc::new(ProxyWire(Mutex::new(Some(stream))));
+        let route = Route {
+            key: None,
+            proxy: Proxy::parse("http://proxy.test:8080").unwrap(),
+            forward,
+        };
+        let request = Request {
+            client: clients.select(Some(&route), 0),
+            method: Method::GET,
+            url: url::Url::parse(url).unwrap(),
+            headers: HeaderMap::new(),
+            body: None,
+            timeout: None,
+        };
+        (request, peer)
+    }
+
+    async fn head(peer: &mut DuplexStream) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap()
+    }
+
+    /// Asked for HTTP/2, the connector would tunnel to port 80 instead, which
+    /// proxies commonly refuse. The 407 has to come back as it is: the
+    /// exchange classifies it, with the attempt recorded as answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_cleartext_origin_is_forwarded_as_http1_and_its_407_returned() {
+        let (request, mut peer) = through_proxy("http://mail.test/send?a=b", true);
+        let server = async {
+            let head = head(&mut peer).await;
+            assert!(
+                head.starts_with("GET http://mail.test/send?a=b HTTP/1.1\r\n"),
+                "{head}"
+            );
+            peer.write_all(b"HTTP/1.1 407 No\r\nX-Proxy: seen\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let ((), response) = tokio::join!(server, request.send());
+        let response = response.unwrap();
+        assert_eq!(response.status(), 407);
+        assert_eq!(response.headers()["x-proxy"], "seen");
+    }
+
+    /// The other half: over TLS the origin is offered HTTP/2, under the name
+    /// that was asked for.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_origin_is_tunnelled_to_and_offered_http2() {
+        let (request, mut peer) = through_proxy("https://mail.test/send", false);
+        let server = async move {
+            let head = head(&mut peer).await;
+            assert!(
+                head.starts_with("CONNECT mail.test:443 HTTP/1.1\r\n"),
+                "{head}"
+            );
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let mut peeker = straumr_tls::tls::ClientHelloPeeker::default();
+            let mut seen = Vec::new();
+            loop {
+                seen.push(peer.read_u8().await.unwrap());
+                if let Some(hello) = peeker.feed(&seen).unwrap() {
+                    // The peer goes away here, which ends the request.
+                    return hello;
+                }
+            }
+        };
+        let (hello, response) = tokio::join!(server, request.send());
+        assert_eq!(hello.server_name.as_deref(), Some("mail.test"));
+        assert_eq!(hello.alpn_protocols, [b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert!(response.is_err());
     }
 
     #[tokio::test(start_paused = true)]

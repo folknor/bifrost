@@ -245,12 +245,17 @@ SOCKS fails closed before dialing. Ordinary HTTP uses straumr's SOCKS
 routing, with local address
 lookup for SOCKS4 and SOCKS5 and remote lookup for SOCKS4a and SOCKS5h.
 
-A proxy TLS failure, a 407, or another non-2xx CONNECT answer is a
+A proxy TLS failure, in the handshake or during CONNECT, a 407, or another non-2xx CONNECT answer is a
 `proxy::TunnelError` inside the returned `io::Error`; reach it with
 `error.get_ref().and_then(|s| s.downcast_ref::<proxy::TunnelError>())` and
 classify with `TunnelError::primary_cause` (407 to
 `Transport(ProxyAuthentication)`, proxy TLS to `Transport(Tls)`, others to
-`Server(Error { status })`). JMAP's WebSocket shares its Net's proxy
+`Server(Error { status })`). In TLS 1.3 this client learns that a proxy refused
+its missing certificate only during CONNECT, since its own handshake is over
+by then. A connection to the proxy that the
+system gave up on is an `io::Error` of kind `TimedOut` in every phase, below
+TLS too. One that breaks is `ProxyTls` during the handshake, as on the ordinary
+HTTP path, and keeps its own I/O kind after it. JMAP's WebSocket shares its Net's proxy
 snapshot and TLS trust through its `AccountNet`, so an injected Net governs
 both HTTP and WebSocket routing.
 

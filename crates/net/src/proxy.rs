@@ -45,8 +45,9 @@ impl ProxyConfig {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TunnelError {
-    /// TLS to the selected HTTPS proxy failed, either while building the
-    /// connector from Net's TLS policy or during the handshake itself.
+    /// TLS to the selected HTTPS proxy failed while building the connector
+    /// from Net's TLS policy, in the handshake, or during CONNECT. The proxy's
+    /// refusal of a client certificate can arrive as late as that.
     #[error("TLS to proxy failed: {source}")]
     ProxyTls {
         /// Original TLS error.
@@ -113,10 +114,34 @@ impl TunnelError {
     }
 }
 
-fn proxy_tls_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+/// The handshake with an HTTPS proxy failed. A connection that broke is a
+/// failure of TLS here, as on the ordinary HTTP path, but one that timed out
+/// is a timeout wherever it happens.
+fn proxy_tls_error(error: crate::tls::TlsError) -> io::Error {
+    if error.is_timeout() {
+        return io::Error::new(io::ErrorKind::TimedOut, error);
+    }
     io::Error::other(TunnelError::ProxyTls {
         source: Box::new(error),
     })
+}
+
+/// CONNECT failed over an established TLS session with the proxy. Only an
+/// error of that session is one of TLS. An end that TLS did not announce is
+/// the end of the connection, as over cleartext. Refusals pass through: both
+/// tests look at the error itself and never at its causes.
+fn proxy_stream_error(error: io::Error) -> io::Error {
+    use crate::tls::{TlsError, is_timeout};
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        return error;
+    }
+    if let Some(tls) = TlsError::of(&error) {
+        return proxy_tls_error(tls);
+    }
+    if is_timeout(&error) && error.kind() != io::ErrorKind::TimedOut {
+        return io::Error::new(io::ErrorKind::TimedOut, error);
+    }
+    error
 }
 
 /// The routing snapshot plus the latch on proxy credentials the proxy
@@ -324,7 +349,8 @@ impl crate::AccountNet {
     /// origin request or perform origin TLS. A selected HTTP(S) proxy receives
     /// CONNECT, never origin auth. Unsupported proxy protocols, including
     /// SOCKS, fail closed rather than bypassing the proxy. TLS and CONNECT
-    /// refusal errors retain a [`TunnelError`] source.
+    /// refusal errors retain a [`TunnelError`] source. A connection that timed
+    /// out is `TimedOut`, also below TLS to the proxy.
     pub async fn connect_tunnel(&self, destination: &str) -> io::Result<TunnelStream> {
         let dispatch = std::sync::Arc::clone(self.inner.net.dispatch());
         self.connect_tunnel_with(destination, move |host, port| dispatch.dial(host, port))
@@ -364,7 +390,8 @@ impl crate::AccountNet {
             let mut handshake = Handshake::new(&proxy, &uri).map_err(tunnel_error)?;
             loop {
                 let tcp = dial(proxy.host(), proxy.port()).await?;
-                let mut stream: TunnelStream = if proxy.scheme() == Scheme::Https {
+                let over_tls = proxy.scheme() == Scheme::Https;
+                let mut stream: TunnelStream = if over_tls {
                     Box::pin(
                         self.inner
                             .net
@@ -377,7 +404,11 @@ impl crate::AccountNet {
                 } else {
                     tcp
                 };
-                match establish_connect(&mut stream, &mut handshake).await {
+                let mut progress = establish_connect(&mut stream, &mut handshake).await;
+                if over_tls {
+                    progress = progress.map_err(proxy_stream_error);
+                }
+                match progress {
                     Ok(straumr_proxy::Progress::Open) => return Ok(stream),
                     Ok(straumr_proxy::Progress::Reconnect) => handshake.reconnected(),
                     Err(error) => {
@@ -668,19 +699,199 @@ mod tests {
         assert!(proxy.no_proxy.is_empty());
     }
 
-    #[test]
-    fn proxy_tls_failures_keep_a_typed_source() {
-        let error = proxy_tls_error(io::Error::other("certificate rejected"));
-        let tunnel_error = error
-            .get_ref()
-            .and_then(|source| source.downcast_ref::<TunnelError>())
-            .expect("proxy TLS failures expose a typed source");
-        match tunnel_error {
-            TunnelError::ProxyTls { source } => {
-                assert_eq!(source.to_string(), "certificate rejected");
+    /// A socket whose reads fail once it is told so.
+    struct Failing {
+        socket: tokio::io::DuplexStream,
+        with: Arc<std::sync::Mutex<Option<io::ErrorKind>>>,
+    }
+
+    impl AsyncRead for Failing {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            // First the socket, which wakes the reader when its peer goes.
+            let read = Pin::new(&mut self.socket).poll_read(cx, buf);
+            match *self.with.lock().unwrap() {
+                Some(kind) => std::task::Poll::Ready(Err(kind.into())),
+                None => read,
             }
-            other => panic!("expected proxy TLS classification, got {other:?}"),
         }
+    }
+
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            Pin::new(&mut self.socket).poll_write(cx, buf)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            Pin::new(&mut self.socket).poll_shutdown(cx)
+        }
+    }
+
+    fn proxy_server(wants_certificate: bool) -> straumr_tls::tls::ServerConfig {
+        use straumr_tls::{
+            straumr_crypto::ec::{CurveId, EcdsaPrivateKey},
+            tls::{ClientAuth, Identity, RootCertStore, ServerConfig, ServerPolicy, SigningKey},
+            x509::{CertSigner, Certificate, DistinguishedName, Time, Validity},
+        };
+        let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[1; 32]).unwrap();
+        let cert = Certificate::self_signed_general(
+            &CertSigner::Ecdsa(&key),
+            &DistinguishedName::common_name("proxy.test"),
+            &Validity::new(
+                Time::utc(2000, 1, 1, 0, 0, 0),
+                Time::utc(2099, 1, 1, 0, 0, 0),
+            ),
+            1,
+            true,
+            &["proxy.test"],
+        )
+        .unwrap();
+        let der = cert.to_der().to_vec();
+        let id = Identity::new(vec![der.clone()], SigningKey::Ecdsa(key)).unwrap();
+        let mut config = ServerConfig::builder(ServerPolicy::public(), id);
+        if wants_certificate {
+            let mut roots = RootCertStore::new();
+            roots.add_der(der).unwrap();
+            config = config.client_auth(ClientAuth::new(roots, true).unwrap());
+        }
+        config.build().unwrap()
+    }
+
+    /// Where the connection to the HTTPS proxy fails, and how.
+    enum Fault {
+        InHandshake(io::ErrorKind),
+        NoClientCertificate,
+        AfterConnect(io::ErrorKind),
+        Dropped,
+        Answers(&'static [u8]),
+    }
+
+    async fn https_tunnel_error(fault: Fault) -> io::Error {
+        use straumr_tls::{TlsStream, tls::Connection};
+        let mut config = crate::NetConfig::new();
+        config.dangerous_accept_invalid_certs = true;
+        config.proxy = Some(ProxyConfig {
+            https: "https://user:pass@proxy.test:8443".into(),
+            ..ProxyConfig::default()
+        });
+        let account = crate::Net::new(config).unwrap().attach_account(
+            crate::AccountId("https-proxy-test".into()),
+            crate::AccountSpec::new(None),
+        );
+        let (socket, peer) = tokio::io::duplex(16384);
+        let with = Arc::new(std::sync::Mutex::new(None));
+        let mut socket = Some(Failing {
+            socket,
+            with: Arc::clone(&with),
+        });
+        let dial = |_: String, _| {
+            let stream = socket.take().expect("one dial");
+            async move { Ok(Box::pin(stream) as TunnelStream) }
+        };
+        let proxy = async move {
+            let server = proxy_server(matches!(fault, Fault::NoClientCertificate));
+            if let Fault::InHandshake(kind) = fault {
+                *with.lock().unwrap() = Some(kind);
+                return;
+            }
+            let opened = TlsStream::new_async(peer, Connection::server(&server)).await;
+            if matches!(fault, Fault::NoClientCertificate) {
+                assert!(opened.is_err(), "the client has no certificate");
+                return;
+            }
+            let mut stream = opened.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            match fault {
+                Fault::AfterConnect(kind) => *with.lock().unwrap() = Some(kind),
+                Fault::Answers(answer) => {
+                    stream.write_all(answer).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+                _ => {}
+            }
+        };
+        let tunnel = account.connect_tunnel_with("wss://mail.test/push", dial);
+        let (tunnel, ()) = tokio::join!(tunnel, proxy);
+        tunnel.err().expect("no tunnel")
+    }
+
+    fn refusal(error: &io::Error) -> Option<&TunnelError> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// The handshake of TLS 1.3 is over for the client before the proxy looks
+    /// at the certificate it asked for, so its refusal meets CONNECT.
+    #[tokio::test(start_paused = true)]
+    async fn tls_to_the_proxy_can_fail_during_connect() {
+        let error = https_tunnel_error(Fault::NoClientCertificate).await;
+        let Some(TunnelError::ProxyTls { source }) = refusal(&error) else {
+            panic!("a TLS alert is no network failure: {error:?}");
+        };
+        // What JMAP takes its label from.
+        assert!(source.is::<crate::tls::TlsError>());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proxy_connection_that_timed_out_is_a_timeout_in_every_phase() {
+        use io::ErrorKind::TimedOut;
+        for fault in [Fault::InHandshake(TimedOut), Fault::AfterConnect(TimedOut)] {
+            let error = https_tunnel_error(fault).await;
+            assert_eq!(error.kind(), TimedOut, "{error:?}");
+            assert!(error.get_ref().is_some(), "the original is kept");
+            assert!(refusal(&error).is_none());
+        }
+    }
+
+    /// A broken connection means that TLS was not established, or that an
+    /// established session lost its transport, which is no fault of TLS.
+    #[tokio::test(start_paused = true)]
+    async fn a_broken_proxy_connection_is_tls_only_in_the_handshake() {
+        use io::ErrorKind::{ConnectionReset, UnexpectedEof};
+        let error = https_tunnel_error(Fault::InHandshake(ConnectionReset)).await;
+        assert!(matches!(
+            refusal(&error),
+            Some(TunnelError::ProxyTls { .. })
+        ));
+        for (fault, kind) in [
+            (Fault::AfterConnect(ConnectionReset), ConnectionReset),
+            (Fault::Dropped, UnexpectedEof),
+        ] {
+            let error = https_tunnel_error(fault).await;
+            assert_eq!(error.kind(), kind, "{error:?}");
+            assert!(refusal(&error).is_none(), "{error:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_over_tls_stays_one() {
+        let error = https_tunnel_error(Fault::Answers(b"HTTP/1.1 407 No\r\n\r\n")).await;
+        assert!(matches!(
+            refusal(&error),
+            Some(TunnelError::ProxyAuthenticationRequired)
+        ));
+        let error = https_tunnel_error(Fault::Answers(b"HTTP/1.1 502 No\r\n\r\n")).await;
+        assert!(matches!(
+            refusal(&error),
+            Some(TunnelError::ProxyRefused { status: 502 })
+        ));
     }
 
     #[tokio::test]

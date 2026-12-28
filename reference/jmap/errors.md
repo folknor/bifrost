@@ -155,7 +155,7 @@ evidence. Mail-set specific outcomes are on [mail.md](mail.md#per-id-outcomes).
 | Proxy CONNECT 407 | `Transport(ProxyAuthentication)` | Terminal `ProxyCredentialsRejected`, `CheckProxySettings` |
 | Proxy TLS | `Transport(Tls)` | Retried as the same unsent request |
 | Other CONNECT refusal | `Server(Error { status })` | |
-| Tunnel or upgrade timeout | `Transport(Timeout)`, `Attempt(Unsent)` | No JMAP frame sent |
+| Tunnel or upgrade timeout | `Transport(Timeout)`, `Attempt(Unsent)` | No JMAP frame sent; the client's own limit, or a connection the system gave up on, below TLS too |
 | `WebSocketHandshake` | `Transport(Network)`, `Attempt(Unsent)` | Keeps the HTTP refusal status |
 | `WebSocketRuntime`, `WebSocketClosed` | `Protocol(PartialResponse)`, `Attempt(Acknowledged)` | |
 | `WebSocketSend`, `SendFailure::Unsent` | `Transport(Network)`, `Attempt(Unsent)` | Writer gone before handoff or `feed` refused the frame |

@@ -176,7 +176,9 @@ and Graph exempt their payload doors (see the
 
 `RequestDeadline::from_timeout(Some(duration))` starts an absolute deadline;
 pass the same value to `RequestBuilder::deadline` across several protocol
-legs. `None` is unbounded, and a later timeout or deadline setter replaces
+legs. `None` is unbounded. A deadline, an execution budget or a
+response-header limit longer than 30 years counts as 30 years, because Tokio's
+clock cannot hold every `Duration`. A later timeout or deadline setter replaces
 an earlier one. `RequestDeadline` owns all its arithmetic, so no call site
 reads the instant and per-attempt time cannot be confused with the overall
 bound. The deadline is computed once before the redirect walk; the
@@ -209,11 +211,11 @@ bandwidth wait cannot look like a stalled peer.
 
 The driver leaves content coding intact. It adds `Accept-Encoding: identity`
 for Range if absent and otherwise adds no `Accept-Encoding`. Both driver
-byte limits use `u64::MAX`. The head, idle and default total timers use a
-30-year horizon. Tokio rounds
-timer deadlines up, so the last representable instant would overflow.
-An explicit total deadline also bounds each driver attempt by the remaining
-budget.
+byte limits use `u64::MAX`. The driver's head, idle and default total timers
+are off (`Duration::MAX`), because net times headers, body inactivity and the
+total itself. The driver owns connection setup, and it gets what remains of an
+explicit total deadline for each attempt. With `connect_timeout: None` and no
+total deadline or response-header limit, nothing ends a stalled dial.
 
 `read_capped_response_body` drains unselected error responses incrementally.
 A server that stalls after the headers still faces the inactivity timeout,

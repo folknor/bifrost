@@ -33,7 +33,8 @@ pub enum TlsErrorKind {
     Configuration,
     /// The peer certificate failed validation.
     Certificate,
-    /// Handshake protocol failure or underlying I/O error.
+    /// Handshake protocol failure or underlying I/O error. Also a protocol
+    /// failure of the established session, which [`TlsError::of`] finds.
     Handshake,
     /// The TLS 1.2 peer declined RFC 7627.
     ExtendedMasterSecretRequired,
@@ -65,6 +66,24 @@ impl TlsError {
         self.kind == TlsErrorKind::ExtendedMasterSecretRequired
     }
 
+    /// The TLS error that a stream over this TLS session reported, if `error`
+    /// is one. Reads and writes can bring them after the handshake too: over
+    /// TLS 1.3 a client learns only then that its certificate was refused. `None` if the
+    /// connection under it failed. That it merely ended, without notice, is
+    /// `tls::Error::Truncated` in the source here.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        tls::Error::of(error).cloned().map(Self::protocol)
+    }
+
+    /// Whether the handshake ended because the connection under it timed out.
+    pub fn is_timeout(&self) -> bool {
+        self.kind == TlsErrorKind::Handshake
+            && self
+                .source
+                .downcast_ref::<io::Error>()
+                .is_some_and(is_timeout)
+    }
+
     fn config(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self {
             kind: TlsErrorKind::Configuration,
@@ -89,12 +108,28 @@ impl TlsError {
     fn handshake(source: io::Error) -> Self {
         // io::Error::source skips the payload. Keep the typed TLS error
         // directly, and preserve socket errors (including timeouts) intact.
-        if let Some(e) = tls::Error::of(&source) {
-            return Self::protocol(e.clone());
-        }
-        Self {
+        Self::of(&source).unwrap_or_else(|| Self {
             kind: TlsErrorKind::Handshake,
             source: Box::new(source),
+        })
+    }
+}
+
+/// Whether `error`, of a TLS stream or of any other, says that the connection
+/// timed out. A timeout ends an established session, which then reports
+/// `ConnectionAborted` with the original below it, and so does the WebSocket
+/// library. The kind alone misses both. This follows only what those two say of
+/// the stream below them, through any number of layers, and no other cause.
+pub fn is_timeout(error: &io::Error) -> bool {
+    let mut error = error;
+    loop {
+        if error.kind() == io::ErrorKind::TimedOut {
+            return true;
+        }
+        let below = straumr_tls::transport_error(error);
+        match below.or_else(|| straumr_time::ended_by(error)) {
+            Some(below) => error = below,
+            None => return false,
         }
     }
 }

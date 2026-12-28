@@ -2599,7 +2599,8 @@ fn websocket_tls_label(error: &bifrost_net::tls::TlsError) -> &'static str {
         TlsErrorKind::Certificate => "WebSocket TLS certificate rejected",
         TlsErrorKind::Configuration => "WebSocket TLS configuration failed",
         TlsErrorKind::ExtendedMasterSecretRequired => "TLS 1.2 Extended Master Secret required",
-        _ => "WebSocket TLS handshake failed",
+        // An HTTPS proxy's alert during CONNECT is one too, after its handshake.
+        _ => "WebSocket TLS failed",
     }
 }
 

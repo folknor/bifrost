@@ -160,7 +160,7 @@ pub struct ScriptedDispatch {
     peak_in_flight: Arc<AtomicUsize>,
     yield_before_answering: bool,
     dials: Arc<Mutex<Vec<(String, u16)>>>,
-    upgrade_streams: Mutex<VecDeque<tokio::io::DuplexStream>>,
+    upgrade_streams: Mutex<VecDeque<crate::proxy::TunnelStream>>,
 }
 
 /// The future a [`ScriptedDispatch::responding`] callback returns.
@@ -249,12 +249,13 @@ impl ScriptedDispatch {
         self.peak_in_flight.load(Ordering::SeqCst)
     }
 
-    /// Stage the client end of an in-memory upgrade connection for the next dial.
-    pub fn push_upgrade_stream(&self, stream: tokio::io::DuplexStream) {
+    /// Stage the client end of an in-memory upgrade connection for the next
+    /// dial: one half of a duplex, or a stream that fails as a socket would.
+    pub fn push_upgrade_stream(&self, stream: impl crate::proxy::TunnelIo + 'static) {
         self.upgrade_streams
             .lock()
             .expect("scripted upgrade lock poisoned")
-            .push_back(stream);
+            .push_back(Box::pin(stream));
     }
 
     /// Append further outcomes to the end of the script.
@@ -341,7 +342,7 @@ impl Dispatch for ScriptedDispatch {
             .expect("scripted upgrade lock poisoned")
             .pop_front()
         {
-            return Box::pin(async { Ok(Box::pin(stream) as crate::proxy::TunnelStream) });
+            return Box::pin(async { Ok(stream) });
         }
         Box::pin(async {
             Err(std::io::Error::new(

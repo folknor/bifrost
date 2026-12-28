@@ -56,6 +56,7 @@ impl HeaderClock {
         let Some(limit) = limit else {
             return Ok(future.await);
         };
+        let limit = crate::exchange::bounded_budget(limit);
         let mut future = std::pin::pin!(future);
         let mut timer = Box::pin(tokio::time::sleep(limit));
         futures::future::poll_fn(|cx| {
@@ -204,6 +205,27 @@ mod tests {
                 transmission_state: TransmissionState::InFlight
             }))
         ));
+    }
+
+    /// The timer is set again at the second poll, after the clock moved.
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_header_limit_is_a_very_late_one() {
+        for limit in [Duration::from_secs(86_400 * 365 * 100), Duration::MAX] {
+            let clock = HeaderClock::new();
+            let work = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            clock.bound(work, Some(limit)).await.unwrap();
+            let clock = HeaderClock::new();
+            let started = Instant::now();
+            let never = clock.bound(futures::future::pending::<()>(), Some(limit));
+            assert!(matches!(never.await, Err(Error::Timeout { .. })));
+            assert_eq!(
+                started.elapsed().as_secs(),
+                crate::exchange::bounded_budget(limit).as_secs()
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -5,15 +5,31 @@ use std::time::Duration;
 use crate::{AccountNet, Error, TransmissionState};
 use http::header::HeaderMap;
 
+/// The longest time budget counted against a Tokio clock, about 30 years.
+const LONGEST_BUDGET: Duration = Duration::from_secs(86_400 * 365 * 30);
+
+/// A budget as the caller set it, short enough to add to an instant.
+/// `checked_add` would not do: Tokio rounds a deadline up to a whole
+/// millisecond and panics if only that overflows. `tokio::time::sleep` limits
+/// its duration in the same way.
+///
+/// Apply it to the budget itself, once, before any time spent or paused is
+/// accounted. A limit on what remains would start over with every look, and
+/// one on budget plus pause would charge the pause.
+pub(crate) fn bounded_budget(budget: Duration) -> Duration {
+    budget.min(LONGEST_BUDGET)
+}
+
 /// One absolute deadline for admission, dispatch, retries and response bodies.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestDeadline(Option<tokio::time::Instant>);
 
 impl RequestDeadline {
-    /// Start a deadline now; None permits an unbounded exchange.
+    /// Start a deadline now; None permits an unbounded exchange. A timeout
+    /// beyond 30 years counts as that long.
     #[must_use]
     pub fn from_timeout(timeout: Option<Duration>) -> Self {
-        Self(timeout.map(|timeout| tokio::time::Instant::now() + timeout))
+        Self(timeout.map(|timeout| tokio::time::Instant::now() + bounded_budget(timeout)))
     }
 
     /// This deadline, or one `budget` from now if that comes first. How an
@@ -24,12 +40,10 @@ impl RequestDeadline {
         let Some(budget) = budget else {
             return self;
         };
-        let started = tokio::time::Instant::now()
-            .checked_add(budget)
-            .unwrap_or_else(far_future);
+        let end = tokio::time::Instant::now() + bounded_budget(budget);
         Self(Some(match self.0 {
-            Some(at) => at.min(started),
-            None => started,
+            Some(at) => at.min(end),
+            None => end,
         }))
     }
 
@@ -163,7 +177,7 @@ impl ExecutionClock {
     pub fn start(total: RequestDeadline, budget: Option<Duration>) -> Self {
         Self {
             total,
-            budget,
+            budget: budget.map(bounded_budget),
             started: tokio::time::Instant::now(),
             paused: Duration::ZERO,
         }
@@ -185,20 +199,13 @@ impl ExecutionClock {
         let Some(budget) = self.budget else {
             return self.total;
         };
-        let end = self
-            .started
-            .checked_add(budget.saturating_add(self.paused))
-            .unwrap_or_else(far_future);
+        // The pauses are over, so together they end no later than now.
+        let end = self.started + self.paused + budget;
         RequestDeadline(Some(match self.total.0 {
             Some(at) => at.min(end),
             None => end,
         }))
     }
-}
-
-/// A tokio instant far enough out to stand for "never" without overflow.
-fn far_future() -> tokio::time::Instant {
-    tokio::time::Instant::now() + Duration::from_secs(86_400 * 365 * 30)
 }
 
 /// Mutable state for one hop. The public exchange door is RequestBuilder plus
@@ -396,6 +403,47 @@ mod tests {
     use super::*;
     use crate::{RateLimit, RateLimitGovernor};
     use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
+
+    // ---- deadlines ---------------------------------------------------
+
+    /// Representable, but longer than any budget counts. With `Duration::MAX`
+    /// alone a fallback on overflow would pass too.
+    const CENTURY: Duration = Duration::from_secs(86_400 * 365 * 100);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_timeout_is_a_very_late_deadline() {
+        assert_eq!(LONGEST_BUDGET.as_secs() / (86_400 * 365), 30);
+        for timeout in [CENTURY, Duration::MAX] {
+            let deadlines = [
+                RequestDeadline::from_timeout(Some(timeout)),
+                RequestDeadline::from_timeout(None).tightened(Some(timeout)),
+                ExecutionClock::start(RequestDeadline::from_timeout(None), Some(timeout))
+                    .deadline(),
+            ];
+            for deadline in deadlines {
+                assert_eq!(deadline.remaining().unwrap(), Some(LONGEST_BUDGET));
+            }
+            for deadline in deadlines {
+                // The timer is registered, and the work wins.
+                let work = tokio::time::sleep(Duration::from_secs(1));
+                deadline.bound(work).await.unwrap();
+            }
+            let soon = RequestDeadline::from_timeout(Some(Duration::from_secs(1)));
+            assert_eq!(
+                soon.tightened(Some(timeout)).remaining().unwrap(),
+                Some(Duration::from_secs(1))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_is_not_charged_to_a_huge_execution_budget() {
+        let mut clock = ExecutionClock::start(RequestDeadline::from_timeout(None), Some(CENTURY));
+        let wait = Duration::from_secs(300);
+        tokio::time::advance(wait).await;
+        clock.pause_for(wait);
+        assert_eq!(clock.deadline().remaining().unwrap(), Some(LONGEST_BUDGET));
+    }
 
     // ---- cost resolution ---------------------------------------------
 

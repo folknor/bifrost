@@ -409,3 +409,13 @@ fn missing_ems_is_distinguishable_and_opt_out_advances_past_server_hello() {
         }
     }
 }
+
+/// Settings can fail on a file that timed out, which says nothing of a peer.
+#[test]
+fn only_a_handshake_can_have_timed_out() {
+    let late = || io::Error::from(io::ErrorKind::TimedOut);
+    assert!(TlsError::handshake(late()).is_timeout());
+    assert!(!TlsError::config(late()).is_timeout());
+    let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+    assert!(!TlsError::handshake(reset).is_timeout());
+}
