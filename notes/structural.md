@@ -2,10 +2,8 @@
 
 Shape and placement: the axes that should be types, and the moves, splits and
 rewrites, each with the payoff it buys. Each entry is the hunters' account,
-unverified. Renaming, moving and reshaping published items is ruled fine; an
-entry that would remove a capability entirely (something a consumer could do
-that would no longer be possible) needs the repository owner's ruling before
-anyone builds it, whatever the entry argues.
+unverified. Renaming, moving and reshaping published items is fine; "it has no
+users" is never a reason to remove a capability, whatever the entry argues.
 
 1. An entry is removed entirely when completely resolved. No historical record
    stays here.
@@ -23,25 +21,6 @@ anyone builds it, whatever the entry argues.
 Each entry names the hunt scope(s) that reported it. Where hunters disagreed,
 both readings are recorded. The raw reports are in the commit that precedes
 this file's.
-
-## STR-071 - The IMAP pipeline has one production caller; the rest of discovery is still sequential
-
-**Reported by:** imap-connection. Narrowed 2026-11-16: the gate bypass and the
-unbounded wait were already fixed (pipeline execution admits through
-`admit_commands` and takes one deadline), the second NOTIFY pre-effect copy is
-gone, routing keys are derived from the classifier, and shared-folder discovery
-now pipelines each prefix's MYRIGHTS probes through
-`ImapConnection::my_rights_batch` (one exchange per prefix, mailbox-correlated
-in the router). Removal is off the table (owner).
-
-Residue: the other discovery round trips are still one command each. Personal
-LIST (or LIST-EXTENDED, with its MissingCapability fallback) and NAMESPACE have
-distinct routing keys and could share one write at open; GETMETADATA and
-GETQUOTAROOT have no discovery caller at all (quota is read lazily in
-`settings.rs::quota_get`). `pipeline/mod.rs` still carries its "not
-line-audited" note and a module-wide `allow(dead_code)` over the typed builder
-methods nobody in `account/` calls. Each further caller is a product question
-(what discovery should fetch at open), not a driver change.
 
 ## STR-147 - Server clock-skew advisory is unbuilt (`clock_skew_warn` unread, `WarningKind::ClockSkew` unproduced)
 

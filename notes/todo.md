@@ -22,11 +22,10 @@ has not made, and ruled work that has not landed. Nothing else.
 - Verify every item against the code before working it. This file has no
   truth guarantee; `reference/` and passing tests are authoritative and a
   finding that contradicts them loses. Fix only what is named and
-  confirmed; breaking, renaming or moving published API is fine, but a
-  change that removes a capability entirely stops and asks the owner,
-  whatever the argument. A shared-crate change (`types`,
-  `net`, `sasl`, `sync`) is verified with the full-workspace `brokkr
-  check`, never `-p`.
+  confirmed; breaking, renaming or moving published API is fine, but "it
+  has no users" is never a reason to remove a capability. A shared-crate
+  change (`types`, `net`, `sasl`, `sync`) is verified with the
+  full-workspace `brokkr check`, never `-p`.
 - An existing test you must modify is a red flag; justify it explicitly.
 
 The order below is a priority triage of the findings taken at face value,
@@ -46,20 +45,8 @@ before working it, as always.
 
 Specific rulings:
 
-- **Graph scheduled-send cancel:** still deferred. If no provider-backed
-  abort turns up, withdrawing cancel is a capability removal and goes back
-  to the owner.
 - **Entries blocked on a live probe (section 2, the Gmail `internalDate` and
   `draft_send` Date checks):** still blocked until those probes can run.
-
-## Owner leanings, 2026-12-04 (now rulings)
-
-These began as leanings and the 2026-12-06 ruling above makes them binding.
-Re-verify each item against the code as usual.
-
-- **BUG-743:** skipped, still open.
-- **JMAP `draft_send` declined Sent copy:** deferred.
-- **Graph scheduled-send cancel/reschedule (and BUG-262):** deferred.
 
 ## 1. Priority
 
@@ -121,25 +108,18 @@ Nothing hermetic can settle these.
   calendar hydration (`crates/graph/src/account/calendar_public.rs`
   `hydrate` and `get`) could detect an instance and master read across a
   series edit and retry once; today that race is an accepted limit.
-- **Google `events_in_range` combines `orderBy=startTime` with
-  `showDeleted=true`.** `crates/google/src/account/calendar.rs`. Google's docs
-  bless `showDeleted=true` with `singleEvents=true`, and `orderBy=startTime`
-  requires `singleEvents=true`, but there are long-standing reports of the live
-  API answering 400 "The requested ordering is not available for the particular
-  query" for some `showDeleted` + `orderBy` combinations, and cancelled
-  instances have no `start` to order by (only `originalStartTime`, which the
-  projection substitutes). If Google rejects the combination, every production
-  range read fails: top severity if real.
-- **Graph directory search: the alias `$select` may cost directory reach.**
-  `otherMails` and `proxyAddresses` sit outside the property set
-  `User.ReadBasic.All` grants, as do `businessPhones`, `companyName`,
-  `jobTitle` and `department`. A tenant holding only basic directory consent
-  may now 403 the WHOLE `/users` query where it previously succeeded. It maps
-  to `NoPermission` correctly, but a tenant with working directory search can
-  lose it. Confirming needs a live ReadBasic-only tenant. If it fires, the fix
-  is a select-narrowing retry after the first 403 (narrow all properties
-  outside the basic set and re-issue), NOT dropping them from the query, which
-  would give every tenant the degraded projection.
+- **Google ordered range reads: are cancelled rows without a `start` all
+  there?** `events_in_range` (`crates/google/src/account/calendar.rs`) sends
+  `orderBy=startTime` with `showDeleted=true`. Google accepts the request, but
+  guarantees no `start` on a cancelled row, and nothing shows whether ordering
+  omits such rows. On an unchanged live calendar holding a cancelled occurrence
+  and a deleted standalone event, walk one window to its end with and without
+  `orderBy` and compare raw ids both ways, live events included. If only the
+  unordered walk returns some tombstones and it loses nothing, drop `orderBy`
+  from the range read; if neither walk returns one, look at the time bounds and
+  Google's deletion rules instead. Also check that a search with
+  `include_cancelled` (the same parameters plus `q`, no time bounds) is
+  accepted, using a cancelled event that still has searchable text.
 - **Graph EWS public-folder keyset walk: unverified server assumptions.**
   Repair, establishment and the full scan of a public mail folder now read by
   keyset (`keyset_walk`, reference/graph/public-folders.md "Keyset walk"),
@@ -210,11 +190,6 @@ by the yardstick, then build.
   Also check whether an echoed projected start, now an
   IANA-named wall clock, round-trips through the restart path without
   rewriting the range.
-- **ratatoskr cannot yet suppress a Graph exception's slot.** In ratatoskr,
-  use the shared UID and the exception's `recurrence_id` to suppress the
-  original slot. Expand the master's rule on its IANA series clock and use
-  the attached instant when converting observed event times to epoch, so a
-  zone lookup failure cannot silently reinterpret the time as UTC.
 - **The Graph Search API lane's series clock is assumed, not pinned.**
   `search_with_graph_api` (`crates/graph/src/account/calendar.rs`) sends no
   `Prefer`, and `occurrence_key` and the series-zone master projection assume
@@ -223,38 +198,6 @@ by the yardstick, then build.
   master or occurrence with an `originalStart`, so a Search hit on a
   non-UTC series could key off its master unnoticed. Needs a live check of
   what the Search API returns, then a scripted test. (GRAPHMASTER accounting.)
-
-### Error model and published surface
-
-- **JMAP `draft_send` cannot honour a declined Sent copy.** The per-call
-  `save_to_sent = Some(false)` is a documented provider limit on JMAP
-  `draft_send` (the draft is filed anyway; `reference/jmap/send.md`), because the
-  decline means destroying the caller's own Email. Doing it safely needs: the
-  existing `$draft` preflight; destroy only when Drafts is the Email's only
-  membership, else a path patch removing Drafts and `$draft`; a Drafts role
-  that resolves (refuse otherwise); the cleanup as a separate `Email/set`
-  after a confirmed submission, guarded by `ifInState` from the preflight and
-  recomputed on `stateMismatch`; and a failed cleanup reported without
-  steering the caller to `draft_discard`, which destroys the whole Email.
-  Decide whether an Outlook user's "don't keep a copy" on a draft send is
-  worth that machinery. Found while adding the per-call flag.
-- **Graph's scheduled-send handle is unconfirmed, and cancel is a plain
-  DELETE.** `send_message` in `crates/graph/src/account/pim/send.rs` mints the
-  `ScheduledSendHandle` from the pre-send draft id; `/send` answers an empty
-  202, so nothing confirms that id still addresses the deferred message, and
-  `cancel_scheduled_send` reports success on any successful message `DELETE`
-  without checking the item is still queued (it may already be delivered and
-  filed, in which case the DELETE removes a Sent item or 404s). Explicitly
-  scheduled `draft_send` returns the same kind of unconfirmed id. MS-OXOMSG
-  defines `RopAbortSubmit` to abort a still-queued message. Graph's message
-  DELETE documents no corresponding precondition, and a GET before DELETE
-  can race delivery. Find a provider-backed abort and usable queue identity,
-  or get an owner ruling on withdrawing the cancellation capability. A
-  post-send GET could establish addressability at one instant and would
-  still leave queue membership unconfirmed. Found by the cold review of the
-  typed receipt id.
-
-### Engine behaviour
 
 ### New capability
 
@@ -290,37 +233,12 @@ by the yardstick, then build.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **`RequestDeadline::from_timeout` panics on a huge timeout.**
-  `crates/net/src/exchange.rs` adds the duration to `Instant::now()`
-  unchecked, so `RequestBuilder::timeout(Duration::MAX)` can panic, while
-  `tightened` beside it uses `checked_add` with `far_future`.
-  `HeaderClock::bound` in `crates/net/src/upload.rs` adds the response-header
-  timeout the same way.
-- **CONNECT over an HTTPS proxy misreports failures after the TLS handshake.**
-  `establish_connect` (`crates/net/src/proxy.rs`) passes I/O errors on as
-  they are. A TLS alert from the proxy there is no `TunnelError::ProxyTls`,
-  and a socket timeout arrives as `ConnectionAborted` with the timeout below
-  it since straumr 0.0.1, so `connect_ws_inner`
-  (`crates/jmap/src/client_ws.rs`), which reads only the outer kind, reports
-  a network failure. Both are retried either way.
 - **Test gaps in the SMTP and TLS teardown.** No test runs
   `NetworkStream::flush` or `shutdown` over real TLS, since that variant
   holds a `TcpStream`: the ceiling test uses the transcript's own flag. The
   net-core test of `close_unless_owed` does not check that a clean close
   sends the alert, and the upload-reader test in `wire.rs` sets no
   `tls_peer`.
-- **Test gaps in `crates/net/src/wire.rs`.** No test pins that `Clients::new`
-  asks for HTTP/1 on cleartext origins, without which a forward proxy gets
-  CONNECT. `tests::account` builds its `Net` on platform trust, so the module
-  fails on a host without a CA bundle.
-- **One parameter without a value makes a whole CalDAV resource unreadable.**
-  Since caldata 0.20 a line such as `X-FOO;BAR;TYPE=1:x` is a tokenizer error
-  where `BAR;TYPE` used to pass for a parameter name, and `parse_vevents`
-  (`crates/caldav/src/ical.rs`) fails the resource for any such line, also one
-  of a property it does not read. A user would expect the event with that
-  property left out. Decide which lines may be skipped (never one the
-  projection or a writer depends on) and how a patch keeps the raw line.
-
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
   (`crates/dav-core/src/query.rs`), which is complete against any server
@@ -330,12 +248,6 @@ Narrow edge cases, audits with no known defect, and design work.
   published code, unverified against a live server. If confirmed, the only
   client-side answer is listing plus local match for that server, chosen by
   a probe or a quirk flag.
-- **Graph does not list scheduled sends.** `Account::scheduled_sends_list`
-  is served by JMAP and forwarded by `SyncEngine::scheduled_sends_list`;
-  IMAP, Gmail and DAV refuse it by the trait default, which is correct (no
-  queue they can list). Graph still inherits the refusal: listing the
-  Outbox's deferred-send messages waits on its handle being a confirmed queue
-  identity (see the Graph scheduled-send entry, owner-deferred).
 - **Graph range reads can miss an all-day row from a far-off calendar
   zone.** `EventRange` now carries a required viewer zone, and Graph's
   `calendarView` and the EWS public `CalendarView` receive the viewer's timed
@@ -352,38 +264,12 @@ Narrow edge cases, audits with no known defect, and design work.
   Graph's all-day selection semantics established, authoritative all-day
   labels on the REST projection, then the cover.
 
-### Documentation pass before 0.2.0, 2026-12-23
-
-Reported by an agent that reviewed the README and process docs. Nobody has
-verified any of these. The passes over the other `reference/` pages did not
-finish, so those pages are unreviewed.
-
-- **`bifrost-jmap` exports nothing under its default features.** `default` in
-  `crates/jmap/Cargo.toml` leaves out `sync`, and `#[cfg(feature = "sync")]
-  pub mod sync` is reported as the only public item in the crate, so `cargo
-  add bifrost-jmap` gives an empty crate.
-- **The `bifrost-smtp` crate docs leave out two features**: the default
-  `account-error`, which gates `submission`, and `test-support`.
-- **Wrong RFC in the `Quota/query` test comment.**
-  `crates/jmap/src/quota/query/wire_tests.rs` cites RFC 9404. JMAP Quotas is
-  RFC 9425.
-- **Wrong RFC in the `AddressBook` doc comment.**
-  `crates/jmap/src/address_book/mod.rs` cites RFC 8887. It is RFC 9610.
-- **`crates/smtp/Cargo.toml` lists every example except `basic_html`.** Cargo
-  finds it anyway, so only the list is inconsistent.
-- **AGENTS.md has gaps.** "Crates present" leaves out `bifrost-types`,
-  `bifrost-types-macros`, `bifrost-dav-core` and `bifrost-sync`. "Async-only
-  (no maybe_async, no blocking)" contradicts the blocking SMTP transports.
-  The reference list leaves out `reference/types.md`.
-- **There is no `docs/` directory**, though AGENTS.md and
-  `reference/how-to-write-docs.md` describe it as a standing folder.
-- **The README's getting-started example was never compiled.** The agent
-  checked it by reading the source.
-
 ## Coverage gaps from the October 2026 hunt
 
 Not findings; areas the hunt did not reach in depth, for the next pass.
 
+- Docs: the pass before 0.2.0 covered the README and the process docs only. The
+  other `reference/` pages were not reviewed.
 - Graph: public-folder EWS, autodiscover, cloud upload and search.
 - Sync: `cursor/coverage.rs`, `cursor/ledger.rs`, `cursor/ledger_envelope.rs`,
   `backfill/*`, `engine/lane.rs` and `repair.rs`, the largest files.

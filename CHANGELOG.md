@@ -12,8 +12,46 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-caldav
 
-- A property line with a parameter that has no value is malformed even where
-  another parameter follows, and its resource is reported as unreadable.
+- A parameter without a value (`X-FOO;BAR:x`) no longer makes the whole event
+  unreadable. It reads as empty, and an update keeps the line as it was.
+- A `TZID` with an empty value reads as no time zone instead of an empty name.
+
+### bifrost-jmap
+
+- The `Account` API is exported under default features. Naming
+  `features = ["sync"]` still works and is no longer needed.
+- The `contacts` and `calendars` features each enable `sync`. With default
+  features off, name one of them to add it to mail, or `sync` for mail only.
+- Creating a repeating event, or making an event repeat, works on calendar
+  servers that only know the older `recurrenceRules` property, such as
+  Cyrus 3.8. A server that knows neither form refuses with `Unsupported`.
+- Replacing or clearing a recurrence no longer fails on servers that do not
+  know `excludedDates`.
+
+### bifrost-jmap and bifrost-types
+
+- `draft_send` honours `save_to_sent = Some(false)` on JMAP. The draft leaves
+  Drafts once the send is accepted, and stays in any other mailbox it is filed
+  in. The receipt reports `SentCopy::NotRequested`. An account with no Drafts
+  mailbox refuses the decline before sending.
+- A JMAP `draft_send` with an origination date no longer deletes a draft that
+  is also filed outside Drafts.
+- Read `SendReceipt::source_draft` instead of `draft_discard` for a JMAP draft
+  that could not be removed after a send. It is a message id. Take the message
+  out of Drafts, and don't pass it to `draft_discard`.
+- `StagingAction` gains `RemoveFromDrafts`. `StagingOutcome` gains
+  `NotAttempted` and `Deferred`. Leave a `Deferred` message in place until the
+  draft in `source_draft` no longer exists.
+
+### bifrost-graph and bifrost-types
+
+- `cancel_scheduled_send` puts the message back in Drafts and reports
+  `Withdrawn` when Exchange deleted it well before it was due.
+- `reschedule_send` works on messages Exchange already holds. It returns a new
+  handle, and the old one stops working.
+- `scheduled_sends_list` lists the queued sends of your own and each
+  configured shared mailbox.
+- `CancelSendReceipt::WithdrawalUnconfirmed` now carries a `DraftRestoration`.
 
 ### bifrost-smtp
 

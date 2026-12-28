@@ -85,23 +85,6 @@ by connection-specific ids, which is a routing hazard rather than denial. If a
 probe shows REST masks denial, the REST 404 for a non-primary mailbox should
 be `Ambiguous` at the Graph classifier.
 
-## BUG-262 - Graph reschedule writes the deferred stamp without queue evidence
-
-`reschedule_send` in `crates/graph/src/account/pim/send.rs` PATCHes
-`PidTagDeferredSendTime` by the supplied handle and returns the handle on
-success. Graph's PATCH acknowledgment confirms a property write, while the
-contract needs evidence that a pending submission was rescheduled. The
-current handle comes from the pre-submit draft id, and the PATCH carries
-no queued-state guard. The documented Graph message update returns the
-updated message, and message send returns an empty 202. Reading back the
-stamp would still only establish the message property. The remaining work
-needs a provider-backed queue identity and schedule change with confirmation,
-or an owner ruling on withdrawing the existing reschedule capability. No
-live Exchange probe was run.
-
-- [Graph message update](https://learn.microsoft.com/en-us/graph/api/message-update)
-- [Graph message send](https://learn.microsoft.com/en-us/graph/api/message-send)
-
 ## BUG-274 - Graph raw send cannot resume an import whose id was lost
 
 An acknowledged MIME import without a usable id now records an unidentified,
@@ -255,15 +238,6 @@ post.
 
 [FindItem operation](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
 
-
-## BUG-995 - JMAP cannot select the legacy recurrence dialect without a stored spelling
-
-A create or an edit whose stored row omits both rule properties uses the
-draft-26 `recurrenceRule` object. Legacy servers that only implement the
-`recurrenceRules` array share the same Calendars capability URI. Supply a
-reliable dialect signal for these writes so a legacy server cannot reject
-or ignore the intended recurrence. A write must not probe by submitting
-both properties or by retrying an ambiguously acknowledged create.
 
 ## BUG-1148 - Exchange import may read an information-only CalDAV line as a resource
 

@@ -6,17 +6,21 @@
 
 Crates present:
 
-- `crates/jmap/` → `bifrost-jmap` - JMAP client. RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14.
-- `crates/imap/` → `bifrost-imap` - IMAP client. Daaki-derived driver-task model. Tokio + straumr-tls only.
-- `crates/google/` → `bifrost-google` - Google account client. Gmail mail, People contacts, and Google Calendar are wired.
-- `crates/graph/` → `bifrost-graph` - Microsoft Graph account client.
-- `crates/carddav/` → `bifrost-carddav` - CardDAV account crate for contacts.
-- `crates/caldav/` → `bifrost-caldav` - CalDAV account crate for calendars.
-- `crates/smtp/` → `bifrost-smtp` - SMTP and LMTP client. Lettre-derived. TLS through straumr-tls only.
-- `crates/mime/` → `bifrost-mime` - RFC 5322 / MIME: tolerant inbound parser, header decoding, body selection, address-list parsing and the outbound renderer the account crates compose through. Depends on bifrost-types.
-- `crates/net/` → `bifrost-net` - shared HTTP transport for the HTTP protocol crates, on straumr-http and straumr-proxy.
-- `crates/net-core/` → `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, the shared TLS connector over straumr-tls, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; `scripts/check_http_free.py` keeps them off the straumr HTTP, proxy and WebSocket crates.
-- `crates/sasl/` → `bifrost-sasl` - published shared SASL clients, zeroizing `Secret` credential storage and policy layer (SCRAM, CRAM-MD5 and OAuth).
+- `crates/types/` -> `bifrost-types` - shared account traits and protocol-neutral data types.
+- `crates/types-macros/` -> `bifrost-types-macros` - code generation for the Account trait.
+- `crates/sync/` -> `bifrost-sync` - multi-account sync engine, checkpointing and mutation scheduling.
+- `crates/dav-core/` -> `bifrost-dav-core` - shared DAV discovery, request dispatch and collection sync.
+- `crates/jmap/` -> `bifrost-jmap` - JMAP client. RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14.
+- `crates/imap/` -> `bifrost-imap` - IMAP client. Daaki-derived driver-task model. Tokio + straumr-tls only.
+- `crates/google/` -> `bifrost-google` - Google account client. Gmail mail, People contacts, and Google Calendar are wired.
+- `crates/graph/` -> `bifrost-graph` - Microsoft Graph account client.
+- `crates/carddav/` -> `bifrost-carddav` - CardDAV account crate for contacts.
+- `crates/caldav/` -> `bifrost-caldav` - CalDAV account crate for calendars.
+- `crates/smtp/` -> `bifrost-smtp` - SMTP and LMTP client. Lettre-derived. TLS through straumr-tls only.
+- `crates/mime/` -> `bifrost-mime` - RFC 5322 / MIME: tolerant inbound parser, header decoding, body selection, address-list parsing and the outbound renderer the account crates compose through. Depends on bifrost-types.
+- `crates/net/` -> `bifrost-net` - shared HTTP transport for the HTTP protocol crates, on straumr-http and straumr-proxy.
+- `crates/net-core/` -> `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, the shared TLS connector over straumr-tls, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; `scripts/check_http_free.py` keeps them off the straumr HTTP, proxy and WebSocket crates.
+- `crates/sasl/` -> `bifrost-sasl` - published shared SASL clients, zeroizing `Secret` credential storage and policy layer (SCRAM, CRAM-MD5 and OAuth).
 
 All crates are pre-1.0, API stabilization phase.
 
@@ -81,8 +85,8 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
 
 - `workspace` - every member, default features. Cargo unification across the
   workspace selection donates the non-default features in-workspace consumers
-  ask for (`bifrost-jmap/sync` via bifrost-sync, `bifrost-smtp/tokio` via
-  bifrost-imap, `bifrost-net/test-support` via dav-core's dev-dependency).
+  ask for (`bifrost-smtp/tokio` via bifrost-imap, `bifrost-net/test-support`
+  via dav-core's dev-dependency).
 - `smtp-dkim` - `bifrost-smtp` with `dkim`, an optional feature no member
   enables.
 - `smtp-tracing` and `smtp-tracing-raw` - `bifrost-smtp` with `tracing`
@@ -91,12 +95,13 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
 - `metrics` - `bifrost-net-core`, `bifrost-net` and `bifrost-sync` with their
   `metrics` features, which no member enables either.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus
-  `calendars`, plus `sync`, pinned to `feature_unification = "selected"`. It
+  `calendars`, pinned to `feature_unification = "selected"`. It names only
+  `contacts`, which proves that the family enables `sync` itself. It
   typechecks `#[cfg(not(feature = "calendars"))]` code, the exhaustiveness
   arms that exist only for a calendars-off build, and the Account layer's
   disabled calendar doors.
 - `jmap-contacts-off` - the mirror image: default features minus `contacts`,
-  plus `sync`, `selected` unification.
+  naming only `calendars`, `selected` unification.
 - `no-default` - `bifrost-jmap`, `bifrost-smtp` and `bifrost-imap` each with
   no features at all, pinned to `feature_unification = "package"`: one resolution per package,
   the way `cargo install` resolves, so no sibling member can donate a feature
@@ -107,14 +112,10 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
   HTTP stack.
 - `sync-pim-off-and-smtp-tokio` - two package-mode resolutions in one entry:
   `bifrost-jmap` with `sync` alone (neither PIM feature), the mail-only Account
-  build, which did not compile before it was checked; and `bifrost-smtp` with
-  `tokio` alone, the async transport without the account-error layer. The
-  feature tokens are package-qualified so each reaches only its own package.
-- `jmap-sync` - `bifrost-jmap` with its non-default `sync` feature, pinned to
-  `feature_unification = "package"`. A focused `brokkr test -p bifrost-jmap`
-  otherwise never compiles `crates/jmap/src/sync/`, since only bifrost-sync
-  donates the feature; package resolution also proves `sync` enables
-  everything it needs itself.
+  build, which also proves `sync` enables everything it needs itself; and
+  `bifrost-smtp` with `tokio` alone, the async transport without the
+  account-error layer. The feature tokens are package-qualified so each
+  reaches only its own package.
 - `install-shape` - every published crate at its default features, pinned to
   `feature_unification = "package"`, so each builds and passes its tests the
   way a downstream dependent resolves it. Its `packages` list must be kept in
@@ -203,7 +204,7 @@ non-zero.
 Workspace-wide conventions. Per-crate conventions live in `reference/<crate>.md`.
 
 - No per-file copyright headers; attribution lives in `README.md`.
-- Async-only (no maybe_async, no blocking).
+- Use async APIs without `maybe_async`. SMTP and LMTP support both blocking and Tokio transports.
 - `#[non_exhaustive]` on all public enums.
 - Clippy lints in workspace root `Cargo.toml` `[workspace.lints.clippy]`.
 - Don't commit ad-hoc reference docs outside `notes/` or `reference/`.
@@ -215,6 +216,7 @@ Per-crate architecture and conventions. Single source of truth for current code 
 
 **Before working in a crate, read its `reference/<crate>.md` first.** These docs are kept in sync with the code and exist precisely so agents do not have to rediscover module layout, trait surfaces, or invariants from scratch. Skipping the read is how mistakes that the reference would have flagged get made.
 
+- `reference/types.md` - shared account traits, sync vocabulary, mail, calendar and contact types, and the pages under `reference/types/`.
 - `reference/error-model.md` - cross-cutting `AccountError` contract every protocol crate produces and `bifrost-sync` reads: opaque builder funnel (`try_build` invariants), `AccountErrorKind` + message-key namespace, `RecoveryClass` and the central `derive` mapping, cause chain + transmission evidence, three-lane `BatchOutcome`, diagnostics consent tiers. The shared target the per-crate error mappings below map onto.
 - `reference/jmap.md` - bifrost-jmap index: public surface, the shared close and replay contracts, and the subsystem pages under `reference/jmap/` (protocol layer, transport and capabilities, WebSocket push, account and shared accounts, sync streams, mail, sending and scheduled sends, search, page cursors, contacts and calendars, errors). The same folder holds `DEFERRED.md` (unimplemented spec work and accepted deferrals), `API.md` (archived ADR for the pre-1.0 surface) and the per-RFC plans `MDN.md`, `SMIME.md`, `SHARING.md`.
 - `reference/imap.md` - bifrost-imap index; per-subsystem pages under `reference/imap/` cover the connection driver and pipelines, protocol types and auth, the account and pool, sync (QRESYNC / CONDSTORE / Basic, message views), retained selections, mail reads and writes, search, submission, ManageSieve filters, push and errors.
@@ -234,8 +236,8 @@ Per-crate architecture and conventions. Single source of truth for current code 
 
 ## Document folders
 
-The standing layout, across every project. Three live folders plus one retired,
-split by durability first, subject second.
+Classify documents by durability first, then by subject. Bifrost keeps its
+usage guide in `README.md`. Create `docs/` when a guide needs a separate page.
 
 | Folder | Contents | Rule |
 |---|---|---|
@@ -272,7 +274,7 @@ Things this project has paid for. Preserved from the bug-hunt arcs of August
 2026, whose per-scope ledgers were closed out and deleted once their durable
 content reached `reference/` and the code.
 
-### Never delete a capability on your own judgment
+### Never remove a capability because "it has no users"
 
 This is the most expensive mistake made here, and it was made twice in one
 session: one commit deleted `bifrost-smtp`'s entire blocking transport half
@@ -300,20 +302,23 @@ restored at the owner's instruction. Three separate things went wrong:
   is at least as good an answer as "delete the field". Where a finding proposes
   removing something, look for the fix that keeps it.
 
-The rule: **a change that removes a capability entirely - something a consumer
-could do that would no longer be possible - stops and asks the repository
-owner**, no matter which document recommends it and no matter how confident the
-argument. "Nothing in the workspace calls it" is never the argument that settles
-it. "Build, don't defer" settles build-versus-defer. It does not settle
+The rule: **"it has no users" is never a reason to remove a capability** -
+something a consumer can do through the public API. Bifrost is public and
+published, so nobody here can know who uses it. "Nothing in the workspace calls
+it", "it is unwired" and "it has no dated plan" are the same argument in other
+words. "Build, don't defer" settles build-versus-defer. It does not settle
 delete-versus-keep.
 
-Breaking the published API is ruled fine (2026-11-15), and needs no ruling:
-renaming, moving an item between modules or crates, narrowing an engine-internal
-item's visibility, collapsing duplicate types, reshaping fields, variants and
-signatures, and dropping an alias, shim or redundant second door to something
-that stays reachable. No compatibility variant or shim is kept for the old shape.
-The crates are pre-1.0. The test is whether the consumer can still do the thing,
-not whether the old spelling still compiles.
+A removal needs a reason that would hold if the capability had users, such as a
+promise the provider gives us no way to keep. Look first for the fix that keeps
+it, and state the reason in the commit message and the changelog.
+
+Changing the public API is fine and needs no ruling: renaming, moving an item
+between modules or crates, narrowing an engine-internal item's visibility,
+collapsing duplicate types, reshaping fields, variants and signatures, and
+dropping an alias, shim or redundant second door to something that stays
+reachable. No compatibility variant or shim is kept for the old shape. The
+crates are pre-1.0.
 
 ### The recurring defect shape is a fix that opens a new hole one layer up
 
