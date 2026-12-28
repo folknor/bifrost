@@ -4,13 +4,11 @@ The four-lane scheduler, the concurrency budget, and maintenance admission.
 
 ## Scheduler + budget
 
-**`Scheduler`, `ConcurrencyBudget`, `SchedulerConfig`, `MutationConfig`,
-`LiveSupersedes`, `BackfillCheckpointWriter` and `mutation::fanout` stay. Do not
-delete them.** This is a library crate: its consumers are outside the workspace
-by definition, so a workspace-wide grep establishes nothing about who uses a
-published item. Where one of these reads as unfinished, the fix is to finish it
-rather than drop the published surface. Removing a capability is the
-repository owner's call; see the standing lessons in `AGENTS.md`.
+The published API includes `Scheduler`, `ConcurrencyBudget`, `SchedulerConfig`,
+`MutationConfig`, `LiveSupersedes`, `BackfillCheckpointWriter` and
+`mutation::fanout`. A workspace search cannot tell you who uses them outside
+the workspace. Look for a fix that preserves the capability first. Removing
+it requires a reason that would still apply if consumers used it.
 
 `Scheduler` is a strict-priority gate (not an executor) with four
 lanes: `Foreground` / `Normal` / `Background` / `Bulk`. Starvation

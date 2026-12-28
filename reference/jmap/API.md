@@ -156,14 +156,13 @@ shape for either capability.
 
 ### `Field<T>` getter consistency
 
-Typed structs that hold `Field<T>` properties expose only the
-ergonomic `Option<T>`-style getter, not the three-state `_field()`
-sibling, on `Email` and `Mailbox`. `Email` additionally has sentinel
-getters that hide the omitted/null distinction: `size()` returns
-`usize` with `unwrap_or(0)` and `has_attachment()` returns `bool` with
-`unwrap_or(&false)`. The proposal called for both getters per
-property *and* removing sentinel collapses; neither is in for `Email`
-or `Mailbox`.
+The proposal called for an ergonomic getter and a three-state `_field()`
+accessor per property. `Email` and `Mailbox` lack the `_field()` accessors.
+
+`Email::size()` and `EmailBodyPart::size()` preserve omission with
+`Option<u64>`. The
+[attachment flag sentinel](DEFERRED.md#sentinel-getters-on-typed-structs)
+hides the distinction between omission and an explicit `false`.
 
 Open questions:
 
@@ -171,10 +170,8 @@ Open questions:
   `_field()` line? Today JSON-map objects (`Calendar`, `Quota`,
   `CalendarEvent`, `ContactCard`) expose `_field()`; typed structs
   mostly do not.
-- Do `Email::size` and `Email::has_attachment` need a migration to
-  `Option<usize>` / `Option<bool>` plus `_field()` accessors, or do
-  the sentinels stay because ratatoskr never branches on
-  omitted-vs-zero?
+- Should `Email::has_attachment()` return `Option<bool>` so callers can
+  detect omission?
 
 Resolving this is one decision and a mechanical sweep, but it has not
 been done.

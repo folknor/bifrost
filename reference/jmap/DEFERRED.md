@@ -9,21 +9,14 @@ Unimplemented spec work lives in the per-RFC plans (`MDN.md`,
 
 ## Accepted micro-optimizations
 
-### `Session::capability_config()` serde round-trip
+### Configuration clones in `Session::capability_config()`
 
-`core/session.rs` serializes the `Capabilities` enum variant to
-`serde_json::Value` then deserializes into `C::Config`. Two serde
-passes per access.
+`Session::capability_config::<C>()` looks up the capability and calls
+`C::config`. Each implementation in `core/capability.rs` clones the matching
+variant's contents to return an owned configuration. Callers that only need
+a reference can use a typed accessor such as `core_capabilities()`.
 
-**Why accepted:** Session parsing happens once per connection.
-Capability configs are accessed infrequently. The hand-written
-accessors (`core_capabilities()`, `mail_capabilities()`, etc.) return
-`&T` with zero overhead and are the primary path; `capability_config`
-is a convenience bridge for generic code.
-
-**Revisit when:** A consumer calls `capability_config` in a hot loop,
-or the hand-written accessors get removed in favor of the generic
-path (which would require storing raw JSON alongside the enum).
+**Revisit when:** A consumer calls the generic getter in a hot loop.
 
 ### `CallHandle.call_id` is a heap `String`
 
@@ -81,24 +74,13 @@ target server without RFC 8887 push shows up in practice.
 
 ### Sentinel getters on typed structs
 
-`Mailbox::role()` returns `Option<&Role>` and `total_emails()` returns
-`Option<usize>` (`mailbox/get.rs`). The redesign called for the
-same shape across all typed-struct getters, but three sentinel cases
-remain on `Email` / `EmailBodyPart`:
+`Email::size()` and `EmailBodyPart::size()` return `Option<u64>` in
+`email/get.rs`. An omitted size yields `None` and a zero size yields
+`Some(0)`. `Email::has_attachment()` returns `false` both when the server
+omits `hasAttachment` and when it sends `false`.
 
-- `Email::size()` -> `usize`, `unwrap_or(0)` (`email/get.rs`).
-- `Email::has_attachment()` -> `bool`, `unwrap_or(&false)`
-  (`email/get.rs`).
-- `EmailBodyPart::size()` -> `usize`, `unwrap_or(&0)`
-  (`email/get.rs`).
-
-Fixing this is one decision plus a mechanical sweep. The open
-question is whether ratatoskr ever branches on omitted-vs-zero for
-`size` / `has_attachment`; if it doesn't, the sentinels are
-defensible and the API.md "Remaining gaps" entry can be closed.
-
-**Revisit when:** A consumer hits a real bug from the
-omitted-vs-zero collapse, or the next pre-1.0 ergonomics pass.
+**Revisit when:** A consumer needs to distinguish an omitted attachment
+flag from an explicit `false`, or during the next pre-1.0 ergonomics pass.
 
 ## Recurrence coverage: the supported RRULE part set
 
