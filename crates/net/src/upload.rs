@@ -56,7 +56,7 @@ impl HeaderClock {
         let Some(limit) = limit else {
             return Ok(future.await);
         };
-        let limit = crate::exchange::bounded_budget(limit);
+        let limit = crate::time_limit::bounded(limit);
         let mut future = std::pin::pin!(future);
         let mut timer = Box::pin(tokio::time::sleep(limit));
         futures::future::poll_fn(|cx| {
@@ -223,7 +223,7 @@ mod tests {
             assert!(matches!(never.await, Err(Error::Timeout { .. })));
             assert_eq!(
                 started.elapsed().as_secs(),
-                crate::exchange::bounded_budget(limit).as_secs()
+                crate::time_limit::LONGEST.as_secs()
             );
         }
     }

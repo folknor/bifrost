@@ -1,4 +1,5 @@
 #![allow(clippy::wildcard_imports)]
+use bifrost_net_core::time_limit::bounded;
 use tracing::Instrument;
 
 use super::*;
@@ -14,6 +15,8 @@ pub struct ImapConfig {
     /// TLS policy.
     pub(crate) tls_mode: TlsMode,
     /// Timeout for connect and initial greeting/capability negotiation.
+    /// The connection adds this and `command_timeout` to its clock unchecked,
+    /// so only a value limited with `time_limit::bounded` may be stored.
     pub(crate) connect_timeout: Duration,
     /// Timeout used for IMAP commands during account open and runtime calls.
     pub(crate) command_timeout: Duration,
@@ -66,15 +69,16 @@ impl ImapConfig {
         self
     }
 
-    /// Override the connect timeout.
+    /// Override the connect timeout. More than 30 years counts as 30 years.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = timeout;
+        self.connect_timeout = bounded(timeout);
         self
     }
 
-    /// Override the default command timeout.
+    /// Override the default command timeout. More than 30 years counts as
+    /// 30 years.
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
-        self.command_timeout = timeout;
+        self.command_timeout = bounded(timeout);
         self
     }
 

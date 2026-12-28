@@ -99,7 +99,7 @@ async fn initialize(
         // The atomic upgrade always runs three phases: STARTTLS, handshake,
         // then CAPABILITY. Keep their combined allowance across the stream swap.
         phase!(
-            setup.timeout.saturating_mul(3),
+            bifrost_net_core::time_limit::bounded(setup.timeout.saturating_mul(3)),
             super::upgrade::run_starttls_upgrade(
                 reader,
                 state,

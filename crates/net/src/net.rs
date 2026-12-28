@@ -412,7 +412,7 @@ impl Net {
             default_retry: spec.default_retry,
             execution_timeout: spec.execution_timeout,
             response_headers_timeout: spec.response_headers_timeout.duration(),
-            read_timeout: spec.read_timeout,
+            read_timeout: spec.read_timeout.map(crate::time_limit::bounded),
             max_buffered_response: spec.max_buffered_response,
             concurrency_limit: spec.concurrency_limit,
             user_agent: spec.user_agent,
@@ -1770,6 +1770,21 @@ mod tests {
              stalls mid-body blocks a caller with no total deadline \
              forever"
         );
+    }
+
+    #[tokio::test]
+    async fn a_huge_read_timeout_is_limited_on_attach() {
+        let net = Net::new(NetConfig::default()).unwrap();
+        for (timeout, kept) in [
+            (Some(Duration::MAX), Some(crate::time_limit::LONGEST)),
+            (Some(Duration::from_secs(5)), Some(Duration::from_secs(5))),
+            (None, None),
+        ] {
+            let mut spec = AccountSpec::new(None);
+            spec.read_timeout = timeout;
+            let account = net.attach_account(AccountId("read-timeout".into()), spec);
+            assert_eq!(account.read_timeout(), kept);
+        }
     }
 
     #[test]

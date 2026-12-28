@@ -9,7 +9,9 @@ blocking half's place in the crate are on [transport.md](transport.md).
 
 The configured timeout is never a ceiling on producing an authenticated
 connection in either runtime, and the two halves bound setup by different
-units.
+units. `Builder::timeout` applies the shared
+[timeout limit](../net.md#timeout-limit), and so does the Tokio send ceiling
+to the caller's instant.
 
 The async half runs DNS, connect, implicit TLS handshake, banner and initial
 EHLO under one shared `AsyncDeadline`. Later STARTTLS and AUTH run outside

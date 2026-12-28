@@ -18,6 +18,7 @@ use std::{
 use tokio::time::Instant;
 
 use bifrost_net_core::BandwidthDirection;
+use bifrost_net_core::time_limit;
 use bifrost_net_core::tls::TlsStream;
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -59,6 +60,9 @@ pub(crate) async fn within_send_ceiling<F: Future>(
     match ceiling {
         // A nested scope may tighten an outer ceiling, never widen it.
         Some(ceiling) => {
+            // Tokio cannot arm a timer near the end of its clock, and this
+            // instant is the caller's.
+            let ceiling = ceiling.min(Instant::now() + time_limit::LONGEST);
             let ceiling = SEND_CEILING
                 .try_with(|outer| (*outer).min(ceiling))
                 .unwrap_or(ceiling);
@@ -106,6 +110,8 @@ pub(super) struct AsyncDeadline {
 }
 
 impl AsyncDeadline {
+    /// `timeout` is the configured one, which `Builder::timeout` limited to
+    /// what the clock can hold.
     pub(super) fn new(timeout: Option<Duration>) -> Self {
         Self {
             expires_at: timeout.map(|timeout| Instant::now() + timeout),
@@ -714,6 +720,36 @@ mod tokio_test {
             panic!("the reply read was gated on outbound throttling: {polled:?}");
         };
         assert_eq!(&buf[..n], b"250 po");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_configured_timeout_is_a_very_late_setup_deadline() {
+        use crate::AsyncSmtpTransport;
+        for timeout in [time_limit::LONGEST * 3, Duration::MAX] {
+            let builder = AsyncSmtpTransport::builder_dangerous("mail.test").timeout(Some(timeout));
+            let deadline = AsyncDeadline::new(builder.info.timeout);
+            assert_eq!(
+                deadline.remaining("late").unwrap(),
+                Some(time_limit::LONGEST)
+            );
+            let work = tokio::time::sleep(Duration::from_secs(1));
+            deadline.timeout("late", work).await.unwrap();
+        }
+    }
+
+    /// The caller's instant is one Tokio can hold, but not round up to a
+    /// whole millisecond.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_ceiling_at_the_end_of_the_clock_still_arms_a_timer() {
+        let bifrost_net_core::RetryHint::Until(last) =
+            bifrost_net_core::RetryHint::until_from(Instant::now(), Duration::MAX)
+        else {
+            panic!("a relative hint resolves to an instant");
+        };
+        let work = tokio::time::sleep(Duration::from_secs(1));
+        within_send_ceiling(Some(last), untimed_within_send_ceiling("late", work))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

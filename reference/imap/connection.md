@@ -768,6 +768,11 @@ command timeouts, keepalive and an optional `tls::TlsConnector`. Ports
 default per mode (993, 143, 143). Public constructors are `tls`, `starttls`
 and `plaintext`; builders cover port, timeouts, keepalive disablement and
 custom connectors. Session caps are on [account.md](account.md#session-pool).
+The timeout builders apply the shared
+[timeout limit](../net.md#timeout-limit), so the connection adds a timeout to
+its clock unchecked. `ImapAccountFactory::new` limits `idle_timeout`, and
+building the submission transport limits the two send deadlines, because those
+are public fields.
 
 Implicit TLS completes under its own connect timeout before the greeting.
 The default connector uses platform trust and requires TLS 1.2 or newer.

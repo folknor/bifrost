@@ -33,6 +33,7 @@ pub mod http_status;
 mod metered_stream;
 pub mod precedence;
 pub mod retry_after;
+pub mod time_limit;
 pub mod tls;
 
 pub use account_error::{NetErrorContext, into_account_error, token_source_account_error};

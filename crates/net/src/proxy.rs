@@ -427,7 +427,10 @@ impl crate::AccountNet {
                 }
             }
         };
-        match self.inner.net.inner.config.connect_timeout {
+        // Limited here, not in the stored config: `Net::config` returns what
+        // the caller set, and the driver takes any duration.
+        let timeout = self.inner.net.inner.config.connect_timeout;
+        match timeout.map(crate::time_limit::bounded) {
             Some(timeout) => tokio::time::timeout(timeout, connect).await.map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "upgrade connection timed out")
             })?,
@@ -673,6 +676,40 @@ mod tests {
                 .connect_tunnel_with("wss://mail.test/push", no_dial)
                 .await
         ));
+    }
+
+    /// Tokio can add `last` to its clock, but cannot round the sum up to a
+    /// whole millisecond. The dial has to wait, or no timer is armed.
+    #[tokio::test(start_paused = true)]
+    async fn a_huge_connect_timeout_is_a_very_late_one_for_an_upgrade() {
+        let now = tokio::time::Instant::now();
+        let last = crate::RetryHint::until_from(now, std::time::Duration::MAX)
+            .min_delay(std::time::SystemTime::now());
+        // That one goes first: each dial moves the clock it was computed from.
+        for timeout in [last, std::time::Duration::MAX] {
+            let net = crate::Net::new(crate::NetConfig {
+                proxy: Some(ProxyConfig::default()),
+                connect_timeout: Some(timeout),
+                ..crate::NetConfig::default()
+            })
+            .unwrap();
+            assert_eq!(net.config().connect_timeout, Some(timeout));
+            let account = net.attach_account(
+                crate::AccountId("huge-connect-timeout".into()),
+                crate::AccountSpec::new(None),
+            );
+            let dial = |_: String, _| async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Err::<TunnelStream, _>(io::Error::other("dialed"))
+            };
+            let Err(error) = account
+                .connect_tunnel_with("wss://mail.test/push", dial)
+                .await
+            else {
+                panic!("the dial failed");
+            };
+            assert_eq!(error.to_string(), "dialed");
+        }
     }
 
     #[tokio::test]

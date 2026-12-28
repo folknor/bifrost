@@ -242,7 +242,9 @@ impl WsState {
             routing,
             lease: bifrost_types::LaneLease::new(),
             available,
-            teardown_timeout: policy.connect_timeout,
+            // The push session itself waits with `sleep`, which limits its
+            // duration. Teardown uses `timeout`, which does not.
+            teardown_timeout: bifrost_net::time_limit::bounded(policy.connect_timeout),
         }
     }
     pub(crate) fn teardown_timeout(&self) -> Duration {
@@ -858,6 +860,16 @@ mod tests {
             bifrost_types::LaneLease::new(),
             stop,
         )
+    }
+
+    #[test]
+    fn a_huge_connect_timeout_limits_teardown() {
+        let policy = ReconnectPolicy {
+            connect_timeout: Duration::MAX,
+            ..ReconnectPolicy::default()
+        };
+        let ws = WsState::new(true, policy, Arc::new(routing()));
+        assert_eq!(ws.teardown_timeout(), bifrost_net::time_limit::LONGEST);
     }
 
     /// Every item of a session that ends on its own.

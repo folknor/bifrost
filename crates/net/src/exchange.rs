@@ -2,23 +2,8 @@
 
 use std::time::Duration;
 
-use crate::{AccountNet, Error, TransmissionState};
+use crate::{AccountNet, Error, TransmissionState, time_limit};
 use http::header::HeaderMap;
-
-/// The longest time budget counted against a Tokio clock, about 30 years.
-const LONGEST_BUDGET: Duration = Duration::from_secs(86_400 * 365 * 30);
-
-/// A budget as the caller set it, short enough to add to an instant.
-/// `checked_add` would not do: Tokio rounds a deadline up to a whole
-/// millisecond and panics if only that overflows. `tokio::time::sleep` limits
-/// its duration in the same way.
-///
-/// Apply it to the budget itself, once, before any time spent or paused is
-/// accounted. A limit on what remains would start over with every look, and
-/// one on budget plus pause would charge the pause.
-pub(crate) fn bounded_budget(budget: Duration) -> Duration {
-    budget.min(LONGEST_BUDGET)
-}
 
 /// One absolute deadline for admission, dispatch, retries and response bodies.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +14,7 @@ impl RequestDeadline {
     /// beyond 30 years counts as that long.
     #[must_use]
     pub fn from_timeout(timeout: Option<Duration>) -> Self {
-        Self(timeout.map(|timeout| tokio::time::Instant::now() + bounded_budget(timeout)))
+        Self(timeout.map(|timeout| tokio::time::Instant::now() + time_limit::bounded(timeout)))
     }
 
     /// This deadline, or one `budget` from now if that comes first. How an
@@ -40,7 +25,7 @@ impl RequestDeadline {
         let Some(budget) = budget else {
             return self;
         };
-        let end = tokio::time::Instant::now() + bounded_budget(budget);
+        let end = tokio::time::Instant::now() + time_limit::bounded(budget);
         Self(Some(match self.0 {
             Some(at) => at.min(end),
             None => end,
@@ -177,7 +162,9 @@ impl ExecutionClock {
     pub fn start(total: RequestDeadline, budget: Option<Duration>) -> Self {
         Self {
             total,
-            budget: budget.map(bounded_budget),
+            // Limited before any pause is accounted. A limit on budget plus
+            // pause would charge the pause.
+            budget: budget.map(time_limit::bounded),
             started: tokio::time::Instant::now(),
             paused: Duration::ZERO,
         }
@@ -412,7 +399,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_huge_timeout_is_a_very_late_deadline() {
-        assert_eq!(LONGEST_BUDGET.as_secs() / (86_400 * 365), 30);
         for timeout in [CENTURY, Duration::MAX] {
             let deadlines = [
                 RequestDeadline::from_timeout(Some(timeout)),
@@ -421,7 +407,7 @@ mod tests {
                     .deadline(),
             ];
             for deadline in deadlines {
-                assert_eq!(deadline.remaining().unwrap(), Some(LONGEST_BUDGET));
+                assert_eq!(deadline.remaining().unwrap(), Some(time_limit::LONGEST));
             }
             for deadline in deadlines {
                 // The timer is registered, and the work wins.
@@ -442,7 +428,10 @@ mod tests {
         let wait = Duration::from_secs(300);
         tokio::time::advance(wait).await;
         clock.pause_for(wait);
-        assert_eq!(clock.deadline().remaining().unwrap(), Some(LONGEST_BUDGET));
+        assert_eq!(
+            clock.deadline().remaining().unwrap(),
+            Some(time_limit::LONGEST)
+        );
     }
 
     // ---- cost resolution ---------------------------------------------

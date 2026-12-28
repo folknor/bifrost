@@ -241,8 +241,9 @@ impl<D: WireDialect, R> Builder<D, R> {
     /// Set the operation timeout. `None` leaves protocol operations unbounded.
     /// Tokio setup shares one deadline; blocking setup budgets each phase
     /// separately. Blocking STARTTLS retains its handshake fallback timeout.
+    /// More than 30 years counts as 30 years.
     pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.info.timeout = timeout;
+        self.info.timeout = timeout.map(bifrost_net_core::time_limit::bounded);
         self
     }
 

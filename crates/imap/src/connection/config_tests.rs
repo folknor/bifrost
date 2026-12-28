@@ -48,6 +48,24 @@ fn builders_override_without_disturbing_the_rest() {
     assert!(cfg.keepalive.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn huge_timeouts_are_limited_and_a_command_can_run_under_one() {
+    use crate::connection::test_support::{driver_pair, read_line, respond, tag_of};
+    let cfg = ImapConfig::tls("imap.example.test")
+        .with_connect_timeout(Duration::MAX)
+        .with_command_timeout(Duration::MAX);
+    assert_eq!(cfg.connect_timeout, bifrost_net_core::time_limit::LONGEST);
+    assert_eq!(cfg.command_timeout, bifrost_net_core::time_limit::LONGEST);
+
+    let (conn, mut server) = driver_pair(b"* PREAUTH ready\r\n").await;
+    let script = async {
+        let command = read_line(&mut server).await;
+        respond(&mut server, &format!("{} OK done\r\n", tag_of(&command))).await;
+    };
+    let (result, ()) = tokio::join!(conn.noop(cfg.command_timeout), script);
+    result.unwrap();
+}
+
 #[test]
 fn tls_mode_predicates() {
     assert!(TlsMode::Implicit.uses_implicit_tls());

@@ -21,6 +21,7 @@ use std::time::Duration;
 use bifrost_mime::SubmissionEnvelope;
 #[cfg(test)]
 use bifrost_net_core::TokenSource;
+use bifrost_net_core::time_limit::bounded;
 use bifrost_smtp::transport::smtp::PoolConfig;
 use bifrost_smtp::transport::smtp::authentication::Credentials as SmtpCredentials;
 use bifrost_types::RecipientNotAccepted;
@@ -33,6 +34,8 @@ use crate::types::Credentials;
 pub use bifrost_smtp::submission::{SubmissionCredentials, SubmissionTls};
 /// Submission transport configuration, independent of the IMAP dial
 /// config because submission host/port differ from IMAP host/port.
+///
+/// A timeout or deadline of more than 30 years counts as 30 years.
 #[non_exhaustive]
 #[derive(Clone)]
 pub struct SmtpSubmissionConfig {
@@ -288,8 +291,8 @@ impl SubmissionTransport {
             budget: bandwidth_budget,
             default_from: cfg.default_from.clone(),
             save_to_sent_default: cfg.save_to_sent_default,
-            submission_deadline: cfg.submission_deadline,
-            sent_filing_deadline: cfg.sent_filing_deadline,
+            submission_deadline: cfg.submission_deadline.map(bounded),
+            sent_filing_deadline: cfg.sent_filing_deadline.map(bounded),
         })
     }
 
@@ -408,6 +411,28 @@ mod tests {
         // itself, rather than only making the submission unreachable.
         assert!(submission.send_rfc5322(&envelope, raw, None).await.is_err());
         assert_eq!(dials.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn huge_send_deadlines_are_very_late_ones() {
+        let config = SmtpSubmissionConfig::new(
+            "smtp.invalid",
+            SubmissionTls::None,
+            bifrost_types::Address::bare("user@example.com"),
+        )
+        .with_submission_deadline(Duration::MAX)
+        .with_sent_filing_deadline(Duration::MAX);
+        let submission = SubmissionTransport::build(
+            &config,
+            &Credentials::password("user", "pass"),
+            None,
+            bifrost_net_core::BandwidthBudget::default(),
+        )
+        .unwrap();
+        let now = tokio::time::Instant::now();
+        let latest = Some(now + bifrost_net_core::time_limit::LONGEST);
+        assert_eq!(submission.submission_deadline_from(now), latest);
+        assert_eq!(submission.sent_filing_deadline(), latest);
     }
 
     #[tokio::test]

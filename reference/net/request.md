@@ -176,10 +176,9 @@ and Graph exempt their payload doors (see the
 
 `RequestDeadline::from_timeout(Some(duration))` starts an absolute deadline;
 pass the same value to `RequestBuilder::deadline` across several protocol
-legs. `None` is unbounded. A deadline, an execution budget or a
-response-header limit longer than 30 years counts as 30 years, because Tokio's
-clock cannot hold every `Duration`. A later timeout or deadline setter replaces
-an earlier one. `RequestDeadline` owns all its arithmetic, so no call site
+legs. `None` is unbounded. Every timeout is subject to the
+[timeout limit](../net.md#timeout-limit), applied before pauses are
+accounted. A later timeout or deadline setter replaces an earlier one. `RequestDeadline` owns all its arithmetic, so no call site
 reads the instant and per-attempt time cannot be confused with the overall
 bound. The deadline is computed once before the redirect walk; the
 execution budget's end moves later by each claim wait. Each attempt gets only

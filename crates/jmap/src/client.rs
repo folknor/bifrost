@@ -468,7 +468,7 @@ impl ClientBuilder {
     }
 
     pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = bifrost_net::time_limit::bounded(timeout);
         self
     }
 
@@ -1745,6 +1745,12 @@ impl From<(String, String)> for Credentials {
 #[cfg(test)]
 mod tests {
     use crate::core::response::Response;
+
+    #[test]
+    fn a_huge_timeout_is_limited() {
+        let builder = super::ClientBuilder::new().timeout(std::time::Duration::MAX);
+        assert_eq!(builder.timeout, bifrost_net::time_limit::LONGEST);
+    }
 
     #[test]
     fn test_deserialize() {

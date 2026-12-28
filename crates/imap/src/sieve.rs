@@ -113,13 +113,15 @@ impl ManageSieveConfig {
         self
     }
 
+    /// More than 30 years counts as 30 years.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = timeout;
+        self.connect_timeout = bifrost_net_core::time_limit::bounded(timeout);
         self
     }
 
+    /// More than 30 years counts as 30 years.
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
-        self.command_timeout = timeout;
+        self.command_timeout = bifrost_net_core::time_limit::bounded(timeout);
         self
     }
 
@@ -1875,6 +1877,16 @@ fn literal_command(command: &str, name: Option<&str>, body: &str) -> Result<Vec<
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn huge_timeouts_are_limited() {
+        let config = ManageSieveConfig::tls("mail.test")
+            .with_connect_timeout(Duration::MAX)
+            .with_command_timeout(Duration::MAX);
+        let longest = bifrost_net_core::time_limit::LONGEST;
+        assert_eq!(config.connect_timeout, longest);
+        assert_eq!(config.command_timeout, longest);
+    }
+
     #[tokio::test]
     async fn tls_duplex_sieve_uses_encrypted_greeting_and_channel_binding() {
         use crate::connection::test_support::{read_line, respond, tls_peer};

@@ -43,8 +43,8 @@ Each page covers one subsystem:
 without an HTTP client: `Credentials` and the TLS mode vocabulary,
 `TokenSource` and `OAuthRefresher`, the bandwidth budget, registry, meter and
 `MeteredStream`, hold values, the attempt ledger, the `Error` type with its
-status policy and `AccountError` projection, `Retry-After` parsing and the
-shared [TLS connector](net/account.md#shared-clients-and-tls-trust). It
+status policy and `AccountError` projection, `Retry-After` parsing,
+the [timeout limit](#timeout-limit) and the shared [TLS connector](net/account.md#shared-clients-and-tls-trust). It
 uses `http` only for status and header vocabulary. `bifrost-net`
 re-exports those modules under the same paths (`bifrost_net::auth`,
 `bifrost_net::error`), so both spellings name one definition.
@@ -53,6 +53,20 @@ The split keeps `bifrost-smtp` and `bifrost-imap`, which have their own
 TCP/TLS stacks, off the HTTP, proxy and WebSocket crates. IMAP
 reaches `bifrost-net` only through its optional `dav` feature for composed
 CardDAV and CalDAV. `scripts/check_http_free.py` enforces it.
+
+## Timeout limit
+
+A timeout longer than 30 years counts as 30 years (`time_limit::bounded` in
+`bifrost-net-core`). Tokio's clock cannot hold every `Duration`, so a consumer
+that passes `Duration::MAX` for "no timeout" would panic the task. IMAP,
+ManageSieve, SMTP, JMAP and net apply the limit once, where the consumer's
+setting enters, and the code behind it adds and times the value unchecked. A
+new timeout setting must do the same. `NetConfig` is kept as the caller wrote
+it, since the HTTP driver takes any duration; only the upgrade tunnel limits
+its connect timeout.
+
+Never apply the limit to a wait a server asked for. Shortening one retries
+early.
 
 ## Two-tier handle
 

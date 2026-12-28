@@ -87,6 +87,8 @@ pub struct ImapAccountConfig {
     /// pushed default account two data sessions. A NOTIFY server uses one
     /// push session.
     pub idle_connection_budget: usize,
+    /// How long one IDLE waits before it is reissued, 29 minutes by default.
+    /// More than 30 years counts as 30 years.
     pub idle_timeout: Duration,
     pub enable_qresync: bool,
     /// Reserved polling hint. The account runs no background sync scheduler;
@@ -212,7 +214,9 @@ pub struct ImapAccountFactory {
 }
 
 impl ImapAccountFactory {
-    pub fn new(config: ImapAccountConfig) -> Self {
+    pub fn new(mut config: ImapAccountConfig) -> Self {
+        // A public field, so this is the first place that can limit it.
+        config.idle_timeout = bifrost_net_core::time_limit::bounded(config.idle_timeout);
         Self {
             cfg: Arc::new(config),
             registry: None,
@@ -1877,6 +1881,21 @@ mod tests {
         let shared = bifrost_net_core::BandwidthRegistry::shared();
         assert!(Arc::ptr_eq(&factory.registry(), &shared));
         assert!(Arc::ptr_eq(&factory.registry(), &shared));
+    }
+
+    #[test]
+    fn a_huge_idle_timeout_is_limited() {
+        let mut cfg = ImapAccountConfig::new(
+            ImapConfig::plaintext("imap.invalid"),
+            Credentials::password("user", "pass"),
+            AuthPolicy::default(),
+        );
+        cfg.idle_timeout = Duration::MAX;
+        let factory = ImapAccountFactory::new(cfg);
+        assert_eq!(
+            factory.cfg.idle_timeout,
+            bifrost_net_core::time_limit::LONGEST
+        );
     }
 
     #[test]
