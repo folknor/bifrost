@@ -1704,10 +1704,9 @@ fn is_owner(entry: &Map<String, Value>) -> bool {
 pub(super) fn jmap_rsvp_patch_from_participants(
     participants: Option<&Map<String, Value>>,
     addresses: &[String],
-    own_account: bool,
     status: RsvpStatus,
 ) -> Result<CalendarEventPatch, &'static str> {
-    let participant_id = rsvp_participant_id(participants, addresses, own_account)?;
+    let participant_id = rsvp_participant_id(participants, addresses)?;
     let mut patch = CalendarEventPatch::default();
     patch.set_property(
         format!(
@@ -1719,13 +1718,12 @@ pub(super) fn jmap_rsvp_patch_from_participants(
     Ok(patch)
 }
 
-/// On an account that is not the user's own, a participant spelled with
-/// `sendTo` is never answered for: see
-/// `calendar_ops::participant_identity_addresses`.
+/// `addresses` are already the ones the user may answer as on this account
+/// (`calendar_ops::participant_identity_addresses`), so a participant matches
+/// in whichever spelling the server stores it.
 fn rsvp_participant_id<'a>(
     participants: Option<&'a Map<String, Value>>,
     addresses: &[String],
-    own_account: bool,
 ) -> Result<&'a str, &'static str> {
     if addresses.is_empty() {
         return Err("JMAP calendar account lists no participant identity to answer as");
@@ -1736,14 +1734,8 @@ fn rsvp_participant_id<'a>(
     let matches = participants
         .iter()
         .filter_map(|(id, value)| {
-            let entry = value.as_object()?;
-            let address = if own_account {
-                match stored_address(entry) {
-                    StoredAddress::At(address) => address,
-                    StoredAddress::Unusable | StoredAddress::Absent => return None,
-                }
-            } else {
-                entry.get("calendarAddress")?.as_str()?
+            let StoredAddress::At(address) = stored_address(value.as_object()?) else {
+                return None;
             };
             addresses
                 .iter()
@@ -2842,6 +2834,28 @@ fn stored_address(entry: &Map<String, Value>) -> StoredAddress<'_> {
     }
 }
 
+/// The address `block`, the calendars object nested in `account`'s principals
+/// capability, states for the owner. `Absent` when it states none either way.
+/// One that states it as null, unusably or for another account is `Unusable`:
+/// the owner has no address to answer at, which no other source may fill in.
+pub(super) fn stated_owner_address<'a>(block: &'a Value, account: &str) -> StoredAddress<'a> {
+    let Some(block) = block
+        .as_object()
+        .filter(|block| block.contains_key("calendarAddress") || block.contains_key("sendTo"))
+    else {
+        return StoredAddress::Absent;
+    };
+    match stored_address(block) {
+        StoredAddress::At(address)
+            if block.get("accountId").and_then(Value::as_str) == Some(account)
+                && scheduling_address(address).is_some() =>
+        {
+            StoredAddress::At(address)
+        }
+        _ => StoredAddress::Unusable,
+    }
+}
+
 /// The scheduling identity of a stored participant. JSCalendar makes the
 /// scheduling address the identity and `email` contact information, and the
 /// two may differ: an Outlook user expects invitations to keep reaching the
@@ -3006,7 +3020,7 @@ pub(super) fn respell_organizer_as_legacy(properties: &mut Map<String, Value>) {
 /// identity checks compare the full URI and are a separate rule.
 /// Likewise a contact `email` beside a non-mailbox `calendarAddress` is not
 /// projected, and a copy writes the URI alone.
-fn scheduling_address(address: &str) -> Option<CalendarAddress> {
+pub(super) fn scheduling_address(address: &str) -> Option<CalendarAddress> {
     if let Some(mailbox) = mailto_email(address) {
         Some(CalendarAddress::Email(mailbox.into_owned()))
     } else {

@@ -668,9 +668,9 @@ availability and answer through RSVP. Create payloads stamp `@type: Event` and t
 An Outlook organizer expects saving a meeting to invite the guests.
 Create sets `sendSchedulingMessages` when guests remain after merging the
 organizer's own attendee entry and the server chooses the organizer. With
-guests and an explicit organizer, create first reads `ParticipantIdentity/get`
-on the destination account. Only an address matching an identity under the
-[RSVP comparison](#rsvp) enables scheduling. An unlisted address, including
+guests and an explicit organizer, create first finds the addresses the user may
+act as on the destination account. Only an organizer matching one under the
+[RSVP rules](#rsvp) enables scheduling. An unlisted address, including
 an unlisted event-specific alias, keeps the copy silent. Copying someone
 else's invitation with an existing answer could otherwise send them an RSVP
 (draft-26 section 5.9.2.3).
@@ -804,25 +804,45 @@ to a single occurrence is unverified.
 ## RSVP
 
 RSVP patches the matching participant's `participationStatus` by escaped
-path. The participant is the one whose scheduling address equals one of the
-account's `ParticipantIdentity` addresses, compared with RFC 3986 section
+path. The participant is the one whose scheduling address, in either
+[spelling](#participant-spelling), equals one of the addresses the user may
+answer as on that account, compared with RFC 3986 section
 6.2.2 normalization as draft-26 asks. Comparison folds scheme and authority
 host case, normalizes percent escapes and removes path dot segments. For
 `mailto`, comparison folds each recipient domain's case and keeps local
 parts and header queries case-sensitive after percent normalization.
-Draft-26 scopes `mayRSVP` to exactly those identities. The same
-lookup runs on the user's own calendar and on a colleague's, where RSVP
-answers for the calendar owner, as an Outlook delegate answers on a manager's
-calendar. No match, several, or no identity is `Unsupported` before the
-write; the sole attendee may be someone else, so that row alone never
-authorizes a change.
+No match, several, or no address is `Unsupported` before the write; the sole
+attendee may be someone else, so that row alone never authorizes a change.
 
-A [`sendTo`](#participant-spelling) address counts only on an account the
-session marks `isPersonal`, on the identity and on the participant. The Cyrus
-versions that use it answer `ParticipantIdentity/get` with the signed-in
-user's addresses for every account, so a delegate on a manager's calendar would
-answer as themselves. There RSVP is `Unsupported`, and a create naming an
-organizer sends no invitations.
+On the user's own calendar the addresses are the account's
+`ParticipantIdentity` objects. On a colleague's, RSVP answers for the calendar
+owner, as an Outlook delegate answers on a manager's calendar, and those
+objects cannot be taken as the owner's: draft-26 section 1.4 defines them as
+the current user's identities within the account. Cyrus always returns the
+signed-in user's own. Stalwart 0.14 returned the owner's; later versions
+return the user's own unless the owner granted scheduling rights.
+`participant_identity_addresses` finds the owner this way, on every account
+that is a share or not marked `isPersonal`:
+
+- **Stated by the session.** Cyrus nests a calendars object in each account's
+  principals capability, with the owner's address as `sendTo` or
+  `calendarAddress`. That address alone counts, and the identities are not
+  read. It is the owner's first address, as of the session, so an invitation to
+  another of their addresses is refused. An object that states the address as
+  null, unusably or for another `accountId` leaves nobody to answer for.
+- **By comparison.** Otherwise the account's identities count, without any that
+  the user's own calendar accounts also list. An address both people hold
+  drops out, since it does not tell them apart. With no own identity to compare
+  with, nothing counts. The lists are separate reads, so an identity changed
+  between them can be misread. An identity the server gives the user on the
+  colleague's account but not on their own would be taken for the owner's. No
+  server is known to do that.
+
+Where no owner is found, RSVP is `Unsupported` and a create naming an organizer
+sends no invitations. Both can be put right later, while an answer in the
+wrong name would already have reached the organizer. This selects who is
+answered for. Whether the server then sends the reply is its own decision.
+These rules come from server source and are unverified against a live server.
 
 Every RSVP write is guarded by the state of the read its participant was
 chosen from, so a concurrent edit cannot redirect the answer, and a differing

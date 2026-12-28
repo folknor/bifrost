@@ -850,14 +850,10 @@ async fn rsvp_occurrence(
     let occurrence = stored_occurrence(&master, key, operation)?
         .ok_or_else(|| occurrence_absent(calendars, consumer, operation))?;
     let addresses = participant_identity_addresses(calendars, operation).await?;
-    let edits = jmap_rsvp_patch_from_participants(
-        occurrence.effective.participants(),
-        &addresses,
-        own_account(calendars),
-        status,
-    )
-    .map_err(|message| unsupported(operation, message))?
-    .properties;
+    let edits =
+        jmap_rsvp_patch_from_participants(occurrence.effective.participants(), &addresses, status)
+            .map_err(|message| unsupported(operation, message))?
+            .properties;
     let entry = compose_override(occurrence.entry, &edits).map_err(refuse)?;
     let reply = !master.is_origin() && status != RsvpStatus::NeedsAction;
     write_occurrence_entry(
@@ -896,8 +892,8 @@ pub(crate) fn rsvp(
 
 /// Answer an invitation.
 ///
-/// Match the calendar account's ParticipantIdentity scheduling addresses
-/// on both personal and shared calendars.
+/// The participant is the user on their own calendar and the calendar's owner
+/// on a colleague's (see [`participant_identity_addresses`]).
 ///
 /// The participant is chosen from a read, so the write is guarded by the
 /// state that read observed: a concurrent edit that changed which
@@ -931,13 +927,8 @@ pub(crate) fn rsvp_if_version(
         .await?;
         let id = CalendarEventId::new(event.0);
         let addresses = participant_identity_addresses(&calendars, operation).await?;
-        let patch = jmap_rsvp_patch_from_participants(
-            current.participants(),
-            &addresses,
-            own_account(&calendars),
-            status,
-        )
-        .map_err(|message| unsupported(operation, message))?;
+        let patch = jmap_rsvp_patch_from_participants(current.participants(), &addresses, status)
+            .map_err(|message| unsupported(operation, message))?;
         let reply = !current.is_origin() && status != RsvpStatus::NeedsAction;
         let mut set = CalendarEventSet::new()
             .if_in_state(read_state)
@@ -1080,35 +1071,104 @@ fn own_account(calendars: &CalendarRoute) -> bool {
             .is_some_and(crate::core::session::Account::is_personal)
 }
 
-/// The scheduling addresses a calendar account answers as: its
-/// `ParticipantIdentity` objects (draft-26 s3). Every caller reads them before
-/// its write.
+/// The scheduling addresses this client may answer and organize as on a
+/// calendar account. Every caller reads them before its write.
 ///
-/// An identity stating only the older `sendTo` counts on the user's own
-/// account alone. The Cyrus versions that spell it so answer with the
-/// signed-in user's addresses whatever account is asked, and a delegate
-/// answering on a manager's calendar must never answer as themselves there.
+/// On the user's own account they are its `ParticipantIdentity` objects. On a
+/// colleague's, an Outlook delegate acts for the colleague and never as
+/// themselves, but those objects do not say whose they are: draft-26 section
+/// 1.4 makes them "the identities of the current user within an Account", so
+/// Cyrus always answers the signed-in user's own there, and Stalwart after 0.14
+/// does until the colleague grants scheduling rights. The owner is told apart
+/// by:
+///
+/// - the address the account's principals capability states (Cyrus). It alone
+///   counts: it is only the owner's first, but the identities are the
+///   delegate's.
+/// - otherwise the account's identities without any the user has on their own
+///   calendar accounts. An address both people hold is not proof of the owner
+///   and drops out too. With no own identity to compare, nothing is proven.
+///
+/// An empty answer refuses an RSVP and creates a meeting without invitations.
+/// Both can be put right later; an answer in the wrong name has already
+/// reached the organizer.
+/// The comparison has two limits. The identity reads are not one snapshot, so
+/// an address the user drops or gains between them can be misread. And a server
+/// giving the user an identity on the colleague's account that their own does
+/// not list would have it taken for the owner's; none is known to.
 async fn participant_identity_addresses(
     calendars: &CalendarRoute,
     operation: AccountOperation,
 ) -> Result<Vec<String>, AccountError> {
-    let response = calendars
+    if own_account(calendars) {
+        return listed_identity_addresses(calendars, operation).await;
+    }
+    let session = calendars.client().session();
+    if let Some(block) = session
+        .account(calendars.id_str())
+        .and_then(crate::core::session::Account::principals_capabilities)
+        .and_then(crate::core::session::PrincipalsCapabilities::calendars)
+    {
+        match stated_owner_address(block, calendars.id_str()) {
+            StoredAddress::At(address) => return Ok(vec![address.to_owned()]),
+            StoredAddress::Unusable => return Ok(Vec::new()),
+            StoredAddress::Absent => {}
+        }
+    }
+    // A calendar primary counts even where its account block is missing: the
+    // client serves it, and leaving it out would let the user's own through.
+    let own_accounts: Vec<_> = session
+        .accounts()
+        .filter(|id| {
+            session
+                .account(id.as_str())
+                .is_some_and(crate::core::session::Account::is_personal)
+        })
+        .filter_map(|id| {
+            calendars
+                .client()
+                .account::<crate::core::capability::Calendars>(id.clone())
+                .ok()
+        })
+        .collect();
+    if own_accounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut addresses = listed_identity_addresses(calendars, operation).await?;
+    for account in own_accounts {
+        if addresses.is_empty() {
+            break;
+        }
+        let own = listed_identity_addresses(&account, operation).await?;
+        if own.is_empty() {
+            return Ok(Vec::new());
+        }
+        addresses.retain(|address| !own.iter().any(|own| same_calendar_address(own, address)));
+    }
+    Ok(addresses)
+}
+
+/// The usable addresses `ParticipantIdentity/get` lists for one account, in
+/// either spelling.
+async fn listed_identity_addresses(
+    account: &crate::account::Account<crate::core::capability::Calendars>,
+    operation: AccountOperation,
+) -> Result<Vec<String>, AccountError> {
+    let response = account
         .call(crate::participant_identity::ParticipantIdentityGet::new())
         .await
         .map_err(pre_write_read_error(operation))?;
-    let own_account = own_account(calendars);
     Ok(response
         .into_list()
         .iter()
         .filter_map(|identity| match identity.calendar_address() {
             Some(address) => Some(address),
-            None if own_account => match method_address(identity.send_to()) {
+            None => match method_address(identity.send_to()) {
                 StoredAddress::At(address) => Some(address),
                 StoredAddress::Unusable | StoredAddress::Absent => None,
             },
-            None => None,
         })
-        .filter(|address| !address.is_empty())
+        .filter(|address| scheduling_address(address).is_some())
         .map(str::to_owned)
         .collect())
 }

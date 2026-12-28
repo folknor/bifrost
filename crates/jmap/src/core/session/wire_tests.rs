@@ -270,6 +270,22 @@ mod session_capability_fallbacks {
     use crate::core::session::{Capabilities, Session};
     use serde_json::json;
 
+    /// A malformed nested calendars object costs the principals block nothing:
+    /// self-address discovery reads the user's principal id beside it.
+    #[test]
+    fn a_nested_calendars_block_never_malforms_the_principals_block() {
+        for block in [json!({"sendTo": null}), json!([]), json!(7)] {
+            let principals: crate::core::session::PrincipalsCapabilities =
+                serde_json::from_value(json!({
+                    "currentUserPrincipalId": "p1",
+                    "urn:ietf:params:jmap:calendars": block
+                }))
+                .expect("decodes");
+            assert!(principals.current_user_principal_id().is_some());
+            assert_eq!(principals.calendars(), Some(&block));
+        }
+    }
+
     fn session_with(capabilities: serde_json::Value) -> Session {
         serde_json::from_value(json!({
             "capabilities": capabilities,

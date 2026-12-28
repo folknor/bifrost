@@ -1,5 +1,5 @@
-// Only `ParticipantIdentity/get` is wired (delegate RSVP on a shared
-// calendar); the rest of the method surface is built but unused.
+// Only `ParticipantIdentity/get` is wired (RSVP, and whether a create invites
+// its guests); the rest of the method surface is built but unused.
 #![allow(dead_code)]
 
 pub(crate) mod get;

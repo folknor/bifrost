@@ -547,6 +547,13 @@ pub(crate) struct PrincipalsCapabilities {
     #[serde(rename = "accountIdForPrincipal")]
     #[serde(default)]
     account_id_for_principal: Option<crate::core::id::AccountId>,
+
+    /// The calendars object draft-26 section 2.1 puts on a Principal, which
+    /// Cyrus nests here for the account's owner. Untyped, so a malformed one
+    /// never makes the whole principals block malformed.
+    #[serde(rename = "urn:ietf:params:jmap:calendars")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calendars: Option<JsonValue>,
 }
 
 /// Generates the pair of readers every modelled capability needs: the
@@ -1042,6 +1049,11 @@ impl PrincipalsOwnerCapabilities {
 impl PrincipalsCapabilities {
     pub(crate) fn current_user_principal_id(&self) -> Option<&crate::principal::PrincipalId> {
         self.current_user_principal_id.as_ref()
+    }
+
+    /// The account owner's calendars object, as sent.
+    pub(crate) fn calendars(&self) -> Option<&JsonValue> {
+        self.calendars.as_ref()
     }
 
     pub(crate) fn account_id_for_principal(&self) -> Option<&crate::core::id::AccountId> {

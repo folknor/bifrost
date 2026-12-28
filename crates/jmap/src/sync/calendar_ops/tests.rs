@@ -315,49 +315,327 @@ async fn an_rsvp_is_sent_as_a_reply_unless_it_resets_to_needs_action() {
     }
 }
 
-/// BITES the delegate wiring. On a colleague's calendar the participant is
-/// chosen from that account's `ParticipantIdentity` addresses.
+/// A session of the user's own calendar account and a colleague's, whose
+/// principals capability nests `block` as its calendars object.
+fn delegate_session(block: Option<Value>) -> Value {
+    let mut session = serde_json::to_value(calendar_session()).expect("session");
+    session["accounts"]["colleague"] = json!({
+        "name": "Boss", "isPersonal": false, "isReadOnly": false,
+        "accountCapabilities": {
+            "urn:ietf:params:jmap:calendars": {},
+            "urn:ietf:params:jmap:principals": {"currentUserPrincipalId": null}
+        }
+    });
+    if let Some(block) = block {
+        session["accounts"]["colleague"]["accountCapabilities"]["urn:ietf:params:jmap:principals"]
+            ["urn:ietf:params:jmap:calendars"] = block;
+    }
+    session
+}
+
+/// A server where the user (`me@`) and the colleague (`boss@`) are both
+/// invited, listing `own` as the identities of the user's account and `theirs`
+/// for the colleague's. `None` drops the connection.
+fn delegate_server(
+    own: Option<Value>,
+    theirs: Value,
+    legacy: bool,
+) -> std::sync::Arc<bifrost_net::test_support::ScriptedDispatch> {
+    crate::test_wire::api_server(move |request| {
+        let call = &request["methodCalls"][0];
+        let account = &call[1]["accountId"];
+        let answer = match call[0].as_str().expect("method name") {
+            "CalendarEvent/get" if call[1]["properties"].is_array() => {
+                json!({"accountId": account, "state": "later", "list": [], "notFound": []})
+            }
+            "CalendarEvent/get" => {
+                let row = |address: &str| {
+                    let mut row = json!({"roles": {"attendee": true}});
+                    if legacy {
+                        row["sendTo"] = json!({"imip": address});
+                    } else {
+                        row["calendarAddress"] = json!(address);
+                    }
+                    row
+                };
+                json!({"accountId": account, "state": "s1", "notFound": [], "list": [{
+                    "id": "e1", "calendarIds": {"cal": true}, "isOrigin": false,
+                    "start": "2026-06-02T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H",
+                    "participants": {
+                        "me": row("mailto:me@example.test"),
+                        "boss": row("mailto:boss@example.test")
+                    },
+                    "recurrenceOverrides": {"2026-06-08T09:00:00": {"title": "Moved"}}
+                }]})
+            }
+            "CalendarEvent/set" => json!({
+                "accountId": account, "oldState": "s1", "newState": "s2",
+                "created": {"c0": {"id": "n1"}}, "updated": {"e1": null}
+            }),
+            "ParticipantIdentity/get" => {
+                let list = if account == "primary" {
+                    let Some(own) = own.clone() else {
+                        return crate::test_wire::lost("dropped");
+                    };
+                    own
+                } else {
+                    theirs.clone()
+                };
+                json!({"accountId": account, "state": "i1", "list": list, "notFound": []})
+            }
+            other => panic!("unexpected method {other}"),
+        };
+        crate::test_wire::ok_json(&json!({
+            "sessionState": "session-1", "methodResponses": [[call[0], answer, call[2]]]
+        }))
+    })
+}
+
+fn colleague_route(
+    script: &std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+    session: Value,
+) -> CalendarRoute {
+    let client = crate::test_wire::client_json(script, session);
+    CalendarRoute::shared(JmapProtoAccount::new(client, "colleague"))
+}
+
+/// BITES whose identity a delegate acts under. On a colleague's calendar an
+/// RSVP answers for the colleague and a create in the colleague's name invites,
+/// or neither happens; the delegate's own row beside it is never answered.
 #[tokio::test]
-async fn a_shared_calendar_rsvp_answers_for_the_owners_identity() {
-    let transport = ScriptedQueryTransport::new(Vec::new());
-    let shared = CalendarRoute::shared((*transport.account()).clone());
-    rsvp(shared, EventId("one".into()), RsvpStatus::Declined)
-        .await
-        .expect("rsvp");
-    let calls = transport.calls();
-    assert_eq!(
-        calls
-            .iter()
-            .map(|(method, _)| method.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "CalendarEvent/get",
-            "ParticipantIdentity/get",
-            "CalendarEvent/set"
-        ]
+async fn a_delegate_acts_for_the_owner_or_not_at_all() {
+    let identity = |address: &str| json!({"id": address, "calendarAddress": address});
+    let older = |address: &str| json!({"id": address, "sendTo": {"imip": address}});
+    let me = identity("mailto:me@example.test");
+    let boss = identity("mailto:boss@example.test");
+    let alias = identity("mailto:chief@example.test");
+    let methods = json!({"imip": "mailto:boss@example.test"});
+    let block = |stated: Value| {
+        let mut block = json!({"accountId": "colleague", "mayGetAvailability": true});
+        block
+            .as_object_mut()
+            .expect("block")
+            .extend(stated.as_object().expect("stated").clone());
+        Some(block)
+    };
+    // The block, the user's identities, the colleague account's, the rows'
+    // spelling, whether the owner is found, and the identity reads made.
+    let cases = [
+        // Cyrus: the identities are the delegate's, the block the owner's.
+        (
+            block(json!({"sendTo": methods})),
+            json!([me]),
+            json!([me]),
+            true,
+            true,
+            vec![],
+        ),
+        (
+            block(json!({"sendTo": methods, "calendarAddress": "mailto:boss@example.test"})),
+            json!([me]),
+            json!([me]),
+            false,
+            true,
+            vec![],
+        ),
+        // An owner it states no usable address for is not looked up elsewhere.
+        (
+            block(json!({"sendTo": null})),
+            json!([me]),
+            json!([boss]),
+            false,
+            false,
+            vec![],
+        ),
+        (
+            block(json!({"calendarAddress": "boss"})),
+            json!([me]),
+            json!([boss]),
+            false,
+            false,
+            vec![],
+        ),
+        (
+            Some(json!({"accountId": "primary", "calendarAddress": "mailto:boss@example.test"})),
+            json!([me]),
+            json!([boss]),
+            false,
+            false,
+            vec![],
+        ),
+        // No statement: what is not the user's own is the owner's.
+        (
+            block(json!({})),
+            json!([me]),
+            json!([alias, boss]),
+            false,
+            true,
+            vec!["colleague", "primary"],
+        ),
+        (
+            None,
+            json!([me]),
+            json!([me, boss]),
+            true,
+            true,
+            vec!["colleague", "primary"],
+        ),
+        (
+            None,
+            json!([me]),
+            json!([me]),
+            false,
+            false,
+            vec!["colleague", "primary"],
+        ),
+        (
+            None,
+            json!([older("mailto:me@EXAMPLE.test")]),
+            json!([older("mailto:me@example.test")]),
+            true,
+            false,
+            vec!["colleague", "primary"],
+        ),
+        // Nothing usable to compare with proves nothing.
+        (
+            None,
+            json!([identity("boss")]),
+            json!([me]),
+            false,
+            false,
+            vec!["colleague", "primary"],
+        ),
+        (
+            None,
+            json!([]),
+            json!([me]),
+            false,
+            false,
+            vec!["colleague", "primary"],
+        ),
+        (
+            None,
+            json!([me]),
+            json!([]),
+            false,
+            false,
+            vec!["colleague"],
+        ),
+    ];
+    for (index, (block, own, theirs, legacy, found, reads)) in cases.into_iter().enumerate() {
+        let identity_reads = |script: &bifrost_net::test_support::ScriptedDispatch| {
+            crate::test_wire::api_bodies(script)
+                .iter()
+                .map(|body| body["methodCalls"][0].clone())
+                .filter(|call| call[0] == "ParticipantIdentity/get")
+                .map(|call| call[1]["accountId"].as_str().expect("account").to_owned())
+                .collect::<Vec<_>>()
+        };
+        let answer = "participants/boss/participationStatus";
+        for (id, update) in [
+            ("e1", json!({answer: "accepted"})),
+            (
+                "e1#2026-06-08T09:00:00",
+                json!({"recurrenceOverrides/2026-06-08T09:00:00":
+                    {"title": "Moved", answer: "accepted"}}),
+            ),
+        ] {
+            let script = delegate_server(Some(own.clone()), theirs.clone(), legacy);
+            let route = colleague_route(&script, delegate_session(block.clone()));
+            let answered = rsvp(route, EventId(id.into()), RsvpStatus::Accepted).await;
+            let sets = dialect_calls(&script).1;
+            assert_eq!(identity_reads(&script), reads, "case {index}");
+            if found {
+                answered.expect("answered for the owner");
+                assert_eq!(sets[0]["accountId"], "colleague");
+                assert_eq!(sets[0]["sendSchedulingMessages"], true);
+                assert_eq!(sets[0]["update"]["e1"], update, "case {index}");
+            } else {
+                assert_eq!(
+                    answered.expect_err("no owner to answer for").kind(),
+                    &AccountErrorKind::Unsupported(AccountOperation::EventRsvp),
+                    "case {index}"
+                );
+                assert_eq!(sets, Vec::<Value>::new());
+            }
+        }
+
+        for (organizer, invites) in [("boss@example.test", found), ("me@example.test", false)] {
+            let script = delegate_server(Some(own.clone()), theirs.clone(), legacy);
+            let route = colleague_route(&script, delegate_session(block.clone()));
+            let mut event = create_with("2026-06-02T09:00:00Z", "2026-06-02T10:00:00Z");
+            event.organizer = Some(EventOrganizer {
+                address: CalendarAddress::Email(organizer.into()),
+                name: None,
+            });
+            event.attendees = vec![meeting_guest()];
+            assert!(create(route, event).await.expect("created").id().is_some());
+            assert_eq!(
+                dialect_calls(&script).1[0]["sendSchedulingMessages"],
+                invites,
+                "case {index}, {organizer}"
+            );
+        }
+    }
+}
+
+/// A comparison that was not answered is a retry, never an empty list the
+/// delegate's own identity survives.
+#[tokio::test]
+async fn an_unanswered_identity_comparison_answers_for_nobody() {
+    let script = delegate_server(
+        None,
+        json!([{"id": "i", "calendarAddress": "mailto:me@example.test"}]),
+        false,
     );
+    let route = colleague_route(&script, delegate_session(None));
+    let error = rsvp(route, EventId("e1".into()), RsvpStatus::Accepted)
+        .await
+        .expect_err("the comparison was dropped");
+    let bifrost_types::RecoveryClass::Retry(advice) = error.recovery() else {
+        panic!("nothing was written: {error:?}");
+    };
     assert_eq!(
-        calls[2].1["update"]["one"]["participants/p1/participationStatus"],
-        json!("declined")
+        advice.disposition,
+        bifrost_types::RetryDisposition::SameRequest
+    );
+    assert_eq!(dialect_calls(&script).1, Vec::<Value>::new());
+
+    // The user's calendar primary is compared with even where the session
+    // omits its account block, as the client serves it all the same.
+    let identity =
+        |name: &str| json!({"id": name, "calendarAddress": format!("mailto:{name}@example.test")});
+    let mut session = delegate_session(None);
+    session["accounts"]["primary"]["accountCapabilities"] = json!({});
+    let script = delegate_server(
+        Some(json!([identity("me")])),
+        json!([identity("me"), identity("boss")]),
+        false,
+    );
+    rsvp(
+        colleague_route(&script, session),
+        EventId("e1".into()),
+        RsvpStatus::Accepted,
+    )
+    .await
+    .expect("answered for the owner");
+    assert_eq!(
+        dialect_calls(&script).1[0]["update"]["e1"],
+        json!({"participants/boss/participationStatus": "accepted"})
     );
 
-    // The owner is absent from the invitation. Refuse before the write.
-    let transport =
-        ScriptedQueryTransport::new(Vec::new()).with_identity("mailto:boss@example.test");
-    let shared = CalendarRoute::shared((*transport.account()).clone());
-    let error = rsvp(shared, EventId("one".into()), RsvpStatus::Declined)
-        .await
-        .expect_err("no participant is the owner");
-    assert_eq!(
-        error.kind(),
-        &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
-    );
-    assert!(
-        transport
-            .calls()
-            .iter()
-            .all(|(method, _)| method != "CalendarEvent/set")
-    );
+    // With no own calendar account there is nothing to ask.
+    let mut session = delegate_session(None);
+    session["accounts"]["primary"]["isPersonal"] = json!(false);
+    let script = delegate_server(None, json!([]), false);
+    rsvp(
+        colleague_route(&script, session),
+        EventId("e1".into()),
+        RsvpStatus::Accepted,
+    )
+    .await
+    .expect_err("nothing proves whose the identities are");
+    assert_eq!(crate::test_wire::api_bodies(&script).len(), 1);
 }
 
 #[tokio::test]
@@ -4549,7 +4827,6 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
     let rsvp = jmap_rsvp_patch_from_participants(
         Some(participants),
         &["mailto:scheduler@example.test".into()],
-        true,
         RsvpStatus::Declined,
     )
     .expect("stored scheduling address still resolves");
@@ -5328,7 +5605,6 @@ fn scheduling_regression_create_merges_equivalent_uri_organizer() {
     let reply = jmap_rsvp_patch_from_participants(
         Some(participants),
         &["https://cal.example.test/users/a/../%61da".into()],
-        true,
         RsvpStatus::Declined,
     )
     .expect("one scheduling identity for the organizer");
@@ -5386,13 +5662,9 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     }))
     .expect("participants");
     let identities = ["mailto:Boss@example.test".to_string()];
-    let patch = jmap_rsvp_patch_from_participants(
-        Some(&participants),
-        &identities,
-        true,
-        RsvpStatus::Accepted,
-    )
-    .expect("the owner's participant");
+    let patch =
+        jmap_rsvp_patch_from_participants(Some(&participants), &identities, RsvpStatus::Accepted)
+            .expect("the owner's participant");
     assert_eq!(
         patch
             .properties
@@ -5413,7 +5685,6 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     let error = jmap_rsvp_patch_from_participants(
         Some(&participants),
         &["mailto:boss@example.test".to_string()],
-        true,
         RsvpStatus::Accepted,
     )
     .expect_err("no participant is that identity");
@@ -5424,9 +5695,7 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
         "p1": {"email": "x@example.test", "calendarAddress": "mailto:x@example.test"}
     }))
     .expect("participants");
-    assert!(
-        jmap_rsvp_patch_from_participants(Some(&sole), &[], true, RsvpStatus::Accepted).is_err()
-    );
+    assert!(jmap_rsvp_patch_from_participants(Some(&sole), &[], RsvpStatus::Accepted).is_err());
 }
 
 #[test]
@@ -7391,9 +7660,9 @@ fn hidden_and_addressless_rows_are_not_rewritten_blindly() {
     );
 }
 
-/// BITES the RSVP over method maps, and its limit: the servers that spell
-/// identities so answer with the signed-in user's own on any account, so on
-/// somebody else's calendar neither side may be matched by `sendTo`.
+/// BITES the RSVP over method maps, and its limit: these servers answer with
+/// the signed-in user's own identities on any account, so where the session
+/// does not state the owner nobody is answered for.
 #[tokio::test]
 async fn a_legacy_rsvp_answers_only_on_the_users_own_account() {
     for id in ["e1", "e1#2026-06-08T09:00:00"] {
@@ -7401,11 +7670,10 @@ async fn a_legacy_rsvp_answers_only_on_the_users_own_account() {
             let mut stored = legacy_meeting(false);
             stored["recurrenceOverrides"] = json!({"2026-06-08T09:00:00": {"title": "Moved"}});
             let script = dialect_server(&["replyTo"], stored);
-            let route = dialect_route(&script, "primary");
             let route = if own {
-                route
+                dialect_route(&script, "primary")
             } else {
-                CalendarRoute::shared((*route).clone())
+                colleague_route(&script, delegate_session(None))
             };
             let result = rsvp(route, EventId(id.into()), RsvpStatus::Accepted).await;
             let sets = dialect_calls(&script).1;
@@ -7429,16 +7697,11 @@ async fn a_legacy_rsvp_answers_only_on_the_users_own_account() {
             }
         }
     }
-    let me = ["mailto:me@example.test".to_owned()];
     let meeting = legacy_meeting(false);
     let people = meeting["participants"].as_object();
-    for own in [true, false] {
-        let answer = jmap_rsvp_patch_from_participants(people, &me, own, RsvpStatus::Accepted);
-        assert_eq!(answer.is_ok(), own, "a draft identity over a legacy row");
-    }
     // The other methods of a row are not who it schedules.
     let web = ["https://example.test/rsvp".to_owned()];
-    assert!(jmap_rsvp_patch_from_participants(people, &web, true, RsvpStatus::Accepted).is_err());
+    assert!(jmap_rsvp_patch_from_participants(people, &web, RsvpStatus::Accepted).is_err());
 
     // A shared account named as the session's calendar primary is still not
     // the user's own.
