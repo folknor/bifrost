@@ -1360,9 +1360,15 @@ pub trait Account: Send + Sync {
     /// after the send commits is reported in
     /// [`SendReceipt::draft_discard`], not as `Err`. `save_to_sent` mirrors
     /// [`SendRequest::save_to_sent`]: `None` leaves the choice to the
-    /// provider default. IMAP honours it; Gmail, Graph and JMAP file the Sent
-    /// copy regardless (JMAP because declining would destroy the caller's own
-    /// draft Email), and [`SendReceipt::sent_copy`] reports what happened.
+    /// provider default. IMAP and JMAP honour it; Gmail and Graph file the
+    /// Sent copy regardless, and [`SendReceipt::sent_copy`] reports what
+    /// happened. On JMAP a declined draft is removed once the send is
+    /// accepted, unless it is also filed in a mailbox other than Drafts: it
+    /// then leaves Drafts and stays there. A cleanup that did not finish is
+    /// reported in [`SendReceipt::staging`] and
+    /// [`SendReceipt::source_draft`]. A scheduled one is kept, held in
+    /// Drafts, until the send resolves, as [`SendRequest::scheduled`]
+    /// describes.
     ///
     /// `scheduled` asks for deferred delivery of this draft, validated
     /// exactly as [`SendRequest::scheduled`] is, and the receipt then carries a
@@ -1377,8 +1383,11 @@ pub trait Account: Send + Sync {
     /// an outbox replay. IMAP and Gmail use it for the submitted Date,
     /// preserving the bytes of a DKIM-signed draft. Graph leaves the
     /// date to Exchange. JMAP, whose stored Email is immutable, sends a
-    /// restamped copy in the draft's place and retires the draft once the
-    /// send is accepted; the receipt then names that copy. No provider
+    /// restamped copy in the draft's place and takes the draft out of Drafts
+    /// once the send is accepted, keeping it in any other mailbox it is filed
+    /// in; the receipt then names that copy. JMAP sends a DKIM-signed draft
+    /// as stored, and likewise a scheduled one that declined its Sent copy
+    /// when its id is too long to record on the held copy. No provider
     /// refuses a draft send over a representable instant. The instant is
     /// independent of the delivery schedule.
     ///

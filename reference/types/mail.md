@@ -244,7 +244,7 @@ valid instant as follows:
 |---|---|
 | IMAP, Gmail | finalizes the Date of an unsigned draft |
 | Graph | ignored: Exchange owns the date for draft submissions |
-| JMAP | for an unsigned draft, sends a restamped staging Email in the draft's place and attempts to retire the draft once the send is accepted, reporting a failed retirement in `SendReceipt::draft_discard`, because an existing Email's Date is immutable ([JMAP staged send](../jmap/send.md#staged-send-for-an-origination-instant)) |
+| JMAP | for an unsigned draft, sends a restamped staging Email in the draft's place and takes the draft out of Drafts once the send is accepted, reporting an unfinished retirement in `SendReceipt::source_draft`, because an existing Email's Date is immutable (exceptions and rules: [JMAP staged send](../jmap/send.md#staged-send-for-an-origination-instant)) |
 | DAV-only accounts | `draft_send` is refused outright |
 
 ### Send receipts
@@ -260,10 +260,14 @@ correlates an acknowledged submission whose Email went unnamed by the
 
 `SendReceipt::staging` names the submitted message's Email (a message id,
 never a `DraftHandle`) when a post-submission step meant to file it in Sent
-or remove it was refused or not confirmed, with the step (`StagingAction`)
-and how it ended (`StagingOutcome`). Only JMAP sets it, from the implicit
-`Email/set` that follows its submission, including for a scheduled send,
-whose receipt id is the schedule handle. `email` is `None` when the server
+or remove it did not finish, with the step (`StagingAction`) and how it ended
+(`StagingOutcome`). `SendReceipt::source_draft` is the same record for the
+draft a `draft_send` was given when the message went out as another Email.
+`RemoveFromDrafts` means the Email may be filed elsewhere, so a consumer takes
+it out of Drafts and does not delete it. `Deferred` means it is the proof of
+the send while `source_draft` survives, and stays until that draft no longer
+exists. Only JMAP sets either, including for a scheduled send, whose receipt
+id is the schedule handle. `email` is `None` when the server
 acknowledged the send without naming its Email: the warning still tells the
 user a working copy may remain in Drafts, with no target to clean up by id.
 
@@ -293,7 +297,8 @@ A cancel receipt separates confirmed queue withdrawal from draft placement.
 `CancelSendReceipt::Withdrawn` has a `DraftRestoration`, so an Outlook user
 can see that a send stopped while the return to Drafts is still
 unconfirmed. `WithdrawalUnconfirmed` records an acknowledged provider
-operation that did not prove withdrawal. The optional
+operation that did not prove withdrawal, so the message may still go out. It
+carries the same `DraftRestoration`. The optional
 `abandon_scheduled_send_claim` method lets the user release a provider's
 unresolved message claim after accepting that a pending or in-flight send
 could still take effect.

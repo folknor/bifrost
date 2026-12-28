@@ -46,6 +46,10 @@ struct DraftServer {
     /// Whether a submission names those staging Emails.
     staging_sent: bool,
     staging_destroyed: Arc<AtomicBool>,
+    /// The keywords and mailboxes of those staging Emails.
+    staging_row: (serde_json::Value, serde_json::Value),
+    /// When they were imported.
+    staging_received: String,
 }
 
 impl DraftServer {
@@ -68,7 +72,17 @@ impl DraftServer {
             stagings: Vec::new(),
             staging_sent: false,
             staging_destroyed: Arc::default(),
+            staging_row: (json!({"$seen": true}), json!({"drafts": true})),
+            staging_received: "2001-01-01T00:00:00Z".into(),
         }
+    }
+
+    /// Reads of the draft itself, not of its staging Emails.
+    fn draft_reads(&self) -> usize {
+        self.args("Email/get")
+            .iter()
+            .filter(|args| args["ids"] == json!(["d1"]))
+            .count()
     }
 
     fn methods(&self) -> Vec<String> {
@@ -228,6 +242,18 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     json!([method, {
                         "accountId": "primary", "queryState": "eq1", "canCalculateChanges": false,
                         "position": 0, "ids": ids, "total": ids.len()
+                    }, call[2]])
+                }
+                "Mailbox/get" => json!([method, {
+                    "accountId": "primary", "state": "m1", "notFound": [],
+                    "list": [{"id": "drafts", "name": "Drafts", "role": "drafts"}]
+                }, call[2]]),
+                "Email/get" if args["ids"] == json!(["st1"]) => {
+                    let (keywords, mailboxes) = &self.staging_row;
+                    json!([method, {
+                        "accountId": "primary", "state": self.read_state(), "notFound": [],
+                        "list": [{"id": "st1", "keywords": keywords, "mailboxIds": mailboxes,
+                            "receivedAt": self.staging_received}]
                     }, call[2]])
                 }
                 "Email/get" if args["properties"] == json!(["id"]) => {
@@ -638,6 +664,57 @@ async fn a_discard_removes_an_unsubmitted_staging_email_first_under_its_read_sta
     assert_eq!(destroys[1]["destroy"], json!(["d1"]));
 }
 
+/// Only a leftover is a draft door's to remove. A staging Email the user
+/// filed elsewhere, or that a cancelled schedule returned as a draft, stays
+/// and blocks nothing; one under a reschedule claim refuses the door.
+#[tokio::test]
+async fn a_draft_door_never_removes_a_staging_email_that_is_not_a_leftover() {
+    for (keywords, mailboxes) in [
+        (json!({}), json!({"drafts": true, "projects": true})),
+        (json!({}), json!({"projects": true})),
+        (json!({"$draft": true}), json!({"drafts": true})),
+    ] {
+        let mut server = DraftServer::new(stored_header_only());
+        server.stagings = vec!["st1"];
+        server.staging_row = (keywords, mailboxes);
+        discard(&server).await.unwrap();
+        let destroys = server.args("Email/set");
+        assert_eq!(destroys.len(), 1);
+        assert_eq!(destroys[0]["destroy"], json!(["d1"]));
+    }
+
+    // Filed the moment it was imported, its request may still submit it: an
+    // edit saved now could be followed by the old text going out.
+    // `$draft` put on it meanwhile does not say otherwise.
+    for keywords in [json!({}), json!({"$draft": true})] {
+        let mut server = DraftServer::new(stored_header_only());
+        server.stagings = vec!["st1"];
+        server.staging_row = (keywords, json!({"projects": true}));
+        server.staging_received = jiff::Timestamp::now().to_string();
+        assert_eq!(
+            update(&server, subject_only()).await.unwrap_err().kind(),
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert!(server.args("Email/import").is_empty());
+    }
+
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    server.staging_row.0 = json!({"$bifrost-held": true,
+        "$bifrost-dispatching-0000000000000001": true});
+    for error in [
+        discard(&server).await.unwrap_err(),
+        update(&server, subject_only()).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+    }
+    assert!(server.args("Email/set").is_empty());
+    assert!(server.args("Email/import").is_empty());
+}
+
 /// A state that moved between the read and the destroy re-runs the whole
 /// check; one that keeps moving is reported, never destroyed unguarded.
 #[tokio::test]
@@ -742,7 +819,7 @@ async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
     let updated = update(&server, subject_only()).await.unwrap();
     assert!(updated.stored_as_written);
     assert!(matches!(updated.original, OriginalDraft::Replaced));
-    assert_eq!(server.args("Email/get").len(), 2);
+    assert_eq!(server.draft_reads(), 2);
     let source_checks = server
         .args("EmailSubmission/query")
         .into_iter()
@@ -1387,6 +1464,6 @@ async fn draft_attachment_upload_is_reused_after_staging_cleanup_moves_state() {
     assert_eq!(writes[1]["ifInState"], "s1");
     assert_eq!(writes[2]["ifInState"], "s-after-cleanup");
     assert_eq!(writes[1]["create"], writes[2]["create"]);
-    assert_eq!(server.args("Email/get").len(), 2);
+    assert_eq!(server.draft_reads(), 2);
     assert_eq!(*server.uploads.lock().unwrap(), vec![b"a".to_vec()]);
 }

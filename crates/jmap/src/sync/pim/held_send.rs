@@ -14,10 +14,26 @@
 //! (`hasKeyword` matches one exact keyword); and a digest keyword binding the
 //! hold to the Email's own Message-ID and the Drafts mailbox it was created
 //! in ([`digest_keyword`]). Only an Email whose CURRENT single Message-ID and
-//! single mailbox reproduce its digest can be restored or swept. A marker
-//! copied by another client onto an Email with another Message-ID or
-//! mailbox cannot authorize either operation; a same-message copy can
-//! (see [`digest_keyword`]).
+//! one of its mailboxes reproduce its digest can be restored or swept. A
+//! marker copied by another client onto an Email with another Message-ID or
+//! outside that mailbox cannot authorize either operation; a same-message
+//! copy can (see [`digest_keyword`]).
+//!
+//! A scheduled `draft_send` that declined its Sent copy holds its Email too.
+//! A stored draft is submitted as it stands, and the submission's
+//! `onSuccessUpdateEmail` turns it into a hold ([`hold_stored`]): its id is
+//! known, so its digest binds that id ([`stored_digest_keyword`]) and a draft
+//! with no Message-ID, or several, can be held. That patch is not part of the
+//! submission: refused, it leaves an ordinary draft behind a live schedule,
+//! which the receipt reports and no sweep finds. A restamped draft
+//! (`staged_send`) goes out as a staging Email imported held, naming the
+//! draft it replaced. Whoever restores or removes that payload first retires
+//! the draft, on evidence that the payload was submitted, so a cancelled
+//! schedule never leaves two drafts of one message.
+//!
+//! A held Email may also be filed in other mailboxes. An Outlook user never
+//! expects to lose a message they filed, so the sweep destroys only a hold
+//! Drafts alone contains, and takes any other one out of Drafts.
 //!
 //! The cancel door attaches a restore to its guarded withdrawal only when
 //! the Email carries no operation markers and no rival submission names it.
@@ -27,8 +43,12 @@
 //! whose replacement was proven unapplied may restore its dispatching claim.
 //! A successful create asks the server to clear the dispatching marker.
 //!
+//! A restore that cannot retire the draft behind its payload leaves a
+//! withdrawn marker of its own generation instead. No worker claims it, so
+//! it only waits for the sweep to try again.
+//!
 //! The sweep restores a lone, expired withdrawal with no live or final
-//! submission and destroys a marker-free hold once a final submission and
+//! submission and removes a marker-free hold once a final submission and
 //! no pending submission names it. Dispatching and conflicting markers
 //! stay held: a crash or lost answer can hide a replacement, particularly
 //! if the provider purged its submission. The expiration is a UX lease.
@@ -51,10 +71,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::staged_send::{Source, settle_source};
 use super::{MailAccount, SubmissionAccount};
 use crate::core::id::ObjectState;
 use crate::email::keyword::Keyword;
-use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
+use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailPatch, EmailSet, Property};
 use crate::mailbox::MailboxId;
 use crate::sync::mail_set::{Guard, execute};
 
@@ -86,12 +107,25 @@ const SWEEP_LIMIT: usize = 64;
 /// its id always comes from the withdrawn submission. Revisit if a client
 /// that copies `$bifrost-` keywords turns up.
 fn digest_keyword(message_id: &str, mailbox: &MailboxId) -> Keyword {
+    digest_of(&[message_id, mailbox.as_str()])
+}
+
+/// The digest of an Email that existed before it was held: over its native
+/// id, which no copy shares. The third part keeps the two digests apart.
+fn stored_digest_keyword(id: &EmailId, mailbox: &MailboxId) -> Keyword {
+    digest_of(&["email", id.as_str(), mailbox.as_str()])
+}
+
+fn digest_of(parts: &[&str]) -> Keyword {
     use sha2::Digest;
     use std::fmt::Write;
     let mut hasher = sha2::Sha256::new();
-    hasher.update(message_id.as_bytes());
-    hasher.update([0]);
-    hasher.update(mailbox.as_str().as_bytes());
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update([0]);
+        }
+        hasher.update(part.as_bytes());
+    }
     let mut keyword = String::with_capacity(DIGEST_PREFIX.len() + 64);
     keyword.push_str(DIGEST_PREFIX);
     for byte in hasher.finalize() {
@@ -109,20 +143,61 @@ pub(super) fn hold_keywords(message_id: &str, mailbox: &MailboxId) -> [Keyword; 
     [hold_keyword(), digest_keyword(message_id, mailbox)]
 }
 
-/// Attach the restore patch to a cancel of `submission`: `$draft` on, the
-/// hold keyword and `digest` off, applied by the server only if the cancel
-/// itself succeeds (RFC 8621 s7.5 `onSuccessUpdateEmail`).
+/// Turn the stored draft `id` into a held Email. Drafts is set rather than
+/// assumed, so a draft filed elsewhere, or moved since it was read, still
+/// verifies as held and leaves Drafts again when the send resolves.
+pub(super) fn hold_stored(patch: &mut EmailPatch, id: &EmailId, drafts: &MailboxId) {
+    patch
+        .mailbox_id(drafts, true)
+        .keyword(&draft_keyword(), false)
+        .keyword(&hold_keyword(), true)
+        .keyword(&stored_digest_keyword(id, drafts), true);
+}
+
+fn draft_keyword() -> Keyword {
+    Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword")
+}
+
+/// Turn a held Email back into an ordinary draft: `$draft` on, and every
+/// keyword of the hold and of the staged send it carried off.
+fn unhold(patch: &mut EmailPatch, held: &Held) {
+    patch.keyword(&draft_keyword(), true);
+    release(patch, held);
+}
+
+fn release(patch: &mut EmailPatch, held: &Held) {
+    patch
+        .keyword(&hold_keyword(), false)
+        .keyword(&held.digest, false);
+    for link in &held.links {
+        patch.keyword(link, false);
+    }
+}
+
+/// Attach the restore patch to a cancel of `submission`, applied by the
+/// server only if the cancel itself succeeds (RFC 8621 s7.5
+/// `onSuccessUpdateEmail`).
 pub(super) fn attach_restore(
     cancel: &mut crate::email_submission::EmailSubmissionSet,
     submission: &crate::email_submission::EmailSubmissionId,
-    digest: &Keyword,
+    held: &Held,
 ) {
-    let draft = Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword");
+    unhold(cancel.on_success_update_email_id(submission.clone()), held);
+}
+
+/// Attach, in place of the restore, a withdrawn marker the sweep finishes
+/// later (module doc). `false` when no marker could be minted.
+pub(super) fn attach_withdrawn(
+    cancel: &mut crate::email_submission::EmailSubmissionSet,
+    submission: &crate::email_submission::EmailSubmissionId,
+) -> bool {
+    let Ok(intent) = Intent::mint() else {
+        return false;
+    };
     cancel
         .on_success_update_email_id(submission.clone())
-        .keyword(&draft, true)
-        .keyword(&hold_keyword(), false)
-        .keyword(digest, false);
+        .keyword(&intent.withdrawn, true);
+    true
 }
 
 const WITHDRAWN_PREFIX: &str = "$bifrost-withdrawn-";
@@ -225,39 +300,49 @@ pub(in crate::sync) fn carries_hold(email: &Email) -> bool {
         .any(|keyword| keyword.eq_ignore_ascii_case(HOLD_KEYWORD))
 }
 
-/// The digest keyword the Email's current Message-ID and mailbox reproduce,
-/// when it is verified held: the hold keyword present, exactly one mailbox,
-/// exactly one Message-ID, and the digest matching.
-pub(super) fn verified_digest(email: &Email) -> Option<Keyword> {
-    let has = |wanted: &str| {
-        email
-            .keywords()
-            .iter()
-            .any(|keyword| keyword.eq_ignore_ascii_case(wanted))
-    };
-    if !has(HOLD_KEYWORD) {
+/// The digest keyword of a verified hold and the Drafts mailbox it names:
+/// the hold keyword present, and a digest keyword that the Email's id, or its
+/// one Message-ID, reproduces with one of the mailboxes it is in now.
+pub(super) fn verified_digest(email: &Email) -> Option<(Keyword, MailboxId)> {
+    let has = |wanted: &Keyword| email.keywords().contains(&wanted.as_str());
+    if !has(&hold_keyword()) {
         return None;
     }
-    let mailboxes = email.mailbox_ids();
-    let [mailbox] = mailboxes[..] else {
-        return None;
+    let message_id = match email.message_id() {
+        Some([message_id]) => Some(message_id),
+        _ => None,
     };
-    let [message_id] = email.message_id()? else {
-        return None;
-    };
-    let digest = digest_keyword(message_id, mailbox);
-    has(digest.as_str()).then_some(digest)
+    email.mailbox_ids().into_iter().find_map(|mailbox| {
+        let created = message_id.map(|message_id| digest_keyword(message_id, mailbox));
+        let stored = email.id().map(|id| stored_digest_keyword(id, mailbox));
+        created
+            .into_iter()
+            .chain(stored)
+            .find(has)
+            .map(|digest| (digest, mailbox.clone()))
+    })
+}
+
+/// A verified hold, as one read at `state` showed it.
+pub(super) struct Held {
+    pub(super) state: ObjectState<Email>,
+    digest: Keyword,
+    /// The mailbox the hold is kept in.
+    pub(super) drafts: MailboxId,
+    /// Whether that mailbox alone contains the Email.
+    sole: bool,
+    pub(super) markers: Vec<Keyword>,
+    draft: bool,
+    /// The draft this Email was sent in place of.
+    pub(super) source: Source,
+    /// The keywords of that staged send.
+    links: Vec<Keyword>,
 }
 
 /// What a read established about an Email's hold.
 pub(super) enum Hold {
-    /// Verified held, at this Email state, with its digest keyword.
-    Held {
-        state: ObjectState<Email>,
-        digest: Keyword,
-        markers: Vec<Keyword>,
-        draft: bool,
-    },
+    /// Verified held.
+    Held(Box<Held>),
     /// The Email exists and is not verified held. A missing marker view
     /// means there was no readable placement evidence for a new intent.
     NotHeld {
@@ -286,12 +371,16 @@ pub(super) async fn read_hold(mail: &MailAccount, id: &EmailId) -> Result<Hold, 
         answer => {
             let email = answer.into_result(id.as_str(), response.answer_context)?;
             Ok(match verified_digest(email) {
-                Some(digest) => Hold::Held {
+                Some((digest, drafts)) => Hold::Held(Box::new(Held {
                     state,
                     digest,
+                    sole: super::retire::only_in(email, &drafts),
+                    drafts,
                     markers: operation_markers(email),
                     draft: email.keywords().contains(&DRAFT_KEYWORD),
-                },
+                    source: super::staged_send::source_of(email),
+                    links: super::staged_send::link_keywords(email),
+                })),
                 None => {
                     let markers = operation_markers(email);
                     let may_be_filed = email.has_mailbox_ids()
@@ -324,9 +413,10 @@ pub(super) async fn claim(
     mut withdrawal_refused: bool,
 ) -> Result<bool, crate::Error> {
     for _ in 0..RESTORE_ATTEMPTS {
-        let Hold::Held { state, markers, .. } = read_hold(mail, id).await? else {
+        let Hold::Held(held) = read_hold(mail, id).await? else {
             return Ok(false);
         };
+        let Held { state, markers, .. } = *held;
         let remove_withdrawn = markers == [intent.withdrawn.clone()];
         if !(remove_withdrawn || withdrawal_refused && markers.is_empty()) {
             return Ok(false);
@@ -350,7 +440,7 @@ pub(super) async fn claim(
                 // A lost reply can still leave us the sole dispatch owner.
                 return Ok(matches!(
                     read_hold(mail, id).await?,
-                    Hold::Held { markers, .. } if markers == [intent.dispatching.clone()]
+                    Hold::Held(held) if held.markers == [intent.dispatching.clone()]
                 ));
             }
         }
@@ -361,48 +451,84 @@ pub(super) async fn claim(
 async fn restore_patch(
     mail: &MailAccount,
     id: &EmailId,
-    state: &ObjectState<Email>,
-    digest: &Keyword,
+    held: &Held,
     marker: &Keyword,
 ) -> Result<(), crate::Error> {
-    let draft = Keyword::parse(DRAFT_KEYWORD).expect("valid standard keyword");
-    let mut response = execute(mail, Guard::Exact(state), || {
+    let mut response = execute(mail, Guard::Exact(&held.state), || {
         let mut set = EmailSet::new();
-        set.update(id.clone())
-            .keyword(&draft, true)
-            .keyword(&hold_keyword(), false)
-            .keyword(digest, false)
-            .keyword(marker, false);
+        let patch = set.update(id.clone());
+        unhold(patch, held);
+        patch.keyword(marker, false);
         Ok(set)
     })
     .await?;
     response.updated(id).map(drop)
 }
 
+/// Exchange a settled dispatch claim for the withdrawn marker of the same
+/// generation, which the sweep restores once the draft behind the payload
+/// can be retired. The worker that minted it is done, so nobody claims it.
+/// A payload whose draft cannot be told only loses the claim, as on a
+/// cancel: no sweep could ever settle it.
+async fn hand_to_sweep(
+    mail: &MailAccount,
+    id: &EmailId,
+    held: &Held,
+    intent: &Intent,
+) -> Result<(), crate::Error> {
+    execute(mail, Guard::Exact(&held.state), || {
+        let mut set = EmailSet::new();
+        let patch = set.update(id.clone()).keyword(&intent.dispatching, false);
+        if matches!(held.source, Source::Draft(_)) {
+            patch.keyword(&intent.withdrawn, true);
+        }
+        Ok(set)
+    })
+    .await?
+    .updated(id)
+    .map(drop)
+}
+
 /// Restore only the caller's dispatch claim after a proven failed create.
 /// A moved Email state invalidates both the hold read and the rival check.
+/// The payload was submitted once (the schedule this worker withdrew), which
+/// is what permits retiring the draft behind it.
 pub(super) async fn restore_claim(
     owner: &SubmissionAccount,
     mail: &MailAccount,
     id: &EmailId,
     intent: &Intent,
 ) -> Result<(), crate::Error> {
-    for attempt in 0..RESTORE_ATTEMPTS {
-        let Hold::Held {
-            state,
-            digest,
-            markers,
-            ..
-        } = read_hold(mail, id).await?
-        else {
+    let mut settled: Option<(Source, bool)> = None;
+    let mut attempt = 0;
+    while attempt < RESTORE_ATTEMPTS {
+        let Hold::Held(held) = read_hold(mail, id).await? else {
             break;
         };
-        if markers != [intent.dispatching.clone()]
-            || (attempt > 0 && super::draft_update::email_submitted(owner, id).await?)
+        let reread = attempt > 0 || settled.is_some();
+        if held.markers != [intent.dispatching.clone()]
+            || (reread && super::draft_update::email_submitted(owner, id).await?)
         {
             break;
         }
-        match restore_patch(mail, id, &state, &digest, &intent.dispatching).await {
+        let written = match (&held.source, &settled) {
+            (Source::Itself, None) => restore_patch(mail, id, &held, &intent.dispatching).await,
+            (source, None) => {
+                // Retiring moves the Email state: read the hold again.
+                let retired = settle_source(mail, source, &held.drafts).await;
+                settled = Some((source.clone(), retired));
+                continue;
+            }
+            // The answer holds for the draft it was given for. A link that
+            // changed or vanished since restores nothing, but the claim is
+            // settled either way and is always given up.
+            (source, Some((of, true))) if source == of => {
+                restore_patch(mail, id, &held, &intent.dispatching).await
+            }
+            _ => hand_to_sweep(mail, id, &held, intent).await,
+        };
+        attempt += 1;
+        match written {
             Err(error) if crate::sync::error::is_state_mismatch(&error) => {}
             outcome => return outcome,
         }
@@ -450,45 +576,80 @@ pub(super) async fn sweep(owner: &SubmissionAccount, position: &mut u64) {
     *position = position.checked_add(retained).unwrap_or(0);
 }
 
-/// Restore an expired withdrawal or destroy a resolved, marker-free hold.
-/// Both use the state observed before examining the submission evidence.
+/// Restore an expired withdrawal or remove a resolved, marker-free hold.
+/// Both use the state observed before examining the submission evidence, and
+/// that evidence (a withdrawal marker is only ever written by a confirmed
+/// cancel) is what permits retiring the draft behind the payload first. An
+/// unsubmitted hold proves nothing about its draft and touches neither.
 async fn settle(
     owner: &SubmissionAccount,
     mail: &MailAccount,
     id: &EmailId,
 ) -> Result<bool, crate::Error> {
     use crate::email_submission::UndoStatus;
-    let Hold::Held {
-        state,
-        digest,
-        markers,
-        draft,
-    } = read_hold(mail, id).await?
-    else {
-        return Ok(false);
-    };
-    match markers.as_slice() {
-        [marker] if unix_seconds().is_some_and(|now| expired_withdrawal(marker, now)) => {
-            if super::draft_update::email_submitted(owner, id).await? {
+    let mut settled: Option<Source> = None;
+    loop {
+        let Hold::Held(held) = read_hold(mail, id).await? else {
+            return Ok(false);
+        };
+        let withdrawn = match held.markers.as_slice() {
+            [marker] if unix_seconds().is_some_and(|now| expired_withdrawal(marker, now)) => {
+                if super::draft_update::email_submitted(owner, id).await? {
+                    return Ok(false);
+                }
+                Some(marker)
+            }
+            [] if !held.draft => {
+                if !named_by(owner, id, UndoStatus::Final).await?
+                    || named_by(owner, id, UndoStatus::Pending).await?
+                {
+                    return Ok(false);
+                }
+                None
+            }
+            _ => return Ok(false),
+        };
+        if held.source != Source::Itself && settled.as_ref() != Some(&held.source) {
+            // One draft per visit: a link that changed meanwhile waits.
+            if settled.is_some() || !settle_source(mail, &held.source, &held.drafts).await {
                 return Ok(false);
             }
-            restore_patch(mail, id, &state, &digest, marker).await?;
+            // Retiring moved the Email state: read and check all of it again.
+            settled = Some(held.source.clone());
+            continue;
         }
-        [] if !draft => {
-            if !named_by(owner, id, UndoStatus::Final).await?
-                || named_by(owner, id, UndoStatus::Pending).await?
-            {
-                return Ok(false);
-            }
-            let mut response = execute(mail, Guard::Exact(&state), || {
-                Ok(EmailSet::new().destroy([id.clone()]))
-            })
-            .await?;
-            response.destroyed(id)?;
+        if let Some(marker) = withdrawn {
+            restore_patch(mail, id, &held, marker).await?;
+        } else {
+            remove_resolved(mail, id, &held).await?;
         }
-        _ => return Ok(false),
+        return Ok(true);
     }
-    Ok(true)
+}
+
+/// Remove the payload of a send that went out: destroyed when Drafts alone
+/// contains it, else released into the other mailboxes it was filed in.
+async fn remove_resolved(
+    mail: &MailAccount,
+    id: &EmailId,
+    held: &Held,
+) -> Result<(), crate::Error> {
+    let mut response = execute(mail, Guard::Exact(&held.state), || {
+        let mut set = EmailSet::new();
+        if held.sole {
+            return Ok(set.destroy([id.clone()]));
+        }
+        let patch = set.update(id.clone());
+        super::retire::unfile(patch, Some(&held.drafts));
+        release(patch, held);
+        Ok(set)
+    })
+    .await?;
+    if held.sole {
+        response.destroyed(id)
+    } else {
+        response.updated(id).map(drop)
+    }
 }
 
 /// Whether a submission in `status` names `id`. An empty answer proves
@@ -542,8 +703,32 @@ mod tests {
         })
     }
 
-    fn verified_digest(email: &Email) -> Option<Keyword> {
-        super::verified_digest(email)
+    /// A stored draft held in place is bound to its own id, whatever its
+    /// Message-IDs, and a copy under another id does not verify.
+    #[test]
+    fn a_stored_draft_is_held_under_its_own_id() {
+        let mut patch = EmailPatch::default();
+        hold_stored(&mut patch, &EmailId::new("e1"), &MailboxId::new("drafts"));
+        let patch = serde_json::to_value(&patch).unwrap();
+        assert_eq!(patch["mailboxIds/drafts"], true);
+        assert_eq!(patch["keywords/$draft"], serde_json::Value::Null);
+        let keywords: serde_json::Map<_, _> = patch
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, value)| *value == true)
+            .filter_map(|(path, value)| {
+                Some((path.strip_prefix("keywords/")?.to_owned(), value.clone()))
+            })
+            .collect();
+        for (id, held) in [("e1", true), ("e2", false)] {
+            let row = email(serde_json::json!({
+                "id": id,
+                "keywords": keywords,
+                "mailboxIds": {"projects": true, "drafts": true},
+            }));
+            assert_eq!(verified_digest(&row).is_some(), held, "{id}");
+        }
     }
 
     #[test]
@@ -554,10 +739,11 @@ mod tests {
         let mut moved = held_row("m@example.test", "drafts");
         moved["mailboxIds"] = serde_json::json!({"sent": true});
         assert!(verified_digest(&email(moved)).is_none());
-        // Filed into a second mailbox.
+        // Filed into a second mailbox: still held in Drafts.
         let mut filed = held_row("m@example.test", "drafts");
         filed["mailboxIds"] = serde_json::json!({"drafts": true, "sent": true});
-        assert!(verified_digest(&email(filed)).is_none());
+        let (_, drafts) = verified_digest(&email(filed)).expect("held where it was created");
+        assert_eq!(drafts, MailboxId::new("drafts"));
         // The keywords copied onto another message.
         let mut copied = held_row("m@example.test", "drafts");
         copied["messageId"] = serde_json::json!(["other@example.test"]);

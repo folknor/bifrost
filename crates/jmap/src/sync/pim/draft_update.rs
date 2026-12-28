@@ -151,16 +151,9 @@ pub(crate) fn draft_update(
             };
             // A staging Email a restamped `draft_send` made from this draft:
             // one that was submitted refuses the edit; an unsubmitted one is
-            // removed under `stored.state`, so the write below is fenced
-            // against an import this sweep did not see.
-            super::staged_send::settle_stagings(
-                &mail,
-                submission.as_ref(),
-                &source,
-                &stored.state,
-                OP,
-            )
-            .await?;
+            // removed. The write below is guarded by `stored.state`, so that
+            // removal, or an import this lookup did not see, re-runs it all.
+            super::staged_send::settle_stagings(&mail, submission.as_ref(), &source, OP).await?;
             let Some(stamp) = &stamp else {
                 // A no-op still proves the handle names a live, editable draft.
                 return Ok(DraftUpdated::in_place(DraftHandle(
@@ -330,6 +323,15 @@ pub(super) async fn check_editable(
         return Err(refused(
             UnsupportedReason::RequestShape,
             "the message is a scheduled send; cancel or reschedule it instead",
+        ));
+    }
+    // The message went out and this Email was kept for another mailbox it is
+    // filed in. `$draft` can come back through a stale flag write, and the
+    // submission may name the staging Email that was sent in its place.
+    if super::retire::is_consumed(email) {
+        return Err(refused(
+            UnsupportedReason::RequestShape,
+            "the message was already sent from this draft",
         ));
     }
     if !email.keywords().contains(&DRAFT_KEYWORD) {

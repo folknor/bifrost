@@ -207,10 +207,10 @@ pub(crate) fn draft_discard(
                 .await?;
             // A draft whose restamped send went out is the leftover that send
             // failed to retire, and is discarded; an unsubmitted staging Email
-            // is removed first, under `state`, so the destroy below is fenced
-            // against an import this sweep did not see.
-            super::staged_send::settle_stagings(&mail, submission.as_ref(), &id, &state, OP)
-                .await?;
+            // is removed first. The destroy below is guarded by `state`, so
+            // that removal, or an import this lookup did not see, re-runs
+            // the whole check.
+            super::staged_send::settle_stagings(&mail, submission.as_ref(), &id, OP).await?;
             let target = id.clone();
             let destroyed = crate::sync::mail_set::execute(
                 &mail,

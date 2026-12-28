@@ -22,7 +22,8 @@ submission and the implicit `Email/set` RFC 8621 section 7.5 runs for an
   held (see [Held schedules](#held-schedules)).
 - **`send_raw_message`** imports the uploaded blob, then submits it (`#i0`).
   It never rewrites the caller's bytes.
-- **`draft_send`** submits an existing draft and moves it to Sent (see
+- **`draft_send`** submits an existing draft and moves it to Sent, or, when
+  the copy is declined, takes it out of Drafts (see
   [draft_send](#draft_send)).
 
 `SendRequest::validate_recipients` runs before identity lookup or submission
@@ -201,8 +202,8 @@ copy but never to lose what another device or delegate did with it meanwhile.
 - A submission created between the query and the destroy without moving Email
   state is not seen.
 
-A proven refusal can destroy only an Email this call created, never a
-caller-owned draft, and cleanup runs after the cache advance. Its result is a
+A proven submission refusal can destroy only an Email this call created,
+never a caller-owned draft, and cleanup runs after the cache advance. Its result is a
 compensation naming only that `Created` step. Cleanup errors keep their own
 hints, scopes and causes and never replace the primary refusal. A
 `serverPartialFail` submission may have changed server state and is excluded:
@@ -327,8 +328,9 @@ without an unsupported reason.
 
 ## draft_send
 
-`draft_send` resolves Sent and Drafts from one `Mailbox/get`, then reads the
-addressed Email's keywords and From. Explicit absence is
+`draft_send` reads the EmailSubmission state, the staging Emails linked to the
+draft, then the addressed Email's keywords and From, and last the identities
+and the Sent and Drafts roles (one `Mailbox/get`). Explicit absence is
 `NotFound(Message)`. Draft and identity read failures have idempotent
 recovery, since submission has not run.
 
@@ -338,8 +340,8 @@ recovery, since submission has not run.
   the same `Identity/get` a send makes; an unusable From or unresolvable
   identity refuses before submission.
 - **Eligibility** is `draft_update`'s `check_editable`: a missing `$draft`
-  (an omitted keywords property included), `$bifrost-held`, or a pending or
-  final `EmailSubmission` naming the Email (one `EmailSubmission/query`
+  (an omitted keywords property included), `$bifrost-held`,
+  `$bifrost-consumed`, or a pending or final `EmailSubmission` naming the Email (one `EmailSubmission/query`
   through the owner's Submission view) refuses `Unsupported(RequestShape)`
   scoped to the message before any write. Keywords are case-insensitive. An
   Outlook user expects a stale handle to refuse after a successful move clears
@@ -356,15 +358,48 @@ recovery, since submission has not run.
   Cc and Bcc, and sends an explicit envelope with `holduntil`; missing
   recipients refuse before submission. The envelope reflects the addressing
   read before the write.
-- **Sent copy.** `save_to_sent = Some(false)` is a provider limit here, as
-  for Gmail and Graph: the draft is filed and the receipt's `SentCopy` reports
-  the filing. Honouring the decline would mean destroying the caller's own
-  Email, which may be filed elsewhere, be a stale handle to a sent message, or
-  change between read and submit, and JMAP has no conditional
-  `onSuccessDestroyEmail`.
+- **Sent copy.** With `save_to_sent = Some(false)` nothing is filed and the
+  receipt says `SentCopy::NotRequested`; see
+  [Declined Sent copy](#declined-sent-copy).
 
 A server that purged a `final` submission, or a relay that discards
 submissions once accepted, hides an earlier send from the eligibility check.
+
+### Declined Sent copy
+
+An Outlook user who declines the copy expects the message gone from Drafts,
+and never a message they filed in another folder to disappear. JMAP has no
+conditional `onSuccessDestroyEmail`, so the submission only clears `$draft`,
+and the accepted send then retires the Email with a write of its own
+(`sync/pim/retire.rs`). The decline needs a Drafts role to tell a working copy
+from a filing, and refuses `Unsupported(MissingMailboxRole)` before submission
+without one; it needs no Sent role.
+
+Retiring reads `mailboxIds` and `keywords`, the only properties RFC 8621
+section 4.6 lets change, and writes under `ifInState` of that read:
+
+| Mailboxes of the Email | Write |
+|---|---|
+| Drafts only | Destroy |
+| Drafts and others, or others only | Leaves Drafts, `$draft` off, `$bifrost-consumed` on; every other mailbox keeps it |
+
+A `stateMismatch` or an unconfirmed answer reads and decides again, three
+attempts in all, so a destroy whose answer was lost is recognized.
+`$bifrost-consumed` ends the Email's life as a draft: every draft door refuses
+it even if a stale flag write puts `$draft` back.
+
+The receipt id is `Correlation` once the Email is gone and `Message` while it
+exists. A retirement that did not finish is reported in
+`SendReceipt::staging` with `StagingAction::RemoveFromDrafts` and never fails
+the send. The record is a message id: `draft_discard` refuses the Email, and a
+consumer cleaning up takes it out of Drafts rather than deleting it.
+
+A scheduled declined send needs its Email until the send resolves, so it is
+held instead; see [Held schedules](#held-schedules). A repeated call after a
+finished immediate declined send never sends again: it answers
+`NotFound(Message)` when the draft was destroyed and `Unsupported(RequestShape)`
+when it was kept for another mailbox, unless a surviving staging Email lets it
+report the earlier send.
 
 ### Staged send for an origination instant
 
@@ -382,18 +417,38 @@ an origination instant sends a staging Email in the draft's place
    keyword `$bifrost-sent-for-<sha256 of the draft id>`, and submitted in the
    same request. The import is guarded by the Email state that proved the
    draft live, the submission by the EmailSubmission state read before that.
-3. The draft is destroyed once the send is accepted; a failed retirement is
-   reported in `SendReceipt::draft_discard`.
+3. The draft is retired as in [Declined Sent copy](#declined-sent-copy) once
+   the send is accepted, whatever the call asked about a Sent copy, so a draft
+   filed elsewhere stays there with its stored Date. With no Drafts role it is
+   never destroyed. A retirement that did not finish is reported in
+   `SendReceipt::source_draft`.
+4. A declined immediate send then retires the staging Email too. The
+   submission set `$bifrost-copy-declined` on it, which moves the Email state
+   at acceptance and records what the send asked for. While the draft was not
+   retired, the staging Email is the only proof the message went out, so it is
+   kept and reported `StagingOutcome::Deferred`.
 
-A DKIM-signed draft, or a call with no instant, submits the stored Email as
-it stands. There is no claim on the draft; every door reads the linked
+A DKIM-signed draft, a call with no instant, or a scheduled decline whose
+draft id is too long (see [Held schedules](#held-schedules)) submits the
+stored Email as it stands. There is no claim on the draft; every door reads the linked
 staging Emails instead. `draft_send` reads them first, and a pending or final
 submission naming one completes that earlier send (retiring the draft, never
-submitting again), so a lost answer finishes on the outbox's next replay.
+submitting again), so a lost answer finishes on the outbox's next replay. What
+that send asked for comes from the staging Email's own keywords, never from
+the repeated call's arguments: only a recorded decline removes the copy.
 `draft_update` refuses a draft whose staging Email was sent, and
-`draft_discard` removes it as a leftover; both remove unsubmitted staging
-Emails first under the state they read the draft at. A staging Email is
-submitted only by the request that imported it. A repaired import (RFC 8621
+`draft_discard` removes it as a leftover.
+
+A linked staging Email that no pending or final submission names is
+classified from its own read:
+
+| Staging Email | Draft doors |
+|---|---|
+| Under a reschedule or cancel claim | Refuse with `ConcurrencyConflict`; the message may be about to go out again |
+| Carries `$draft`, or is filed anywhere but Drafts alone | The user's own. Never destroyed. For an hour after its import `draft_update` and `draft_discard` refuse with `ConcurrencyConflict`, since its request may still submit it; later it blocks nothing |
+| In Drafts alone | A leftover: `draft_update` and `draft_discard` remove it, guarded by that read |
+
+A staging Email is submitted only by the request that imported it. A repaired import (RFC 8621
 section 4.8) is what goes out. An Outlook user expects a queued message to
 have the moment they pressed Send and to go out once.
 
@@ -401,7 +456,11 @@ Accepted limits: a server that forgets accepted submissions; a non-bifrost
 client sending the draft; and a staging Email whose Sent filing failed being
 destroyed by a concurrent discard or edit between that door's submission
 check and its guarded destroy, which erases the evidence and lets a surviving
-draft be sent again.
+draft be sent again. The same holds for a declined send whose
+`$bifrost-copy-declined` patch was refused, and for a user who deletes a
+staging Email kept as evidence. A reschedule whose withdrawal marker the
+server refused leaves a surviving draft sendable until the worker claims the
+Email directly.
 
 ## Drafts
 
@@ -713,16 +772,51 @@ NUL, the Drafts mailbox id>`, under a Message-ID minted for it, submitted with
 no `onSuccess*` action, so the receipt is `SentCopy::NotRequested` with no
 `staging`. A held schedule stays held while its send time moves.
 
-An Email counts as held only while its single Message-ID and single mailbox
-reproduce the digest, `$bifrost-held` is present, and (for the destroying
-sweep only) `$draft` is absent; a copied keyword or a moved Email no longer
-verifies. The digest is a consistency check, not bound to the server-assigned
-id: binding it needs a write after the create, which opens a
+A scheduled `draft_send` that declines its copy is held as well. A draft
+submitted as stored becomes held through the submission's
+`onSuccessUpdateEmail`: Drafts on, `$draft` off, `$bifrost-held`, and a digest
+over its Email id and the Drafts mailbox id, so its Message-IDs do not matter.
+If that patch is refused the schedule stands over an ordinary draft, and if it
+is unconfirmed it may. `SendReceipt::staging` reports both. The draft doors refuse it while a
+submission names it, a cancel leaves it an editable draft, and once sent it
+stays in Drafts for the user to remove. A restamped draft's staging Email is
+imported held under its minted Message-ID, with
+`$bifrost-source-<hex of the draft id>` naming the draft it replaced. A draft
+id over 119 octets does not fit in a keyword, and such a draft is held as
+stored, keeping its stored Date.
+
+An Email counts as held only while its single Message-ID, or its own id,
+reproduces the digest with one of its mailboxes, `$bifrost-held` is present,
+and (for the removing sweep only) `$draft` is absent; a copied keyword or an
+Email moved out of Drafts no longer verifies, while one also filed elsewhere
+does. A created hold's digest is a consistency check, not bound to the
+server-assigned id: binding it needs a write after the create, which opens a
 held-but-unverifiable window or splits the create-and-submit request. A
 same-mailbox, same-Message-ID copy that keeps the markers and that another
 client then submits and leaves in Drafts therefore satisfies the sweep and is
 destroyed. Restores are unaffected, since their Email id comes from the
 withdrawn submission.
+
+### The draft behind a held payload
+
+A restamped payload and the draft it replaced are one message, and a user who
+cancels expects one draft back. The draft is normally retired when the send is
+accepted. Every door that would restore or remove the payload makes sure of it
+first, on proof that the payload was submitted: the pending row being
+cancelled, the worker's own withdrawal, a withdrawal marker, or a final
+submission. An import whose submission never landed says nothing about its
+draft and touches it never. The source keyword counts only when it is the
+single one, decodes, does not name the payload itself and reproduces the
+linkage keyword.
+
+When the draft cannot be retired, a cancel leaves a `$bifrost-withdrawn-*`
+marker in place of the restore and reports the restoration `Unconfirmed`, and a
+refused reschedule exchanges its dispatching marker for one. No worker owns
+that generation, so it waits for the [recovery sweep](#recovery-sweep), and
+until then both Emails refuse to be sent. A payload whose link does not prove
+its draft gets no marker and stays held, reported `NotAttempted`, because no
+sweep could settle it. A restore strips the linkage, source
+and `$bifrost-copy-declined` keywords: the payload is an ordinary draft again.
 
 ### Cancelling a held schedule
 
@@ -883,7 +977,8 @@ concurrent changes can shift rows across a window.
 | Hold state | Sweep action |
 |---|---|
 | Verified hold, exactly one withdrawal marker older than one hour (client clock) | Restored as a draft if a pending-or-final query finds no submission naming it, stripping the marker under the read's exact state |
-| Marker-free verified hold without `$draft`, a final submission and no pending one | Destroyed under the exact Email state (final read first) |
+| Marker-free verified hold without `$draft`, a final submission and no pending one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released |
+| Either of the two above, sent in place of a draft | That draft retired first, then everything read again; left as it is when the draft cannot be retired |
 | Dispatching marker, ambiguous markers | Left held |
 | Unmarked canceled-only or unsubmitted hold | Left in Drafts |
 | Sent Email whose final submission was purged first, or still pending | Left |

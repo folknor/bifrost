@@ -67,8 +67,8 @@ pub struct DraftHandle(pub String);
 /// [`SubmissionRef::Scheduled`] carries and the only key
 /// `cancel_scheduled_send` and `reschedule_send` accept. Not an
 /// `ObjectId` and not convertible to one: on JMAP it names an
-/// EmailSubmission, on Graph an owner-qualified deferred draft, neither of
-/// which the message doors address.
+/// EmailSubmission, on Graph the owner-qualified message Exchange holds until
+/// it is due.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScheduledSendHandle(pub String);
 
@@ -92,10 +92,14 @@ pub struct CorrelationToken(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancelSendReceipt {
-    /// The provider confirmed withdrawal. Draft placement has its own evidence.
+    /// The send was withdrawn. Draft placement has its own evidence. On Graph
+    /// this is an acknowledged deletion of the queued message, comfortably
+    /// before its due time by Exchange's own clock.
     Withdrawn(DraftRestoration),
-    /// The provider acknowledged a message operation without confirming queue withdrawal.
-    WithdrawalUnconfirmed,
+    /// The provider acknowledged a message operation without confirming queue
+    /// withdrawal, so the message may still go out. A restored draft must not
+    /// be sent again before the user knows.
+    WithdrawalUnconfirmed(DraftRestoration),
 }
 
 /// What cancellation established about the editable draft.
@@ -325,7 +329,9 @@ pub struct SendRequest {
     /// Whether the server should append the sent message to the
     /// Sent folder. `None` leaves the choice to the protocol's
     /// default. JMAP uses the on-success update or destroy on
-    /// `EmailSubmission/set`. IMAP uses the configured `bifrost-smtp`
+    /// `EmailSubmission/set`; its `draft_send` takes a declined draft out of
+    /// Drafts after the send and never out of another mailbox it is filed in
+    /// (see `Account::draft_send`). IMAP uses the configured `bifrost-smtp`
     /// transport plus an APPEND when filing a copy.
     ///
     /// Provider limit: Gmail and Graph file the copy on the server even when
@@ -345,9 +351,13 @@ pub struct SendRequest {
     /// send resolves, so the schedule can be cancelled and rescheduled like
     /// any other. A cancel returns it to Drafts as an editable draft; once
     /// the send is seen to have gone out (`scheduled_sends_list` checks), it
-    /// is removed, so no Sent copy remains. A schedule whose message another
+    /// is removed, so no Sent copy remains; one also filed in another
+    /// mailbox leaves Drafts and stays there. A schedule whose message another
     /// client removed is still cancellable but not reschedulable
     /// (`Unsupported(RescheduleSend)`).
+    ///
+    /// On Graph the message waits in Drafts until it is due and refuses edits
+    /// meanwhile. A reschedule submits a copy and returns the copy's handle.
     pub scheduled: Option<std::time::SystemTime>,
     /// Send-as / send-on-behalf-of a shared or delegate mailbox.
     /// `None` is an ordinary personal send. See `SendAs`.
@@ -850,13 +860,21 @@ pub struct SendReceipt {
     /// Graph report nothing per recipient, and a relay's acceptance is not
     /// delivery (later bounces arrive as DSN mail).
     pub recipients_not_accepted: Vec<RecipientNotAccepted>,
-    /// The submitted message's own Email, when the server-side step meant to
-    /// file or remove it after the submission was refused or not confirmed,
+    /// The submitted message's own Email, when the step meant to file or
+    /// remove it after the submission was refused, not confirmed or not run,
     /// so it may still exist outside Sent (JMAP: the implicit `Email/set`
-    /// RFC 8621 s7.5 runs after the submission). `None` means no such step
+    /// RFC 8621 s7.5 runs after the submission, or the separate cleanup of a
+    /// `draft_send` that declined its copy). `None` means no such step
     /// failed, not that every follow-up was verified. Set for a scheduled send
     /// too, whose `id` is the schedule handle and names no Email.
     pub staging: Option<StagingEmail>,
+    /// `draft_send` only: the draft the caller handed in, when the message
+    /// went out as another Email and taking the draft out of Drafts failed
+    /// or was not confirmed (JMAP with an origination instant). It is a
+    /// message id for showing the user what is left over, never a
+    /// [`DraftHandle`] to convert back: `draft_discard` destroys a draft with
+    /// every mailbox it is filed in, and `draft_send` could send it again.
+    pub source_draft: Option<StagingEmail>,
 }
 
 impl SendReceipt {
@@ -868,7 +886,14 @@ impl SendReceipt {
             draft_discard: None,
             recipients_not_accepted: Vec::new(),
             staging: None,
+            source_draft: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_source_draft(mut self, draft: StagingEmail) -> Self {
+        self.source_draft = Some(draft);
+        self
     }
 
     #[must_use]
@@ -949,12 +974,12 @@ pub enum SentCopyNotFiled {
     DeadlineExpired,
 }
 
-/// The submitted message's Email after its post-submission filing or removal
-/// was refused or not confirmed. The message itself was sent (or, for a
-/// scheduled send, queued).
+/// An Email a send left behind: the submitted message's own, or the draft it
+/// was made from, after its post-submission filing or removal did not finish.
+/// The message itself was sent (or, for a scheduled send, queued).
 ///
 /// `email` is a message id, addressed through the message doors, never a
-/// [`DraftHandle`]: the Email was submitted, and may sit in Drafts still
+/// [`DraftHandle`]: its message was submitted, and it may sit in Drafts still
 /// carrying the draft flag, yet must not be offered for editing or sending
 /// again. An enterprise user expects a sent message never to linger unseen
 /// in Drafts as if it were unsent, so the consumer shows it or cleans it up.
@@ -1005,6 +1030,10 @@ pub enum StagingAction {
     FileToSent,
     /// Remove the Email, because the caller declined a Sent copy.
     Destroy,
+    /// Take the Email out of Drafts, because its message was sent. It may be
+    /// filed in other mailboxes, and those keep it: a consumer cleaning up
+    /// removes it from Drafts and never deletes it outright.
+    RemoveFromDrafts,
 }
 
 /// How the step a [`StagingEmail`] reports on ended.
@@ -1015,6 +1044,14 @@ pub enum StagingOutcome {
     Refused,
     /// The server did not confirm it either way; check before acting.
     Unconfirmed,
+    /// It was not tried: what it depends on could not be read, or the
+    /// Email's current state ruled it out.
+    NotAttempted,
+    /// It was not tried on purpose. The Email is the only proof the message
+    /// was sent while [`SendReceipt::source_draft`] may still be a sendable
+    /// draft. Leave it in place until that draft no longer exists; the draft
+    /// being out of Drafts is not enough.
+    Deferred,
 }
 
 /// A draft whose post-send discard failed. The message itself was sent.

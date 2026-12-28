@@ -9,6 +9,7 @@ pub(super) mod filed_send;
 pub(super) mod held_send;
 mod mail_mutation;
 mod message;
+mod retire;
 mod scheduled;
 mod search;
 mod settings;
