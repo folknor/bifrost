@@ -251,35 +251,6 @@ clear (`draft_update` once a probe finds the draft, the batch path outright),
 so a saved clear did not happen and the reply still threads. Check whether
 Graph honours the DELETE.
 
-## BUG-1197 - A dropped read before a JMAP RSVP or event delete is reported as a write to reconcile
-
-**Reported by:** the JMAP recurrence spelling work (spar lateral).
-
-`get_raw_event` (`crates/jmap/src/sync/calendar_ops.rs`), used by
-`rsvp_if_version` and through `read_event_for_write` by the delete and
-occurrence paths, maps its error with `to_acct_err(operation)`. `EventRsvp` is
-`CheckAndDedupe` and `EventDelete` is `CheckTarget`, so a connection lost
-during the read, before any `CalendarEvent/set` exists, derives `Reconcile`
-instead of `Retry`: the user is told to check whether an answer or deletion
-happened when nothing was sent. The neighbouring identity and property reads
-already use `pre_write_read_error`. `get_raw_event` also serves the plain
-`get`, where the override is harmless.
-
-## BUG-1198 - JMAP meeting writes use draft-26 participant properties on RFC 8984 servers
-
-**Reported by:** the JMAP recurrence spelling work (lateral). Read from Cyrus
-source, not run.
-
-`write_event_create` and `new_participant`
-(`crates/jmap/src/sync/calendar_mapping.rs`) write
-`organizerCalendarAddress` and `calendarAddress`, and
-`participant_identity_addresses` (`calendar_ops.rs`) reads `calendarAddress`
-only. Stable Cyrus 3.8 has `replyTo` and no `organizerCalendarAddress`, and its
-`ParticipantIdentity` answers `sendTo`. A create naming an organizer would be
-refused with `invalidProperties`, and an RSVP would find no matching identity.
-Versions that offer the jscalendarbis capability are unaffected, since every
-calendar call names it.
-
 ## BUG-1199 - CalDAV reads a bound naming two time zones under the first one, silently
 
 **Reported by:** the CalDAV valueless-parameter work (lateral).
@@ -314,27 +285,6 @@ send time, `cancel_scheduled_send` returns the staging Email to Drafts with
 The held path retires the original first; the filed path does not, and a filed
 staging Email has no keyword naming its draft.
 
-## BUG-1203 - An edit of a restored JMAP staging Email keeps the link to the original draft
-
-**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
-
-`ReplacementStamp::keywords` (`crates/jmap/src/sync/pim/draft_update.rs`)
-copies every stored keyword except the draft-save one, so a draft saved from a
-staging Email that a cancel returned to Drafts carries
-`$bifrost-sent-for-<digest>`. Once that edit is sent, a `draft_send` of a
-surviving original takes it for its own earlier send, retires the original and
-reports it sent. Needs the situation of BUG-1202 plus an edit.
-
-## BUG-1204 - A restamped JMAP `draft_send` drops the draft's keywords from the sent message
-
-**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
-
-The staging import in `draft_send_at`
-(`crates/jmap/src/sync/pim/submission.rs`) gives the staging Email only its
-link keyword, `$seen` and any hold keywords. A flag, priority or custom keyword
-the user set on the draft is missing from the Sent copy, while a send without
-an origination instant keeps them.
-
 ## BUG-1205 - A TLS alert at the WebSocket upgrade is reported as a network failure
 
 **Reported by:** the net proxy work (spar finding). Not reproduced.
@@ -347,23 +297,6 @@ certificate over TLS 1.3 sends its alert at just that point. It is retried as
 unsent either way, but the user sees a network problem instead of a TLS one.
 The origin half can use `bifrost_net::tls::TlsError::of` there; the proxy half
 needs a returned stream that keeps classifying.
-
-## BUG-1206 - A huge IMAP or SMTP timeout panics
-
-**Reported by:** the net huge-timeout work (lateral). Found by grep; not every
-duration was traced to a public setting.
-
-`Instant::now() + timeout` is unchecked in `crates/imap/src/connection/`,
-`crates/imap/src/account/submission.rs` (fed by the public `with_timeout`) and
-`AsyncDeadline::new` in
-`crates/smtp/src/transport/smtp/client/async_net.rs`, so `Duration::MAX` as
-"no timeout" panics. `checked_add` alone is not enough, since Tokio panics
-rounding up an instant close to the last one: limit the duration first, as
-`bounded_budget` (`crates/net/src/exchange.rs`) does. Public durations also go
-unlimited into `tokio::time::timeout` (body read timeout in
-`crates/net/src/net.rs`, connect timeout in `proxy.rs`, `connect_ws` in the
-JMAP client); only a value computed to end within a millisecond of the last
-instant panics there.
 
 ## BUG-1207 - An IMAP pipeline deadline discards the answers already received
 
@@ -378,3 +311,205 @@ loses every answer of that prefix, so a share already reported unreadable is
 registered as selectable. Enforcing the deadline in the driver, as one more
 failure that ends the batch, would keep completed results.
 `reference/imap/connection.md` states the current contract.
+
+## BUG-1209 - A quoted-printable vCard photo is not decoded
+
+**Reported by:** the vCard 2.1 marker work (spar lateral) and the vCard 2.1
+writer work (lateral). Read from code.
+
+The PHOTO arm of `parse_vcard_for` and `should_replace_photo`
+(`crates/carddav/src/vcard.rs`) hand the raw value to `photo_lane`, so
+`PHOTO;VALUE=URL;ENCODING=QUOTED-PRINTABLE:https://example.test/p?id=3D42`, or
+the bare `QUOTED-PRINTABLE`, reads as a link ending in `id=3D42`. Inline bytes
+spelled the same way
+(`PHOTO;ENCODING=QUOTED-PRINTABLE;TYPE=JPEG:=FF=D8...`) read as
+`Unavailable`, since `inline_photo` knows base64 and `data:` only. Text fields
+decode. A fix decodes at both places without unescaping TEXT twice or touching
+base64. No real export with a quoted-printable photo has been seen.
+
+## BUG-1211 - The vCard reader keeps the whitespace 2.1 allows around `;`, `=` and `:`
+
+**Reported by:** the vCard 2.1 marker work (scout and lateral) and the vCard 2.1
+writer work (lateral). Read from code.
+
+`split_content_line` (`crates/carddav/src/vcard.rs`) does not trim parameter
+names or values, so `NOTE; QUOTED-PRINTABLE:` and
+`NOTE;ENCODING = QUOTED-PRINTABLE:` are not recognised as encoded and the text
+shows undecoded. `property_name` keeps the space too, so `END : VCARD` is not
+taken for the end of the card: `vcard_from_patch` writes new properties after
+it, and the `closes_card` test in `logical_line_groups` lets an unfinished
+soft break swallow the line. The spellings are from the 2.1 grammar, not from a
+real export.
+
+## BUG-1214 - Sending back an unchanged JMAP attendee list can count as an edit
+
+**Reported by:** the meeting guests on RFC 8984 calendar servers work (lateral).
+Read from code.
+
+A guest stored with `name: null` reads with no name, and
+`reconcile_with_reserved_ids` (`crates/jmap/src/sync/calendar_mapping.rs`) then
+removes the key instead of keeping the null, so the map differs from the stored
+one. Guests can get an update nobody made, or a series with edited occurrences
+refuses the save. It takes a server that sends an explicit null name.
+
+## BUG-1215 - A JMAP reschedule of a held schedule can withdraw it and then neither replace nor restore it
+
+**Reported by:** the restamped draft keywords work (spar lateral). Read from
+code, not reproduced.
+
+The guarded cancel in `reschedule_send`
+(`crates/jmap/src/sync/pim/submission.rs`) adds `$bifrost-withdrawn-*` through
+`onSuccessUpdateEmail`. If the server refuses that patch for a keyword limit,
+the cancel still stands, `claim` (`held_send.rs`) fails to add
+`$bifrost-dispatching-*` for the same reason, and `settle` restores only a hold
+with an expired withdrawal marker or removes one with a final submission. The
+message stays held in Drafts, where every draft door refuses it. A restamped
+payload that inherited keywords of the draft has room for one marker; one sent
+as stored does not, and neither does under a per-mailbox limit on distinct
+keywords. The cancel path has the same hole when it cannot retire the draft
+behind the payload (`attach_withdrawn`). A filed reschedule is safe because it
+claims the Email before it cancels (`filed_send.rs`); doing the same for held
+schedules is one fix. It takes a scheduled `draft_send` that declined its Sent
+copy and a server that limits keywords.
+
+## BUG-1216 - A refused restamped import beside an accepted submission is read as unanswered
+
+**Reported by:** the restamped draft keywords work (spar lateral). Read from
+code.
+
+`draft_send_at` (`crates/jmap/src/sync/pim/submission.rs`) maps an import that
+was not created to `CreateEvidence::Unknown`, while the other send doors treat
+a refused create beside an accepted submission as a contradiction
+(`submitted_email_id`). It takes a server that contradicts itself.
+
+## BUG-1217 - A draft returned by a cancelled filed schedule keeps its staging link
+
+**Reported by:** the restamped draft keywords work (scout and lateral). Read
+from code.
+
+`restore_cancel` and `settle_inner`
+(`crates/jmap/src/sync/pim/filed_send.rs`) strip only operation markers, so the
+restored staging Email keeps `$bifrost-sent-for-<digest>`. If the user sends
+that draft as stored, scheduled and with the Sent copy declined, it is held in
+place and `source_of` (`staged_send.rs`) sees a link without a source keyword
+and answers `Unknown`, so a cancel cannot restore it and no sweep settles it.
+The held restore strips the link. Stripping it in the filed restore bears on
+BUG-1202, where the link is what connects the two drafts.
+
+## BUG-1219 - `HoldDeadline::new` panics on a wall time far in the future
+
+**Reported by:** the huge consumer timeout work (spar lateral). Read from code.
+
+`HoldDeadline::new` (`crates/net-core/src/hold.rs`) adds
+`at.duration_since(wall_now)` to an instant unchecked. It is public, and Google
+and Graph call it for `RetryHint::At`. An HTTP date ends at year 9999, which
+fits, so no server header is known to reach it. Saturate, as
+`saturating_instant_add` in `crates/types/src/error/recovery.rs` does; the
+30-year `time_limit` would end a server's hold early.
+
+## BUG-1221 - An absurd `Retry-After` can put a hold at the very end of the clock
+
+**Reported by:** the huge consumer timeout work (scout lateral). Read from code;
+the path to the timer was not traced end to end.
+
+`parse_retry_after_hint` (`crates/net-core/src/retry_after.rs`) maps a delta
+past `u64` to `Duration::MAX`, and `RetryHint::until_from` saturates it to the
+furthest instant the clock can name. Tokio rounds a deadline up to a whole
+millisecond and panics if only that overflows, and `bifrost-sync` sleeps on
+instants derived from throttle holds (`sleep_until`). It takes a broken or
+hostile server.
+
+## BUG-1224 - A vCard 2.1 line folded at a space reads with the space lost
+
+**Reported by:** the vCard 2.1 writer work (lateral). Read from code, with the
+2.1 rule taken from its specification.
+
+2.1 unfolding keeps the leading whitespace. `logical_line_groups`
+(`crates/carddav/src/vcard.rs`) and caldata's `LineReader` both drop one
+character, so `NOTE:Meet me` continued as ` tomorrow` on a 2.1 card reads
+`Meet metomorrow`. A fix covers both readers. It risks cards folded the 3.0 way
+under a 2.1 version line, by importers or by bifrost's own writer before it
+wrote 2.1 forms, which would then read with an added space.
+
+## BUG-1225 - A base64 value wrapped without indentation fails the whole card
+
+**Reported by:** the vCard 2.1 writer work (lateral). Read from code, with the
+2.1 rule taken from its specification.
+
+2.1 ends a BASE64 value with a blank line and does not require indented payload
+lines. `split_content_line` (`crates/carddav/src/vcard.rs`) rejects the first
+unindented one, so the contact lands on `failed_ids`. No producer of this shape
+has been seen.
+
+## BUG-1226 - A blank line does not end an unfinished quoted-printable value
+
+**Reported by:** the vCard 2.1 writer work (lateral). Read from code.
+
+In `NOTE;ENCODING=QUOTED-PRINTABLE:unfinished=`, a blank line, then `TEL:123`,
+`logical_line_groups` (`crates/carddav/src/vcard.rs`) passes over the blank
+line and takes `TEL:123` as note text. The phone is missing, and replacing the
+note deletes it. It takes a note cut off after a soft break and followed by a
+blank line.
+
+## BUG-1227 - A DAV GET body that is not UTF-8 is rewritten with replacement characters
+
+**Reported by:** the vCard 2.1 writer work (lateral). Read from code.
+
+`decode_body` (`crates/dav-core/src/dispatch.rs`) uses
+`String::from_utf8_lossy`, so a raw Latin-1 `FN;CHARSET=ISO-8859-1:Andr\xE9`
+already holds a replacement character when the splice sees it, and editing only
+a phone writes the damage back into the name. It takes a server that stores raw
+8-bit cards. The function is shared with CalDAV, whose reads were not traced
+for this.
+
+## BUG-1228 - CardDAV contact search may miss text stored quoted-printable
+
+**Reported by:** the vCard 2.1 writer work (spar and lateral). Read from code;
+needs a live probe.
+
+The text legs of `query_vcard_hrefs_text` (`crates/carddav/src/client.rs`) send
+a run of the query expected to appear in the stored property. On a server that
+matches the stored spelling, `review=approved` is stored as `review=3Dapproved`
+and a soft break can split any word, so the contact is never fetched for the
+local match. Imported 2.1 cards already hold such text, and editing a 2.1 card
+now writes it for any value that is not short printable ASCII, a non-ASCII name
+included. Whether any server matches the encoded spelling is unverified.
+
+## BUG-1229 - An empty `data:` photo hides a good one
+
+**Reported by:** the vCard 2.1 writer work (spar and lateral). Read from code.
+
+`inline_photo` (`crates/carddav/src/vcard.rs`) drops an empty payload only for
+the binary form, so `PHOTO:data:image/png;base64,` after a valid PHOTO line
+reads as `Present` with no bytes. A photo write with no bytes is refused, so it
+takes such a line from another producer or from an older bifrost write.
+
+## BUG-1230 - A degraded backfill re-reads the whole scope on every retry where the provider has no positions
+
+**Reported by:** the covering-walk documentation work (scout and lateral).
+Traced in source, not run.
+
+A degraded partition makes the walk incomplete (`backfill/scope_walk.rs`), so
+`engine/backfill.rs` schedules another attempt, 5s doubling to 300s, for as
+long as the account is attached. IMAP and Graph report no resume positions, so
+each attempt reads the scope again from the start, even when every page was
+delivered and the debt's policy is still `Automatic`. An IMAP folder with one
+message whose FETCH persistently omits FLAGS (`unrepresented_object` in
+`crates/imap/src/account/inventory.rs`) is downloaded again and again, and IMAP
+has no `repair_inventory`. The retry itself is deliberate, so that a message
+which becomes readable is picked up; `reference/sync/backfill.md` states its
+cost for blocked or untargeted debt, and its "without rereading hours of
+history" holds only for JMAP and Gmail.
+
+## BUG-1234 - An explicit instant with an empty zone name is written to JMAP as `timeZone: ""`
+
+**Reported by:** the JMAP unchanged-times work (lateral). Read from code, not
+run.
+
+`wire_time_zone` (`crates/jmap/src/sync/calendar_mapping.rs`) substitutes
+`Etc/UTC` for an instant only when `EventTime::timezone()` is `None`. For
+`Some("")` the empty name is written beside `start`, on create and update,
+where `EventTime` kinds and `SeriesClock::of_start` count an empty name as no
+zone. A server would be expected to refuse the write. It takes a caller that
+spells "no zone" as an empty string; no provider read that produces one was
+looked for.

@@ -81,6 +81,18 @@ Nothing hermetic can settle these.
   `settle_rule_spelling` (`crates/jmap/src/sync/calendar_ops.rs`) and the Cyrus
   jscalendarbis capability rest on upstream source. Check that a legacy-only
   server refuses an unknown `/get` property with `invalidArguments`.
+- **JMAP participant spelling on RFC 8984 calendar servers: verify against
+  live Cyrus.** Reading and writing guests and organizers as `sendTo` and
+  `replyTo` method maps rests on Cyrus source (`reference/jmap/calendar-contacts.md`
+  "Participant spelling"). On Cyrus 3.8 or 3.12, create and edit a meeting with
+  guests, answer it, and check that the server sends the invitations and
+  replies.
+- **vCard 2.1 writes: verify against another client.** An edit of a 2.1 card
+  writes 2.1 forms, checked against the specification and bifrost's own reader
+  only (`reference/carddav.md` "Writing a vCard 2.1 card"). Edit such a card on
+  a server that stores it unconverted, then open it in the client that wrote
+  it: non-ASCII and multi-line text, the preferred entry, a label outside the
+  2.1 word set and an inline photo.
 - **Graph public-folder mail writes over EWS: live Exchange verification.**
   The chain is built and hermetically pinned; these remain unverified and
   need a live EWS-enabled server (behaviour is described in
@@ -257,10 +269,32 @@ Not defects.
   option, admission, MYRIGHTS classified as solicited by LIST, and the ordinary
   probe for folders whose rights the server omits.
 
+- **A rule-only recurrence edit is refused beside times that did not change.**
+  `RecurrenceEdit::Rule` is refused on a series with stored dates as soon as
+  the patch has `start` or `is_all_day`, whether or not either changes anything
+  (`validate_partial_recurrence` in `crates/jmap/src/sync/calendar_mapping.rs`,
+  which also counts edited occurrences; Google's check is in
+  `crates/google/src/account/calendar.rs`). A form that sends every field
+  cannot change how often a series with one cancelled meeting repeats, and
+  ratatoskr's `input_to_event_patch` is reported to send both fields beside a
+  `Rule`. `reference/types/calendar.md` "Rule-only and end-only edits" states
+  the refusal, so changing it changes the shared contract: the JMAP encoder
+  already tells a kept start from a moved one (`keeps_start`), and each
+  provider would need the same test.
+
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **Some tests outside bifrost-net read the host trust store.**
+  `net_local_hold_paces_without_recording_an_engine_hold`
+  (`crates/sync/src/throttle_tests.rs`) unwraps `Net::new` with default trust,
+  and the priority and reopen tests in `crates/graph/src/client/tests.rs` and
+  `default_dav_rides_the_shared_net_on_the_shared_registry`
+  (`crates/imap/src/account/factory.rs`) use `Net::shared_default`. On a host
+  with an unreadable `SSL_CERT_FILE` or no CA bundle the first fails to build,
+  and the shared constructor retries on each call, so the Graph tests cannot
+  rely on getting one `Net`.
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
   (`crates/dav-core/src/query.rs`), which is complete against any server

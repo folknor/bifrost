@@ -9,6 +9,11 @@ runtime. Internal work stays in the git history.
 ### All crates
 
 - A PEM client identity can have its key as PKCS#1 or SEC 1, not only PKCS#8.
+- A huge timeout, such as `Duration::MAX`, no longer panics in the IMAP, SMTP,
+  ManageSieve and HTTP clients or in the sync engine. A timeout over 30 years
+  counts as 30 years.
+- A connection lost while reading an event before an RSVP or a delete, or a
+  Graph contact before a delete, is a retry, not a write to reconcile.
 
 ### bifrost-caldav
 
@@ -24,6 +29,19 @@ runtime. Internal work stays in the git history.
 - A photo link is read as `photo_url` even when the card marks it as binary.
 - Editing a card whose last note is a cut-off quoted-printable one no longer
   loses the end of the card or the edit.
+- Editing a contact stored as vCard 2.1 writes the preference, photo, link and
+  text in 2.1 form, so older clients can read them.
+- Encoded line breaks in old vCards read as LF, not CRLF.
+- A contact update with an empty photo is refused. Send `Some(None)` to remove
+  the photo.
+- An assistant's card inside an old vCard (`AGENT:`) no longer shows as the
+  contact's name, phones and emails, and editing the contact no longer deletes
+  it. Read such contacts again before editing them: a list read by an earlier
+  version can hold the assistant's values, and sending it back adds them to the
+  contact.
+- Renaming a contact also updates the structured name other clients show and
+  sort by, and clearing the name clears it. A name of only spaces counts as no
+  name.
 
 ### bifrost-jmap
 
@@ -36,6 +54,23 @@ runtime. Internal work stays in the git history.
   Cyrus 3.8. A server that knows neither form refuses with `Unsupported`.
 - Replacing or clearing a recurrence no longer fails on servers that do not
   know `excludedDates`.
+- Guests and organizers show on calendar servers that keep them in the older
+  `sendTo` and `replyTo` properties, such as Cyrus 3.8 and 3.12. Read events
+  again before editing attendees there: an attendee list read by an earlier
+  version is missing those guests, and sending it back removes them.
+- Inviting guests and answering invitations work on those servers.
+- On another user's calendar, answering an invitation answers for that user
+  instead of for the signed-in one. When the server does not show which address
+  is theirs, the answer is refused with `Unsupported`, and a meeting created
+  there with an organizer sends no invitations.
+- Adding an attendee who is already on an event with details that cannot be
+  shown is refused with `Unsupported`.
+- Sending an event's unchanged times back in another spelling, such as `Z` or
+  without the zone name, no longer changes its length or its zone. To move an
+  event to UTC, name `Etc/UTC`. A rule and dates sent with a start that equals
+  the stored one and names no zone are read in the event's zone.
+- Sending unchanged times back with a personal change to a received invitation
+  is no longer refused.
 
 ### bifrost-jmap and bifrost-types
 
@@ -45,6 +80,8 @@ runtime. Internal work stays in the git history.
   mailbox refuses the decline before sending.
 - A JMAP `draft_send` with an origination date no longer deletes a draft that
   is also filed outside Drafts.
+- A JMAP `draft_send` with an origination date keeps the draft's flags and
+  labels on the sent message, unless the server refuses them there.
 - Read `SendReceipt::source_draft` instead of `draft_discard` for a JMAP draft
   that could not be removed after a send. It is a message id. Take the message
   out of Drafts, and don't pass it to `draft_discard`.
@@ -96,6 +133,18 @@ runtime. Internal work stays in the git history.
 
 - Ask `Error::phase` which step of the session failed, to tell a refused
   login from a refused message whatever code the server used.
+
+### bifrost-imap
+
+- An IMAP `draft_send` keeps the draft's flags and labels on the Sent copy,
+  unless the server refuses them there.
+- `draft_send` and `draft_discard` refuse a message that a JMAP account on the
+  same mailbox holds for a scheduled send. Sending one made it go out twice.
+
+### bifrost-google
+
+- An error about one event names that event as its scope instead of the whole
+  calendar.
 
 ### bifrost-imap and bifrost-types
 
