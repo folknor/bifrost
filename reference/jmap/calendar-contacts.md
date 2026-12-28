@@ -112,12 +112,28 @@ The projection follows RFC 9553's object shape: postal fields are
 refused for what it holds, since an Outlook user expects to see the contact:
 
 - **An address shows the text of every kind of part.** `locality`, `region`,
-  `postcode` and `country` have fields of their own, which show the first
-  component of the kind with a string value. A component of another kind is a
-  street line, in the card's order. That includes `district` and
+  `postcode` and `country` have fields of their own, and several components of
+  one of these kinds show joined with `, `. A component of another kind is
+  street text, in the card's order. That includes `district` and
   `subdistrict`, which an Outlook user writes between the street and the city,
-  an unknown kind and a missing one. A `separator` is formatting and isn't
-  shown.
+  an unknown kind and a missing one.
+- **Neighbouring street parts of an ordered address are one line**, such as
+  `54321 Oak St`. They are joined as RFC 9553 section 2.5.1 joins an address:
+  with the `separator` between them, else `defaultSeparator`, else a space. A
+  part with a field of its own ends the line, and so does a separator with a
+  line break. Other separators show nowhere. When `isOrdered` isn't true
+  nothing says what belongs together, and each part is a line. `formatted` is
+  `full` alone and never composed, because CardDAV and Graph refuse a
+  formatted address and a copied contact would no longer fit there.
+- **An address without any text is hidden**, such as one with only coordinates.
+  An edit of the others leaves it.
+- **Each job title is a row with the company it names**, so two titles at one
+  organization are two rows. A title that names no organization of the card has
+  an empty company, as one converted from a vCard usually does. It isn't
+  guessed to belong to the only organization there. An organization that no job
+  title names is a row without a title. One with only `units` shows them joined
+  with `;`, as CardDAV does. One with neither, and no title, is hidden and left
+  alone.
 - **A role isn't a job title.** A title counts when its `kind` is `title` or
   absent, the default of RFC 9553 section 2.2.5. A `role` is an assignment,
   such as leading a project, and the shared card has no field for it.
@@ -162,12 +178,7 @@ showed, so another entry can appear on the next read.
   photo stays even when you clear the URL or add a photo. The client
   leaves logos and sounds alone.
 - `notes` selects the first note with string text.
-- Each named organization shows the first linked job title with a string
-  name. Editing or clearing it changes no role. The row names the
-  organization and that title. If another title is shown by the time of the
-  write, a new title is a `ConcurrencyConflict` and a cleared one does
-  nothing. A renamed organization loses `sortAs`. Removing an organization removes its displayed title and unlinks any other titles
-  from it. Unlinked titles stay on the card.
+- Jobs follow the rules in [Editing jobs](#editing-jobs).
 - Emails, phones, addresses and organizations follow the shared rule
   ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)).
   An entry keeps its map key and its members. A new one gets a random key,
@@ -177,19 +188,49 @@ showed, so another entry can appear on the next read.
   and leaves the other sorts: a work mobile that becomes a fax is still at
   work. A label of another sort, or none, replaces them all, because one the
   user never saw could contradict it.
-- A street line keeps its component kind, and a new one has kind `name`. A
-  changed component loses its `phonetic`, and gets kind `name` if it had none.
+- A street line keeps its components and their kinds, and a new one has kind
+  `name`. A corrected line of several components changes the one that alone can
+  hold the whole change. If none or several can, the line becomes one component
+  of kind `name`. A changed component loses its `phonetic`, and gets kind `name`
+  if it had none.
+- A field that shows several components keeps those whose text stays and
+  changes the one that differs. If the new text doesn't say which is which, the
+  first takes it whole and the others go. Clearing the field removes them all.
 - A separator stays between the two components it was written for, and goes
   when they no longer stand together. Between two that changed places only
-  blank ones stay. When the place of an added or moved component isn't
-  known, `isOrdered` becomes false and every separator goes.
-- An address cleared of everything it showed is removed unless its
-  coordinates, country code or time zone remain. A new address without any
-  part is refused before I/O (`FieldConstraint::Empty`), since RFC 9553
-  has no such address.
+  blank ones stay. Two street lines left side by side get a line break where
+  nothing else keeps them apart. When the place of an added or moved component
+  isn't known, `isOrdered` becomes false, every separator goes, and a line of
+  several components becomes one.
+- An address the user emptied is removed with its coordinates, country code
+  and time zone, whether the form sends its parts empty or absent. An Outlook
+  user can't see or remove what would be left. A new address without any text
+  is refused before I/O (`FieldConstraint::Empty`), since RFC 9553 has no such
+  address.
 - Translations of edited or removed values go with the old values, and so do
   all those of an address changed in more than its preference. Other
   translation paths stay.
+
+### Editing jobs
+
+`contacts/jobs.rs` turns `organizations` and `titles` into rows and back. The
+`id` of a row with a title names the `Title`, and says which organization and
+company the read showed. The `id` of a company alone names the `Organization`.
+
+- A title without a company is a `Title` without `organizationId`. No empty
+  name is written, and a row with neither text is a removal.
+- A new company name renames the organization when every job there gets the same
+  one. `sortAs` goes, and units shown in place of a name change one by one when
+  their number fits. If another job stays at the old company, or the jobs
+  get different new names, each new name is a new organization without the old
+  one's details, since it is another company.
+- An organization no job names any more is removed, units included, and roles
+  lose their link to it. Clearing a title leaves the company.
+- A company sent back as read is no edit, so a title another client moved
+  meanwhile stays where it is.
+- An edit of a title that is gone is a `ConcurrencyConflict` while its
+  organization is still on the card. A cleared one is done already, unless
+  another title took its place.
 
 ### Renaming a contact
 

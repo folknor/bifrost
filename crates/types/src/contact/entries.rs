@@ -366,15 +366,47 @@ fn spelling(address: &ContactAddress) -> Vec<&str> {
     street.iter().map(String::as_str).chain(rest).collect()
 }
 
-/// The address the user meant. A form sends the formatted text back beside the
-/// parts, so text the read showed is a rendering of the old parts once those
-/// are changed, and a user who corrected the city expects no second one. The
-/// answer depends on the row alone, so an update made twice stores the same.
+/// The address with one spelling for a part that holds nothing, so that a
+/// form's empty box is no change of an absent part. For a read and a create;
+/// an update takes [`settled`].
+#[must_use]
+pub fn without_empty_parts(mut address: ContactAddress) -> ContactAddress {
+    for part in [
+        &mut address.formatted,
+        &mut address.locality,
+        &mut address.region,
+        &mut address.postal_code,
+        &mut address.country,
+    ] {
+        part.take_if(|part| part.is_empty());
+    }
+    address.street.retain(|line| !line.is_empty());
+    address
+}
+
+/// Whether the address has no text at all. A stored one that shows nothing is
+/// better hidden, and a submitted one is a row the user emptied.
+#[must_use]
+pub fn is_blank(address: &ContactAddress) -> bool {
+    let (street, rest) = parts(address);
+    street
+        .iter()
+        .map(String::as_str)
+        .chain(rest.into_iter().flatten())
+        .chain(address.formatted.as_deref())
+        .all(str::is_empty)
+}
+
+/// The address the user meant with an updated row, without empty parts. A form
+/// sends the formatted text back beside the parts, so text the read showed is a
+/// rendering of the old parts once those are changed, and a user who corrected
+/// the city expects no second one. One who emptied every part expects the
+/// address gone, not its old text. The answer depends on the row alone, so an
+/// update made twice stores the same.
 #[must_use]
 pub fn settled(address: &ContactAddress) -> ContactAddress {
-    let mut address = address.clone();
+    let mut address = without_empty_parts(address.clone());
     if let (Some(id), Some(formatted)) = (&address.id, &address.formatted)
-        && has_parts(&address)
         && id.observed(0, &spelling(&address)) == Some(false)
         && id.observed(1, &[formatted]) == Some(true)
     {
@@ -636,6 +668,20 @@ mod tests {
         assert_eq!(settled(&moved), moved);
         let bare = ContactAddress { id: None, ..moved };
         assert_eq!(settled(&bare), bare);
+        // Emptied, whichever way the form spells it.
+        for (street, locality) in [(vec![], None), (vec![String::new()], Some(String::new()))] {
+            let emptied = ContactAddress {
+                street,
+                locality,
+                ..stored.clone()
+            };
+            assert!(is_blank(&settled(&emptied)));
+        }
+        // Text that never had parts is no rendering of any.
+        let mut text = address(&[], None, Some("Reception"));
+        text.id = Some(address_id(ContactEntryId::new(&["a"]), &text));
+        text.locality = Some(String::new());
+        assert_eq!(settled(&text).formatted.as_deref(), Some("Reception"));
     }
 
     #[test]

@@ -8,15 +8,19 @@
 //! which is strictly weaker than proving either agrees with a real server.
 
 use bifrost_types::AddressBookId as SharedAddressBookId;
-use bifrost_types::contact::entries::{ContactEntryId, address_id};
+use bifrost_types::contact::entries::{
+    ContactEntryId, address_id, is_blank, settled, without_empty_parts,
+};
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AddressBook, ContactAddress, ContactCard,
-    ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactProvenance, ContactSearchRequest, FieldConstraint, FieldViolation, Page,
-    PayloadField, ProtocolKind,
+    ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactPatch, ContactPhone,
+    ContactProvenance, ContactSearchRequest, FieldConstraint, FieldViolation, Page, PayloadField,
+    ProtocolKind,
 };
 use serde_json::{Map, Value, json};
 
+mod address;
+mod jobs;
 mod merge;
 mod name;
 
@@ -275,7 +279,7 @@ pub(crate) fn update(
             )
         };
         let card_patch = jmap_patch_from_contact_patch(contacts.id().as_str(), &patch, &card)
-            .map_err(|merge::TitleGone| {
+            .map_err(|jobs::TitleGone| {
                 super::error::concurrency_conflict(
                     AccountOperation::ContactUpdate,
                     "the job title was replaced since the contact was read; read it again".into(),
@@ -624,7 +628,7 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Resu
 /// (a non-object value, a missing `address` / `number` / `name` string) and
 /// keeps the rest of the card. These are unordered multi-valued collections in
 /// which one junk entry says nothing about the others. An address shows the
-/// text of a part without a field of its own as a street line (`street_line`).
+/// text of a part without a field of its own in the street ([`address`]).
 ///
 /// The accepted cost is that a skipped value is invisible: the caller sees a
 /// card with one fewer email and no signal that one was dropped. Changing
@@ -648,7 +652,7 @@ fn contact_from_jmap(account: &str, card: JmapContactCard) -> ContactCard {
     let addresses = unranked(addresses(owner, card.addresses()));
     let emails = unranked(emails(owner, card.emails()));
     let phones = unranked(phones(owner, card.phones()));
-    let organizations = merge::organizations(
+    let organizations = jobs::read(
         owner,
         card.organizations(),
         card.property("titles").and_then(Value::as_object),
@@ -696,9 +700,20 @@ fn validate_contact_fields(
             FieldConstraint::Unwritable,
         ));
     }
-    let unsupported_labels = addresses
+    // A row the user emptied removes its address, whatever else it says.
+    let removes = |address: &ContactAddress| {
+        operation == AccountOperation::ContactUpdate
+            && address.id.is_some()
+            && is_blank(&settled(address))
+    };
+    let addresses = addresses
         .iter()
         .enumerate()
+        .filter(|(_, address)| !removes(address))
+        .collect::<Vec<_>>();
+    let unsupported_labels = addresses
+        .iter()
+        .copied()
         .filter_map(|(index, address)| {
             address
                 .kind
@@ -714,15 +729,10 @@ fn validate_contact_fields(
             FieldConstraint::LabelUnsupported,
         ));
     }
-    // RFC 9553 section 2.5.1 has no address without a place. One that was read
-    // can be sent back empty: that clears it.
+    // RFC 9553 section 2.5.1 has no address without a place.
     let empty = addresses
         .iter()
-        .enumerate()
-        .filter_map(|(index, address)| {
-            let clears = address.id.is_some() && operation == AccountOperation::ContactUpdate;
-            (!clears && !merge::has_place(&address_value(address))).then_some(index)
-        })
+        .filter_map(|(index, address)| is_blank(address).then_some(*index))
         .collect::<Vec<_>>();
     if !empty.is_empty() {
         violations.push(FieldViolation::items(
@@ -742,7 +752,10 @@ fn validate_contact_fields(
         ),
         (
             PayloadField::Addresses,
-            primary_indices(addresses.iter().map(|address| address.is_primary)),
+            addresses
+                .iter()
+                .filter_map(|(index, address)| address.is_primary.then_some(*index))
+                .collect(),
         ),
     ] {
         if primaries.len() > 1 {
@@ -789,7 +802,7 @@ fn jmap_patch_from_contact_patch(
     account: &str,
     patch: &ContactPatch,
     card: &JmapContactCard,
-) -> Result<ContactCardPatch, merge::TitleGone> {
+) -> Result<ContactCardPatch, jobs::TitleGone> {
     let id = card.id().map(ContactCardId::into_string);
     let owner = Owner {
         account,
@@ -820,7 +833,7 @@ fn jmap_patch_from_contact_patch(
         merge::patch_list(&mut out, card, stored, new);
     }
     if let Some(new) = &patch.organizations {
-        merge::patch_organizations(&mut out, owner, card, new)?;
+        jobs::patch(&mut out, owner, card, new)?;
     }
     if let Some(new) = &patch.addresses {
         let stored = addresses(owner, card.addresses());
@@ -866,15 +879,11 @@ fn write_contact_create(target: &mut Map<String, Value>, contact: &ContactCreate
             Value::Object(phone_object(&contact.phones)),
         );
     }
-    if !contact.organizations.is_empty() {
-        target.insert(
-            "organizations".to_string(),
-            Value::Object(organization_object(&contact.organizations)),
-        );
-        target.insert(
-            "titles".to_string(),
-            Value::Object(titles_object(&contact.organizations)),
-        );
+    let (organizations, titles) = jobs::create(&contact.organizations);
+    for (list, entries) in [("organizations", organizations), ("titles", titles)] {
+        if !entries.is_empty() {
+            target.insert(list.to_string(), Value::Object(entries));
+        }
     }
     if !contact.addresses.is_empty() {
         target.insert(
@@ -927,7 +936,7 @@ fn phone_object(phones: &[ContactPhone]) -> Map<String, Value> {
 }
 
 fn address_object(addresses: &[ContactAddress]) -> Map<String, Value> {
-    entries(addresses, "a", address_value, |address| address.is_primary)
+    entries(addresses, "a", address::value, |address| address.is_primary)
 }
 
 fn email_value(email: &ContactEmail) -> Value {
@@ -1011,79 +1020,6 @@ fn write_contact_kind(object: &mut Value, kind: Option<&str>, phone: bool) {
             object.insert(name.to_string(), value.clone());
         }
     }
-}
-
-fn organization_object(orgs: &[ContactOrganization]) -> Map<String, Value> {
-    orgs.iter()
-        .enumerate()
-        .map(|(idx, org)| {
-            (
-                format!("o{idx}"),
-                json!({
-                    "@type": "Organization",
-                    "name": org.name,
-                }),
-            )
-        })
-        .collect()
-}
-
-fn titles_object(orgs: &[ContactOrganization]) -> Map<String, Value> {
-    orgs.iter()
-        .enumerate()
-        .filter_map(|(idx, org)| {
-            org.title.as_ref().map(|title| {
-                (
-                    format!("t{idx}"),
-                    json!({
-                        "@type": "Title",
-                        "name": title,
-                        "kind": "title",
-                        "organizationId": format!("o{idx}"),
-                    }),
-                )
-            })
-        })
-        .collect()
-}
-
-fn address_component(kind: &str, value: &str) -> Value {
-    json!({"@type": "AddressComponent", "kind": kind, "value": value})
-}
-
-fn address_value(address: &ContactAddress) -> Value {
-    let components = address
-        .street
-        .iter()
-        .map(|line| address_component("name", line))
-        .chain(
-            scalars(address)
-                .into_iter()
-                .filter_map(|(kind, value)| Some(address_component(kind, value?))),
-        )
-        .collect::<Vec<_>>();
-    let mut object = json!({"@type": "Address"});
-    if let Some(kind) = &address.kind {
-        object["contexts"] = json!({ kind: true });
-    }
-    if let Some(full) = &address.formatted {
-        object["full"] = json!(full);
-    }
-    if !components.is_empty() {
-        object["components"] = json!(components);
-        object["isOrdered"] = json!(false);
-    }
-    object
-}
-
-/// The components with a shared field of their own.
-fn scalars(address: &ContactAddress) -> [(&'static str, Option<&str>); 4] {
-    [
-        ("locality", address.locality.as_deref()),
-        ("region", address.region.as_deref()),
-        ("postcode", address.postal_code.as_deref()),
-        ("country", address.country.as_deref()),
-    ]
 }
 
 fn notes_object(notes: &str) -> Map<String, Value> {
@@ -1203,65 +1139,31 @@ fn phones(owner: Owner<'_>, values: Option<&Map<String, Value>>) -> Vec<Shown<Co
     apply_preferred(entries)
 }
 
-/// RFC 9553 address-component kinds that map onto a dedicated shared scalar.
-const SCALAR_COMPONENTS: &[&str] = &["locality", "region", "postcode", "country"];
-
-/// Text between two parts of an ordered address, and no part itself.
-fn is_separator(component: &Value) -> bool {
-    component["kind"] == "separator"
-}
-
-/// The street line a component shows. That is the text of every part without a
-/// field of its own: also a district, or a kind this crate doesn't know. An
-/// Outlook user writes those between the street and the city, and an address
-/// without one, or no contact at all, is worse than a line of an unusual kind.
-/// The writer selects by the same rule, so an edited line keeps its kind.
-fn street_line(component: &Value) -> Option<&str> {
-    let scalar = component["kind"]
-        .as_str()
-        .is_some_and(|kind| SCALAR_COMPONENTS.contains(&kind));
-    if scalar || is_separator(component) {
-        return None;
-    }
-    component["value"].as_str()
-}
-
 fn addresses(owner: Owner<'_>, values: Option<&Map<String, Value>>) -> Vec<Shown<ContactAddress>> {
     let entries = values
         .into_iter()
         .flatten()
         .filter_map(|(key, value)| {
             let object = value.as_object()?;
-            let components = object
-                .get("components")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let component = |kind: &str| {
-                components
-                    .iter()
-                    .filter(|component| component["kind"] == kind)
-                    .find_map(|component| component["value"].as_str())
-                    .map(ToString::to_string)
-            };
-            let mut row = ContactAddress {
+            let pieces = address::Pieces::read(object);
+            let mut row = without_empty_parts(ContactAddress {
                 id: None,
                 kind: first_set(object.get("contexts")),
                 formatted: object
                     .get("full")
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
-                street: components
-                    .iter()
-                    .filter_map(street_line)
-                    .map(ToString::to_string)
-                    .collect(),
-                locality: component("locality"),
-                region: component("region"),
-                postal_code: component("postcode"),
-                country: component("country"),
+                street: pieces.street(),
+                locality: pieces.scalar("locality"),
+                region: pieces.scalar("region"),
+                postal_code: pieces.scalar("postcode"),
+                country: pieces.scalar("country"),
                 is_primary: false,
-            };
+            });
+            // Coordinates alone are nothing to show. The entry stays.
+            if is_blank(&row) {
+                return None;
+            }
             row.id = Some(address_id(owner.entry("addresses", key), &row));
             Some(Shown {
                 key: key.clone(),
@@ -1524,95 +1426,54 @@ mod tests {
         })
     }
 
-    /// The id a read gives the organization `key` that shows the title
-    /// `title`.
-    fn read_as(key: &str, title: &str) -> Option<ContactEntryId> {
-        let owner = Owner {
-            account: "primary",
-            card: "c1",
-        };
-        Some(owner.entry("organizations", key).observing(&[title]))
-    }
-
     #[tokio::test]
-    async fn contact_merge_keeps_hidden_titles_and_links() {
+    async fn contact_merge_edits_the_titles_and_links_it_is_about() {
         let card = json!({
             "organizations":{"a":{"name":"A","units":[{"name":"Lab"}]},"b":{"name":"B"}},
             "titles":{"r":{"organizationId":"a","name":"Project lead","kind":"role"},
-                "t0":{"name":"Free"},"x":{"organizationId":"a","name":"Old","kind":"title"},
-                "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
-            "localizations":{"fr":{"titles/x/name":"Ancien","titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}}
+                "x":{"organizationId":"a","name":"Old","kind":"title"},
+                "y":{"organizationId":"a","name":"Second"},"z":{"organizationId":"b","name":"Other"}},
+            "localizations":{"fr":{"titles/x/name":"Ancien","titles/y/name":"Autre","organizations/a/units/0/name":"Labo"}}
         });
-        let org = |name: &str, title: &str| ContactOrganization {
-            id: None,
-            name: name.into(),
-            title: Some(title.into()),
-        };
-        let patch = |organizations| ContactPatch {
-            organizations: Some(organizations),
-            ..Default::default()
-        };
-        let row = |id, name, title| ContactOrganization {
-            id,
-            ..org(name, title)
-        };
         let mut read = card.clone();
         read["id"] = json!("c1");
         let read = contact_from_jmap("primary", serde_json::from_value(read).unwrap());
-        let [a, b] = <[_; 2]>::try_from(read.organizations).unwrap();
-        assert_eq!(a, row(a.id.clone(), "A", "Old"));
-        assert_eq!(b, row(b.id.clone(), "B", "Other"));
-        let changed = edit_card(
-            card.clone(),
-            patch(vec![b.clone(), row(a.id.clone(), "A", "New")]),
-        )
-        .await
-        .unwrap();
+        let patch = |change: fn(&mut Vec<bifrost_types::ContactOrganization>)| {
+            let mut rows = read.organizations.clone();
+            change(&mut rows);
+            ContactPatch {
+                organizations: Some(rows),
+                ..Default::default()
+            }
+        };
         assert_eq!(
-            changed,
-            json!({"titles":{
-            "r":{"organizationId":"a","name":"Project lead","kind":"role"},
-            "t0":{"name":"Free"},"x":{"organizationId":"a","name":"New","kind":"title"},
-            "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
-            "localizations/fr":{"titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}})
-        );
-        assert_eq!(
-            edit_card(card.clone(), patch(vec![a.clone(), b.clone()])).await,
+            edit_card(card.clone(), patch(|rows| rows.reverse())).await,
             None
         );
-        let renamed = edit_card(card.clone(), patch(vec![row(a.id, "AA", "Old"), b.clone()]))
-            .await
-            .unwrap();
+        let retitled = patch(|rows| {
+            assert_eq!(rows[0].title.as_deref(), Some("Old"));
+            rows[0].title = Some("New".into());
+        });
+        let mut titles = card["titles"].clone();
+        titles["x"]["name"] = json!("New");
         assert_eq!(
-            renamed,
-            json!({"organizations":{"a":{"name":"AA","units":[{"name":"Lab"}]},"b":{"name":"B"}}})
+            edit_card(card.clone(), retitled).await.unwrap(),
+            json!({"titles":titles,
+                "localizations/fr":{"titles/y/name":"Autre","organizations/a/units/0/name":"Labo"}})
         );
-        let removed = edit_card(card, patch(vec![b])).await.unwrap();
-        assert_eq!(
-            removed["titles"],
-            json!({"r":{"name":"Project lead","kind":"role"},"t0":{"name":"Free"},
-                "y":{"name":"Hidden"},"z":{"organizationId":"b","name":"Other"}})
-        );
-        assert_eq!(removed["organizations"], json!({"b":{"name":"B"}}));
-        let free = json!({"titles":{"t0":{"name":"Free"},"other":{"organizationId":"o0","name":"Detached"}}});
-        assert_eq!(edit_card(free.clone(), patch(vec![])).await, None);
-        let added = edit_card(free, patch(vec![org("New", "Job")]))
-            .await
-            .unwrap();
-        assert_eq!(added["titles"]["t0"]["name"], "Free");
-        // The new employer does not take the key an orphaned title names.
-        let organizations = added["organizations"].as_object().unwrap();
-        let (key, employer) = organizations.iter().next().unwrap();
-        assert_eq!(employer["name"], "New");
-        assert_ne!(key, "o0");
-        let linked = added["titles"]
-            .as_object()
-            .unwrap()
-            .values()
-            .filter(|title| title["organizationId"] == json!(key))
-            .collect::<Vec<_>>();
-        assert_eq!(linked.len(), 1);
-        assert_eq!(linked[0]["name"], "Job");
+        // An orphaned link does not attach itself to a new employer.
+        let orphan = json!({"titles":{"r":{"kind":"role","organizationId":"o0","name":"Lead"}}});
+        let new = ContactPatch {
+            organizations: Some(vec![bifrost_types::ContactOrganization {
+                id: None,
+                name: "New".into(),
+                title: Some("Job".into()),
+            }]),
+            ..Default::default()
+        };
+        let added = edit_card(orphan.clone(), new).await.unwrap();
+        assert!(added["organizations"].get("o0").is_none());
+        assert_eq!(added["titles"]["r"], orphan["titles"]["r"]);
     }
 
     #[tokio::test]
@@ -1624,13 +1485,14 @@ mod tests {
             "notes":{"n":{"note":"old"}},
             "localizations":{"fr":{"name/full":"Jeanne","titles/x/name":"Poste","titles/y/name":"Autre","notes/n/note":"ancien"}}
         });
+        let mut read = card.clone();
+        read["id"] = json!("c1");
+        let mut rows =
+            contact_from_jmap("primary", serde_json::from_value(read).unwrap()).organizations;
+        rows[0].title = None;
         let patch = ContactPatch {
             display_name: Some(None),
-            organizations: Some(vec![ContactOrganization {
-                id: read_as("a", "x"),
-                name: "A".into(),
-                title: None,
-            }]),
+            organizations: Some(rows),
             notes: Some(Some("new".into())),
             ..Default::default()
         };
@@ -2997,7 +2859,7 @@ mod tests {
     #[test]
     fn contact_create_writes_titles_separately_from_organizations() {
         let create = jmap_create_from_contact(&ContactCreate {
-            organizations: vec![ContactOrganization {
+            organizations: vec![bifrost_types::ContactOrganization {
                 id: None,
                 name: "Analytical Engines".to_string(),
                 title: Some("Programmer".to_string()),
@@ -3028,7 +2890,7 @@ mod tests {
     /// An ordered address like that of RFC 9553 figure 33, and kinds nobody
     /// defined.
     #[test]
-    fn an_address_shows_every_part_and_no_separator() {
+    fn an_address_shows_every_part() {
         let page = [
             json!({"id": "c1", "addresses": {"a": {
             "isOrdered": true, "defaultSeparator": ", ", "components": [
@@ -3055,7 +2917,7 @@ mod tests {
         );
         assert!(failed_ids.is_empty());
         let address = &cards[0].addresses[0];
-        assert_eq!(address.street, ["2-7", "2", "Marunouchi", "Otemachi"]);
+        assert_eq!(address.street, ["2-7-2 Marunouchi, Otemachi"]);
         assert_eq!(address.locality.as_deref(), Some("Chiyoda-ku"));
         assert_eq!(address.region.as_deref(), Some("Tokyo"));
         assert_eq!(address.postal_code.as_deref(), Some("100-8994"));

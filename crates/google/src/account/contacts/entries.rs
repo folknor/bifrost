@@ -12,8 +12,8 @@
 //! <https://developers.google.com/people/api/rest/v1/people/updateContact>
 
 use bifrost_types::contact::entries::{
-    AddressChange, ContactEntry, ContactEntryId, EntryIds, address_id, pair, pair_lines, settled,
-    unchanged,
+    AddressChange, ContactEntry, ContactEntryId, EntryIds, address_id, is_blank, pair, pair_lines,
+    settled, unchanged, without_empty_parts,
 };
 use bifrost_types::{ContactAddress, ContactEmail, ContactOrganization, ContactPhone};
 use serde::Serialize;
@@ -334,21 +334,11 @@ impl Entry for PeopleAddress {
     }
 
     fn settle(row: &ContactAddress) -> ContactAddress {
-        let mut row = settled(&without_empty_parts(row.clone()));
-        // The shared rule keeps the text of an address left without parts. A
-        // user who emptied them all expects the address gone, not its old text.
-        if !has_parts(&row)
-            && let (Some(id), Some(formatted)) = (&row.id, &row.formatted)
-            && id.observed(1, &[formatted]) == Some(true)
-            && !shows_what_was_read(id, &row)
-        {
-            row.formatted = None;
-        }
-        row
+        settled(row)
     }
 
     fn is_blank(row: &ContactAddress) -> bool {
-        !has_parts(row) && row.formatted.as_deref().is_none_or(str::is_empty)
+        is_blank(row)
     }
 
     fn is_primary(row: &ContactAddress) -> bool {
@@ -362,41 +352,6 @@ fn lines(text: Option<&str>) -> impl Iterator<Item = &str> {
     text.unwrap_or_default()
         .lines()
         .filter(|line| !line.is_empty())
-}
-
-/// The address with one spelling for a part that holds nothing, so that a
-/// form's empty box is no change of an absent part.
-fn without_empty_parts(mut row: ContactAddress) -> ContactAddress {
-    for part in [
-        &mut row.formatted,
-        &mut row.locality,
-        &mut row.region,
-        &mut row.postal_code,
-        &mut row.country,
-    ] {
-        part.take_if(|part| part.is_empty());
-    }
-    row.street.retain(|line| !line.is_empty());
-    row
-}
-
-fn has_parts(row: &ContactAddress) -> bool {
-    let filled = |part: &Option<String>| part.as_deref().is_some_and(|part| !part.is_empty());
-    row.street.iter().any(|line| !line.is_empty())
-        || [&row.locality, &row.region, &row.postal_code, &row.country]
-            .into_iter()
-            .any(filled)
-}
-
-/// Whether the address is spelled as it was when `id` was read.
-fn shows_what_was_read(id: &ContactEntryId, row: &ContactAddress) -> bool {
-    let now = address_id(ContactEntryId::new(&[]), row);
-    let seen = |id: &ContactEntryId| {
-        id.as_str()
-            .split_once('-')
-            .map(|(_, seen)| seen.to_string())
-    };
-    seen(id) == seen(&now)
 }
 
 /// Put the new street lines into the po box, extended address and street the

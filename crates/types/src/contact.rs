@@ -126,6 +126,7 @@ pub struct ContactOrganization {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
     pub id: Option<ContactEntryId>,
+    /// Empty for a job title without a company.
     pub name: String,
     pub title: Option<String>,
 }

@@ -98,8 +98,10 @@ What an edit does to the details of its entry:
   with any part, the time zone with the locality, region or country, and the
   country code with the country.
 - **Formatted address.** A `formatted` text sent back as read beside changed
-  parts is the rendering of the old ones, so it is dropped. The id carries what
-  the read showed, so the answer is the same when the update is repeated.
+  parts is the rendering of the old ones, so it is dropped, also when no part is
+  left: a user who emptied them all expects the address gone. An empty part is
+  an absent one. The id carries what the read showed, so the answer is the same
+  when the update is repeated.
 - **Street lines** keep the kind of part they were (`pair_lines`). This is best
   effort, because the shared street is plain lines. Lines match in order, then
   in any order, and one line in the place of one other is a correction of it.
