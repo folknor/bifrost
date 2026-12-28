@@ -316,6 +316,11 @@ Not defects.
   clear sent twice without `expected_version` removes the next note too, and one
   another client added in between is removed instead of the one the user saw. A
   vCard note marked `DERIVED` refuses a clear with no sign of that on the read.
+- **Use the shared answer for an unwritten version on CardDAV.**
+  `verify_unwritten_version` exists in `bifrost-dav-core`
+  (`crates/dav-core/src/error.rs`), which CalDAV calls, and again as a private
+  function of the same rules in `crates/carddav/src/account.rs`. CardDAV should
+  call the shared one and drop its own.
 - **Share the street-line placement rule.** `edit_street`
   (`crates/carddav/src/vcard/entries.rs`) and `place`
   (`crates/google/src/account/contacts/entries.rs`) state one rule twice: a

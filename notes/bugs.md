@@ -620,12 +620,14 @@ or client that writes them.
 
 ## BUG-1253 - CardDAV shows alternative representations of one value as separate rows
 
-**Reported by:** the contact list edit work (lateral). Read from code.
+**Reported by:** the contact list edit work (lateral) and the CardDAV job title
+work (scout lateral). Read from code.
 
 Lines that share an ALTID are one property (RFC 6350 section 5.4), but each
-EMAIL, TEL or ADR line becomes a row, so a translated address shows twice, and
-editing one leaves the other spelling the old value. The crate reads no ALTID.
-It takes a card with ALTID on one of these properties.
+EMAIL, TEL, ADR, ORG or TITLE line becomes a row or half of one, so a translated
+address or company shows twice, and editing one leaves the other spelling the
+old value. The crate reads no ALTID. It takes a card with ALTID on one of these
+properties.
 
 ## BUG-1254 - A contact can carry several primary entries, which JMAP refuses and Google sends
 
@@ -652,20 +654,36 @@ that reads the value as a URI sees the backslash. An edited line that already
 has `VALUE=uri` is written right (`rewrite_text` in `vcard/entries.rs`). It
 takes copying a contact with such a number to CardDAV.
 
-## BUG-1258 - Repeating a Google contact update can replace two entries and lose their hidden details
+## BUG-1258 - Repeating a Google or CardDAV contact update can rewrite entries without their hidden details
 
-**Reported by:** the Google contact reading work (spar finding). Read from code.
+**Reported by:** the Google contact reading work and the CardDAV job title work
+(spar findings). Read from code.
 
-When the fields of an update are stored and its photo then fails,
-`fields_then_photo_error` (`crates/google/src/account/contacts.rs`) says the
-whole update can be repeated unless the contact was renamed. An entry's id is
-made from its stored text, so on the repeat the edited rows' ids name nothing.
-If two entries were edited to the same visible row (two jobs both titled Manager
-with no company, different departments), `pair`
-(`crates/types/src/contact/entries.rs`) declines to choose, and both are written
-as new entries without the departments. Emails, phones and addresses behave the
-same. It takes two entries edited to equal text and a failed photo in one
-update.
+Google and CardDAV make an entry's id from its stored text, so after a write the
+ids of the rows it changed name nothing. When the same patch is sent again,
+`pair` (`crates/types/src/contact/entries.rs`) falls back to the visible value,
+and where two stored entries show it, it declines to choose: both are written as
+new entries without what the row does not show.
+
+- **Google.** Two entries edited to the same visible row: two jobs both titled
+  Manager with no company and different departments, or two addresses moved to
+  one city, which lose `countryCode`. The repeat comes from a failed photo after
+  the fields were stored (`fields_then_photo_error`,
+  `crates/google/src/account/contacts.rs`, says the whole update can be repeated)
+  or from a lost answer.
+- **CardDAV.** The write itself can change the stored text of a row the user did
+  not touch, by moving its line to another vCard group
+  (`crates/carddav/src/vcard/jobs.rs`). Store `ORG:Acme`, `TITLE:Engineer`,
+  `TITLE;LANGUAGE=en:Director` and `TITLE;LANGUAGE=fr:Director`, clear Engineer
+  and send the update twice: the Directors move to `standalone` on the first
+  write and lose their language on the second.
+
+A Google repeat with a single corrected entry finds it by value, but `patch`
+(`crates/google/src/account/contacts/entries.rs`) then answers that the list
+changed without comparing it with the stored one, so the same contents are
+written again. It takes a repeat without `expected_version`, and for the loss
+two entries of equal visible value. Matching by position would undo the shared
+rule that an ambiguous stale id takes nothing.
 
 ## BUG-1259 - A Google linked-profile row can be copied into the contact, or make an unchanged list write
 
@@ -697,93 +715,6 @@ no regard to `primary` or `current`, and People promises no order
 result can show a former or secondary job. Phones keep People's order too. It
 takes a directory profile with several organizations.
 
-## BUG-1261 - JMAP hides a job title or organization without a company name, and writes an empty one
-
-**Reported by:** the JMAP contact reading and Google contact reading work (scout
-and lateral). Read from code.
-
-`rows` (`crates/jmap/src/sync/contacts/merge.rs`) shows an organization only
-when it has a string `name`, and a title only through the organization its
-`organizationId` names. RFC 9553 allows an organization with only `units`
-(section 2.2.3) and a title naming no organization (section 2.2.5, as in its own
-example, and as a converted vCard can have). Neither shows, so the job title is
-missing. CardDAV, Graph and Google show a title alone as an organization with an
-empty name.
-
-The writers do the reverse with such a row: `organization_object`
-(`sync/contacts.rs`) and `patch_organizations` (`merge.rs`) write an
-`Organization` with `name: ""`, on create, on a new row and on a cleared name.
-Contacts copied from those three providers carry such rows. What a server does
-with the empty name was not checked. A reader fix has to come with a writer that
-writes a title alone as an unlinked `Title`.
-
-## BUG-1262 - JMAP shows each part of an ordered address as its own line, and drops a repeated city or country
-
-**Reported by:** the JMAP contact reading work (spar finding and scout lateral).
-Read from code.
-
-`addresses` (`crates/jmap/src/sync/contacts.rs`) makes every component without a
-field of its own a street line and shows no separator. In an ordered address a
-house number and a street name are then two lines, and a Tokyo block and number
-written "2-7-2" read as "2-7" and "2". With no `full` there is no text form
-either. A text composed from the ordered components would fix the display, but
-`formatted` is compared on edits (`settled`, `Listed::edit`), so a composed one
-has to be told from a stored one.
-
-Separately, `locality`, `region`, `postcode` and `country` show the first
-component of their kind only. A second one is not shown, and clearing the field
-removes them all (`edit_components` in `contacts/merge.rs`).
-`reference/jmap/calendar-contacts.md` "Card projection" states what is shown. It
-takes a card with such components.
-
-## BUG-1263 - A cleared JMAP address can survive with its old text, or empty
-
-**Reported by:** the Google and JMAP contact reading work (spar findings). Read
-from code.
-
-`reference/jmap/calendar-contacts.md` "Editing a contact" says an address
-cleared of everything it showed is removed. Three cases are not
-(`crates/jmap/src/sync/contacts/merge.rs`, `settled` in
-`crates/types/src/contact/entries.rs`):
-
-- A form empties the only part, such as the city, to `None` and sends the old
-  `formatted` text back. `settled` drops that text only while the row still has
-  a part, so `full` stays and the address keeps showing it.
-- The form sends `Some("")` for the emptied part instead. The component is
-  written with an empty value, and the address stays.
-- The stored `components` array also holds a value that is no component.
-  `has_place` counts the array, so what is left shows nothing and remains. It
-  takes a malformed card.
-
-Google handles the first two in its own `settle` and `without_empty_parts`
-(`crates/google/src/account/contacts/entries.rs`).
-
-## BUG-1264 - Removing a JMAP employer deletes a job title the user never saw
-
-**Reported by:** the JMAP contact reading work (spar finding). Read from code.
-
-The removal loop of `patch_organizations`
-(`crates/jmap/src/sync/contacts/merge.rs`) deletes whichever title the
-organization shows at the time of the write. Unlike a title edit it does not
-compare it with the one the row's id observed. Read employer `o` with title
-`t1`, let another client replace `t1` with `t2`, then send the list without `o`:
-`t2` is deleted, where other titles nobody was shown are unlinked and kept. It
-takes an update without `expected_version` and that concurrent change.
-
-## BUG-1265 - CalDAV writes an event update that changes nothing
-
-**Reported by:** the CardDAV unchanged-fields work (lateral). Read from code.
-
-`event_update` (`crates/caldav/src/account.rs`) renders and PUTs without
-comparing with what was fetched, and `patch_changes_content` looks only at which
-fields the patch has. A form that sends every field back writes on every save,
-and a move with unchanged fields becomes a MOVE plus a content write that can
-fail half done. CardDAV no longer does this (`vcard_from_patch` answers `None`),
-and the doc comment calling its own function the twin of one there is stale.
-`patch_to_ical` was not checked for what it does to lines nobody changed, nor
-what a scheduling server does with such a PUT. A skipped write has to answer
-`expected_version` from the fetch, as CardDAV does.
-
 ## BUG-1266 - CardDAV refuses an update that sends back a stored value it could not write
 
 **Reported by:** the CardDAV unchanged-fields work (spar finding). Read from
@@ -797,13 +728,80 @@ when the user edited another field and the value would have been left alone.
 the value is unchanged, so the two have to be weighed. It takes an old card with
 such a character and a form that sends every field.
 
-## BUG-1267 - A CardDAV TITLE ahead of its ORG shows as a separate job
+## BUG-1268 - CalDAV reads the dates of a restated schedule on the stored clock, not on the clock of the start sent with it
 
-**Reported by:** the CardDAV unchanged-fields work (spar finding). Read from
+**Reported by:** the CalDAV unchanged-fields work (spar finding). Read from code.
+
+The shared contract puts recurrence keys on the clock of the start in the same
+patch (`reference/types/calendar.md`), and JMAP documents its one exception.
+When the sent start names the stored instant on another clock, `patch_to_ical`
+(`crates/caldav/src/ical.rs`) keeps the DTSTART line and anchors the recurrence
+lines it writes on the stored start, so the keys are read there. Store
+`DTSTART:20260601T090000Z`, `RRULE:FREQ=DAILY`, `EXDATE:20260602T090000Z`, and
+patch the start `2026-06-01T10:00:00+01:00` with a `Set` whose exdate is
+`2026-06-02T09:00:00` (08:00Z on +01:00): 09:00Z is written. An exdate of
+`10:00`, meaning the stored 09:00Z, is written as 10:00Z.
+`reference/caldav/icalendar.md` says the keys of an echoed schedule are on the
+clock of the start sent with it, and says nothing of the write. A test keeps the
+rule on the stored clock for a legacy `+01:00` start echoed in UTC, so the rule
+and the dates have to be ruled apart. A consumer that respells only the start
+and leaves the keys as read gets the right dates today. It takes a whole
+schedule sent with a start whose offset differs from the stored one.
+
+## BUG-1269 - A CalDAV update never raises `SEQUENCE` or stamps the change
+
+**Reported by:** the CalDAV unchanged-fields work (scout lateral). Read from
 code.
 
-`Jobs::read` (`crates/carddav/src/vcard/jobs.rs`) gives an ORG only a title that
-comes after it, so `TITLE:Engineer` followed by `ORG:Acme` shows one
-organization without a name and one without a title. vCard gives the order of
-properties no meaning. The writer reads cards through the same function. It
-takes a server or client that writes TITLE first; how many do was not checked.
+`patch_to_ical` (`crates/caldav/src/ical.rs`) leaves `SEQUENCE`, `DTSTAMP` and
+`LAST-MODIFIED` as stored, also when the organizer moves a meeting. RFC 5545
+section 3.8.7.4 has the organizer raise `SEQUENCE` on a significant change, and
+scheduling uses it with `DTSTAMP` to tell a new revision from an old one. An
+Outlook user expects a moved meeting to reach the attendees as a new version.
+What scheduling servers and attendee clients make of an unraised number was not
+checked.
+
+## BUG-1270 - CalDAV shows an event with an unrecognized `CLASS` as not restricted
+
+**Reported by:** the CalDAV unchanged-fields work (spar finding). Read from code.
+
+`event_visibility` (`crates/caldav/src/ical.rs`) maps a `CLASS` it does not know
+to `Default`. RFC 5545 section 3.8.1.3 has a reader treat such a value as
+`PRIVATE`. An Outlook user sees an ordinary event where another client marked it
+restricted. The stored line survives a save that sends `Default` back. What
+other clients write there was not looked at.
+
+## BUG-1271 - A strong DAV entity tag that begins with `W/` turns weak
+
+**Reported by:** the CalDAV unchanged-fields work (spar finding). Read from code.
+
+`EntityTag::normalized` (`crates/types/src/etag.rs`) strips the quotes of a
+strong tag, so `"W/abc"` is stored as `W/abc` (`response_etag`,
+`crates/dav-core/src/etag.rs`) and is parsed as weak from then on. A guarded
+update that writes nothing is refused `Unsupported`, and an unguarded write
+sends `If-Match: *`. It takes a server whose strong tags begin with `W/`; none
+is known.
+
+## BUG-1272 - A redirected DAV GET pairs its entity tag with the requested URL
+
+**Reported by:** the CalDAV unchanged-fields work (spar finding). Read from code.
+
+`DavCollectionClient::get` (`crates/dav-core/src/collection.rs`) reports the
+requested URL after a redirect, where `get_current` beside it reports the URL
+that answered, since a tag belongs to that resource. The CalDAV update reads
+through `get` and writes to the requested URL under that tag. A redirected PUT
+follows too, so harm takes a server that redirects the GET of an item and not
+its PUT; none is known.
+
+## BUG-1273 - An SMTP header test can fail when the second turns
+
+**Reported by:** the closing gate of the CalDAV and CardDAV contact work. Seen
+once, then passed unchanged.
+
+`post_build_edits_keep_addresses_and_originators_consistent`
+(`crates/smtp/src/message/mod.rs`) takes `before` from one `built()` message,
+then builds a second one and compares its headers with that text. A build
+without a date stamps the current second, so the two differ when the second
+turns between them. It reads the wall clock, which the testing rules rule out.
+Taking `before` from the second message, or giving the builder a fixed date,
+fixes it.

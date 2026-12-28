@@ -20,6 +20,15 @@ runtime. Internal work stays in the git history.
 - A parameter without a value (`X-FOO;BAR:x`) no longer makes the whole event
   unreadable. It reads as empty, and an update keeps the line as it was.
 - A `TZID` with an empty value reads as no time zone instead of an empty name.
+- Saving an event nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save in place with an `expected_version`
+  is a `ConcurrencyConflict` when the server's version differs, and
+  `Unsupported` when the server states no strong one.
+- An update keeps the stored line of every field sent back unchanged. A series
+  with edited occurrences can be saved with its schedule sent back unchanged,
+  where that was `Unsupported`.
+- Answering an invitation with the answer it already holds writes nothing to
+  the event. A reply the client sends itself is still sent.
 
 ### bifrost-carddav
 
@@ -49,6 +58,9 @@ runtime. Internal work stays in the git history.
 - Editing an organization or job title keeps the labels, languages and empty
   company or department parts that other clients stored with it. Organizations
   have an `id` now: keep it on the rows you send back.
+- A job title stored ahead of its company shows as one organization, not as one
+  without a name and one without a title. Company and title are matched within
+  their vCard group, whatever stands between them.
 - Changing or clearing the note leaves the contact's other notes, so an earlier
   one can show after a clear. Unchanged notes and photos are left alone.
 
@@ -57,10 +69,20 @@ runtime. Internal work stays in the git history.
 - A contact whose card states its name only in parts shows that name.
 - A contact with a district, a separator or an unknown part in an address no
   longer fails to read, nor the whole list or search page with it. A part
-  without a field of its own shows as a street line.
+  without a field of its own shows in the street.
+- A house number and a street name show as one line of an address's `street`,
+  where the card says in which order they go. A second city, region, postcode
+  or country shows beside the first.
+- An address sent with nothing in it is removed. One that has no text, such as
+  coordinates alone, no longer shows, and an edit leaves it.
+- A job title without a company shows as an organization with an empty name,
+  and is stored without one. A second job title at a company shows as an
+  organization of its own. An organization with only units shows those.
+- Read JMAP contacts again before editing them. A list read by an earlier
+  version can miss job titles, and sending it back removes them.
 - A role, such as leading a project, no longer shows as the job title, and
   editing the job title no longer overwrites it.
-- Editing a contact keeps extra job titles, notes and media, including photos
+- Editing a contact keeps roles, extra notes and media, including photos
   stored as blobs. Clearing a note or photo URL removes only the one shown.
 - Contact edits skip unchanged fields. Except for a move alone, they read
   the card first and fail with `ConcurrencyConflict` if contacts change
@@ -190,6 +212,8 @@ runtime. Internal work stays in the git history.
 - A JMAP address with no part at all is refused with the new
   `FieldConstraint::Empty`.
 - `bifrost_types::contact::entries` holds the rules, for your own provider.
+- An address whose parts were all emptied no longer keeps the `formatted` text
+  it was read with.
 
 ### bifrost-google
 
