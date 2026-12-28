@@ -282,9 +282,8 @@ impl InventoryPosition {
     }
 }
 
-/// The walk's id order: any fixed total order would do. Gmail ids are
-/// hexadecimal numbers that grow with time, so longest and then greatest first
-/// also happens to show recent mail early.
+/// Resume needs a fixed total order. Compare ids by descending length,
+/// then descending bytes, without assuming they encode receipt time.
 fn walk_order(a: &str, b: &str) -> std::cmp::Ordering {
     b.len().cmp(&a.len()).then_with(|| b.cmp(a))
 }

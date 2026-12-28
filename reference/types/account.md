@@ -124,6 +124,28 @@ after a successful resume include changes to the part already acknowledged.
 The default is false. A composed account asks the provider that owns the
 scope.
 
+## Mail inventory order
+
+The project owner (the user) ruled that `Account::inventory_stream` makes
+no newest-first guarantee, within or across batches. A later page can
+include more recent messages. Use the [inventory completion and coverage
+report](sync-vocabulary.md) to determine what the walk covered. For a
+chronological view, sort by the message dates you retrieve.
+
+Each mail provider chooses how to page through the scope.
+
+- JMAP requests `Email/query` in descending `receivedAt` order. Within
+  each page it emits rows in `Email/get` response order.
+- IMAP fetches groups of higher UIDs first. A UID identifies a message
+  within a folder generation and says nothing about its receipt date.
+- Gmail previews a chunk from the first list page if more pages follow.
+  It groups the remaining IDs by descending length, then descending byte
+  order. Within each chunk it emits rows as concurrent reads finish.
+- Graph requests message delta pages without `$orderby`. For public
+  folders, Exchange Web Services scans oldest first by `DateTimeReceived`
+  and separately by creation time for rows without a receipt time. Dense
+  time windows use article numbers for paging.
+
 ## Work class
 
 `WorkClass` (`work_class.rs`) identifies the purpose of a provider call.

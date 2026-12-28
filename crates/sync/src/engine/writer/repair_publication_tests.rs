@@ -1,7 +1,7 @@
 //! A repair pass that recovers ids in more than one scope must attribute each
 //! id to the scope it came from.
 //!
-//! `MultiplexerEvent::scope` is the routing key of the broadcast: a consumer
+//! `MultiplexerEvent::scope` is the routing key for a repair batch: a consumer
 //! that files events by it, or filters on it, is doing exactly what the type is
 //! for. A single batch stamped with whichever scope happened to be recovered
 //! first therefore delivers one scope's ids as another's, or drops them.
@@ -89,9 +89,8 @@ async fn recovered_ids_are_published_under_their_own_scope() {
     let coverage = Arc::new(PendingCoverage::new());
     let delivery = Arc::new(crate::delivery::ChangeDelivery::with_ring_capacity(16));
     let mut sentinel = delivery.observe();
-    // A publication only counts as delivered once a NUMBERED receiver - one
-    // handed out by the delivery gate, as `account_changes_stream` does - has
-    // taken it; the slot's sentinel and any observer do not count.
+    // Delivery counts as soon as the batch enters a numbered queue.
+    // The sentinel observes the broadcast copy without an ack token.
     let mut consumer = delivery.subscribe(lag_test_control_over(Arc::clone(&coverage)));
 
     let (writer_tx, mut writer_rx) = mpsc::channel::<WriterRequest>(16);
@@ -280,8 +279,8 @@ async fn an_outcome_refused_before_publication_publishes_nothing() {
 }
 
 /// A repair token minted on one ledger must not be counted as delivered by a
-/// gate that numbers its receivers against another: lag and departure would
-/// act on the gate's ledger while the claim lived on the writer's.
+/// gate that tracks numbered receivers on another. The writer would
+/// attribute delivery to readers outside its own ledger.
 #[tokio::test]
 async fn a_repair_publication_is_refused_by_a_gate_bound_to_another_ledger() {
     let gate_ledger = Arc::new(PendingCoverage::new());

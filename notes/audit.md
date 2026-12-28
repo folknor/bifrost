@@ -58,18 +58,6 @@ for open debt, so a repair that closes the debt completes the scope only at the
 next attach; and a complete rebaseline End carries no coverage report, so a sweep
 closes no debt either.
 
-#### AUD-11 - Correct remaining sync delivery comments
-
-**Documentation only. `sync`.** In `crates/sync/src/engine/backfill.rs`,
-the subscriber waits still describe a broadcast ring and cite sync-N3.
-In `cursor/coverage.rs`, the publication and unread-page comments still
-describe that ring and several test comments cite deleted numbered findings.
-In `engine/writer/`, check the publication comments in `protocol.rs`,
-`provisional.rs`, `repair.rs` and `repair_publication_tests.rs`.
-Only observers use broadcast for change events. Numbered subscribers receive
-data through bounded queues. Preserve the reasons for waiting and for tracking
-each page's eligible readers when removing the citations.
-
 ### Behaviour to build
 
 The yardstick in `AGENTS.md` settles these.
@@ -78,19 +66,6 @@ The yardstick in `AGENTS.md` settles these.
 
 **Measurement first. `graph`.** e2c11058 did this to protect mail opens. It may
 slow a large mailbox's first sync noticeably, and no measurement was recorded.
-
-### Cleanup and refactors
-
-#### AUD-23 - Decide the newest-first mail inventory contract
-
-**Open decision. `types` and mail providers.** Part 3 row 25 leaves the
-ordering promise open. `Account::inventory_stream` in `types/src/account.rs`
-has no order contract. Graph's `GraphScope::delta_path` sends no `$orderby`
-for messages. [Microsoft documents](https://learn.microsoft.com/en-us/graph/delta-query-messages)
-no guaranteed order without `$orderby=receivedDateTime+desc`. Graph's EWS
-public-folder walk in `account/public_folder.rs` scans oldest first for its
-keyset watermark. Settle the guarantee and exceptions before promising
-newest-first delivery on the trait.
 
 ---
 
@@ -145,7 +120,10 @@ and lists what is unacknowledged.
 #### AUD-Q6 - Which unused published code should go?
 
 Each removal takes away something a consumer could do, or was kept on
-instruction:
+instruction. The capability rule in `AGENTS.md` now says having no users is never
+a reason to remove a capability, so an item below goes only for a reason that
+would hold if it had users. Without one it stays, and owes the comment rule 3
+asks for before it leaves this list:
 
 - the scheduler's `submit` and `pull` path with `LaneQueue`, and
   `LiveSupersedes` (both restored on the owner's instruction)
@@ -226,7 +204,6 @@ A ruling given only in conversation would not have been found.
 | 22 | Speed up after two changes | After one | Nobody | Slightly better |
 | 23 | Give way at every protocol batch | A permit lasts a whole drive or partition | Agent | Worse on paper |
 | 24 | The consumer sets a backfill policy | The account advertises its partitioning | Agent | Better |
-| 25 | Newest-first time windows | Unused; order depends on the provider | Agent; the promise itself, nobody | Fine while providers list newest first |
 | 26 | `LiveSupersedes` hides stale inventory | The filter is never filled | Agent | Better unfilled |
 | 27 | A provider `concurrency_hint` | Per-provider limits in net | Agent | Better |
 | 28 | Workers pull, then acquire | One admission dispatcher | Agent | Better |

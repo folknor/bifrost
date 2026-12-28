@@ -2,9 +2,9 @@
 //!
 //! Coverage cannot travel with the checkpoint itself: `Checkpoint::Change`
 //! carries a `ChangeCursor`, which is protocol-owned opaque bytes plus an
-//! envelope tag, and it crosses the broadcast channel to a consumer and back
-//! through `ack`. Widening it would push engine-internal concepts
-//! through a published type every consumer matches on.
+//! envelope tag. A numbered subscriber receives the checkpoint in a bounded
+//! queue and returns its token through `ack`. Widening the checkpoint would
+//! expose engine internals in a published type every consumer matches on.
 //!
 //! So the producer records the claim here when it emits a checkpoint-bearing
 //! batch, and the single durable writer reads it back when the matching
@@ -513,7 +513,7 @@ impl CoverageClaim {
     /// or not anyone saw the batch, so it survives. A `Complete` report is the
     /// opposite: it DISCHARGES debt on the strength of an enumeration the
     /// consumer took delivery of, and folding it into a later publication would
-    /// discharge obligations against a batch that was destroyed in the ring.
+    /// discharge obligations for data the consumer never received.
     /// Under-reporting coverage costs a re-walk; over-reporting it loses
     /// objects nobody sees again.
     #[must_use]
@@ -539,7 +539,7 @@ impl CoverageClaim {
 ///
 /// Two jobs, and the second is why this is not just a supersession key.
 ///
-/// It is the supersession key: broadcasts within one stream come from a single
+/// It is the supersession key: publications within one stream come from a single
 /// sequential task, so the newest subsumes its predecessors.
 ///
 /// It is also the ACKNOWLEDGEMENT stream. `ack` derives it from the token
@@ -663,15 +663,10 @@ struct BoundaryEntry {
     checkpoint: Checkpoint,
     /// Which numbered receivers have READ this batch.
     ///
-    /// This is the backfill stream's PERMIT, and it is deliberately not the
-    /// acknowledgement. What overruns the broadcast ring is pages nobody has
-    /// taken out of it; an acknowledgement is a promise about the consumer's own
-    /// durability, made on whatever schedule the consumer likes. Binding the
-    /// producer to the acknowledgement made a consumer that batches its
-    /// acknowledgements deadlock against a producer parked on the bound. Set
-    /// from `ChangesReceiver`'s read path, for NUMBERED receivers only - an
-    /// unnumbered reader never acknowledges, so its read must not free the
-    /// producer to run further ahead of the one that does.
+    /// Reads release backfill capacity so a consumer can collect several
+    /// pages before acknowledging them. Waiting for durability here could
+    /// deadlock a producer at the bound while the consumer waits for the
+    /// rest of its batch. Observer reads never count.
     ///
     /// A page charges the backfill bound while an eligible live numbered
     /// reader has yet to receive it. Settling a registration removes its reader
@@ -723,7 +718,7 @@ struct BoundaryEntry {
     /// Each carries its OWN `delivered_at`, not the survivor's. A page and the
     /// page that superseded it can have entirely different readers - send P to A,
     /// let B subscribe, then send Q on the same partition - and judging P by Q's
-    /// stamp says B could have read P when B joined the ring after it. The sweep
+    /// stamp would count B as eligible for P despite its empty queue. The sweep
     /// has to ask the question once per page.
     subsumed: Vec<SubsumedPage>,
     /// Queues that took this complete End, until its first numbered read.
@@ -732,10 +727,8 @@ struct BoundaryEntry {
     /// The consumer certified this backfill prefix, but pause must still
     /// wait for the writer's reply. Departure cannot lose it in between.
     submitted: bool,
-    /// The subscriber sequence at the moment this batch was broadcast, i.e. the
-    /// number of receivers the account had ever handed out by then.
-    ///
-    /// Only receivers created before that point can receive this batch.
+    /// The next receiver number at send time. Only numbered receivers
+    /// below this stamp could have received the batch.
     /// Leave it unset until the send so a departure cannot retire an unsent
     /// batch. For live changes the first numbered read clears the stamp.
     /// The consumer can then acknowledge the token even after dropping its
@@ -744,13 +737,8 @@ struct BoundaryEntry {
 }
 
 impl BoundaryEntry {
-    /// How much stream capacity this entry accounts for: every page it stands
-    /// for, itself plus everything folded into it, that some live numbered
-    /// receiver could still be holding in the ring.
-    ///
-    /// Counted per page rather than per entry, because supersession folds a
-    /// partition's history into one record and the pages inside it are read at
-    /// different moments.
+    /// Count the unread pages this entry represents. Supersession folds
+    /// several pages into one record, but readers dequeue each separately.
     fn unread_charge(&self, live: &BTreeSet<crate::delivery::ReceiverSequence>) -> usize {
         usize::from(Self::page_unread(self.delivered_at, &self.readers, live))
             + self
@@ -760,21 +748,15 @@ impl BoundaryEntry {
                 .count()
     }
 
-    /// Is this page still occupying the ring?
+    /// Does this page still count against the backfill bound?
     ///
-    /// The bound follows the SLOWEST eligible reader, which is the only safe
-    /// direction for a shared ring: a page is out of the ring's way only once
-    /// every receiver that could still be holding it has taken it out. Eligible
-    /// means numbered BELOW the page's `delivered_at` - a `tokio::broadcast`
-    /// receiver joins at the tail, so a later subscriber never held this page and
-    /// must not be able to charge it (which is also why a new subscription can
-    /// never re-charge an already-read page).
+    /// Follow the slowest eligible live reader. A subscriber joining after
+    /// the send starts with an empty data queue and cannot read this page,
+    /// so only receiver numbers below `delivered_at` count.
     ///
-    /// With no eligible live receiver at all the question falls back to "has
-    /// anyone read it": a page broadcast to nobody is still occupying a ring slot
-    /// until some other path retires it, while a page whose only reader has since
-    /// departed has left the ring for good and must free the producer rather than
-    /// park it for the life of the attachment.
+    /// If no eligible reader remains, keep an unread page charged until
+    /// retirement. A page someone already read must stay free even after
+    /// that reader leaves, or the producer could wait forever.
     fn page_unread(
         delivered_at: Option<crate::delivery::ReceiverSequence>,
         readers: &[crate::delivery::ReceiverSequence],
@@ -2970,16 +2952,10 @@ impl PendingCoverage {
         self.loss.written().clear();
     }
 
-    /// Record that a backfill batch has actually been BROADCAST, and how
-    /// many receivers the account had ever handed out by then.
-    ///
-    /// Only receivers created before that point can hold the batch, so this is
-    /// what lets [`PendingCoverage::receiver_departed`] tell a page whose
-    /// readers have all gone from one a newly-arrived reader is about to
-    /// acknowledge. Recorded AFTER the send rather than at registration for
-    /// exactly that reason: a receiver that subscribes between the two really
-    /// does receive the batch, and judging it beforehand would retire the
-    /// capacity of a page that is about to be delivered.
+    /// Stamp the batch with the next receiver number under the delivery
+    /// lock. A subscriber joining between registration and send receives
+    /// the batch too. Stamping at registration would let the departure
+    /// sweep retire a page that subscriber can still acknowledge.
     pub(crate) fn mark_delivered(
         &self,
         id: &AckToken,
@@ -3001,14 +2977,9 @@ impl PendingCoverage {
     /// For backfill this returns stream capacity while the publication remains
     /// registered, following the slowest eligible numbered consumer's reads.
     /// Removing the registration also removes any remaining reader charge.
-    /// Idempotent per receiver, and per receiver rather than per page because a
-    /// page is out of the ring's way only once everyone who could still be
-    /// holding it has taken it out - see [`BoundaryEntry::readers`].
-    ///
-    /// Called for numbered receivers only. An unnumbered reader (one that never
-    /// acknowledges) marking pages received would let the producer outrun the
-    /// acknowledger by the whole ring, which is the overrun this bound exists to
-    /// prevent.
+    /// Record each reader once so a fast consumer cannot release a slower
+    /// consumer's charge. Observer reads on the broadcast ring say nothing
+    /// about progress through the numbered queues.
     ///
     /// Searches the subsumed pages too, and searches them in REVERSE: a page the
     /// consumer is only now reading may already have been folded into a later
@@ -3061,21 +3032,16 @@ impl PendingCoverage {
 
     /// A numbered consumer receiver has subscribed.
     ///
-    /// It can never re-charge a page that is already out of the ring: it is
-    /// numbered at or above every existing page's `delivered_at`, and only
-    /// receivers numbered strictly below one hold it. So this never needs a wake.
+    /// Its number is at or above every earlier send's stamp, so joining
+    /// cannot change the charge for those pages or require a wake.
     pub(crate) fn receiver_joined(&self, receiver_seq: crate::delivery::ReceiverSequence) {
         self.guard().ring.live.insert(receiver_seq);
     }
 
     /// A numbered consumer receiver has gone.
     ///
-    /// This is the recompute the departure sweep needs. A slow reader that walks
-    /// away while holding pages in the ring must stop charging them the instant it
-    /// is no longer live, or a producer parked behind it stays parked for the life
-    /// of the attachment - the same failure the sweep that follows (documented
-    /// on `sweep_undelivered`, with the teardown ruling) exists to prevent, one
-    /// step earlier.
+    /// Remove the reader before recomputing unread charges. Otherwise a
+    /// producer could wait forever for it to drain its abandoned queue.
     ///
     /// Departure and the sweep are ONE transition under one ledger guard, and
     /// the sweep judges reachability against this ledger's own live set rather
@@ -3264,15 +3230,10 @@ impl PendingCoverage {
         self.gap_raised.notified()
     }
 
-    /// Backfill capacity currently in flight: published pages some live numbered
-    /// receiver could still be holding in the ring, counting the pages each
-    /// surviving entry subsumed.
-    ///
-    /// Unread rather than unacknowledged. The ring is what the bound protects,
-    /// and a page leaves the ring's pressure when every eligible reader has read
-    /// it; holding the producer until the consumer's durable write instead made a
-    /// consumer that batches acknowledgements deadlock against the parked
-    /// producer.
+    /// Count registered backfill pages still charged to the bound,
+    /// including unsent pages and unread pages folded into successors.
+    /// Reads can release this charge before acknowledgement so consumers
+    /// can batch durable writes without blocking the producer.
     #[must_use]
     pub fn backfill_in_flight(&self) -> usize {
         let ledger = self.guard();
@@ -3862,7 +3823,7 @@ impl PendingCoverage {
         let reached = send();
         match unit {
             RebaselineUnit::Begin(attempt) => {
-                // The ring took it even when no numbered receiver did.
+                // Observers can see Begin even if no numbered queue took it.
                 ledger.fences.terminals.insert(
                     scope.clone(),
                     RebaselineTerminal {
@@ -5515,8 +5476,7 @@ mod tests {
         ));
     }
 
-    /// FINDING 7. Retiring a boundary and preserving its DEBT are one decision
-    /// and must be one transition.
+    /// Retire the boundary and preserve its debt under one lock.
     ///
     /// The earlier shape removed the boundary, released the lock, and then called
     /// `abandon` to carry the debt. A `ResetScope` landing in that gap ran both of
@@ -5585,12 +5545,9 @@ mod tests {
         );
     }
 
-    /// FINDING 2. A page and the page that superseded it can have entirely
-    /// different readers, so the sweep has to judge each one by its own.
-    ///
-    /// P goes out to A alone; B then subscribes; Q supersedes P. Judging P by
-    /// Q's stamp says B could have read P - B joined the ring after it. When A
-    /// leaves, P is unreachable and Q is not.
+    /// P goes to A alone. B subscribes before Q supersedes P. When A
+    /// leaves, B can still acknowledge Q but never received P. Using
+    /// Q's stamp for both pages would hide the loss of P.
     #[test]
     fn a_superseded_page_is_judged_by_its_own_readers() {
         let pending = PendingCoverage::new();
@@ -5645,7 +5602,7 @@ mod tests {
         );
     }
 
-    /// FINDING 3. Retiring a publication must CARRY its debt, not delete it.
+    /// Retirement must preserve the debt a publication absorbed.
     ///
     /// The claim a retirement drops is not only its own: a registration absorbs
     /// whatever earlier abandonments left carried, so deleting it destroys
@@ -5689,7 +5646,7 @@ mod tests {
         );
     }
 
-    /// FINDING 4. A publication absorbs only ITS OWN scope's carried debt.
+    /// A publication absorbs only its own scope's carried debt.
     ///
     /// Otherwise a sibling scope's registration swallows the debt and hides it
     /// from the only durable transition that will look for it: sweep scope A,

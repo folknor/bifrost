@@ -81,20 +81,11 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
     for scope in &fusion_owned_scopes {
         coverage.backfill_finished(scope);
     }
-    // Cold-start backfill pages broadcast onto the per-account channel
-    // during `attach`, but a consumer can only call
-    // `account_changes_stream` after `attach` inserts the slot into
-    // `self.accounts`. A `tokio::broadcast` receiver that subscribes
-    // late starts at the ring's tail and never sees values sent before
-    // it joined (the slot's sentinel receiver keeps `receiver_count()`
-    // at 1, so the send "succeeds" yet lands in front of no real
-    // reader). For a `Ready`-cursor account whose entire cold start
-    // rides backfill - Gmail `CursorScope::Account`, JMAP
-    // `CursorScope::Type(Email)` - that silently drops the initial
-    // inventory page, so the consumer ingests zero objects. Park until a
-    // real subscriber arrives, exactly as
-    // `run_deferred_inventory_establishment` does for the fusion path,
-    // so the first page is observed rather than raced away. (sync-N3)
+    // A consumer can subscribe only once attach exposes the slot. Each
+    // numbered subscriber starts with an empty data queue, so it would miss
+    // any pages sent earlier. The observer broadcast cannot supply an
+    // acknowledgement. For a Ready cursor, backfill may be the only source
+    // of the initial inventory. Wait for a numbered reader before starting.
     if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
         return;
     }
@@ -116,17 +107,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
             if shutdown.is_cancelled() {
                 return;
             }
-            // RE-GATE on subscriber loss, not just once before the first scan.
-            //
-            // The receiver-drop sweep wakes a parked producer, and if the
-            // consumer that left was the only one, the pages that follow reach
-            // the sentinel receiver alone and are retired the moment they are
-            // sent. Without this the walk would run its remaining inventory into
-            // nobody, reach its completion sentinel, and `record_attempt(.., true)`
-            // would settle the incarnation permanently - so a consumer that
-            // reattaches gets no inventory and no retry, and no amount of waiting
-            // helps. Parking here is the same answer the first gate gives, for
-            // the same reason.
+            // Check again before each scope. The last numbered reader can
+            // leave while the producer is parked and wake it on departure.
+            // Starting another walk then would retire its pages on send
+            // and force a retry when a replacement subscribes.
             if !wait_for_real_subscriber(&delivery, &subscriber_notify, &shutdown).await {
                 return;
             }
@@ -454,14 +438,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 }
             }
             let completed = driver.completed();
-            // Did EVERY page of this walk reach a consumer? Any page that reached
-            // nobody bumps this, wherever it happened - the retire-on-sentinel-only
-            // path in the runner, or a receiver's departure sweep. A subscriber
-            // count at the end cannot answer it: a consumer that fills the bound
-            // and leaves, is replaced before the walk finishes, and whose
-            // replacement acknowledges the remaining pages satisfies every
-            // point-in-time check while the pages published in the gap reached
-            // nobody at all.
+            // A send with no numbered reader or a departure that strands a
+            // page advances the loss watermark. A subscriber count at the
+            // end would miss a replacement that joined after the lost page
+            // and acknowledged the rest.
             let every_page_reached_someone =
                 coverage.undelivered_watermark(&scope) == undelivered_before;
             if completed && !every_page_reached_someone {
@@ -521,17 +501,10 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     MarkerOutcome::ShuttingDown => return,
                 }
             }
-            // A walk only SETTLES if its pages actually reached somebody. If the
-            // consumer left partway through, every page since was retired on
-            // send, the completion sentinel with them - so the walk "completed"
-            // having delivered nothing, and settling it would retire the
-            // incarnation for the life of the attachment. Recording it as an
-            // attempt instead puts it back on the rescan ramp for whoever
-            // subscribes next.
-            //
-            // Re-read rather than reusing the reading above: the completion
-            // marker is itself a publication and can reach nobody in its turn,
-            // which is the no-consumer case and must not settle either.
+            // Check again because the completion marker itself can reach
+            // no numbered reader. Settling after a loss would skip this
+            // incarnation on every rescan, leaving the next subscriber
+            // without the missing inventory.
             let walk_reached_someone = coverage.undelivered_watermark(&scope) == undelivered_before;
             if !walk_reached_someone {
                 // Remember it for the RETRY, not only for this decision. A

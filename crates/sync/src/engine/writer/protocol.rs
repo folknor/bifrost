@@ -194,13 +194,10 @@ impl std::fmt::Debug for AckRequest {
 ///
 /// There is exactly ONE writer per account and every durable mutation goes
 /// through this channel, because ordering between them is load-bearing.
-/// Reattach used to write and delete cursors directly against the
-/// `CheckpointStore` while the ack writer was concurrently persisting
-/// acknowledged checkpoints for the same scopes, which is a race: a
-/// replacement's inventory pass broadcasts checkpoint-bearing batches BEFORE
-/// the cutover (`run_establish` hands `changes_tx` to `InventoryFusion`), a
-/// consumer acknowledges one, and an aborted reattach then deleted the row
-/// that acknowledgement had just committed.
+/// Reattach defers replacement inventory until after cutover, but the live
+/// account can still commit an acknowledgement while the replacement is
+/// staged. An abort must leave that durable position intact.
+///
 ///
 /// Serializing is necessary but NOT sufficient on its own: a FIFO queue would
 /// faithfully order the acknowledged write ahead of an unconditional delete and
@@ -541,7 +538,7 @@ pub(crate) enum WriterRequest {
     },
     /// Publish one scope's recovered ids and apply that scope's resolutions.
     ///
-    /// The writer mints the batch's acknowledgement identity, broadcasts it
+    /// The writer mints the batch's token, queues the batch for numbered readers
     /// and parks the resolutions under it in ONE turn, so no acknowledgement
     /// of the batch can reach the writer before its resolutions are parked. A
     /// `Recovered` resolution discharges only once that publication is

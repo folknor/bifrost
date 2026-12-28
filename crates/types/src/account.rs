@@ -377,8 +377,18 @@ pub trait Account: Send + Sync {
     /// Inventory: projection-only cold-start primitive. Also the
     /// cursor-establishment pass for scopes that returned
     /// `CursorEstablishment::EstablishViaInventory`; for those scopes
-    /// the terminal `SyncEvent::Done` carries the established cursor
+    /// the terminal `InventoryEvent::Done` carries the established cursor
     /// in its checkpoint.
+    ///
+    /// Mail inventory promises no newest-first order, within or across
+    /// batches. A later batch can contain newer mail. Use the completion
+    /// and coverage report to determine what the walk covered.
+    ///
+    /// JMAP queries by descending `receivedAt` but emits in `Email/get`
+    /// response order. IMAP fetches high UID groups first. Gmail groups
+    /// messages by ID after an optional preview and emits each group in
+    /// hydration completion order. Graph requests no sort for message
+    /// delta and scans public folders oldest first by keyset.
     #[admission(SyncInventory)]
     fn inventory_stream(&self, scope: CursorScope) -> AccountStream<InventoryEvent>;
 

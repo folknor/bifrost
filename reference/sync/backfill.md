@@ -70,7 +70,8 @@ three pure, published window planners in `backfill/partitioner.rs`:
 `time_windows` for `TimeWindowed` (cuts at the default boundaries back from
 the planning instant, with the newest window open above and the oldest open
 below), `uid_windows`
-for `UidRange` (newest-first chunks of `BackfillConfig::uid_range_chunk`), and
+for `UidRange` (chunks of `BackfillConfig::uid_range_chunk`, highest UIDs
+first), and
 `page_windows` for a `PageCount` with a known total (forward chunks).
 `Full` falls through as a single partition. There is no engine-side policy
 object: the account is the only party that knows which dimension its

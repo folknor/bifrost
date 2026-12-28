@@ -5,7 +5,7 @@
 //! runner requests, with no intermediate representation:
 //! - `time_windows`: newest-first, exponentially-widening time windows
 //!   open at both ends of time.
-//! - `uid_windows`: newest-first half-open UID windows of one UIDVALIDITY
+//! - `uid_windows`: descending half-open UID windows of one UIDVALIDITY
 //!   epoch, walking from the advertised maximum UID down to 1.
 //! - `page_windows`: forward page-count windows over a positionally
 //!   stable result set.
@@ -75,7 +75,7 @@ pub fn time_windows(boundaries: &[Duration], now: Timestamp) -> Vec<InventoryPar
     partitions
 }
 
-/// Plan newest-first half-open UID windows `[from, to)` of `chunk` UIDs
+/// Plan half-open UID windows `[from, to)` of `chunk` UIDs, highest UIDs first,
 /// covering `1..=max_uid` in the epoch (`view`, `uid_validity`). Ends are `u64`
 /// so the exclusive end of `u32::MAX` is representable. Empty when `max_uid`
 /// or `chunk` is zero; the scope walk turns an empty fixed plan into one

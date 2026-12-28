@@ -1,9 +1,10 @@
 //! Backfill orchestrator.
 //!
-//! Backfill is the cold-start hydration pass. The partitioner plans
-//! newest-first partitions (so a user sees recent mail before deep
-//! history), and the runner emits a consumer-ack-deferred checkpoint
-//! at every partition boundary.
+//! Backfill walks the cold-start inventory. The partitioner schedules
+//! later time windows and higher UID ranges first when available.
+//! [`bifrost_types::Account::inventory_stream`] promises no newest-first
+//! delivery. The runner emits a consumer-ack-deferred checkpoint at every
+//! partition boundary.
 //!
 //! The partitioning is whatever the account advertises through
 //! `Account::inventory_partitioning`; `plan.rs` maps it straight to a list

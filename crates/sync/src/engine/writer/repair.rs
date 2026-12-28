@@ -7,7 +7,7 @@ use super::*;
 /// recovered object's obligation.
 ///
 /// Only one side waits. The writer parks a pass's resolutions in the same turn
-/// that mints and broadcasts its batch (`apply_repair`), so the
+/// that mints the token and queues the batch (`apply_repair`), so the
 /// acknowledgement is always the later of the two; an acknowledgement that
 /// finds nothing parked has nothing to pair with, ever, and is not remembered.
 #[derive(Default)]
@@ -223,9 +223,9 @@ pub(super) fn park_pending_repair(
 /// The ordering that matters: a `Recovered` resolution discharges ONLY when the
 /// consumer has acknowledged the publication carrying its id. Discharging
 /// before that recreates the original silent loss - the engine would forget the
-/// obligation while the consumer never learned the object exists. If the
-/// publication was never acknowledged (no subscriber, lag, cancellation) the
-/// obligation simply stays open and a later pass tries again; a crash between
+/// obligation while the consumer never learned the object exists. If no numbered
+/// reader acknowledges the batch, the obligation stays open and a later
+/// pass tries again. A crash between
 /// publish and acknowledgement costs a duplicate recovery, which is the same
 /// at-least-once asymmetry ordinary checkpoint delivery already has.
 ///

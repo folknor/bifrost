@@ -202,12 +202,10 @@ impl Writer {
             let _ = done.send(Err(error));
             return;
         }
-        // The reattach chose this scope because it had no stored cursor when
-        // it began, but its own replacement inventory broadcasts
-        // checkpoint-bearing batches before this insert, and the live
-        // incarnation can persist an establishment for the scope meanwhile.
-        // A row in place that no attempt owns was written by one of those -
-        // an acknowledgement or a live establishment - and is the consumer's
+        // Replacement inventory waits until cutover. Between the reattach's
+        // initial read and this insert, a live establishment or acknowledgement
+        // can still persist a cursor. A current-generation row whose birth tag
+        // matches no provisional owner is already the consumer's
         // durable position. Overwriting it and marking the replacement
         // abort-owned would let an abort delete it, so the existing row is
         // kept, left outside this attempt's ownership, and the insert answers

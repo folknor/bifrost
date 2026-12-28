@@ -29,9 +29,8 @@ pub enum Checkpoint {
     Backfill(BackfillCheckpoint),
 }
 
-/// Backfill checkpoint. Partition-aware, finite. The engine's
-/// backfill scheduler partitions newest-first so foreground mail is
-/// hydrated before deep history.
+/// Progress within a finite backfill partition. Partition order does
+/// not establish the age of the messages delivered so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillCheckpoint {
     pub scope: CursorScope,
