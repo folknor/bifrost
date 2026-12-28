@@ -228,7 +228,7 @@ access to the failing service rather than unrelated mail access:
 
 | Surface | Scope |
 |---|---|
-| Gmail | Per operation through `gmail_scope_for`: `gmail.send`, `compose`, `labels`, `modify`, `readonly`, `metadata`, `settings.basic` |
+| Gmail | Per operation through `gmail_scope_for`: `gmail.send`, `gmail.compose`, `gmail.labels`, `gmail.modify`, `gmail.readonly`, `gmail.settings.basic` |
 | Calendar list reads | `calendar.calendarlist.readonly` |
 | Calendar event reads, writes | `calendar.events.readonly`, `calendar.events` |
 | People reads, writes | `contacts.readonly`, `contacts` |

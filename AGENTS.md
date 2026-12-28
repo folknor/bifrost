@@ -94,6 +94,8 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
   raw sweep also enables `test-support` for socket-free tracing transcripts.
 - `metrics` - `bifrost-net-core`, `bifrost-net` and `bifrost-sync` with their
   `metrics` features, which no member enables either.
+- `jmap-debug` - `bifrost-jmap` with its defaults plus `debug`, so clippy
+  and tests compile the helpers in `email/` and `email_submission/get.rs`.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus
   `calendars`, pinned to `feature_unification = "selected"`. It names only
   `contacts`, which proves that the family enables `sync` itself. It

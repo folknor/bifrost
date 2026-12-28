@@ -27,6 +27,7 @@ sweeps = [
     "smtp-tracing",
     "smtp-tracing-raw",
     "metrics",
+    "jmap-debug",
     "jmap-calendars-off",
     "jmap-contacts-off",
     "no-default",
@@ -79,12 +80,15 @@ name = "metrics"
 packages = ["bifrost-net-core", "bifrost-net", "bifrost-sync"]
 features = ["bifrost-net-core/metrics", "bifrost-net/metrics", "bifrost-sync/metrics"]
 
-# The feature-OFF leg. Everything above compiles bifrost-jmap with its default
-# feature set, so the `#[cfg(not(feature = "calendars"))]` code and the
-# exhaustiveness arms that only exist for a calendars-off build are never
-# typechecked. `feature_unification = "selected"` pins the resolution so a
-# sibling member cannot donate the features back and quietly turn this into a
-# fourth copy of the default sweep.
+# No workspace member enables the debug helpers on Email and DeliveryStatus.
+[[check]]
+name = "jmap-debug"
+packages = ["bifrost-jmap"]
+features = ["debug"]
+
+# The feature-OFF leg checks the calendars-off cfg and exhaustiveness arms.
+# `feature_unification = "selected"` prevents a sibling member from enabling
+# calendars again.
 #
 # This is the default feature set MINUS `calendars`, so the Account impl's
 # calendars-off arms (the factory resolving no calendar route, the disabled

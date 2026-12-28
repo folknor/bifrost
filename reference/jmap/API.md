@@ -10,7 +10,7 @@ Do not edit this document as a live plan. Code changes update
 
 ## What shipped
 
-### Account scoping (B++ protocol layer + curated facade)
+### Account scoping (B++ protocol layer)
 
 `Account<Tr>` is owned, `Arc`-clone-cheap, and capability-aware. The
 old ~90 `Client` helpers and 107 `default_account_id().to_string()`
@@ -26,17 +26,12 @@ allocations are gone. The shape is:
   not take an `accountId`; `call` and `build` inject it.
 - `Account::build() -> Request` - batch builder for cross-method
   flows (result references, multiple calls per round-trip).
-- `Account::mail() -> Mail` - the curated workflow facade. Only
-  `mail()` ships; `calendar()` and `contacts()` were deliberately not
-  built on speculation. The protocol layer is sufficient for those
-  capabilities until a real ratatoskr workflow demands a shape.
 
 Cross-account methods (`Email/copy`) take a second `&AccountId` (the
 source); the destination is the calling `Account`.
 
-The facade in `mail.rs` is hand-curated workflows, not 1:1 protocol
-mirroring. Methods are added when a real consumer flow demands one,
-never on speculation.
+For mail workflows, use the
+[public Account surface](../jmap.md#public-surface).
 
 ### Typed IDs (`Id<T>`) everywhere
 
@@ -63,7 +58,7 @@ Every method-struct builder is `fn x(self) -> Self` (consume + return).
 The earlier `&mut self` form is gone. `Account::call(EmailGet::new()
 .ids([id]))` reads as one expression.
 
-### Response extraction: `take_*` → `into_*`
+### Response extraction: `take_*` to `into_*`
 
 `Response::get(&handle)` returns a result by value; `into_list()`,
 `into_ids()` consume `self`. The pre-redesign `take_*` mutating
@@ -73,7 +68,7 @@ that wasn't worth unwinding.
 
 ### Typed batch results: `Request::send_methods((m1, m2, ...))`
 
-The §6 stretch shipped, but with a different name and placement than
+The section 6 stretch shipped, but with a different name and placement than
 the original proposal. It is `Request::send_methods` on the request
 builder, not `Batch::send` on a separate type. Tuple sizes 1-8 are
 supported via a `MethodTuple` trait.
@@ -203,7 +198,7 @@ unless a consumer reports the ergonomics are wrong.
 ### `Response` still requires `let mut`
 
 `Response::get` does `swap_remove` on an internal `Vec`, which
-requires the outer binding to be `mut`. The §6 stretch
+requires the outer binding to be `mut`. The section 6 stretch
 (`send_methods`) sidesteps this for tuple-shaped batches, but the
 explicit `request.call(m)?` + `response.get(&h)?` path still pays the
 `let mut`. Worth fixing if we can rework `Response` to consume on

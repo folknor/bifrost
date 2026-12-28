@@ -11,7 +11,7 @@ Unimplemented spec work lives in the per-RFC plans (`MDN.md`,
 
 ### `Session::capability_config()` serde round-trip
 
-`core/session.rs:286` serializes the `Capabilities` enum variant to
+`core/session.rs` serializes the `Capabilities` enum variant to
 `serde_json::Value` then deserializes into `C::Config`. Two serde
 passes per access.
 
@@ -27,7 +27,7 @@ path (which would require storing raw JSON alongside the enum).
 
 ### `CallHandle.call_id` is a heap `String`
 
-`core/request.rs:19` stores `call_id: String` always equal to a short
+`core/request.rs` stores `call_id: String` always equal to a short
 token like `"s0"` / `"s1"`. The same string is cloned into
 `RawMethodCall`.
 
@@ -82,15 +82,15 @@ target server without RFC 8887 push shows up in practice.
 ### Sentinel getters on typed structs
 
 `Mailbox::role()` returns `Option<&Role>` and `total_emails()` returns
-`Option<usize>` (`mailbox/get.rs:22,30`). The redesign called for the
+`Option<usize>` (`mailbox/get.rs`). The redesign called for the
 same shape across all typed-struct getters, but three sentinel cases
 remain on `Email` / `EmailBodyPart`:
 
-- `Email::size()` -> `usize`, `unwrap_or(0)` (`email/get.rs:53`).
+- `Email::size()` -> `usize`, `unwrap_or(0)` (`email/get.rs`).
 - `Email::has_attachment()` -> `bool`, `unwrap_or(&false)`
-  (`email/get.rs:153`).
+  (`email/get.rs`).
 - `EmailBodyPart::size()` -> `usize`, `unwrap_or(&0)`
-  (`email/get.rs:188`).
+  (`email/get.rs`).
 
 Fixing this is one decision plus a mechanical sweep. The open
 question is whether ratatoskr ever branches on omitted-vs-zero for
@@ -102,25 +102,22 @@ omitted-vs-zero collapse, or the next pre-1.0 ergonomics pass.
 
 ## Recurrence coverage: the supported RRULE part set
 
-`sync/calendar_ops.rs::jmap_recurrence_rule_from_rrule` converts exactly
-`FREQ`, `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY`, `BYMONTH`, `BYMONTHDAY`
-between RFC 5545 RRULE text and JSCalendar `RecurrenceRule` objects.
-Every other part - `BYHOUR`, `BYMINUTE`, `BYSECOND`, `BYYEARDAY`,
-`BYWEEKNO`, `BYSETPOS`, `WKST` - makes the conversion return `None`, and
-the callers (`validate_shared_recurrence` plus the create and patch payload
-builders, which each re-check independently) turn that into a loud
-`Unsupported`. A rule that does not convert is never silently narrowed,
-cleared, or omitted: a dropped `BYHOUR` would expand to a different set of
-occurrences than the caller asked for, which is a worse failure than a
-refusal the caller can see.
+In `sync/calendar_mapping.rs`, `jmap_recurrence_rule_with_until` maps
+seven RFC 5545 RRULE parts to JSCalendar `RecurrenceRule` properties:
+`FREQ`, `INTERVAL`, `COUNT`, `UNTIL`, `BYDAY`, `BYMONTH` and `BYMONTHDAY`.
+Every other part returns `None`. Dropping a part such as `BYHOUR` would
+change which occurrences the server generates.
 
-That is the accepted state, not an open defect. Widening the set is a
-symmetric change - anything added to the outbound mapper needs its inbound
-counterpart in `rrule_from_jmap_recurrence_rule` in the same change, or a
-read-modify-write round trip starts losing the new part - plus the
-JSCalendar shape question for each part (RFC 8984 §4.3.3 types several of
-these as string arrays rather than integers, the trap `byMonth` already
-hit).
+Create and full replacement call `encode_shared_rule`, which calls
+`jmap_recurrence_rule`. A rule-only patch calls
+`jmap_recurrence_rule_with_until` directly. Both paths report
+`Unsupported` if conversion fails. Only tests use
+`jmap_recurrence_rule_from_rrule` and `validate_shared_recurrence`.
+
+Keep both directions symmetric. When adding a part, update
+`rrule_from_jmap_recurrence_rule` in the same change so a read followed
+by a write preserves it. Check the property type in RFC 8984 section
+4.3.3. For example, `byMonth` takes an array of strings.
 
 **Revisit when:** a consumer has a real calendar whose rules this set
 refuses, which is the evidence that says which parts to add first.
