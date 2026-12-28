@@ -577,3 +577,42 @@ such a write an IMAP draft send finds nothing to refuse and the message goes out
 twice, and JMAP loses its own record of the hold. It takes one mailbox on a
 JMAP and an IMAP account, a scheduled send declining its Sent copy, and a
 client replacing flags from a view without the marker.
+
+## BUG-1240 - A JMAP organizations patch deletes job titles the read never showed
+
+**Reported by:** the contact name work (scout lateral). Read from code.
+
+`jmap_patch_from_contact_patch` (`crates/jmap/src/sync/contacts.rs`) answers an
+`organizations` patch by replacing the card's whole `organizations` and `titles`
+maps. The read (`organizations`) shows a title only when an organization links
+it by `organizationId`, and only the first one per organization. A title with
+no organization (RFC 9553 makes the link optional), a second title or role in
+the same one, and every title on a card with no organization are deleted by the
+write, also when the consumer only sent back what it read. A card holding such
+a title reads with no job title at all. CardDAV projects an unmatched title as
+an organization with an empty name, so its editor keeps it. A rename now reads
+the card before it writes, so reading here has a precedent.
+
+## BUG-1241 - A JMAP photo patch deletes every other media entry, and a photo stored as a blob
+
+**Reported by:** the contact name work (scout lateral). Read from code.
+
+A `photo_url` patch (`jmap_patch_from_contact_patch`,
+`crates/jmap/src/sync/contacts.rs`) replaces the card's whole `media` map with
+the one photo, or with null. Logos and sounds, which the shared card never
+shows, are deleted, and so are the photo's own `mediaType`, `label` and `pref`,
+also when the URL sent is the one read. The read (`photo_url`) takes `uri` only,
+while RFC 9610 lets a media entry carry a `blobId` instead, so a card whose
+photo is a blob reads with no URL and a consumer that sends that back as a clear
+deletes the photo. Which servers return `blobId` photos was not checked.
+
+## BUG-1242 - A CardDAV card whose FN is only spaces reads as named by those spaces
+
+**Reported by:** the contact name work (spar lateral). Read from code.
+
+`parse_vcard_for` (`crates/carddav/src/vcard.rs`) accepts an FN that is not
+empty, without trimming, while the writer, JMAP and Google count a name of only
+spaces as no name. A card with a blank FN and `N:Doe;Jane;;;` shows a blank name
+instead of "Jane Doe", and a form that sends the blank name back clears N, so
+the stored name is lost. It takes a server or client that writes a blank FN
+beside a filled N.
