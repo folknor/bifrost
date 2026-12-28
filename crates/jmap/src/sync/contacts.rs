@@ -16,6 +16,7 @@ use bifrost_types::{
 };
 use serde_json::{Map, Value, json};
 
+mod merge;
 mod name;
 
 #[cfg(test)]
@@ -255,19 +256,29 @@ pub(crate) fn update(
         )?;
         let expected = expected.map(ToString::to_string);
         let id = ContactCardId::new(contact.0);
-        let mut card_patch = jmap_patch_from_contact_patch(&patch);
-        let state = if let Some(new) = &patch.display_name {
-            let (card, state) = read_for_rename(&contacts, &id, expected.as_deref()).await?;
-            name::patch(&mut card_patch, &card, new.as_deref());
-            // The name sent back unchanged can be the whole patch. The read
-            // has already checked the contact and the caller's version.
-            if card_patch.properties.is_empty() {
-                return Ok(());
-            }
-            Some(state)
+        let needs_card = patch.display_name.is_some()
+            || patch.organizations.is_some()
+            || patch.photo_url.is_some()
+            || patch.notes.is_some()
+            || patch.emails.is_some()
+            || patch.phones.is_some()
+            || patch.addresses.is_some();
+        let (card, state) = if needs_card {
+            let (card, state) = read_for_update(&contacts, &id, expected.as_deref()).await?;
+            (card, Some(state))
         } else {
-            expected
+            (
+                JmapContactCard {
+                    properties: Map::new(),
+                },
+                expected,
+            )
         };
+        let card_patch = jmap_patch_from_contact_patch(&patch, &card);
+        // Only the read has checked existence and the caller's version.
+        if needs_card && card_patch.properties.is_empty() {
+            return Ok(());
+        }
         let mut set = ContactCardSet::new();
         if let Some(state) = state {
             set = set.if_in_state(state);
@@ -289,10 +300,9 @@ pub(crate) fn update(
     })
 }
 
-/// Read the card a rename edits, and the state the write is pinned to, so a
-/// name changed in between is a conflict and not written over. The card stays
-/// raw: a field the shared card cannot carry must not stop a rename.
-async fn read_for_rename(
+/// Read once and pin every edit to that state. Keep the raw card so an
+/// unrepresentable postal address cannot prevent a change to another field.
+async fn read_for_update(
     contacts: &ContactRoute,
     id: &ContactCardId,
     expected: Option<&str>,
@@ -652,13 +662,13 @@ fn contact_from_jmap(
         display_name: name::display(card.name()),
         emails: emails(card.emails()),
         phones: phones(card.phones()),
-        organizations: organizations(
+        organizations: merge::organizations(
             card.organizations(),
             card.property("titles").and_then(Value::as_object),
         ),
         addresses,
-        notes: notes(card.notes()),
-        photo_url: photo_url(card.media()),
+        notes: merge::Field::Note.read(card.notes()),
+        photo_url: merge::Field::Photo.read(card.media()),
         // JSContact media are projected as a URL; their bytes are not fetched.
         photo: bifrost_types::ContactPhotoState::NotRead,
     })
@@ -751,9 +761,9 @@ fn jmap_create_from_contact(contact: &ContactCreate) -> ContactCardCreate {
     create
 }
 
-/// Every field but the name, which is written against the stored card
-/// ([`name::patch`]).
-fn jmap_patch_from_contact_patch(patch: &ContactPatch) -> ContactCardPatch {
+/// A form can echo every field. Compare each submitted value with the same
+/// projection the reader uses so an unrelated edit keeps hidden data.
+fn jmap_patch_from_contact_patch(patch: &ContactPatch, card: &JmapContactCard) -> ContactCardPatch {
     let mut out = ContactCardPatch::default();
     // A move makes the named book the card's sole location: an enterprise
     // user who moves a contact expects it in the target folder only, not
@@ -767,36 +777,32 @@ fn jmap_patch_from_contact_patch(patch: &ContactPatch) -> ContactCardPatch {
     if let Some(address_book_id) = &patch.address_book_id {
         out.address_book_ids([JmapAddressBookId::new(address_book_id.0.clone())]);
     }
-    if let Some(emails) = &patch.emails {
-        out.emails(email_object(emails));
+    if let Some(new) = &patch.display_name {
+        name::patch(&mut out, card, new.as_deref());
     }
-    if let Some(phones) = &patch.phones {
-        out.phones(phone_object(phones));
+    if let Some(new) = &patch.emails
+        && emails(card.emails()) != *new
+    {
+        out.emails(email_object(new));
     }
-    if let Some(orgs) = &patch.organizations {
-        out.organizations(organization_object(orgs));
-        out.set_property("titles", Value::Object(titles_object(orgs)));
+    if let Some(new) = &patch.phones
+        && phones(card.phones()) != *new
+    {
+        out.phones(phone_object(new));
     }
-    if let Some(addresses) = &patch.addresses {
-        out.addresses(address_object(addresses));
+    if let Some(new) = &patch.organizations {
+        merge::patch_organizations(&mut out, card, new);
     }
-    if let Some(notes) = &patch.notes {
-        match notes {
-            Some(notes) => out.notes(notes_object(notes)),
-            None => out.set_property("notes", Value::Null),
-        };
+    if let Some(new) = &patch.addresses
+        && addresses(card.addresses()).as_ref() != Ok(new)
+    {
+        out.addresses(address_object(new));
     }
-    if let Some(photo_url) = &patch.photo_url {
-        match photo_url {
-            Some(url) => {
-                let mut media = Map::new();
-                media.insert("photo".to_string(), photo_media_object(url));
-                out.set_property("media", Value::Object(media));
-            }
-            None => {
-                out.set_property("media", Value::Null);
-            }
-        }
+    if let Some(new) = &patch.notes {
+        merge::Field::Note.patch(&mut out, card, new.as_deref());
+    }
+    if let Some(new) = &patch.photo_url {
+        merge::Field::Photo.patch(&mut out, card, new.as_deref());
     }
     out
 }
@@ -1071,29 +1077,6 @@ fn phones(values: Option<&Map<String, Value>>) -> Vec<ContactPhone> {
     apply_preferred(entries, |phone| &mut phone.is_primary)
 }
 
-fn organizations(
-    values: Option<&Map<String, Value>>,
-    titles: Option<&Map<String, Value>>,
-) -> Vec<ContactOrganization> {
-    values
-        .into_iter()
-        .flat_map(Map::iter)
-        .filter_map(|(id, value)| {
-            let object = value.as_object()?;
-            Some(ContactOrganization {
-                name: object.get("name").and_then(Value::as_str)?.to_string(),
-                title: titles.into_iter().flat_map(Map::values).find_map(|title| {
-                    let title = title.as_object()?;
-                    (title.get("organizationId").and_then(Value::as_str) == Some(id.as_str()))
-                        .then(|| title.get("name").and_then(Value::as_str))
-                        .flatten()
-                        .map(ToString::to_string)
-                }),
-            })
-        })
-        .collect()
-}
-
 /// RFC 9553 address-component kinds that make up a street line, in the order
 /// the shared `ContactAddress.street` lines preserve.
 const STREET_COMPONENTS: &[&str] = &[
@@ -1178,24 +1161,6 @@ fn addresses(values: Option<&Map<String, Value>>) -> Result<Vec<ContactAddress>,
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(apply_preferred(entries, |address| &mut address.is_primary))
-}
-
-fn notes(values: Option<&Map<String, Value>>) -> Option<String> {
-    values.into_iter().flat_map(Map::values).find_map(|value| {
-        value
-            .as_object()?
-            .get("note")?
-            .as_str()
-            .map(ToString::to_string)
-    })
-}
-
-fn photo_url(values: Option<&Map<String, Value>>) -> Option<String> {
-    values.into_iter().flat_map(Map::values).find_map(|value| {
-        let object = value.as_object()?;
-        (object.get("kind").and_then(Value::as_str) == Some("photo")).then_some(())?;
-        object.get("uri")?.as_str().map(ToString::to_string)
-    })
 }
 
 fn first_context(value: Option<&Value>) -> Option<String> {
@@ -1328,8 +1293,7 @@ mod tests {
     }
 
     /// A rename reads the card first and writes against the state it read. An
-    /// unchanged name is not written, alone it writes nothing, and a patch
-    /// without a name reads nothing.
+    /// unchanged name writes nothing. Notes alone need the same guarded read.
     #[tokio::test]
     async fn a_rename_writes_against_the_card_it_read() {
         let version = |state: &str| {
@@ -1347,6 +1311,7 @@ mod tests {
                     get_answer: answered.then(|| {
                         json!({"accountId": "primary", "state": "s1", "notFound": [], "list": [{
                             "id": "c1",
+                            "notes":{"n":{"note":"old"}},
                             "name": {"components": [
                                 {"kind": "given", "value": "Jane"},
                                 {"kind": "surname", "value": "Doe"}
@@ -1418,8 +1383,196 @@ mod tests {
             ..ContactPatch::default()
         };
         let (result, sets) = run(unnamed, false).await;
-        result.expect("written without a read");
-        assert!(sets[0].get("ifInState").is_none());
+        assert!(!result.unwrap_err().recovery().requires_reconciliation());
+        assert!(sets.is_empty());
+    }
+
+    async fn edit_card(mut card: Value, mut patch: ContactPatch) -> Option<Value> {
+        patch.expected_version = Some(bifrost_types::ServerVersion::jmap_state(
+            "primary",
+            bifrost_types::ObjectType::Contact,
+            "s1",
+        ));
+        card["id"] = json!("c1");
+        let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client = crate::client::Client::with_transport(
+            UnansweredGetTransport {
+                get_answer: Some(
+                    json!({"accountId":"primary","state":"s1","list":[card],"notFound":[]}),
+                ),
+                sets: std::sync::Arc::clone(&sets),
+            },
+            contacts_session(),
+            "https://example.test/.well-known/jmap",
+        )
+        .unwrap();
+        update(
+            ContactRoute::primary(ContactAccount::new(client, "primary")),
+            ContactId("c1".into()),
+            patch,
+        )
+        .await
+        .unwrap();
+        let sets = sets.lock().unwrap();
+        assert!(sets.len() <= 1);
+        sets.first().map(|set| {
+            assert_eq!(set["ifInState"], "s1", "unguarded edit {set}");
+            set["update"]["c1"].clone()
+        })
+    }
+
+    #[tokio::test]
+    async fn contact_merge_keeps_hidden_titles_and_links() {
+        let card = json!({
+            "organizations":{"a":{"name":"A","units":[{"name":"Lab"}]},"b":{"name":"B"}},
+            "titles":{"t0":{"name":"Free"},"x":{"organizationId":"a","name":"Old","kind":"role"},
+                "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
+            "localizations":{"fr":{"titles/x/name":"Ancien","titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}}
+        });
+        let org = |name: &str, title: &str| ContactOrganization {
+            name: name.into(),
+            title: Some(title.into()),
+        };
+        let patch = |organizations| ContactPatch {
+            organizations: Some(organizations),
+            ..Default::default()
+        };
+        let b = org("B", "Other");
+        let a = org("A", "Old");
+        let changed = edit_card(card.clone(), patch(vec![b.clone(), org("A", "New")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            changed,
+            json!({"titles":{
+            "t0":{"name":"Free"},"x":{"organizationId":"a","name":"New","kind":"role"},
+            "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
+            "localizations/fr":{"titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}})
+        );
+        assert_eq!(
+            edit_card(card.clone(), patch(vec![a, b.clone()])).await,
+            None
+        );
+        let renamed = edit_card(card.clone(), patch(vec![org("AA", "Old"), b.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            renamed,
+            json!({"organizations":{"a":{"name":"AA","units":[{"name":"Lab"}]},"b":{"name":"B"}}})
+        );
+        let removed = edit_card(card, patch(vec![b])).await.unwrap();
+        assert_eq!(
+            removed["titles"],
+            json!({"t0":{"name":"Free"},"y":{"name":"Hidden"},"z":{"organizationId":"b","name":"Other"}})
+        );
+        assert_eq!(removed["organizations"], json!({"b":{"name":"B"}}));
+        let free = json!({"titles":{"t0":{"name":"Free"},"other":{"organizationId":"o0","name":"Detached"}}});
+        assert_eq!(edit_card(free.clone(), patch(vec![])).await, None);
+        let added = edit_card(free, patch(vec![org("New", "Job")]))
+            .await
+            .unwrap();
+        assert_eq!(added["titles"]["t0"]["name"], "Free");
+        assert_eq!(added["titles"]["t1"]["organizationId"], "o1");
+        assert_eq!(added["organizations"]["o1"]["name"], "New");
+    }
+
+    #[tokio::test]
+    async fn contact_merge_clears_only_translations_of_edited_members() {
+        let card = json!({
+            "name":{"full":"Jane"},
+            "organizations":{"a":{"name":"A"}},
+            "titles":{"x":{"organizationId":"a","name":"Job"},"y":{"organizationId":"a","name":"Other"}},
+            "notes":{"n":{"note":"old"}},
+            "localizations":{"fr":{"name/full":"Jeanne","titles/x/name":"Poste","titles/y/name":"Autre","notes/n/note":"ancien"}}
+        });
+        let patch = ContactPatch {
+            display_name: Some(None),
+            organizations: Some(vec![ContactOrganization {
+                name: "A".into(),
+                title: None,
+            }]),
+            notes: Some(Some("new".into())),
+            ..Default::default()
+        };
+        let changed = edit_card(card, patch).await.unwrap();
+        assert_eq!(
+            changed["localizations/fr"],
+            json!({"titles/y/name":"Autre"})
+        );
+        assert_eq!(
+            changed["titles"],
+            json!({"y":{"organizationId":"a","name":"Other"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn contact_merge_photo_edits_only_the_shown_uri() {
+        let mut card = json!({"media":{"photo":{"kind":"logo","uri":"logo"},"b":{"kind":"photo","blobId":"blob"},"s":{"kind":"sound","uri":"sound"}}});
+        let patch = |url: Option<&str>| ContactPatch {
+            photo_url: Some(url.map(str::to_owned)),
+            ..Default::default()
+        };
+        let added = edit_card(card.clone(), patch(Some("new"))).await.unwrap();
+        assert_eq!(added["media"]["photo"], card["media"]["photo"]);
+        assert_eq!(added["media"]["b"], card["media"]["b"]);
+        assert_eq!(
+            merge::Field::Photo
+                .read(added["media"].as_object())
+                .as_deref(),
+            Some("new")
+        );
+        assert_eq!(edit_card(card.clone(), patch(None)).await, None);
+        let hidden = card.clone();
+        card["media"]["p"] =
+            json!({"kind":"photo","uri":"old","pref":3,"label":"Portrait","mediaType":"image/png"});
+        card["media"]["z"] = json!({"kind":"photo","uri":"second"});
+        assert_eq!(edit_card(card.clone(), patch(Some("old"))).await, None);
+        let changed = edit_card(card.clone(), patch(Some("new"))).await.unwrap();
+        let mut expected = card.clone();
+        expected["media"]["p"]["uri"] = json!("new");
+        assert_eq!(changed, expected);
+        let cleared = edit_card(card, patch(None)).await.unwrap();
+        let mut expected = hidden;
+        expected["media"]["z"] = json!({"kind":"photo","uri":"second"});
+        assert_eq!(cleared, expected);
+    }
+
+    #[tokio::test]
+    async fn contact_merge_note_keeps_other_notes() {
+        let mut card =
+            json!({"notes":{"a":{"note":"first","author":{"name":"A"}},"b":{"note":"second"}}});
+        let patch = |note: Option<&str>| ContactPatch {
+            notes: Some(note.map(str::to_owned)),
+            ..Default::default()
+        };
+        let changed = edit_card(card.clone(), patch(Some("edit"))).await.unwrap();
+        assert_eq!(edit_card(card.clone(), patch(Some("first"))).await, None);
+        card["notes"]["a"]["note"] = json!("edit");
+        assert_eq!(changed, card);
+        assert_eq!(
+            edit_card(card, patch(None)).await.unwrap(),
+            json!({"notes":{"b":{"note":"second"}}})
+        );
+    }
+
+    #[tokio::test]
+    async fn contact_merge_skips_unchanged_lists() {
+        let card = json!({"emails":{"e":{"address":"a@b","pref":5}},"phones":{"p":{"number":"123","pref":2}},
+            "addresses":{"a":{"full":"Home","pref":8}}});
+        let read = contact_from_jmap(
+            JmapContactCard {
+                properties: card.as_object().unwrap().clone(),
+            },
+            AccountOperation::ContactUpdate,
+        )
+        .unwrap();
+        let patch = ContactPatch {
+            emails: Some(read.emails),
+            phones: Some(read.phones),
+            addresses: Some(read.addresses),
+            ..Default::default()
+        };
+        assert_eq!(edit_card(card, patch).await, None);
     }
 
     fn card(id: &str) -> JmapContactCard {
@@ -2487,19 +2640,24 @@ mod tests {
             .expect("media object");
 
         assert_eq!(
-            photo_url(Some(media)).as_deref(),
+            merge::Field::Photo.read(Some(media)).as_deref(),
             Some("https://example.test/a.jpg")
         );
 
-        let patch = jmap_patch_from_contact_patch(&ContactPatch {
-            photo_url: Some(Some("https://example.test/b.jpg".to_string())),
-            ..ContactPatch::default()
-        });
+        let patch = jmap_patch_from_contact_patch(
+            &ContactPatch {
+                photo_url: Some(Some("https://example.test/b.jpg".to_string())),
+                ..ContactPatch::default()
+            },
+            &JmapContactCard {
+                properties: Map::new(),
+            },
+        );
         let media = patch.properties["media"]
             .as_object()
             .expect("patch media object");
         assert_eq!(
-            photo_url(Some(media)).as_deref(),
+            merge::Field::Photo.read(Some(media)).as_deref(),
             Some("https://example.test/b.jpg")
         );
     }
@@ -2761,11 +2919,20 @@ mod tests {
 
     #[test]
     fn contact_patch_clears_nullable_scalars_with_null() {
-        let patch = jmap_patch_from_contact_patch(&ContactPatch {
-            notes: Some(None),
-            photo_url: Some(None),
-            ..ContactPatch::default()
-        });
+        let patch = jmap_patch_from_contact_patch(
+            &ContactPatch {
+                notes: Some(None),
+                photo_url: Some(None),
+                ..ContactPatch::default()
+            },
+            &JmapContactCard {
+                properties:
+                    json!({"notes":{"n":{"note":"old"}},"media":{"p":{"kind":"photo","uri":"old"}}})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+            },
+        );
 
         assert_eq!(patch.properties.get("notes"), Some(&Value::Null));
         assert_eq!(patch.properties.get("media"), Some(&Value::Null));
@@ -2773,10 +2940,15 @@ mod tests {
 
     #[test]
     fn contact_patch_moves_address_book_by_replacing_every_membership() {
-        let patch = jmap_patch_from_contact_patch(&ContactPatch {
-            address_book_id: Some(SharedAddressBookId("new".to_string())),
-            ..ContactPatch::default()
-        });
+        let patch = jmap_patch_from_contact_patch(
+            &ContactPatch {
+                address_book_id: Some(SharedAddressBookId("new".to_string())),
+                ..ContactPatch::default()
+            },
+            &JmapContactCard {
+                properties: Map::new(),
+            },
+        );
         assert_eq!(
             patch.properties.get("addressBookIds"),
             Some(&json!({"new": true}))
@@ -2793,10 +2965,15 @@ mod tests {
 
     #[test]
     fn contact_patch_without_a_book_leaves_memberships_alone() {
-        let patch = jmap_patch_from_contact_patch(&ContactPatch {
-            notes: Some(Some("n".to_string())),
-            ..ContactPatch::default()
-        });
+        let patch = jmap_patch_from_contact_patch(
+            &ContactPatch {
+                notes: Some(Some("n".to_string())),
+                ..ContactPatch::default()
+            },
+            &JmapContactCard {
+                properties: Map::new(),
+            },
+        );
         assert!(
             patch
                 .properties

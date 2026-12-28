@@ -94,8 +94,8 @@ the id from both `list` and `notFound` is retryable
 `Protocol(PartialResponse)`; unrelated objects cannot satisfy the read.
 `contacts::get_cards` reconciles page reads the same way, routing both classes
 into `Page::failed_ids` so the consumer keeps the row instead of reading
-absence as deletion. Contact delete makes no read first, and contact update
-reads only to [rename](#renaming-a-contact).
+absence as deletion. Deleting a contact or [moving](#moving-a-contact) it
+without other edits needs no read.
 
 Create payloads stamp `@type: Card` and the `@type` on nested RFC objects
 (Name, EmailAddress, Phone, Organization, Title, Address, AddressComponent,
@@ -141,6 +141,35 @@ exactly what the destination cannot keep. `contact_create_preflight` answers
 that refusal without the write: the create's own `route_container`, then
 `prepare_create`, with no request.
 
+### Editing a contact
+
+An update with any contact field besides the book reads the raw card once.
+The set uses that state, so a change to any contact in the account between
+read and write causes a `ConcurrencyConflict`. A different caller version
+conflicts before any write. A dropped read or an unanswered id is a retry.
+An unchanged field writes nothing. If every field matches and there's no
+move, the read checks the version and the client skips the set.
+
+An Outlook user who edits a job title expects the other roles to survive.
+The reader and writer select the same entries in map order. Edits keep
+their ids and other members. A clear removes only the entry the form
+showed, so another entry can appear on the next read.
+
+- `photo_url` selects the first photo with a string `uri`. A blob-only
+  photo stays even when you clear the URL or add a photo. The client
+  leaves logos and sounds alone.
+- `notes` selects the first note with string text.
+- Each named organization shows the first linked title with a string name.
+  The shared form has no entry ids. The writer matches exact rows first,
+  then equal organization names, then matching titles when present. It
+  pairs remaining rows in order. Removing an organization removes its
+  displayed title and unlinks any other titles from it. Unlinked titles
+  stay on the card.
+- Translations of edited or removed values go with the old values. Other
+  translation paths stay.
+- A changed email, phone or postal list replaces that entire list. Only
+  the fields and ranks the shared model represents survive a replacement.
+
 ### Renaming a contact
 
 A card states its name as `full`, as `components`, or as both.
@@ -148,12 +177,6 @@ A card states its name as `full`, as `components`, or as both.
 ordered name in its own order and separators, any other as title, given,
 middle, surnames, generation and credential. A `given` member of `name`, which
 RFC 9553 doesn't define, is the last resort.
-
-An update with a `display_name` reads the raw card first and pins the set to
-the state it read, so a name changed in between is a `ConcurrencyConflict` and
-not written over. JMAP state covers every card of the account, so a change to
-another contact conflicts too. A caller version that differs from the read is
-that conflict before any write. A dropped read or an unanswered id is a retry.
 
 Which components change is the shared rule
 ([types/contact.md "Renaming a contact"](../types/contact.md#renaming-a-contact)).
@@ -176,14 +199,14 @@ On the card:
 
 A contact `update` with `address_book_id` moves the card by replacing its
 whole `addressBookIds` map with `{target: true}` in the same `ContactCard/set`
-as the field edits, with no read of the memberships. A JMAP card can be in several books
-while `ContactCard` reports one (the smallest id), and an enterprise user who
+as any field edits. A JMAP card can be in several books while
+`ContactCard` reports one (the smallest id), and an enterprise user who
 moves a contact expects it in the target book only; clearing just the reported
 book would leave the others. The server applies the replacement atomically; a
 caller version is sent as `ifInState`, and with none the replacement removes
-memberships added concurrently, which is what a move means. A move beside a
-`display_name` is pinned to the [rename](#renaming-a-contact)'s read instead. A destination
-equal to the reported book on a multi-book card drops the other books, so
+memberships added concurrently, which is what a move means. A move with
+[other edits](#editing-a-contact) uses the state from their read. A
+destination equal to the reported book drops the other books, so
 callers leave `address_book_id` unset for an edit that is not a move. A
 vanished card surfaces through `notUpdated` as `NotFound(Contact)`.
 

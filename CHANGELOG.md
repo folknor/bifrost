@@ -46,8 +46,11 @@ runtime. Internal work stays in the git history.
 ### bifrost-jmap
 
 - A contact whose card states its name only in parts shows that name.
-- Renaming a contact fails with `ConcurrencyConflict` when contacts change
-  while it runs. Read the contact again and retry.
+- Editing a contact keeps extra job titles, notes and media, including photos
+  stored as blobs. Clearing a note or photo URL removes only the one shown.
+- Contact edits skip unchanged fields. Except for a move alone, they read
+  the card first and fail with `ConcurrencyConflict` if contacts change
+  before the write. Read the contact again and retry.
 - The `Account` API is exported under default features. Naming
   `features = ["sync"]` still works and is no longer needed.
 - The `contacts` and `calendars` features each enable `sync`. With default
