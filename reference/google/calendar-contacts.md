@@ -196,8 +196,12 @@ costs one request unit.
 Event search sends `showDeleted=true` only when
 `EventSearchRequest::include_cancelled` is set (default `false`, where Google
 hides cancelled events); the stubs that returns use the tombstone projection
-below. It binds `[calendar id or null, query, include_cancelled]`. Null is the
-cross-calendar walk, so a single-calendar token is never parsed as a position
+below. Each calendar's hits are requested in start order, under the same
+`singleEvents=true` rule as [range reads](#range-reads); that ordering beside
+free text and `showDeleted=true` is unverified against live Google.
+
+The search cursor binds `[calendar id or null, query, include_cancelled]`.
+Null is the cross-calendar walk, so a single-calendar token is never parsed as a position
 and a position is never sent as a `pageToken`. The literal calendar id is
 bound: `primary` and its concrete id are separate walks. Page size is not
 bound. A single-calendar search requests one provider page.
@@ -248,8 +252,13 @@ instant, all-day rows by date label. A cancelled row is never pruned, since it
 is deletion evidence, and a page pruned empty keeps its continuation.
 
 The read sends `showDeleted=true` with `singleEvents=true`, so cancelled
-recurring instances stay visible as `EventStatus::Cancelled`. Each call
-requests one provider page.
+recurring instances stay visible as `EventStatus::Cancelled`. It also sends
+`orderBy=startTime`, so a consumer painting an agenda page by page fills it
+from the start. Google refuses that ordering with a 400 unless
+`singleEvents=true` is sent; `showDeleted=true` doesn't affect it. Whether an
+ordered read includes every cancelled row that carries no `start`, and where
+it places them, is unverified against live Google. Each call requests one
+provider page.
 
 The range cursor binds the calendar id, the planned window's instants and
 civil dates, the viewer's zone, and the emitted selection and ordering

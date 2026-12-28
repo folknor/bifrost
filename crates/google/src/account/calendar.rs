@@ -121,6 +121,16 @@ pub(crate) fn events_in_range(
         let calendar_id = range.calendar_id.0;
         let encoded = bifrost_net::url::encode_path_component(&calendar_id);
         let (time_min, time_max) = google_range_cover(&window);
+        // `orderBy=startTime` depends on `singleEvents=true`: without it Google
+        // answers 400 "The requested ordering is not available for the
+        // particular query". `showDeleted=true` does not cause that refusal: a
+        // published live replay of a bounded request that got this 400, with
+        // `showDeleted=true` throughout, answered 200 once `singleEvents` was
+        // turned on. The order is kept so a consumer painting an agenda page by
+        // page fills it from the start. Unverified: whether an ordered read
+        // includes every cancelled row Google serializes without a `start`. If
+        // a live comparison shows ordering alone loses some, the ordering goes
+        // and the tombstones stay.
         let query = format!(
             "singleEvents=true&showDeleted=true&orderBy=startTime&timeMin={}&timeMax={}",
             bifrost_net::url::encode_query_value(&time_min),
@@ -1313,6 +1323,9 @@ async fn fetch_calendar_events(
     } else {
         ""
     };
+    // Google refuses `orderBy=startTime` without `singleEvents=true`, with or
+    // without `showDeleted`. No documented rule bars the ordering beside `q`
+    // and `showDeleted=true`, but that request is unverified live.
     let mut url = format!(
         "{}/calendars/{encoded}/events?singleEvents=true{show_deleted}&orderBy=startTime&q={}",
         client.calendar_base(),
@@ -3676,7 +3689,9 @@ mod tests {
             "a dateTime tombstone is a timed instance",
         );
         assert!(script.requests()[0].url.query().is_some_and(|query| {
-            query.contains("singleEvents=true") && query.contains("showDeleted=true")
+            query.contains("singleEvents=true")
+                && query.contains("showDeleted=true")
+                && query.contains("orderBy=startTime")
         }));
     }
 
@@ -4139,12 +4154,12 @@ mod tests {
             .await
             .expect("search loads");
 
-        assert!(
-            script.requests()[0]
-                .url
-                .query()
-                .is_some_and(|query| query.contains("showDeleted=true")),
-        );
+        assert!(script.requests()[0].url.query().is_some_and(|query| {
+            query.contains("showDeleted=true")
+                && query.contains("singleEvents=true")
+                && query.contains("orderBy=startTime")
+                && query.contains("q=planning")
+        }),);
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].status, EventStatus::Cancelled);
         assert!(page.failed_ids.is_empty());
