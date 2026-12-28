@@ -35,10 +35,13 @@ SHAPES = [
 
 
 def reachable(args):
+    # brokkr runs this on a read-only file system, so cargo fails when it has to
+    # download a crate or update Cargo.lock. Its stderr is left to pass through,
+    # because it is what names that cause.
     out = subprocess.run(
         ["cargo", "tree", "-e", "normal", "--target", "all", "--prefix", "none", "-f", "{p}", *args],
         check=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
         text=True,
     ).stdout
     return {line.split()[0] for line in out.splitlines() if line.strip()}

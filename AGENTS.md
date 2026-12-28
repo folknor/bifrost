@@ -141,9 +141,15 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
 - `brokkr check` - the full pipeline, in order: gremlins, header, textlint,
   manifest, script_check, dependency_rules, publish_cycle, clippy, tests.
   Each phase short-circuits the next. Doctests run too (`[test] doctests = true`).
-- A tree holding **only markdown edits** runs the gremlins, textlint and
-  script_check phases and stops; pass `--force-rust` to run clippy and the tests
-  anyway.
+- Every check first rewrites banned Unicode that has a built-in replacement, in
+  place, so a check can edit files. The `[gremlins]` table in `brokkr.toml` is
+  the only opt-out.
+- A tree holding **only markdown edits** still gets the full run: brokkr's
+  markdown-only shortcut does not apply to a project that sets
+  `[test] default_profile`, as this one does.
+- Script checks see a read-only file system. `scripts/check_http_free.py` runs
+  `cargo tree`, which works there as long as cargo has nothing to download and
+  no `Cargo.lock` to update.
 - Output is never capped or scoped: every diagnostic prints, every time.
   Errors in files with unstaged changes are listed first.
 - `--gate` exists but needs a `[test] gate_profile` in `brokkr.toml`, which
@@ -156,8 +162,7 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
   `--` is required, and args after a *second* `--` go to libtest
   (`brokkr check -- -- --ignored`).
 - `--timings` - after the check, list every test that ran by descending wall
-  time. `--json` appends one machine-readable summary line. `--fix-gremlins`
-  rewrites banned Unicode in place before scanning.
+  time. `--json` appends one machine-readable summary line.
 - A `cargo test` that succeeds having run zero tests fails the phase, so a
   too-narrow filter cannot green-light a check.
 
