@@ -2943,6 +2943,19 @@ async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
         crate::AckOutcome::Durable,
     );
 
+    let completion =
+        backfill_checkpoint_at(crate::backfill::partitioner::completion_partition(), 99);
+    let sentinel = publish_a_marker(
+        &coverage,
+        &completion,
+        coverage.undelivered_watermark(&email_scope()),
+    );
+    let handle = WriterHandle::new(tx.clone()).with_coverage(Arc::clone(&coverage));
+    assert_eq!(
+        handle.ack(sentinel.clone()).await.expect("first ack"),
+        crate::AckOutcome::Withheld(crate::CompletionRefusal::OpenDebt),
+    );
+
     let (done, wait) = oneshot::channel();
     tx.send(WriterRequest::OperatorDecision {
         key: bifrost_types::ObligationKey(b"broken".to_vec()),
@@ -2973,6 +2986,21 @@ async fn a_waiver_releases_the_sentinel_without_claiming_proof() {
              ever covered here"
     );
 
+    // Retry the original receipt in this attachment, without a new walk.
+    assert_eq!(
+        handle.ack(sentinel).await.expect("retry"),
+        crate::AckOutcome::Durable,
+    );
+    assert_eq!(
+        store
+            .get_backfill(&account, &email_scope())
+            .await
+            .expect("read")
+            .map(bifrost_types::Checkpoint::Backfill),
+        Some(completion),
+    );
+
+    drop(handle);
     drop(tx);
     writer.await.expect("writer exits");
 }

@@ -45,19 +45,6 @@ arrives meanwhile. All three could yield `InventoryEvent::Listed`: JMAP
 Graph a delta query with a smaller `$select`. Measure first whether the time
 matters.
 
-#### AUD-92 - Debt only a covering walk can close needs one uninterrupted walk
-
-**Latent. `sync`.** A walk continued from a position proves nothing. If a scope
-owes debt that automatic repair will not close (blocked, or without a repair
-target), `BackfillPlan::resume_position` starts over once the walk has reached
-its end. If sessions are shorter than the walk, each start is interrupted and
-continued, so the covering proof is never earned and the marker never becomes
-durable. The mail itself is delivered. Two related gaps: the orchestrator settles
-a scope when the marker is published and never learns that the writer withheld it
-for open debt, so a repair that closes the debt completes the scope only at the
-next attach; and a complete rebaseline End carries no coverage report, so a sweep
-closes no debt either.
-
 ### Behaviour to build
 
 The yardstick in `AGENTS.md` settles these.

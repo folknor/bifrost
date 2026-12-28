@@ -541,8 +541,14 @@ and the sentinel makes the next attach skip the walk entirely - so writing it
 over an open obligation converts a declared gap into a permanent one. The writer
 therefore evaluates `DebtLedger::completion_permitted` against the ledger AS IT
 STANDS at the moment it processes the sentinel acknowledgement, and withholds the
-marker if the scope owes anything unwaived. The consumer's acknowledgement still
-succeeds; the marker simply does not become durable, so the next attach re-walks.
+marker if the scope owes anything unwaived.
+
+If `SyncEngine::ack` returns `Withheld(OpenDebt)`, you can retry the same
+marker token in this attachment after repair or waiver clears the last
+blocker. Keep a clone before calling `ack`. The writer checks the walk and
+ledger again. Clearing debt alone neither saves the marker nor prompts the
+orchestrator to read the mailbox again. Without a durable marker, the next
+attach plans another walk from the available checkpoints.
 
 A withheld sentinel is NOT reported as a durable checkpoint. `persist_ack_request`
 answers `Committed`, `AlreadyPersisted` or `Withheld`, and the withheld arm skips both

@@ -205,16 +205,18 @@ The `complete:v2` key sorts after the legacy key when progress is equal, includi
 genuinely empty scope. Both keys remain completion sentinels for acknowledgement
 safety checks; only the resume decision rejects ambiguous legacy markers.
 
-The rescan retires an incarnation only on a durable conclusion: the plan
-ran to completion, or the checkpoint store already carries its
-completion marker. A partition failure or a checkpoint-store read
-failure leaves the scope `Retrying`, so those incarnations
-stay eligible and return on an exponential delay (5s doubling to a 5min
-ceiling) rather than being filtered out for the rest of the attachment -
-otherwise one transient request would cost that scope its whole backfill
-until the next attach. `CursorRegistry::all_scope_incarnations`
-enumerates live cursors and annotates each with its incarnation, so the
-rescan can never plan a walk for a scope the registry has dropped.
+For a scope the orchestrator owns, the scan settles the incarnation when
+it finds a durable marker or publishes one without losing a page.
+`BackfillState::Completed` reports that delivery milestone. The writer
+decides durability later, when you acknowledge the marker. See
+[Sentinel eligibility is decided by the writer](coverage.md#sentinel-eligibility-is-decided-by-the-writer)
+for retry after repair.
+
+A degraded walk, partition failure or checkpoint read failure leaves the
+scope `Retrying`. The scan retries after 5s and doubles the delay up to 300s.
+This lets a folder recover without waiting for another attach.
+`CursorRegistry::all_scope_incarnations` lists each live cursor with its
+incarnation so the scan can discard scopes the registry dropped.
 
 Open-ended `PageCount` (`total: None`) drives `BackfillPlan::OpenPages`:
 the orchestrator walks `Page { from, to }` windows of width `chunk`,
@@ -344,15 +346,24 @@ beginning in these cases:
   below), or `needs_whole_scope_retry` applies
 - the scope has a barrier no operator waived
 - the earlier walk reached its end (a closed window), and the scope owes debt
-  that automatic repair will not close: an entry an operator or a spent budget
-  blocked, or a sighting with no repair target
+  that `SyncEngine::repair_debt` skips because an operator or a spent budget
+  blocked the entry, or a sighting has no repair target
 
-Repairable debt does not force a whole walk. The continued walk lists the end
-again and offers the completion marker again, and the writer accepts it once
-the repair lane has closed the debt. An enterprise user with one unreadable
-message does not expect hours of history to be read again at every start.
-Debt repair cannot close needs one walk of the whole partition that is not
-interrupted.
+You choose when to run repair. If the outstanding debt qualifies for repair
+and no other restart condition applies, a continued walk can offer the
+marker again without rereading hours of history for one unreadable message.
+
+For blocked debt or a missing target, continuing an open window lets the
+remaining messages arrive even in short sessions. A position can include
+unreadable messages, so only a clean, uninterrupted covering walk proves
+the gap closed.
+If every session ends too soon, the debt can persist indefinitely.
+
+If the message stays unreadable, the walk can end degraded again. After
+you acknowledge its closed window, each retry can reread the whole
+partition during the same attachment. This costs provider quota but lets
+the walk recover when the message becomes readable or disappears, even
+if the provider sends no notification.
 
 A continued walk follows these rules in `run_partition`:
 

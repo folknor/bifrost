@@ -277,6 +277,11 @@ impl Writer {
                                 checkpoint.clone(),
                                 crate::cursor::CoverageClaim {
                                     lane_generation,
+                                    // End settles the projection even when
+                                    // Gmail only listed an unreadable message.
+                                    // Keep inventory debt until we have an
+                                    // explicit proof of representation or
+                                    // absence ordered against that debt.
                                     reports: Default::default(),
                                     generation: coverage.next_generation(),
                                 },

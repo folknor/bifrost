@@ -67,6 +67,9 @@ pub enum BackfillState {
     /// A walk lost pages and must restart from its beginning.
     RestartingAfterLoss,
     Running,
+    /// The scan owes no further pass for now. A marker can still await
+    /// acknowledgement or be withheld for open debt. Check the acknowledgement
+    /// outcome for durability.
     Completed,
 }
 

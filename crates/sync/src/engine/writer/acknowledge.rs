@@ -268,8 +268,11 @@ impl Writer {
         }
         match result {
             Ok(AckPersistOutcome::Withheld(reason)) => {
-                // A refused completion marker means its walk lost a page. If
-                // that loss still stands, rows past the hole may be stored:
+                // OpenDebt leaves the walk intact. Retire the publication
+                // below so boundary waiters can proceed. A retry with the
+                // same receipt rechecks the ledger and the walk.
+                // WalkNotWhole means a page was lost. If that loss still
+                // stands, rows past the hole may be stored:
                 // settle it now rather than at the next lane read. Whichever
                 // walk lost the page, any walk running now began before it and
                 // runs again. If none stands, a lane read or a reset already

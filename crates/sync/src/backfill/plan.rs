@@ -140,14 +140,16 @@ impl BackfillPlan {
     /// partitions has one selected row and cannot tell which earlier windows
     /// it vouches for.
     ///
-    /// A continued walk proves nothing about its prefix, so ground only a
-    /// covering walk can settle needs the whole walk: an unwaived barrier, or,
-    /// once the earlier walk had reached its end, debt no repair can close.
-    /// Repairable debt does not force it. The walk then lists its end again
-    /// and offers the completion marker again, which lands once the repair
-    /// lane has closed the debt. An enterprise user whose mailbox holds one
-    /// unreadable message does not expect hours of history to be read again
-    /// each time the client starts.
+    /// An unwaived barrier requires a whole walk. For blocked or untargeted
+    /// debt, finish delivering the suffix first. Otherwise short sessions
+    /// could keep showing the same mail and never reach the rest.
+    /// If caller-driven repair can cover the debt, resume even at the end.
+    ///
+    /// A position accounts for the prefix even if it skipped an unreadable
+    /// message there. Only an uninterrupted clean covering walk can prove
+    /// that gap closed, so repeated short sessions can leave debt indefinitely.
+    /// Combining sessions would need durable evidence of a clean prefix in
+    /// the same coverage domain, ordered against the debt it would discharge.
     pub(crate) fn resume_position(
         &self,
         stored: Option<&BackfillCheckpoint>,

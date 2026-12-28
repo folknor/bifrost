@@ -92,17 +92,12 @@ struct ScanState {
 /// Which scope incarnations the orchestrator's rescan still owes a
 /// cold-start pass.
 ///
-/// The distinction that matters here is settled versus attempted. An
-/// incarnation leaves the rescan permanently only when its backfill
-/// reached a durable conclusion: the plan ran to completion, or the
-/// checkpoint store already carries a completion marker. A partition
-/// failure or a checkpoint-store read failure is transient by
-/// construction - the scope is deliberately left `Pending` so it can be
-/// retried - so filtering it out for the rest of the attachment would
-/// mean one flaky request costs the scope its entire backfill until the
-/// account is reattached. Failed incarnations stay eligible and come
-/// back on an exponential delay, which is what keeps a permanently
-/// failing scope from re-walking on every rescan tick.
+/// Settlement ends this scan's work until the loss watermark changes.
+/// The orchestrator settles on marker publication or a stored marker.
+/// Fusion owns its own first pass. The writer can still withhold a
+/// published marker over open debt without reopening the scan.
+/// Degraded walks and failed attempts retry with exponential backoff
+/// so one failed request cannot stall a folder until the next attach.
 #[derive(Default)]
 pub(crate) struct BackfillScan {
     state: Arc<std::sync::Mutex<ScanState>>,

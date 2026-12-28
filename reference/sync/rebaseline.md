@@ -457,6 +457,11 @@ replacement, including when the old primary is now a share.
   scope demand, the child's anchor (pinned in memory), and the account demand
   if every proof now holds. A cutover's Topology marker abandons every open
   attempt.
+- **Inventory debt stays separate.** End certifies the projection even
+  when a provider only lists objects. A message can appear in that list
+  while its content remains unreadable. The writer registers End without
+  an inventory coverage report, so settling the demand leaves earlier
+  inventory obligations for repair or a covering walk.
 - **The account demand is re-evaluated** at a topology acknowledgement, an End
   settlement, and on every certificate and worker tick while it is
   outstanding (`ReevaluateRebaseline`, level-triggered). It clears only with

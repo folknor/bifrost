@@ -437,6 +437,12 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                     }
                 }
             }
+            // A degraded end retries even in this attachment. Once its
+            // closed row is acknowledged, blocked or untargeted debt can
+            // cost a whole partition on every retry. Keep the backoff and
+            // retry because a message may become readable or disappear
+            // without a reconnect. Parking indefinitely would need a signal
+            // that reliably wakes the walk on either change.
             let completed = driver.completed();
             // A send with no numbered reader or a departure that strands a
             // page advances the loss watermark. A subscriber count at the
@@ -489,6 +495,12 @@ pub(super) async fn run_backfill_orchestrator(ctx: SlotContext, wiring: Backfill
                 )
                 .await
                 {
+                    // Settle delivery here. The later OpenDebt reply goes
+                    // to the consumer, who can retry that receipt after
+                    // repair. Reopening on debt clearance alone would spend
+                    // another walk on mail already delivered. Automatic
+                    // completion would need to retain the acknowledged
+                    // marker and recheck its authority and loss watermark.
                     MarkerOutcome::Published => {}
                     // The walk was invalidated while its marker waited - a scope
                     // reset closed inside the wait, or a page was swept
