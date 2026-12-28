@@ -83,6 +83,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "autoconfigure"
 
 [[example]]
+name = "basic_html"
+
+[[example]]
 name = "smtp"
 
 [[example]]

@@ -15,7 +15,7 @@ mod marker {
 /// Strongly-typed AddressBook ID.
 pub(crate) type AddressBookId = crate::core::id::Id<marker::AddressBook>;
 
-/// Server-returned AddressBook (RFC 8887).
+/// Server-returned AddressBook (RFC 9610 section 2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct AddressBook {
     #[serde(rename = "id")]

@@ -36,6 +36,11 @@
 //!
 //! _Additional features_
 //!
+//! * **account-error** (default): Map SMTP errors to `AccountError` and
+//!   expose recipient outcomes and overall submission status. Enable
+//!   **tokio** as well to use the `submission` module.
+//! * **test-support**: Enable **tokio** and expose `ScriptedConnector` and
+//!   `Transcript` in `transport::smtp` for socket-free tests.
 //! * **serde**: Serialization/Deserialization of entities
 //! * **tracing**: Logging using the `tracing` crate
 //! * **dkim**: Add support for signing email with DKIM

@@ -31,7 +31,7 @@ mod query_wire {
         serde_json::to_value(value).expect("query fragments serialize")
     }
 
-    /// RFC 9404 Section 2.3 (`Quota/query`). The first three filters are
+    /// RFC 9425 section 4.4 (`Quota/query`). The first three filters are
     /// pinned in `query_filter_serialization`; `type` and both comparators
     /// were the gap.
     #[cfg(feature = "quota")]

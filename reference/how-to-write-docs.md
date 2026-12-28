@@ -1,10 +1,10 @@
 # How to write docs
 
-House rules for prose in `docs/` and `reference/`. Read this before editing
-either tree. The rules started from the Vercel writing guidelines
-(vercel-labs/writing-guidelines, `command.md`), but every rule bifrost keeps
-is stated here, so this file stands alone: a Vercel rule not written here
-does not apply. Where this file and `AGENTS.md` disagree, `AGENTS.md` wins.
+These rules cover `reference/` and any standalone guides you add under
+`docs/`. Read this before editing either tree. The rules come from
+the Vercel writing guidelines (vercel-labs/writing-guidelines, `command.md`).
+Only the rules listed here apply to bifrost.
+Where this file and `AGENTS.md` disagree, `AGENTS.md` wins.
 
 ## Know which page you are writing
 
