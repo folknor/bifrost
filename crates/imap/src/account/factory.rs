@@ -491,6 +491,25 @@ impl ImapAccountFactory {
                 conn.driver_task().retain_until_exit(lease);
             }
 
+            // From here to the personal LIST, and for NAMESPACE after it, each
+            // command waits for the previous answer. Sharing one write would
+            // save a round trip per open, but every pair has a dependency:
+            // - ID decides whether QRESYNC may be enabled, and its completion
+            //   can carry the capabilities LIST is chosen by. Some providers
+            //   refuse mailbox commands from a client that has not identified
+            //   itself, and a server may run pipelined commands concurrently,
+            //   so sending ID first in the same write is not enough. ID is sent
+            //   even when QRESYNC is off, for those providers and for the
+            //   administrators who read it in server logs.
+            // - ENABLE changes how LIST is encoded and answered.
+            // - NAMESPACE may fail without failing the open. Beside an
+            //   unfinished LIST, a shared-folder backend that drops or stalls
+            //   the connection would take personal mail offline with it. An
+            //   enterprise user expects their own mail to open regardless.
+            // Mailbox annotations (GETMETADATA) and quota (GETQUOTAROOT) are
+            // not fetched here: nothing in the account model carries an
+            // annotation, and `quota_get` reads quota live.
+            //
             // Before discovery, so folders are listed in the view every later
             // member of the pool must share.
             super::pool::enable_utf8_accept(&conn, cfg.imap.command_timeout)
@@ -1080,7 +1099,10 @@ pub(crate) async fn discover_shared_folders(
             })
         };
         // Pre-flight ACL probe, one pipelined MYRIGHTS batch per prefix so a
-        // large shared tree costs one exchange rather than one per folder.
+        // shared tree costs a few exchanges rather than one per folder.
+        // The prefix LISTs themselves stay one command each: their rows name
+        // no command, and topology certifies each namespace from the tagged
+        // answer to its own enumeration.
         // Advisory: it records what the server said, it does not decide
         // membership of the shared set - a folder we cannot read is still a
         // folder in this namespace, owned by this principal, and must reach
@@ -2310,8 +2332,8 @@ mod tests {
         );
     }
 
-    /// Every MYRIGHTS probe of a prefix is on the wire before any answer (the
-    /// server reads all three before replying, so a probe per round trip
+    /// Every MYRIGHTS probe of a small prefix is on the wire before any answer
+    /// (the server reads all three before replying, so a probe per round trip
     /// would stall), and answers interleaved out of order still reach their
     /// own folders; a tagged NO leaves only its folder's rights unknown.
     #[tokio::test]

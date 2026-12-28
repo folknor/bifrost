@@ -38,6 +38,15 @@ fn dummy_consumer() -> Box<dyn ConsumerErased> {
 // group_into_sub_batches
 // ---------------------------------------------------------------------------
 
+/// Grouping by routing key alone: sizes only matter to the burst test.
+fn group_into_sub_batches(
+    commands: Vec<Command>,
+    consumers: Vec<Box<dyn ConsumerErased>>,
+) -> Vec<Vec<pipeline::SubBatchEntry>> {
+    let wire_lens = vec![0; commands.len()];
+    super::group_into_sub_batches(commands, consumers, &wire_lens)
+}
+
 #[test]
 fn group_unique_kinds_single_batch() {
     // All unique kinds -> single sub-batch.
@@ -97,6 +106,31 @@ fn group_myrights_shares_a_batch_only_across_distinct_targets() {
         .map(|batch| batch.iter().map(|entry| entry.0).collect())
         .collect();
     assert_eq!(indices, vec![vec![0, 1], vec![2, 3]]);
+}
+
+#[test]
+fn group_myrights_bounds_a_burst_by_count_and_encoded_bytes() {
+    use super::pipeline::{MAX_MYRIGHTS_PER_SUB_BATCH, MAX_MYRIGHTS_WIRE_BYTES};
+    let sizes = |lens: &[usize]| -> Vec<usize> {
+        let commands = (0..lens.len())
+            .map(|i| Command::MyRights {
+                mailbox: MailboxName::new(format!("F{i}")).unwrap(),
+            })
+            .collect();
+        let consumers = lens.iter().map(|_| dummy_consumer()).collect();
+        super::group_into_sub_batches(commands, consumers, lens)
+            .iter()
+            .map(Vec::len)
+            .collect()
+    };
+    let cap = MAX_MYRIGHTS_PER_SUB_BATCH;
+    assert_eq!(sizes(&vec![1; cap]), vec![cap]);
+    assert_eq!(sizes(&vec![1; cap + 1]), vec![cap, 1]);
+    let half = MAX_MYRIGHTS_WIRE_BYTES / 2;
+    assert_eq!(sizes(&[half, half, 1]), vec![2, 1]);
+    // An oversized command is never refused: it travels alone.
+    let over = MAX_MYRIGHTS_WIRE_BYTES + 1;
+    assert_eq!(sizes(&[over, 1, over, 1]), vec![1, 1, 1, 1]);
 }
 
 #[test]

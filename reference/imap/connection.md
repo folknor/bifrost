@@ -632,7 +632,7 @@ hand one's answer to the other. Commands that share a key:
 |---|---|
 | `QUOTA` | GETQUOTA, GETQUOTAROOT, SETQUOTA |
 | `SEARCH`, `ESEARCH` | the three search forms |
-| `LIST`, `STATUS` | LIST, LIST-STATUS, STATUS |
+| `LIST`, `STATUS` | LIST, LIST-STATUS, STATUS, CREATE, NOTIFY SET |
 | FETCH, `VANISHED (EARLIER)` | UID FETCH, sequence FETCH, EXPUNGE |
 
 `CommandKind::UidFetch` alone is FETCH's VANISHED owner; sequence FETCH cannot
@@ -733,12 +733,19 @@ command, non-search command) takes the head path.
 
 A `* MYRIGHTS` is correlated by mailbox (`correlated_mailbox_owner`), because
 MYRIGHTS commands with distinct targets share a sub-batch so a folder
-listing's rights probes cost one exchange. Two MYRIGHTS for one exact target
-still split. No other kind is exempt (STATUS shares its key with LIST and
-LIST-STATUS, whose answers name no single target, and a NOTIFY STATUS looks
-like the answer). The match is exact mailbox identity
+listing's rights probes do not cost one exchange each. Two MYRIGHTS for one
+exact target still split. A sub-batch holds at most
+`MAX_MYRIGHTS_PER_SUB_BATCH` of them and `MAX_MYRIGHTS_WIRE_BYTES` encoded
+bytes (a longer single command travels alone), because it is written whole
+before its answers are read: an unbounded burst could leave client and server
+each waiting for the other to drain. The bounds make that stall unlikely; they
+do not make the driver read while it writes.
+
+No other kind is exempt (STATUS shares its key with LIST and LIST-STATUS,
+whose answers name no single target, and a NOTIFY STATUS looks like the
+answer). The match is exact mailbox identity
 (`MailboxName::matches_mailbox`), never case folding: the unique command whose
-target equals the response mailbox is found over the batch, then its state
+target equals the response mailbox is found over the sub-batch, then its state
 decides (finalized drops, active and received delivers, unsent or no unique
 match takes the head path, where each consumer still checks the mailbox). An
 answer spelled differently leaves that command's rights missing

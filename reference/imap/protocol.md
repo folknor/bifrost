@@ -603,9 +603,10 @@ Where things live, for a reader changing them:
 `types/`, `codec/` and `connection/` enable `warn(dead_code)` below the
 crate-wide allowance. Command adapters used only by transcripts, compression
 support, the backing-free FETCH parser adapter and address-marker helpers
-compile only for tests. The pipeline is an explicit `allow(dead_code)`
-exception: discovery drives it through `my_rights_batch`, and the builder
-methods without an account caller are exercised by pipeline tests. Protocol
+compile only for tests. The pipeline's typed builder is an explicit
+`allow(dead_code)` exception: discovery drives the shared submission path
+through `my_rights_batch`, and the builder methods, which have no account
+caller, are exercised by pipeline tests. Protocol
 builders for commands beyond the account strategy have local exceptions with
 their reasons.
 

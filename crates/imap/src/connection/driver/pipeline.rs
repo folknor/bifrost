@@ -14,6 +14,40 @@ use super::{ConsumerErased, PipelineResults};
 /// A sub-batch entry: `(original_index, command, consumer)`.
 pub(super) type SubBatchEntry = (usize, Command, Box<dyn ConsumerErased>);
 
+/// How many MYRIGHTS one sub-batch may hold, and how many encoded bytes of
+/// them.
+///
+/// A sub-batch is written whole before its answers are read, and MYRIGHTS is
+/// the only command that repeats within one, once per folder of a shared
+/// tree. Unbounded, a large tree could fill the buffers in both directions: a
+/// server that answers as it reads stops reading when the client does not
+/// drain it, the client's write then never finishes, and the whole probe is
+/// lost to its deadline. These bounds keep a burst within ordinary socket
+/// buffers; the next sub-batch is written once this one is answered. They
+/// make the stall unlikely, not impossible: answer sizes and the peer's
+/// buffers are not ours to bound. The count also bounds the scans over tags
+/// and targets the router makes per response.
+pub(super) const MAX_MYRIGHTS_PER_SUB_BATCH: usize = 256;
+pub(super) const MAX_MYRIGHTS_WIRE_BYTES: usize = 32 * 1024;
+
+/// The MYRIGHTS commands of one sub-batch.
+#[derive(Default)]
+struct RightsBurst {
+    targets: Vec<MailboxName>,
+    wire_bytes: usize,
+}
+
+impl RightsBurst {
+    /// Whether a further MYRIGHTS may join. The first one of a sub-batch is
+    /// not asked, so a command over the byte bound travels alone.
+    fn admits(&self, target: &MailboxName, wire_len: usize) -> bool {
+        !self.targets.is_empty()
+            && self.targets.len() < MAX_MYRIGHTS_PER_SUB_BATCH
+            && self.wire_bytes.saturating_add(wire_len) <= MAX_MYRIGHTS_WIRE_BYTES
+            && !self.targets.iter().any(|t| t.matches_mailbox(target))
+    }
+}
+
 /// Group commands into sub-batches where each sub-batch contains at most
 /// one command per untagged routing key
 /// ([`CommandKind::untagged_routing_key`](crate::types::CommandKind::untagged_routing_key)).
@@ -28,24 +62,29 @@ pub(super) type SubBatchEntry = (usize, Command, Box<dyn ConsumerErased>);
 ///
 /// Each entry in the returned sub-batches carries its original index in
 /// the input `commands` vec for result reassembly.
+///
+/// `wire_lens` holds each command's encoded length, parallel to `commands`.
+/// It decides only where MYRIGHTS splits ([`MAX_MYRIGHTS_WIRE_BYTES`]); no
+/// command is refused for its size.
 pub(super) fn group_into_sub_batches(
     commands: Vec<Command>,
     consumers: Vec<Box<dyn ConsumerErased>>,
+    wire_lens: &[usize],
 ) -> Vec<Vec<SubBatchEntry>> {
-    // Per sub-batch: the routing keys taken, and the exact targets of the
-    // MYRIGHTS commands in it. MYRIGHTS is the one same-key exception: its
-    // answer names its mailbox, `correlated_mailbox_owner` routes on that, so
-    // MYRIGHTS commands with distinct targets share a sub-batch and a folder
-    // listing's rights probes cost one exchange rather than one per folder.
-    // Two MYRIGHTS for one target still split: the mailbox could not tell
-    // their answers apart. No other kind qualifies - STATUS shares its key
+    // Per sub-batch: the routing keys taken, and the MYRIGHTS commands in it.
+    // MYRIGHTS is the one same-key exception: its answer names its mailbox,
+    // `correlated_mailbox_owner` routes on that, so MYRIGHTS commands with
+    // distinct targets share a sub-batch and a folder listing's rights probes
+    // do not cost one exchange each. Two MYRIGHTS for one target still split:
+    // the mailbox could not tell their answers apart. A burst also splits at
+    // its bounds (`MAX_MYRIGHTS_PER_SUB_BATCH`). No other kind qualifies - STATUS shares its key
     // with LIST and LIST-STATUS, whose answers a target does not name, and
     // a NOTIFY STATUS for the target is indistinguishable from the answer.
     let mut sub_batches: Vec<(
         std::collections::HashSet<crate::types::CommandKind>,
-        Vec<MailboxName>,
+        RightsBurst,
         Vec<SubBatchEntry>,
-    )> = vec![(std::collections::HashSet::new(), Vec::new(), Vec::new())];
+    )> = vec![Default::default()];
 
     // Tracks the highest batch index assigned so far. Commands are never
     // placed in a batch before max_batch, preserving their original order
@@ -54,6 +93,7 @@ pub(super) fn group_into_sub_batches(
 
     for (original_idx, (cmd, consumer)) in commands.into_iter().zip(consumers).enumerate() {
         let kind = cmd.kind().untagged_routing_key();
+        let wire_len = wire_lens[original_idx];
         let rights_target = match &cmd {
             Command::MyRights { mailbox } => Some(mailbox.clone()),
             _ => None,
@@ -62,15 +102,15 @@ pub(super) fn group_into_sub_batches(
         // does not conflict with. The max_batch constraint ensures
         // commands are never placed in a batch before any preceding
         // command, preserving original pipeline order across sub-batches.
-        let fits = |kinds_seen: &std::collections::HashSet<_>, rights: &[MailboxName]| {
+        let fits = |kinds_seen: &std::collections::HashSet<_>, rights: &RightsBurst| {
             if !kinds_seen.contains(&kind) {
                 return true;
             }
             // The key is taken. Only MYRIGHTS joins a MYRIGHTS-only key
-            // holder, and only for a target none of them has.
-            rights_target.as_ref().is_some_and(|target| {
-                !rights.is_empty() && !rights.iter().any(|t| t.matches_mailbox(target))
-            })
+            // holder, for a target none of them has and within the bounds.
+            rights_target
+                .as_ref()
+                .is_some_and(|target| rights.admits(target, wire_len))
         };
         let batch_idx = sub_batches
             .iter()
@@ -80,12 +120,14 @@ pub(super) fn group_into_sub_batches(
         let batch_idx = if let Some(i) = batch_idx {
             i
         } else {
-            sub_batches.push((std::collections::HashSet::new(), Vec::new(), Vec::new()));
+            sub_batches.push(Default::default());
             sub_batches.len() - 1
         };
         sub_batches[batch_idx].0.insert(kind);
         if let Some(target) = rights_target {
-            sub_batches[batch_idx].1.push(target);
+            let burst = &mut sub_batches[batch_idx].1;
+            burst.targets.push(target);
+            burst.wire_bytes = burst.wire_bytes.saturating_add(wire_len);
         }
         max_batch = batch_idx;
         sub_batches[batch_idx].2.push((original_idx, cmd, consumer));
@@ -191,7 +233,7 @@ enum Correlated {
 /// The MYRIGHTS command of this batch a `* MYRIGHTS` response names by its
 /// mailbox (RFC 4314 Section 3.8).
 ///
-/// Several MYRIGHTS commands with distinct targets share one sub-batch (see
+/// MYRIGHTS commands with distinct targets share a sub-batch (see
 /// `group_into_sub_batches`), so head routing alone would hand every answer
 /// to the first active one, whose consumer declines a foreign mailbox and
 /// surrenders it as an event while the command it answers finishes with no
@@ -199,7 +241,7 @@ enum Correlated {
 ///
 /// The contract is exact mailbox identity, nothing looser. The unique command
 /// whose target equals the response mailbox is found FIRST, over the whole
-/// batch, and only then is its lifecycle consulted: finalized is
+/// sub-batch, and only then is its lifecycle consulted: finalized is
 /// `DropSurplus`, active and received by the server (below `bound`) is
 /// `Deliver`, unsent is `None`. Any other case - no exact match, or (which
 /// grouping prevents) more than one - is `None` and takes the head path, where
@@ -643,7 +685,18 @@ pub(super) async fn run_pipeline(
     // judged separately, from where each command stood.
     let baseline = wire_reader.written();
 
-    let sub_batches = group_into_sub_batches(commands, consumers);
+    let wire_lens: Vec<usize> = wires
+        .iter()
+        .flatten()
+        .map(|wire| {
+            wire.segments()
+                .iter()
+                .flatten()
+                .map(bytes::Bytes::len)
+                .sum()
+        })
+        .collect();
+    let sub_batches = group_into_sub_batches(commands, consumers, &wire_lens);
     trace!(
         count,
         num_batches = sub_batches.len(),

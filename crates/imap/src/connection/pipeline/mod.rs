@@ -4,10 +4,13 @@
 //! methods on [`Pipeline`]. State-changing commands (SELECT, STARTTLS,
 //! IDLE, LOGOUT, etc.) intentionally lack pipeline methods.
 
-// The account layer drives batches through `ImapConnection::my_rights_batch`;
-// most typed builder methods have no account caller yet and are exercised by
-// the pipeline tests, so the module keeps its local dead-code allowance.
-#![allow(dead_code)]
+// The account layer drives batches through `ImapConnection::my_rights_batch`,
+// which shares `execute_raw` with the typed builder. The typed builder itself
+// has no account caller: open-time discovery is a chain of dependent commands
+// (see `account::factory`), so there is no other batch for it to send. It is
+// kept as the crate's pipelining surface and exercised by the pipeline tests.
+// Only its entry points carry a dead-code allowance; the shared submission
+// path is checked.
 
 use crate::types::{
     Flag, MailboxAttribute, MailboxName, NotifySetParams, SequenceSet, StoreOperation,
@@ -112,6 +115,7 @@ macro_rules! pipeline_method {
     };
 }
 
+#[allow(dead_code)]
 impl<'conn, T> Pipeline<'conn, T> {
     fn push<R: Request>(
         mut self,
@@ -528,6 +532,7 @@ impl<'conn, T> Pipeline<'conn, T> {
 // Pipeline execution
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 impl<Accumulated: UnfoldTuple> Pipeline<'_, Accumulated> {
     /// Submit the accumulated commands as a single batch and await the
     /// typed result tuple. The timeout covers admission and execution.
@@ -573,6 +578,7 @@ impl<T> Pipeline<'_, T> {
     ///
     /// The timeout covers admission and execution.
     /// Prefer [`execute`](Pipeline::execute) for type-safe access.
+    #[allow(dead_code)]
     pub async fn execute_dynamic(
         self,
         timeout: std::time::Duration,
@@ -647,6 +653,7 @@ impl super::ImapConnection {
     /// LOGOUT, AUTHENTICATE, APPEND, etc.) are intentionally absent; the
     /// driver also refuses, before writing a byte, any batch holding a
     /// command whose `CommandKind::pipelinable` is false.
+    #[allow(dead_code)]
     pub fn pipeline(&self) -> Pipeline<'_, ()> {
         Pipeline::new(self)
     }
@@ -654,15 +661,17 @@ impl super::ImapConnection {
     /// MYRIGHTS for every mailbox in `mailboxes`, pipelined as one batch
     /// (RFC 4314 Section 3.5). Results are in input order.
     ///
-    /// Distinct targets share one sub-batch and so one exchange; a repeated
-    /// target runs in a later sub-batch, because the response mailbox is the
-    /// only correlator. A server answer that spells the mailbox differently
+    /// Distinct targets share an exchange, up to a bounded burst per exchange
+    /// (`MAX_MYRIGHTS_PER_SUB_BATCH`, `MAX_MYRIGHTS_WIRE_BYTES`); a repeated
+    /// target runs in a later one, because the response mailbox is the only
+    /// correlator. A server answer that spells the mailbox differently
     /// from the request matches no command, and that element fails with a
     /// missing-response error rather than taking another mailbox's rights.
     ///
     /// The timeout covers the whole batch, not each command. A tagged `NO`
-    /// fails only its own element; a batch failure (timeout, disconnect, a
-    /// refusal before any byte) returns no per-command results.
+    /// fails only its own element. A connection lost midway keeps the answers
+    /// already received and fails the other elements; the deadline, a refusal
+    /// before any byte and a dead driver return no per-command results.
     ///
     /// The typed tuple builder cannot express a batch sized at runtime, so
     /// this goes through the same admission and submission path directly.

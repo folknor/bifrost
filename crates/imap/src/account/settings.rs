@@ -52,6 +52,9 @@ pub(crate) fn vacation_set(_config: VacationConfig) -> AccountFuture<Result<(), 
     Box::pin(async { Err(super::error::unsupported(AccountOperation::VacationSet)) })
 }
 
+/// Read live on each call rather than fetched while the account opens: a user
+/// who looks at their quota expects the current usage, and the probe needs the
+/// registry to pick a personal folder.
 pub(crate) fn quota_get(
     account: ImapAccount,
 ) -> AccountFuture<Result<Option<QuotaInfo>, AccountError>> {

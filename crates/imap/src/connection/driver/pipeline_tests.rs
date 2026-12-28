@@ -436,6 +436,61 @@ async fn two_pipelined_searches_run_as_sequential_sub_batches() {
     assert_eq!(second.all(), vec![crate::types::UidRange::single(7)]);
 }
 
+/// A MYRIGHTS burst is bounded by the bytes actually encoded: of three probes
+/// whose names together exceed the bound, the third is written only once the
+/// first two are answered, and a surplus answer for a finished folder does not
+/// become the third folder's rights. Time is paused, as above.
+#[tokio::test(start_paused = true)]
+async fn a_myrights_burst_over_the_byte_bound_waits_for_the_first_answers() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 ACL")).await;
+    let names = ["a", "b", "c"].map(|c| c.repeat(super::MAX_MYRIGHTS_WIRE_BYTES / 2 - 100));
+    let mailboxes = names
+        .iter()
+        .map(|name| MailboxName::new(name.clone()).unwrap())
+        .collect();
+    let task = tokio::spawn(async move {
+        conn.my_rights_batch(mailboxes, std::time::Duration::from_secs(30))
+            .await
+    });
+
+    let first = read_line(&mut server).await;
+    let second = read_line(&mut server).await;
+    let early = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        read_line(&mut server),
+    )
+    .await;
+    assert!(early.is_err(), "the third probe joined an over-long burst");
+    let [a, b, c] = &names;
+    respond(
+        &mut server,
+        &format!(
+            "* MYRIGHTS {b} lr\r\n{} OK done\r\n* MYRIGHTS {a} l\r\n{} OK done\r\n",
+            tag_of(&second),
+            tag_of(&first)
+        ),
+    )
+    .await;
+    let third = read_line(&mut server).await;
+    respond(
+        &mut server,
+        &format!(
+            "* MYRIGHTS {a} lrs\r\n* MYRIGHTS {c} lri\r\n{} OK done\r\n",
+            tag_of(&third)
+        ),
+    )
+    .await;
+
+    let rights: Vec<String> = task
+        .await
+        .unwrap()
+        .expect("the batch must not abort")
+        .into_iter()
+        .map(|result| result.expect("every probe was answered"))
+        .collect();
+    assert_eq!(rights, ["l", "lr", "lri"]);
+}
+
 /// A tag-correlated ESEARCH naming a pipelined search that has ALREADY
 /// finalized is surplus data for a completed command and is dropped, not
 /// published as an event.

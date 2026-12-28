@@ -27,6 +27,14 @@ admission and optional byte accounting. `factory.rs` does, in order:
 5. Open composed CardDAV and CalDAV accounts when configured (see
    [DAV composition](#dav-composition)) and build the `DavScopeIndex`.
 
+Steps 1 to 4 send one command at a time, up to and including NAMESPACE. ID's
+completion can change what LIST may ask for, and some providers refuse mailbox
+commands from a client that has not identified itself. NAMESPACE may fail
+without failing the open, so it is not sent until the personal LIST has
+completed: an enterprise user expects their own mail to open when a
+shared-folder backend does not. Quota and mailbox annotations are not fetched
+at open.
+
 The public account module re-exports the factory and config types
 (`ImapAccountFactory`, `ImapAccountConfig`, `ManageSieveConfig`, the
 submission config types) under the path `bifrost_imap::account::{...}` and the
@@ -520,8 +528,9 @@ since MYRIGHTS was observed for a different mailbox.
 ### Rights
 
 Under ACL, a prefix's selectable candidates are probed with one pipelined
-MYRIGHTS batch (`my_rights_batch`). A per-folder failure (tagged NO, an
-uncorrelated answer) leaves that folder's rights unknown; a batch failure
+MYRIGHTS batch (`my_rights_batch`), sent in bounded bursts (see
+[connection.md "Correlated owners"](connection.md#correlated-owners-esearch-and-myrights)).
+A per-folder failure (tagged NO, an uncorrelated answer) leaves that folder's rights unknown; a batch failure
 leaves the prefix's unknown. Every folder is still registered and SELECT stays
 authoritative: an enterprise user expects the share listed rather than missing
 because an advisory probe timed out.
