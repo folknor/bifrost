@@ -1,8 +1,8 @@
 pub(crate) use bifrost_dav_core::content_line::WriteError;
 #[cfg(test)]
-use bifrost_dav_core::content_line::escape_text;
+use bifrost_dav_core::content_line::{escape_param, escape_text};
 use bifrost_dav_core::content_line::{
-    escape_param, fold_lines as fold_ical_lines, param_value, text_value, unescape_text,
+    fold_lines as fold_ical_lines, param_value, text_value, unescape_text,
 };
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
@@ -15,19 +15,21 @@ use bifrost_types::{
     EventReminder, EventStatus, EventTime, EventTimeKind, EventVisibility, ProtocolKind,
     ReminderRelativeTo, ReminderTrigger, RsvpStatus,
 };
-use caldata::{ContentLineParser, LineReader};
+use caldata::LineReader;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, civil};
 use uuid::Uuid;
 
+mod content_line;
 mod recurrence_dates;
 mod scheduling_uri;
 mod vtimezone;
 
-/// Projection failed because the resource body could not be tokenized into
+/// Projection failed because the resource body could not be split into
 /// content lines (unclosed quoted parameter, missing property name/value,
-/// invalid UTF-8). The caller degrades a single bad `.ics` to a per-resource
-/// skip routed through `failed_hrefs` rather than failing the whole sync.
+/// invalid UTF-8; see `content_line` for what is tolerated). The caller
+/// degrades a single bad `.ics` to a per-resource skip routed through
+/// `failed_hrefs` rather than failing the whole sync.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IcalParseError(pub(crate) String);
 
@@ -959,10 +961,7 @@ pub(crate) fn patch_to_ical(
                 let raw = raw_lines
                     .find(|line| line.number() == number)
                     .ok_or(PatchError::NoSpliceableVevent)?;
-                edited.push((
-                    number,
-                    attendee_edit(raw.as_str(), &prop.value, &stored, attendee)?,
-                ));
+                edited.push((number, attendee_edit(raw.as_str(), &stored, attendee)?));
             }
         }
         for attendee in pending.into_iter().flatten() {
@@ -1104,7 +1103,7 @@ fn define_written_zones(
             .iter()
             .any(|name| prop.name == *name && replace_names.contains(name))
     }) {
-        if let Some(tzid) = prop.text_param("TZID").filter(|tzid| !tzid.is_empty())
+        if let Some(tzid) = prop.text_param("TZID")
             && !zones.defines(&tzid)
             && !names.contains(&tzid)
         {
@@ -1270,8 +1269,7 @@ fn calendar_child_line(body: &str) -> Option<usize> {
     for line in LineReader::from_slice(body.as_bytes()) {
         let line = line.ok()?;
         let number = line.number();
-        let mut parser = ContentLineParser::from_slice(line.as_str().as_bytes());
-        let Some(Ok(content)) = parser.next() else {
+        let Ok(content) = content_line::parse(line.as_str()) else {
             continue;
         };
         if content.name == "BEGIN" {
@@ -1610,7 +1608,12 @@ pub(crate) fn rsvp_agent(current: &CalendarEvent) -> Option<ScheduleAgent> {
         .flat_map(|block| &block.props)
         .filter(|prop| prop.name == "ORGANIZER")
     {
-        if organizer.param_conflicts(&["SCHEDULE-AGENT"]) {
+        // An agent named without a value (`;SCHEDULE-AGENT`) is not the
+        // default SERVER of an absent one: something was meant and is lost,
+        // and it may have been NONE.
+        if organizer.param_conflicts(&["SCHEDULE-AGENT"])
+            || organizer.params.values("SCHEDULE-AGENT").any(str::is_empty)
+        {
             return None;
         }
         let value = organizer.param("SCHEDULE-AGENT").unwrap_or("SERVER");
@@ -1837,14 +1840,13 @@ impl FixedStart {
         let mut occupied = std::collections::HashSet::new();
         occupied.extend(end_zone.map(str::to_owned));
         for line in LineReader::from_slice(body.as_bytes()).flatten() {
-            let normalized = normalize_exchange_cn_param(line.as_str());
-            let Some(Ok(line)) = ContentLineParser::from_slice(normalized.as_bytes()).next() else {
+            let Ok(line) = content_line::parse(line.as_str()) else {
                 continue;
             };
             if line.name == "TZID" {
                 occupied.insert(unescape_text(&line.value));
             }
-            occupied.extend(line.params.get_tzid().map(str::to_owned));
+            occupied.extend(line.params.values("TZID").map(str::to_owned));
         }
         let name = (1..)
             .map(|suffix| format!("Bifrost-Fixed-{suffix}"))
@@ -2099,13 +2101,10 @@ struct BlockSpan {
     prop_lines: Vec<usize>,
 }
 
-/// Tokenize a resource into every VEVENT block using caldata's streaming
-/// content line tokenizer. caldata unfolds (stripping exactly one WSP per
-/// RFC 5545 sec 3.1, not the whole leading run the old hand-rolled
-/// unfolder ate) and splits quoted parameter values that legally contain
-/// `:`/`;`/`,` - both classes of bug the previous `split_once(':')` path
-/// had. caldata decodes RFC 6868 parameter escapes and leaves property
-/// values raw. TEXT values are unescaped when we read them into the model.
+/// Read a resource into every VEVENT block. caldata's `LineReader` unfolds
+/// (stripping exactly one WSP per RFC 5545 sec 3.1) and `content_line` splits
+/// each logical line, decoding its parameters and leaving property values
+/// raw. TEXT values are unescaped when we read them into the model.
 ///
 /// Every VEVENT is returned in document order (master first, then each
 /// recurrence override / cancellation), and each block's nested VALARMs
@@ -2120,12 +2119,8 @@ fn parse_vevents(data: &str) -> Result<Vec<VeventBlock>, IcalParseError> {
     for line in LineReader::from_slice(data.as_bytes()) {
         let line = line.map_err(|error| IcalParseError(error.to_string()))?;
         let number = line.number();
-        let normalized = normalize_exchange_cn_param(line.as_str());
-        let mut parser = ContentLineParser::from_slice(normalized.as_bytes());
-        let line = parser
-            .next()
-            .expect("one logical line produces one content line")
-            .map_err(|error| IcalParseError(error.to_string()))?;
+        let line = content_line::parse(line.as_str())
+            .map_err(|reason| IcalParseError(format!("line {number}: {reason}")))?;
         let name = line.name;
         // Inside a sub-component this VEVENT projection does not model
         // (vendor X-components exist in the wild, and VTODO/VJOURNAL can
@@ -2195,78 +2190,6 @@ fn parse_vevents(data: &str) -> Result<Vec<VeventBlock>, IcalParseError> {
         }
     }
     Ok(blocks)
-}
-
-/// Exchange sometimes emits an unquoted text-escaped CN (`CN=Doe\\, John`).
-/// RFC 5545 requires a quoted parameter value here, and caldata correctly
-/// treats an unquoted comma as a parameter-value separator, so the legacy
-/// form has to be repaired before tokenization or the display name is
-/// truncated at the comma.
-///
-/// The repair is deliberately narrow: only an unquoted CN value that
-/// actually carries an RFC 5545 *text* escape (`\,`, `\;`, `\n`) is
-/// rewritten, and the rewrite resolves those escapes here and re-encodes
-/// the result with [`escape_param`]. Confining the tolerance to this one
-/// legacy shape is what lets the CN read path stay a pure RFC 6868 decode:
-/// a CN that merely contains a literal backslash is left alone and
-/// round-trips verbatim, which a blanket `unescape_text` on every CN would
-/// silently eat. RFC 6868 defines no escape for a backslash, so verbatim is
-/// both the conformant encoding and the only one that survives a round trip.
-fn normalize_exchange_cn_param(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut index = 0;
-    let mut in_quotes = false;
-    let mut escaped = false;
-
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' if !in_quotes => escaped = !escaped,
-            b'"' if !escaped => in_quotes = !in_quotes,
-            b';' if !in_quotes && !escaped => {
-                let name_start = index + 1;
-                let mut name_end = name_start;
-                while name_end < bytes.len()
-                    && bytes[name_end] != b'='
-                    && bytes[name_end] != b';'
-                    && bytes[name_end] != b':'
-                {
-                    name_end += 1;
-                }
-                if bytes.get(name_end) == Some(&b'=')
-                    && line[name_start..name_end].eq_ignore_ascii_case("CN")
-                    && bytes.get(name_end + 1) != Some(&b'"')
-                {
-                    let value_start = name_end + 1;
-                    let mut value_end = value_start;
-                    let mut value_escaped = false;
-                    while value_end < bytes.len() {
-                        match bytes[value_end] {
-                            b'\\' => value_escaped = !value_escaped,
-                            b';' | b':' if !value_escaped => break,
-                            _ => value_escaped = false,
-                        }
-                        value_end += 1;
-                    }
-                    let value = &line[value_start..value_end];
-                    // Only a separator escape marks the value as legacy: a
-                    // bare `\` (or `\n`) in an unquoted value does not
-                    // confuse the tokenizer, so it stays verbatim.
-                    if value.contains("\\,") || value.contains("\\;") {
-                        return format!(
-                            "{}{}{}",
-                            &line[..value_start],
-                            escape_param(&unescape_text(value)),
-                            &line[value_end..]
-                        );
-                    }
-                }
-            }
-            b':' if !in_quotes && !escaped => break,
-            _ => escaped = false,
-        }
-        index += 1;
-    }
-    line.to_string()
 }
 
 /// Project each VALARM into an `EventReminder`, dropping alarms with no
@@ -2345,47 +2268,6 @@ fn datetime_specificity(prop: &Prop) -> u8 {
     }
 }
 
-/// Every parameter of a line as the tokenizer kept it, in order: its name and
-/// its values, each still in the emitter's escaped spelling (which compares
-/// as the decoded value does). caldata exposes no parameter iterator, so the
-/// list is read back from its own emitter, which writes `NAME=v1,v2;...`,
-/// quotes any value holding `;`, `:` or `,`, and escapes a quote inside one
-/// as `^'`, so a quote only ever opens or closes a value. A name runs to its
-/// first `=` (the tokenizer split it there). `None` when the text does not
-/// have that shape.
-fn param_list(params: &caldata::parser::ContentLineParams) -> Option<Vec<(String, Vec<String>)>> {
-    use caldata::generator::Emitter;
-    let text = params.generate_string();
-    let mut rest = text.as_str();
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let (name, after) = rest.split_once('=')?;
-        rest = after;
-        let mut values = Vec::new();
-        loop {
-            let value;
-            if let Some(quoted) = rest.strip_prefix('"') {
-                (value, rest) = quoted.split_once('"')?;
-            } else {
-                let end = rest.find([',', ';']).unwrap_or(rest.len());
-                (value, rest) = rest.split_at(end);
-            }
-            values.push(value.to_owned());
-            match rest.chars().next() {
-                Some(',') => rest = &rest[1..],
-                Some(';') => {
-                    rest = &rest[1..];
-                    break;
-                }
-                None => break,
-                Some(_) => return None,
-            }
-        }
-        out.push((name.to_owned(), values));
-    }
-    Some(out)
-}
-
 #[derive(Debug)]
 struct Props(Vec<Prop>);
 
@@ -2406,47 +2288,42 @@ impl Props {
 #[derive(Debug)]
 struct Prop {
     name: String,
-    params: caldata::parser::ContentLineParams,
+    params: content_line::Params,
     value: String,
 }
 
 impl Prop {
+    /// The parameter's first value, `None` when it is absent or empty: a
+    /// parameter given no value states nothing, so `DTSTART;TZID:` is a
+    /// floating time, as a line that names no zone is.
     fn param(&self, name: &str) -> Option<&str> {
-        self.params.get_param(name)
+        self.params.get(name)
     }
 
     /// Whether the line carries no parameter outside `known` (names upper
-    /// case, as the tokenizer stores them), each at most once and
+    /// case, as `content_line` stores them), each at most once and
     /// single-valued.
     fn has_only_params(&self, known: &[&str]) -> bool {
         let mut seen = Vec::new();
-        param_list(&self.params).is_some_and(|params| {
-            params.iter().all(|(name, values)| {
-                let fresh = !seen.contains(name);
-                seen.push(name.clone());
-                fresh && values.len() == 1 && known.contains(&name.as_str())
-            })
+        self.params.0.iter().all(|(name, values)| {
+            let fresh = !seen.contains(&name);
+            seen.push(name);
+            fresh && values.len() == 1 && known.contains(&name.as_str())
         })
     }
 
     /// Whether any of `names` is given more than one distinct value on this
     /// line, by repetition (`TZID=A;TZID=B`) or as a list (`TZID=A,B`): the
     /// line then has no one reading, and `param` reads only the first. The
-    /// same value restated (`TZID=A;TZID=A`) is not a conflict. A parameter
-    /// list this reader cannot take apart counts as a conflict.
+    /// same value restated (`TZID=A;TZID=A`) is not a conflict, and an empty
+    /// value states nothing to conflict with.
     fn param_conflicts(&self, names: &[&str]) -> bool {
-        let Some(params) = param_list(&self.params) else {
-            return true;
-        };
         names.iter().any(|name| {
-            let mut values = params
-                .iter()
-                .filter(|(param, _)| param == name)
-                .flat_map(|(_, values)| values);
+            let mut values = self.params.values(name).filter(|value| !value.is_empty());
             // `VALUE` is a case-insensitive grammar token; a `TZID` is a
             // name spelled exactly (a resource-local definition matches by
             // its exact spelling).
-            let same = |a: &String, b: &String| {
+            let same = |a: &str, b: &str| {
                 if *name == "VALUE" {
                     a.eq_ignore_ascii_case(b)
                 } else {
@@ -2459,7 +2336,7 @@ impl Prop {
         })
     }
 
-    /// Own a parameter value already decoded by caldata. Decoding it again
+    /// Own a parameter value, already decoded by `content_line`. Decoding it again
     /// would change literal caret sequences in saved names and could break
     /// a TZID's match against the resource's VTIMEZONE.
     fn text_param(&self, name: &str) -> Option<String> {
@@ -2809,7 +2686,7 @@ fn wire_time(prop: &Prop, zones: &vtimezone::Zones) -> Option<WireTime> {
             .map(WireTime::Date);
     }
     let value = prop.value.as_str();
-    if let Some(tzid) = prop.text_param("TZID").filter(|tzid| !tzid.is_empty()) {
+    if let Some(tzid) = prop.text_param("TZID") {
         let wall = vtimezone::local(value)?;
         return Some(match zones.lookup(&tzid) {
             vtimezone::Lookup::Unevaluable => WireTime::Unevaluable,
@@ -3220,9 +3097,21 @@ fn organizer_from_property(prop: &Prop) -> Option<EventOrganizer> {
     Some(EventOrganizer {
         address: cal_address(&prop.value)?,
         // A pure RFC 6868 decode. Legacy Exchange text escapes are resolved
-        // before tokenization by `normalize_exchange_cn_param`; applying
+        // where the line is split (`content_line`); applying
         // `unescape_text` again here would eat a literal backslash.
         name: prop.text_param("CN"),
+    })
+}
+
+/// A display name as a CN value. One ending in a backslash is quoted: bare,
+/// the `;` of the next parameter would read as Exchange's escaped `\;` and
+/// the name would swallow it, so a guest's saved answer would be lost.
+fn cn_value(field: &'static str, name: &str) -> Result<String, WriteError> {
+    let value = param_value(field, name)?;
+    Ok(if value.ends_with('\\') {
+        format!("\"{value}\"")
+    } else {
+        value
     })
 }
 
@@ -3230,7 +3119,7 @@ fn organizer_to_line(organizer: &EventOrganizer) -> Result<String, WriteError> {
     let mut line = String::from("ORGANIZER");
     if let Some(name) = &organizer.name {
         line.push_str(";CN=");
-        line.push_str(&param_value("organizer name", name)?);
+        line.push_str(&cn_value("organizer name", name)?);
     }
     push_cal_address(&mut line, "organizer address", &organizer.address)?;
     Ok(line)
@@ -3340,7 +3229,7 @@ fn attendee_to_line(attendee: &EventAttendee) -> Result<String, WriteError> {
     let mut line = String::from("ATTENDEE");
     if let Some(name) = &attendee.name {
         line.push_str(";CN=");
-        line.push_str(&param_value("attendee name", name)?);
+        line.push_str(&cn_value("attendee name", name)?);
     }
     line.push_str(ical_attendee_kind(attendee));
     line.push_str(";ROLE=");
@@ -3404,16 +3293,11 @@ fn ical_rsvp_status(status: RsvpStatus) -> &'static str {
 
 fn attendee_edit(
     raw: &str,
-    value: &str,
     stored: &EventAttendee,
     edited: &EventAttendee,
 ) -> Result<String, PatchError> {
-    let header = raw
-        .strip_suffix(value)
-        .and_then(|header| header.strip_suffix(':'))
-        .ok_or(PatchError::NoSpliceableVevent)?;
-    let (name, mut rest) = header.split_once(';').unwrap_or((header, ""));
-    let mut out = name.to_owned();
+    let header = content_line::split(raw).map_err(|_| PatchError::NoSpliceableVevent)?;
+    let mut out = header.name.to_owned();
     let role_changed = stored.role != edited.role;
     let kind_changed = stored.kind != edited.kind;
     // A legacy resource converted to a person may still request a
@@ -3430,33 +3314,18 @@ fn attendee_edit(
 
     // Preserve every unedited parameter's wire spelling. In particular, an
     // Outlook user editing a guest expects SCHEDULE-AGENT=NONE to keep server
-    // scheduling disabled for that guest.
-    while !rest.is_empty() {
-        let (key, tail) = rest.split_once('=').ok_or(PatchError::NoSpliceableVevent)?;
-        let mut quoted = false;
-        let mut value_start = true;
-        let mut escaped = false;
-        // Follow the parser's quoted-list boundaries and preserve the legacy
-        // unquoted Exchange CN spelling that its normalization accepts.
-        let legacy_cn = key.eq_ignore_ascii_case("CN") && !tail.starts_with('"');
-        let end = tail
-            .bytes()
-            .position(|byte| {
-                let delimiter = byte == b';' && !quoted && !escaped;
-                if byte == b'"' && (quoted || value_start) {
-                    quoted = !quoted;
-                }
-                value_start = byte == b',' && !quoted && !escaped;
-                escaped = legacy_cn && !quoted && !escaped && byte == b'\\';
-                delimiter
-            })
-            .unwrap_or(tail.len());
+    // scheduling disabled for that guest. A parameter without a value stays
+    // as it is too, unless it is the one edited.
+    for segment in &header.params {
+        let key = segment.key;
         // Keep an explicit room or group when only attendance changes.
         // Materialize an inferred booking before losing the legacy hint.
         let is_kind = key.eq_ignore_ascii_case("CUTYPE");
         let drop_kind = is_kind
             && (kind_changed
-                || role_changed && attendee_kind(Some(&tail[..end]), edited.role) != edited.kind);
+                || role_changed
+                    && attendee_kind(segment.values.first().map(String::as_str), edited.role)
+                        != edited.kind);
         kept_kind |= is_kind && !drop_kind;
         let drop_rsvp = set_reply.is_some() && key.eq_ignore_ascii_case("RSVP");
         if !(key.eq_ignore_ascii_case("CN") && stored.name != edited.name
@@ -3466,16 +3335,25 @@ fn attendee_edit(
             || drop_rsvp)
         {
             out.push(';');
-            out.push_str(&rest[..key.len() + 1 + end]);
+            if key.eq_ignore_ascii_case("CN") && segment.raw.ends_with('\\') {
+                // What follows it may change; see `cn_value`.
+                let names = segment
+                    .values
+                    .iter()
+                    .map(|name| cn_value("attendee name", name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                out.push_str(&format!("{key}={}", names.join(",")));
+            } else {
+                out.push_str(segment.raw);
+            }
         }
-        rest = tail.get(end + 1..).unwrap_or_default();
     }
 
     if stored.name != edited.name
         && let Some(name) = &edited.name
     {
         out.push_str(";CN=");
-        out.push_str(&param_value("attendee name", name)?);
+        out.push_str(&cn_value("attendee name", name)?);
     }
     if (kind_changed || role_changed) && !kept_kind {
         out.push_str(ical_attendee_kind(edited));
@@ -3492,7 +3370,7 @@ fn attendee_edit(
         out.push_str(ical_rsvp_status(edited.status));
     }
     out.push(':');
-    out.push_str(value);
+    out.push_str(header.value);
     Ok(out)
 }
 
@@ -3894,7 +3772,7 @@ fn push_time(
         field,
         reason: "is not a valid event time",
     })?;
-    // An empty TZID (the projection yields `Some("")` for `TZID=`) is no zone:
+    // An empty TZID in caller input is no zone:
     // `;TZID=:` is not a valid parameter, and the value must render as it does
     // for a zoneless time (a `Z` instant stays UTC).
     let zoneless;
@@ -5348,48 +5226,23 @@ mod tests {
         );
     }
 
-    /// The parameter list read back from caldata's emitter keeps quoted values
-    /// containing separators whole and counts repeats and list members.
     #[test]
-    fn param_list_reads_names_and_values_in_order() {
+    fn parameter_guards_count_repeats_and_list_members() {
         let prop = |line: &str| {
-            let line = ContentLineParser::from_slice(line.as_bytes())
-                .next()
-                .expect("one line")
-                .expect("tokenized");
+            let line = content_line::parse(line).expect("readable");
             Prop {
                 name: line.name,
                 params: line.params,
                 value: line.value,
             }
         };
-        let params = |line: &str| param_list(&prop(line).params).expect("read back");
-        let owned = |name: &str, values: &[&str]| {
-            (
-                name.to_owned(),
-                values
-                    .iter()
-                    .map(|value| (*value).to_owned())
-                    .collect::<Vec<_>>(),
-            )
-        };
-        assert_eq!(params("EXDATE:x"), Vec::new());
-        assert_eq!(
-            params("EXDATE;TZID=\"a,b\";X-Y=c,,d;TZID=e:x"),
-            [
-                owned("TZID", &["a,b"]),
-                owned("X-Y", &["c", "", "d"]),
-                owned("TZID", &["e"]),
-            ]
-        );
-        assert_eq!(
-            params("EXDATE;TZID=\"a\",\"b\":x"),
-            [owned("TZID", &["a", "b"])]
-        );
         assert!(prop("EXDATE;TZID=a;VALUE=DATE-TIME:x").has_only_params(&["TZID", "VALUE"]));
         assert!(!prop("EXDATE;TZID=a;TZID=a:x").has_only_params(&["TZID", "VALUE"]));
         assert!(!prop("EXDATE;TZID=a;TZID=a:x").param_conflicts(&["TZID"]));
         assert!(prop("EXDATE;TZID=a,b:x").param_conflicts(&["TZID"]));
+        // A parameter without a value is still one a rewrite would delete.
+        assert!(!prop("EXDATE;X-FOO:x").has_only_params(&["TZID", "VALUE"]));
+        assert!(!prop("EXDATE;TZID;TZID=a:x").param_conflicts(&["TZID"]));
     }
 
     /// A rule line the shared model has no room for (a second RRULE, an
@@ -6005,6 +5858,106 @@ mod tests {
             Some("john@example.test")
         );
         assert_eq!(event.attendees[0].status, RsvpStatus::Accepted);
+    }
+
+    /// A resource with parameters lacking a value on lines of every kind
+    /// reads as if each were given an empty one, and a patch keeps every line
+    /// it does not rewrite.
+    #[test]
+    fn parameters_without_a_value_leave_the_event_readable_and_patchable() {
+        let body = "BEGIN:VCALENDAR\r\nX-CAL;BAR;TYPE=1:x\r\n\
+            BEGIN:VTIMEZONE\r\nTZID;X:Office\r\nBEGIN:STANDARD\r\nDTSTART;TZID:16010101T000000\r\n\
+            TZOFFSETFROM;X:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n\
+            BEGIN:VEVENT\r\nUID:u1\r\nX-FOO;BAR;TYPE=1:x\r\nSUMMARY;FOO;LANGUAGE=en:Old\r\n\
+            LOCATION;FOO:https://h/?x=a:b\r\n\
+            DTSTART;X;TZID=Office:20260601T090000\r\nDTEND;TZID=Office;X:20260601T100000\r\n\
+            BEGIN:VALARM\r\nACTION;X:DISPLAY\r\nTRIGGER;X;RELATED=END:-PT5M\r\nEND:VALARM\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let event = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            body,
+        );
+        assert_eq!(event.title.as_deref(), Some("Old"));
+        assert_eq!(event.location.as_deref(), Some("https://h/?x=a:b"));
+        assert_eq!(event.start.value(), "2026-06-01T09:00:00+03:00");
+        assert_eq!(event.reminders.len(), 1);
+
+        let written = patch_to_ical(
+            &event,
+            &EventPatch {
+                title: Some(Some("New".to_string())),
+                ..EventPatch::default()
+            },
+        )
+        .expect("patched");
+        // The one SUMMARY is replaced, not joined by a second.
+        assert_eq!(
+            written,
+            body.replace("SUMMARY;FOO;LANGUAGE=en:Old\r\n", "")
+                .replace("BEGIN:VALARM", "SUMMARY:New\r\nBEGIN:VALARM")
+        );
+    }
+
+    /// A `TZID` without a value names no zone, wherever it stands: the wall
+    /// clock is floating, an override keyed the same way still finds its
+    /// series, and a line that does name a zone or an instant wins.
+    #[test]
+    fn a_tzid_without_a_value_is_no_zone() {
+        let event = |lines: &str| {
+            parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n{lines}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+        };
+        for tzid in ["TZID", "TZID="] {
+            let floating = event(&format!("DTSTART;{tzid}:20260601T090000"));
+            assert_eq!(floating.start.value(), "2026-06-01T09:00:00");
+            assert_eq!(floating.start.timezone(), None);
+            let utc = event(&format!(
+                "DTSTART;{tzid}:20260601T090000\r\nDTSTART:20260601T070000Z"
+            ));
+            assert_eq!(utc.start.value(), "2026-06-01T07:00:00Z");
+            let oslo = event(&format!(
+                "DTSTART;{tzid};TZID=Europe/Oslo:20260601T090000\r\nRRULE:FREQ=WEEKLY\r\n\
+                 EXDATE:20260608T070000Z"
+            ));
+            assert_eq!(oslo.start.timezone(), Some("Europe/Oslo"));
+            assert_eq!(oslo.recurrence.exdate, [key("2026-06-08T09:00:00")]);
+            assert!(!oslo.recurrence.incomplete);
+
+            let series = events_from_ical(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\n\
+                     BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;{tzid}:20260601T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n\
+                     BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;{tzid}:20260602T090000\r\nDTSTART:20260602T100000\r\nEND:VEVENT\r\n\
+                     END:VCALENDAR\r\n"
+                ),
+            )
+            .expect("both VEVENTs project");
+            assert_eq!(
+                series[1].recurrence.recurrence_id,
+                Some(key("2026-06-02T09:00:00"))
+            );
+        }
+    }
+
+    /// The generated zone name must not be one the resource already spells,
+    /// even behind an empty `TZID`.
+    #[test]
+    fn a_fixed_zone_name_behind_an_empty_tzid_is_reserved() {
+        let body = "X-VENDOR;TZID;TZID=Bifrost-Fixed-1:x\r\nX-VENDOR;TZID=a,Bifrost-Fixed-2:x\r\n";
+        let offset = Offset::from_seconds(19_800).expect("offset");
+        let fixed = FixedStart::allocate(offset, body, &vtimezone::Zones::of(body), None);
+        assert_eq!(fixed.name, "Bifrost-Fixed-3");
     }
 
     #[test]
@@ -7520,6 +7473,60 @@ mod tests {
         assert!(unfolded.contains(";X-CUSTOM=\"a;b:c,d\";"), "{unfolded}");
     }
 
+    /// An answer is written beside parameters without a value, which stay,
+    /// and an organizer line whose `SCHEDULE-AGENT` lost its value sends
+    /// nothing.
+    #[test]
+    fn rsvp_keeps_parameters_without_a_value() {
+        let answered = |attendee: &str| {
+            let current = parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &format!(
+                    "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n\
+                     ORGANIZER;SCHEDULE-AGENT:mailto:boss@example.test\r\n\
+                     {attendee}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            );
+            assert!(rsvp_agent(&current).is_none());
+            let patch = rsvp_patch(&current, RsvpStatus::Accepted, 0);
+            let body = patch_to_ical(&current, &patch).expect("write RSVP");
+            let read = parse_event(
+                "/cal/one.ics".to_string(),
+                CalendarId("/cal/".to_string()),
+                None,
+                &body,
+            );
+            assert_eq!(read.attendees[0].status, RsvpStatus::Accepted, "{body}");
+            assert_eq!(read.attendees[0].name, current.attendees[0].name, "{body}");
+            body.replace("\r\n ", "")
+        };
+        for (stored, written) in [
+            (
+                "ATTENDEE;X;PARTSTAT=DECLINED;;RSVP:mailto:a@example.test",
+                "ATTENDEE;X;;RSVP;PARTSTAT=ACCEPTED:mailto:a@example.test",
+            ),
+            (
+                "ATTENDEE;PARTSTAT;X:mailto:a@example.test",
+                "ATTENDEE;X;PARTSTAT=ACCEPTED:mailto:a@example.test",
+            ),
+            // A bare trailing backslash would escape the added separator.
+            (
+                "ATTENDEE;X;CN=A\\:mailto:a@example.test",
+                "ATTENDEE;X;CN=\"A\\\";PARTSTAT=ACCEPTED:mailto:a@example.test",
+            ),
+            (
+                "ATTENDEE;CN=Doe\\, John\\:mailto:a@example.test",
+                "ATTENDEE;CN=\"Doe, John\\\";PARTSTAT=ACCEPTED:mailto:a@example.test",
+            ),
+        ] {
+            let body = answered(stored);
+            assert!(body.contains(&format!("\r\n{written}\r\n")), "{body}");
+        }
+        assert_eq!(cn_value("name", "Ada\\"), Ok("\"Ada\\\"".to_string()));
+    }
+
     #[test]
     fn attendee_kind_survives_copy_and_role_edit() {
         let current = parse_event(
@@ -8425,13 +8432,13 @@ mod tests {
         assert_eq!(result, Err(PatchError::NoSpliceableVevent));
     }
 
-    /// The writer reads a property name exactly as caldata does, untrimmed.
-    /// `SUMMARY :Odd` is a property named `SUMMARY ` to caldata, so the
+    /// The writer reads a property name exactly as the projection does, untrimmed.
+    /// `SUMMARY :Odd` is a property named `SUMMARY ` to both, so the
     /// projection never read it as the title and a title patch must not touch
     /// it. The writer used to trim names and deleted it along with the real
     /// `SUMMARY`, destroying a line the model never held.
     #[test]
-    fn a_title_patch_leaves_a_property_caldata_does_not_call_summary() {
+    fn a_title_patch_leaves_a_property_not_called_summary() {
         let current = parse_event(
             "/cal/one.ics".to_string(),
             CalendarId("/cal/".to_string()),
@@ -9122,8 +9129,8 @@ mod tests {
         assert!(!body.contains("DTEND"), "{body}");
     }
 
-    /// An empty TZID projects from `TZID=` and is no zone; writing it back
-    /// would emit the invalid `;TZID=:`.
+    /// An empty TZID in caller input is no zone; writing it would emit the
+    /// invalid `;TZID=:`.
     #[test]
     fn an_empty_timezone_writes_no_tzid_parameter() {
         let mut event = writable_create();

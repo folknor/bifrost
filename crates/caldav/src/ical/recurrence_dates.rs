@@ -6,7 +6,7 @@
 //! from the caller's clock to the written DTSTART's, the RFC 5545 duration
 //! split) live in `bifrost_types::calendar::recurrence_dates`, which every
 //! provider shares. What stays here is the CalDAV side: the line's parameters
-//! off the caldata tokenizer, and `TZID` resolution through the resource's
+//! off `super::content_line`, and `TZID` resolution through the resource's
 //! zone context (`super::vtimezone::Zones`: its own VTIMEZONE, else the tz
 //! database through the Windows alias table), the context `DTSTART` is read
 //! by. A line's clock is named by its TZID exactly as spelled, as the series

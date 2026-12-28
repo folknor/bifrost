@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use caldata::{ContentLineParser, LineReader};
+use caldata::LineReader;
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, civil};
 
@@ -284,12 +284,9 @@ pub(super) fn definitions(body: &str) -> HashMap<String, Definition> {
         let Ok(line) = line else {
             return HashMap::new();
         };
-        // The same Exchange CN repair the VEVENT reader applies; a line that
-        // still will not tokenize says nothing about a zone outside a
+        // A line that cannot be split says nothing about a zone outside a
         // VTIMEZONE and makes the component it sits in unevaluable.
-        let normalized = super::normalize_exchange_cn_param(line.as_str());
-        let mut parser = ContentLineParser::from_slice(normalized.as_bytes());
-        let Some(Ok(line)) = parser.next() else {
+        let Ok(line) = super::content_line::parse(line.as_str()) else {
             if let Some(component) = component.as_mut() {
                 component.broken = true;
             }

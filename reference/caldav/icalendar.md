@@ -9,20 +9,34 @@ patch and reply writers. The account doors that call them are on
 
 ## Reading a resource
 
-Parsing uses `caldata`'s streaming `ContentLineParser`: RFC 5545 unfolding
-that strips exactly one fold WSP, and quoted-parameter splitting that
-tolerates `:`, `;` and `,` inside quoted values. Values are stored raw; TEXT
-fields (summary, description, location) are unescaped at read time in one
-left-to-right scan. A bare CR inside a value is one logical line to caldata
-and stays in the value. Parameter values are decoded once by caldata (RFC
-6868); caldata exposes no parameter iterator, so the parameter list is read
-back from its emitter (`param_list`).
+`caldata`'s `LineReader` unfolds the body, stripping exactly one fold WSP.
+`ical/content_line.rs` splits each logical line into name, parameters and
+value, and every reader and the attendee writer split through it, so they
+agree on where a parameter ends. Quoted parameter values may hold `:`, `;`
+and `,`. Values are stored raw; TEXT fields (summary, description, location)
+are unescaped at read time in one left-to-right scan. A bare CR inside a
+value is one logical line to caldata and stays in the value. Parameter values
+are decoded once (RFC 6868), in order, with repeats and list members kept.
 
-Tokenizing rather than using caldata's typed builder means strict singleton
-enforcement never fails ingest: a duplicate DTSTART is resolved by a
-precedence picker (VALUE=DATE, then TZID, then UTC, then floating). A
-genuinely malformed body (unterminated quoted parameter, missing name or
-value, invalid UTF-8) is an error:
+A parameter without a value (`X-FOO;BAR;TYPE=1:x`) reads as that parameter
+with an empty one, on any line: an Outlook user expects the meeting to show
+whatever a vendor put on one of its lines. No line is skipped, so a patch
+still finds and replaces the property, and a guard against deleting unknown
+parameters still sees it. An empty value states nothing:
+
+- **`TZID`** names no zone, so the time is floating or the instant its `Z`
+  gives, on bounds, recurrence values, `RECURRENCE-ID` and observances
+  alike. **`VALUE`** is absent. A stated value of the same parameter wins
+  over an empty one.
+- **`SCHEDULE-AGENT`** is the exception: an RSVP is refused rather than sent
+  as if the agent were the default, since the lost value may be `NONE`.
+
+Not using caldata's typed builder means strict singleton enforcement never
+fails ingest: a duplicate DTSTART is resolved by a precedence picker
+(VALUE=DATE, then TZID, then UTC, then floating). A line whose boundaries
+cannot be established (unterminated quoted parameter, missing name or value,
+a quote in the name of a parameter without a value, invalid UTF-8) is an
+error for the resource:
 
 - **Listing and search lanes**: the resource goes to `Page::failed_ids`.
 - **Single-resource paths** (`event_get`, `event_update`, `event_rsvp`
@@ -234,15 +248,16 @@ and `ReplyError::Write` carry it) mapped by `write_error` to a local
 `Request(Malformed)`: a create sends nothing, an update has read but not
 written. `create_to_ical` builds the VEVENT before the VTIMEZONE blocks, so a
 refused zone is named by its parameter field ("start timezone"). An empty
-TZID (`TZID=` projects as `Some("")`) is no zone and writes no parameter.
+TZID is no zone and writes no parameter.
 
 Projection and fixed-zone label reservation both use decoded parameter
 values, so literal caret sequences in a TZID match the resource's own
-VTIMEZONE. The one legacy tolerance is `normalize_exchange_cn_param`: an
-unquoted `CN=Doe\, John` with a genuine `\,` or `\;` escape, which caldata
-would split at the comma, is resolved and re-encoded before tokenization. A
+VTIMEZONE. The one legacy escape read is Exchange's (`legacy_cn_end`): an
+unquoted `CN=Doe\, John` with a genuine `\,` or `\;` escape, which the
+grammar would split at the comma, is one TEXT-unescaped name. An unquoted
 display name that really contains `\,` is read as Exchange's escaping; the two
-are indistinguishable on the wire.
+are indistinguishable on the wire. So the writer quotes a CN ending in a
+backslash (`cn_value`), or the next parameter's `;` would read as escaped.
 
 The RECUR writer validates `EventRecurrence::parsed_rule()` against the shared
 RFC 5545 grammar and refuses malformed text as a request fault. Valid rules
@@ -443,7 +458,7 @@ body for the name is kept as is.
 
 ### RDATE and EXDATE values
 
-`ical/recurrence_dates.rs` keeps the caldata parameters and TZID lookup over
+`ical/recurrence_dates.rs` keeps the line parameters and TZID lookup over
 the value rules in bifrost-types `calendar::recurrence_dates`, which
 bifrost-google shares. `EventRecurrence.rdate` and `exdate` are typed keys on
 the series clock (see
