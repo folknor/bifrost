@@ -18,9 +18,13 @@ use std::borrow::Cow;
 
 mod component;
 mod entries;
+mod jobs;
 mod name;
+mod note;
 
-use entries::{Groups, LineIds, ListEdit, Listed, Preference, edit_list, read_row};
+use entries::{Groups, LineIds, ListEdit, Listed, Preference, edit_list, emptied, read_row};
+use jobs::{Jobs, edit_organizations};
+use note::edit_note;
 
 /// Projection failed because the resource body contains a malformed
 /// content line. The caller degrades a single bad `.vcf` to a per-resource
@@ -260,7 +264,13 @@ pub(crate) fn vcard_from_create(
     Ok(lines.out)
 }
 
-/// Apply `patch` to the source card, rewriting only the patched properties.
+/// Apply `patch` to the source card, rewriting only what it changes. `None`
+/// when that is nothing.
+///
+/// A form sends whole contacts back, so a field in the patch is no edit by
+/// itself: each is compared with what the card shows. A user who corrected a
+/// phone number expects the rest of the contact to stay as it is in every
+/// client.
 ///
 /// UID is not a patchable property, so it passes through verbatim with the
 /// other unmodeled lines - including older locally-created values ending in
@@ -270,37 +280,47 @@ pub(crate) fn vcard_from_patch(
     current: &ContactCard,
     source: &str,
     patch: &ContactPatch,
-) -> Result<String, VCardWriteError> {
+) -> Result<Option<String>, VCardWriteError> {
     // Freshly emitted lines are written in the dialect the preserved VERSION
     // line keeps declaring.
     let version = detect_version(source);
     let groups = logical_line_groups(source).collect::<Vec<_>>();
 
-    // A patch that repeats the name the card shows renames nothing. Consumers
-    // send whole contacts back, and a user who edited a phone number expects
-    // the name, its parts and its translations to stay.
     let rename = patch
         .display_name
         .as_ref()
         .map(|name| written_name(name.as_deref()))
-        .filter(|name| name.is_empty() || current.display_name.as_deref() != Some(*name));
+        .filter(|name| {
+            if name.is_empty() {
+                // A name in the card can be one the contact does not show.
+                groups.iter().any(|group| holds_name(group, version))
+            } else {
+                current.display_name.as_deref() != Some(*name)
+            }
+        });
     let structured_name = rename.and_then(|new| {
         let lines = groups
             .iter()
             .filter(|group| !group.nested && property_is(&group.logical, "N"))
-            .filter_map(|group| split_content_line(&group.logical).ok())
-            .map(|mut line| {
-                line.encoded_backslash_is_literal =
-                    line.is_quoted_printable() && version == VCardVersion::V21;
-                line
-            })
+            .filter_map(|group| read_line(&group.logical, version))
             .collect::<Vec<_>>();
         name::rewrite(&lines, current.display_name.as_deref(), new, version)
     });
+    // A clear is an edit whatever the card shows, since it also removes a
+    // photo the reader could not decode.
+    let photo_url = patch
+        .photo_url
+        .as_ref()
+        .filter(|url| url.is_none() || **url != current.photo_url);
+    let photo = patch
+        .photo
+        .as_ref()
+        .filter(|photo| photo.is_none() || photo.as_ref() != current.photo.photo());
 
     let owner = entries::owner(&current.id.0);
     let mut companions = Groups::new(&groups);
-    let lists = [
+    // In the order the new lines are written.
+    let edits = [
         edit_list(
             &groups,
             owner,
@@ -315,6 +335,7 @@ pub(crate) fn vcard_from_patch(
             version,
             &mut companions,
         )?,
+        edit_organizations(&groups, owner, patch.organizations.as_deref(), version)?,
         edit_list(
             &groups,
             owner,
@@ -322,67 +343,8 @@ pub(crate) fn vcard_from_patch(
             version,
             &mut companions,
         )?,
+        edit_note(&groups, patch.notes.as_ref().map(Option::as_deref), version)?,
     ];
-    let replaced = |index: usize| {
-        lists
-            .iter()
-            .flatten()
-            .any(|list: &ListEdit| list.replaced.contains(&index))
-    };
-    let goes = groups
-        .iter()
-        .enumerate()
-        .map(|(index, group)| replaced(index) || companions.drops(group))
-        .collect::<Vec<_>>();
-
-    let mut preserved: Vec<LineGroup<'_>> = Vec::new();
-    let mut insert_at = None;
-    let mut agent_at = None;
-    let mut agent_open = false;
-    let mut saw_fn = false;
-    for (group, goes) in groups.into_iter().zip(goes) {
-        agent_open = group.depth > 0;
-        // The card of an assistant belongs to someone else: a user who edits
-        // the contact's phones does not expect the assistant's to go.
-        if group.nested {
-            preserved.push(group);
-            continue;
-        }
-        if group.anchors_agent {
-            agent_at = Some(preserved.len());
-        }
-        let head = group.logical.as_ref();
-        let property = property_name(head);
-        if property.as_deref() == Some("END") {
-            insert_at = Some(preserved.len());
-        }
-        if property.as_deref() == Some("FN") {
-            saw_fn = true;
-        }
-        let replace_photo = (patch.photo_url.is_some() || patch.photo.is_some())
-            && property.as_deref() == Some("PHOTO")
-            && should_replace_photo(&group, patch);
-        let replace_name = match property.as_deref() {
-            // SORT-STRING spells the old name for sorting. Without it a client
-            // sorts by N.
-            Some("FN" | "SORT-STRING") => rename.is_some(),
-            Some("N") => structured_name.is_some(),
-            _ => false,
-        };
-        if goes
-            || replace_photo
-            || replace_name
-            || should_replace_property(property.as_deref(), patch)
-        {
-            continue;
-        }
-        preserved.push(group);
-    }
-    // An assistant's card that never ends takes in every line after it, so
-    // with no END of its own the contact's new lines go ahead of it.
-    if insert_at.is_none() && agent_open {
-        insert_at = agent_at;
-    }
 
     let mut replacement = LineWriter::new(version);
     if let Some(new) = rename {
@@ -390,45 +352,112 @@ pub(crate) fn vcard_from_patch(
         if let Some(parts) = &structured_name {
             name::append(&mut replacement, parts)?;
         }
-    } else if !saw_fn && version != VCardVersion::V21 {
+    }
+    for edit in edits.iter().flatten() {
+        replacement.out.push_str(&edit.out);
+    }
+    append_photo(&mut replacement, photo_url.and_then(Option::as_deref))?;
+    append_inline_photo(&mut replacement, photo.and_then(Option::as_ref))?;
+
+    let replaced = |index: usize| {
+        edits
+            .iter()
+            .flatten()
+            .any(|edit: &ListEdit| edit.replaced.contains(&index))
+    };
+    let mut goes = groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| {
+            // The card of an assistant belongs to someone else: a user who
+            // edits the contact's phones does not expect the assistant's to
+            // go.
+            !group.nested
+                && (replaced(index)
+                    || match property_name(&group.logical).as_deref() {
+                        // SORT-STRING spells the old name for sorting. Without
+                        // it a client sorts by N.
+                        Some("FN" | "SORT-STRING") => rename.is_some(),
+                        Some("N") => structured_name.is_some(),
+                        Some("PHOTO") => {
+                            should_replace_photo(group, photo_url.is_some(), photo.is_some())
+                        }
+                        _ => false,
+                    })
+        })
+        .collect::<Vec<_>>();
+    if replacement.out.is_empty() && !goes.contains(&true) {
+        return Ok(None);
+    }
+    let emptied = emptied(&groups, &goes, &replacement.out);
+    for (group, goes) in groups.iter().zip(&mut goes) {
+        *goes |= companions.drops(group, &emptied);
+    }
+
+    let has_fn = groups
+        .iter()
+        .any(|group| !group.nested && property_is(&group.logical, "FN"));
+    if rename.is_none() && !has_fn && version != VCardVersion::V21 {
         // vCard 3.0 and 4.0 require FN (2.1 does not), so one is synthesized from the name the server's
         // card projects (its N). That name is the server's data, not the
         // caller's, so a control character in it must not fail the caller's
         // edit: the derived FN drops exactly the controls TEXT cannot carry,
         // and the N line itself is preserved verbatim.
         let derived = current.display_name.as_deref().map(writable_text);
-        append_fn(&mut replacement, derived.as_deref())?;
+        let mut name = LineWriter::new(version);
+        append_fn(&mut name, derived.as_deref())?;
+        replacement.out.insert_str(0, &name.out);
     }
-    let [emails, phones, addresses] =
-        lists.map(|list| list.map(|list| list.out).unwrap_or_default());
-    replacement.out.push_str(&emails);
-    replacement.out.push_str(&phones);
-    append_organization_lines(&mut replacement, patch)?;
-    replacement.out.push_str(&addresses);
-    append_scalar_lines(&mut replacement, patch)?;
 
     // Re-emit preserved lines verbatim (including their original fold
     // continuations), so a long unmodeled folded line round-trips byte for
     // byte.
-    let replacement = replacement.out;
+    let at = insertion_point(&groups);
     let mut out = String::new();
-    let mut at = insert_at.unwrap_or(preserved.len());
-    // A preserved note that ends in an unfinished soft break would absorb the
-    // first new line, so the edit would vanish on the next read. Only the last
-    // property can be in that state; any earlier one has a continuation.
-    if at > 0 && preserved[at - 1].dangling {
-        at -= 1;
-    }
-    for (index, group) in preserved.iter().enumerate() {
+    for (index, (group, goes)) in groups.iter().zip(goes).enumerate() {
         if index == at {
-            out.push_str(&replacement);
+            out.push_str(&replacement.out);
         }
-        group.push_verbatim(&mut out);
+        if !goes {
+            group.push_verbatim(&mut out);
+        }
     }
-    if at >= preserved.len() {
-        out.push_str(&replacement);
+    if at == groups.len() {
+        out.push_str(&replacement.out);
     }
-    Ok(out)
+    // An update made twice writes the same lines over themselves.
+    Ok((out != source).then_some(out))
+}
+
+/// The index of the line that new lines go ahead of: the END of the card.
+fn insertion_point(groups: &[LineGroup<'_>]) -> usize {
+    let own = |name: &str| {
+        groups
+            .iter()
+            .rposition(|group| !group.nested && property_is(&group.logical, name))
+    };
+    let at = own("END")
+        .or_else(|| {
+            // An assistant's card that never ends takes in every line after
+            // it, so with no END of its own the contact's new lines go ahead
+            // of it.
+            let open = groups.last().is_some_and(|group| group.depth > 0);
+            open.then(|| {
+                groups
+                    .iter()
+                    .rposition(|group| !group.nested && group.anchors_agent)
+            })
+            .flatten()
+        })
+        .unwrap_or(groups.len());
+    // A note that ends in an unfinished soft break would absorb the first new
+    // line, so the edit would vanish on the next read. Only the last property
+    // can be in that state, and one ahead of an assistant's card, which stays;
+    // any other has a continuation.
+    match at.checked_sub(1) {
+        Some(before) if groups[before].dangling => before,
+        _ => at,
+    }
 }
 
 /// Refuse, before the card is fetched, every patched value the writer cannot
@@ -438,8 +467,9 @@ pub(crate) fn vcard_from_patch(
 /// parameter is the card's own, and a rewritten N or ADR holds what is checked
 /// here plus server text made writable. So the check is the writer itself, run
 /// against no card for every version, and cannot drift from what the splice
-/// would refuse. The exception is a preference that a derived line holds
-/// (`entries::edit_list`).
+/// would refuse. The exceptions are about derived lines, which only the card
+/// has: a preference one holds, a note that is one, and organizations that
+/// keep two of them apart.
 pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
     for version in [VCardVersion::V21, VCardVersion::V3, VCardVersion::V4] {
         let mut lines = LineWriter::new(version);
@@ -448,35 +478,14 @@ pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
         }
         append_list(&mut lines, patch.emails.as_deref())?;
         append_list(&mut lines, patch.phones.as_deref())?;
-        append_organization_lines(&mut lines, patch)?;
+        append_organizations(&mut lines, patch.organizations.as_deref())?;
         append_list(&mut lines, patch.addresses.as_deref())?;
-        append_scalar_lines(&mut lines, patch)?;
-    }
-    Ok(())
-}
-
-fn append_organization_lines(
-    lines: &mut LineWriter,
-    patch: &ContactPatch,
-) -> Result<(), VCardWriteError> {
-    if let Some(organizations) = &patch.organizations {
-        append_organizations(lines, organizations)?;
-    }
-    Ok(())
-}
-
-fn append_scalar_lines(
-    lines: &mut LineWriter,
-    patch: &ContactPatch,
-) -> Result<(), VCardWriteError> {
-    if let Some(notes) = &patch.notes {
-        append_notes(lines, notes.as_deref())?;
-    }
-    if let Some(photo_url) = &patch.photo_url {
-        append_photo(lines, photo_url.as_deref())?;
-    }
-    if let Some(photo) = &patch.photo {
-        append_inline_photo(lines, photo.as_ref())?;
+        append_notes(&mut lines, patch.notes.as_ref().and_then(Option::as_deref))?;
+        append_photo(
+            &mut lines,
+            patch.photo_url.as_ref().and_then(Option::as_deref),
+        )?;
+        append_inline_photo(&mut lines, patch.photo.as_ref().and_then(Option::as_ref))?;
     }
     Ok(())
 }
@@ -691,7 +700,7 @@ fn append_contact_fields(
     append_fn(lines, contact.display_name.as_deref())?;
     append_list(lines, Some(&contact.emails))?;
     append_list(lines, Some(&contact.phones))?;
-    append_organizations(lines, &contact.organizations)?;
+    append_organizations(lines, Some(&contact.organizations))?;
     append_list(lines, Some(&contact.addresses))?;
     append_notes(lines, contact.notes.as_deref())?;
     append_photo(lines, contact.photo_url.as_deref())
@@ -699,6 +708,21 @@ fn append_contact_fields(
 
 fn append_fn(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VCardWriteError> {
     lines.text("FN", "display name", &[written_name(display_name)])
+}
+
+/// Whether the line holds a name, or something to sort one by, that clearing
+/// the name removes.
+fn holds_name(group: &LineGroup<'_>, version: VCardVersion) -> bool {
+    !group.nested
+        && read_line(&group.logical, version).is_some_and(|line| {
+            let texts = match line.name.as_str() {
+                "FN" | "SORT-STRING" => vec![line.text(&line.value)],
+                "N" => split_components(&line),
+                _ => return false,
+            };
+            line.param("SORT-AS").next().is_some()
+                || texts.iter().any(|text| !text.trim().is_empty())
+        })
 }
 
 /// The display name as it is written. A name of spaces shows as nothing, so it
@@ -749,32 +773,10 @@ fn append_phone(
 
 fn append_organizations(
     lines: &mut LineWriter,
-    organizations: &[ContactOrganization],
+    organizations: Option<&[ContactOrganization]>,
 ) -> Result<(), VCardWriteError> {
-    let mut follows_titleless_org = false;
-    for organization in organizations {
-        // ORG is a structured (`;`-delimited) value; the model carries only a
-        // single name, but encoding it as components rather than escaping the
-        // separators preserves any `;`-bearing org name a caller round-trips
-        // from a parse (where components are rejoined with `;`).
-        let components = organization.name.split(';').collect::<Vec<_>>();
-        // A title-only organization (the shape a standalone TITLE line parses
-        // into) emits no ORG line: a bare `ORG:` would invent an empty
-        // organization the card never had.
-        if !organization.name.is_empty() {
-            lines.text("ORG", "organization name", &components)?;
-            follows_titleless_org = organization.title.is_none();
-        }
-        if let Some(title) = organization.title.as_deref() {
-            // A group distinguishes a standalone TITLE from the first title
-            // of the preceding organization when that organization has none.
-            let head = if organization.name.is_empty() && follows_titleless_org {
-                "standalone.TITLE"
-            } else {
-                "TITLE"
-            };
-            lines.text(head, "organization title", &[title])?;
-        }
+    if let Some(edit) = edit_organizations(&[], "", organizations, lines.version)? {
+        lines.out.push_str(&edit.out);
     }
     Ok(())
 }
@@ -815,8 +817,8 @@ fn append_address(
 }
 
 fn append_notes(lines: &mut LineWriter, notes: Option<&str>) -> Result<(), VCardWriteError> {
-    if let Some(notes) = notes {
-        lines.text("NOTE", "notes", &[notes])?;
+    if let Some(edit) = edit_note(&[], Some(notes), lines.version)? {
+        lines.out.push_str(&edit.out);
     }
     Ok(())
 }
@@ -1123,26 +1125,15 @@ fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
         .then(|| &value[scheme.len()..])
 }
 
-fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool {
-    match property {
-        Some("ORG" | "TITLE") => patch.organizations.is_some(),
-        Some("NOTE") => patch.notes.is_some(),
-        _ => false,
-    }
-}
-
-fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
+fn should_replace_photo(group: &LineGroup<'_>, url: bool, inline: bool) -> bool {
     let Ok(content) = split_content_line(&group.logical) else {
         return false;
     };
-    if content.name != "PHOTO" {
-        return false;
-    }
     match photo_lane(&content.value, &content.params) {
-        PhotoLane::Url(_) => patch.photo_url.is_some(),
+        PhotoLane::Url(_) => url,
         // A user clearing or replacing a picture expects the old PHOTO
         // line to go away even when its bytes cannot be identified or read.
-        PhotoLane::Other => patch.photo.is_some(),
+        PhotoLane::Other => inline,
     }
 }
 
@@ -1195,7 +1186,7 @@ fn parse_vcard_for(
         photo_url: None,
         photo: ContactPhotoState::Absent,
     };
-    let mut current_org: Option<(usize, Option<String>)> = None;
+    let mut jobs = Jobs::default();
     let mut structured_name: Option<String> = None;
     let mut email_preferences = Vec::new();
     let mut phone_preferences = Vec::new();
@@ -1208,7 +1199,7 @@ fn parse_vcard_for(
     // a read took the value from. An assistant's card inside this one is not
     // the contact's data, and an unreadable line in it does not hide the
     // contact.
-    for group in logical_line_groups(data) {
+    for (index, group) in logical_line_groups(data).enumerate() {
         let line = group.logical.as_ref();
         if group.nested || line.is_empty() {
             continue;
@@ -1243,53 +1234,17 @@ fn parse_vcard_for(
                 }
             }
             "ORG" => {
-                current_org = None;
-                if value.is_empty() {
-                    continue;
-                }
                 let components = split_components(&content);
-                let org_group = line_group_prefix(line).map(str::to_owned);
-                current_org = Some((parsed.organizations.len(), org_group));
-                parsed.organizations.push(ContactOrganization {
-                    id: None,
-                    // Preserve the ORG `;`-structure: join non-empty components
-                    // with `;` so the original unit/department layering can be
-                    // reconstructed on re-serialize, rather than flattening to a
-                    // space-joined blob.
-                    name: components
-                        .iter()
-                        .filter_map(|part| (!part.is_empty()).then_some(part.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                    title: None,
-                });
-                parsed.organization_components.push(components);
+                if components.iter().any(|part| !part.is_empty()) {
+                    parsed.organization_components.push(components);
+                }
+                jobs.read(index, line, &content);
             }
-            "TITLE" if !value.is_empty() => {
-                if directory && parsed.first_title.is_none() {
-                    parsed.first_title = Some(value.clone());
+            "TITLE" => {
+                if directory && parsed.first_title.is_none() && !value.is_empty() {
+                    parsed.first_title = Some(value);
                 }
-                let title_group = line_group_prefix(line);
-                if let Some((index, org_group)) = &current_org
-                    && parsed.organizations[*index].title.is_none()
-                    && match (org_group.as_deref(), title_group) {
-                        (Some(org_group), Some(title_group)) => {
-                            org_group.eq_ignore_ascii_case(title_group)
-                        }
-                        (None, None) => true,
-                        _ => false,
-                    }
-                {
-                    parsed.organizations[*index].title = Some(value);
-                } else {
-                    // Keep unmatched and additional job titles separately so
-                    // editing a contact preserves each title.
-                    parsed.organizations.push(ContactOrganization {
-                        id: None,
-                        name: String::new(),
-                        title: Some(value),
-                    });
-                }
+                jobs.read(index, line, &content);
             }
             "ADR" => {
                 let address: Option<ContactAddress> = read_row(line, &content, &mut address_ids);
@@ -1321,6 +1276,7 @@ fn parse_vcard_for(
         }
     }
 
+    parsed.organizations = jobs.organizations(owner);
     if parsed.display_name.is_none() {
         parsed.display_name = structured_name.filter(|name| !name.is_empty());
     }
@@ -1539,6 +1495,13 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
         value: value.to_string(),
         encoded_backslash_is_literal: false,
     })
+}
+
+/// A line of a `version` card, or `None` for one that will not parse.
+fn read_line(logical: &str, version: VCardVersion) -> Option<ContentLine> {
+    let mut line = split_content_line(logical).ok()?;
+    line.encoded_backslash_is_literal = line.is_quoted_printable() && version == VCardVersion::V21;
+    Some(line)
 }
 
 fn address_from_adr(
@@ -2123,8 +2086,11 @@ mod tests {
         super::vcard_from_create(contact, uid).expect("writable contact")
     }
 
+    /// The source when the patch changes nothing.
     fn vcard_from_patch(current: &ContactCard, source: &str, patch: &ContactPatch) -> String {
-        super::vcard_from_patch(current, source, patch).expect("writable patch")
+        super::vcard_from_patch(current, source, patch)
+            .expect("writable patch")
+            .unwrap_or_else(|| source.to_string())
     }
 
     /// Test shim: the production projector is fallible (malformed bodies
@@ -2670,7 +2636,7 @@ mod tests {
         assert_eq!(contact.organizations[0].name, "Acme;R&D;Lab");
 
         let mut lines = LineWriter::new(VCardVersion::V4);
-        append_organizations(&mut lines, &contact.organizations).expect("writable");
+        append_organizations(&mut lines, Some(&contact.organizations)).expect("writable");
         assert_eq!(lines.out, "ORG:Acme;R&D;Lab\r\n");
     }
 
@@ -3056,7 +3022,8 @@ mod tests {
                 ..ContactPatch::default()
             },
         )
-        .expect("a server-sourced name does not fail the edit");
+        .expect("a server-sourced name does not fail the edit")
+        .expect("changed");
         assert!(written.contains("FN:AdaMarie Smith"), "{written}");
         assert!(written.contains("N:Smith;Ada\u{b}Marie;;;"), "{written}");
     }
@@ -3483,7 +3450,7 @@ mod tests {
     }
 
     /// A 3.0 binary PHOTO carrying a parameterised MEDIATYPE reads it in
-    /// preference to the TYPE hint, and an explicit re-save writes it as a
+    /// preference to the TYPE hint, and a copy to another card writes it as a
     /// data: URI instead of refusing it.
     #[test]
     fn v3_binary_parameterised_mediatype_round_trips() {
@@ -3491,6 +3458,8 @@ mod tests {
         let current = parse_contact("/ab/1.vcf".to_string(), None, None, source);
         let photo = current.photo.photo().expect("inline photo").clone();
         assert_eq!(photo.media_type.as_deref(), Some("image/png;profile=x"));
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD\r\n";
+        let current = parse_contact("/ab/2.vcf".to_string(), None, None, source);
         let updated = vcard_from_patch(
             &current,
             source,
@@ -3995,7 +3964,9 @@ mod tests {
         let mut addresses = reread.addresses;
         assert!(addresses[0].id.take().is_some());
         assert_eq!(addresses, [address]);
-        assert_eq!(reread.organizations, organizations);
+        let mut reread = reread.organizations;
+        assert!(reread[0].id.take().is_some());
+        assert_eq!(reread, organizations);
     }
 
     /// Every wrap position reads back whole, no line exceeds the budget, and

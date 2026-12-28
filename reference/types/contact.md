@@ -69,9 +69,8 @@ To edit a contact, change the rows a read returned and send the whole list
 back. Rows built without ids are all new, so the entries they replace lose
 their hidden details. `ContactCreate` ignores ids.
 
-JMAP, Google and the CardDAV email, phone and address lists use the ids. Graph
-rows and CardDAV organizations have none. The shared rules, for every provider
-that has them:
+JMAP, Google and CardDAV use the ids. Graph rows have none. The shared rules,
+for every provider that has them:
 
 - **An unchanged list writes nothing.** JMAP and Google keep no order, so the
   order alone is no change there. Equal rows whose ids changed places are an

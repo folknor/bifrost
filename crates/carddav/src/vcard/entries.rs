@@ -18,8 +18,8 @@ use super::component::{Component, append as append_components, components};
 use super::{
     ContentLine, LineGroup, LineWriter, VCardVersion, VCardWriteError, address_from_adr,
     append_address, append_email, append_phone, has_type_primary, is_bare_uri, line_group_prefix,
-    mark_lowest_preference_primary, preference_ordinal, property_is, split_components,
-    split_content_line, type_from_params, type_param, writable_text,
+    logical_line_groups, mark_lowest_preference_primary, preference_ordinal, property_is,
+    read_line, split_components, type_from_params, type_param, writable_text,
 };
 
 /// What names a card among others. Servers spell one href in several ways, and
@@ -38,17 +38,15 @@ impl<'a> LineIds<'a> {
 
     fn mint(&mut self, logical: &str, line: &ContentLine) -> ContactEntryId {
         let id = self.0.mint(logical);
-        // The value is made of other properties, and "clients MUST NOT update
-        // the property" (RFC 9554 section 4.4).
-        if line
-            .param("DERIVED")
-            .any(|value| value.eq_ignore_ascii_case("true"))
-        {
-            id.read_only()
-        } else {
-            id
-        }
+        if is_derived(line) { id.read_only() } else { id }
     }
+}
+
+/// The value is made of other properties, and "clients MUST NOT update the
+/// property" (RFC 9554 section 4.4).
+pub(super) fn is_derived(line: &ContentLine) -> bool {
+    line.param("DERIVED")
+        .any(|value| value.eq_ignore_ascii_case("true"))
 }
 
 /// How a line states its preference.
@@ -141,9 +139,18 @@ pub(super) struct Head<'a> {
     added: String,
 }
 
-impl Head<'_> {
+impl<'a> Head<'a> {
+    /// A head that adds no parameter.
+    pub(super) fn new(name: String, kept: Vec<(&'a str, &'a str)>) -> Self {
+        Self {
+            name,
+            kept,
+            added: String::new(),
+        }
+    }
+
     /// Without the parameters named, which described the old value.
-    fn without(&self, stale: &[&str]) -> String {
+    pub(super) fn without(&self, stale: &[&str]) -> String {
         let mut head = self.name.clone();
         for (name, raw) in &self.kept {
             if !stale.contains(name) {
@@ -155,9 +162,9 @@ impl Head<'_> {
     }
 }
 
-const ENCODING: [&str; 2] = ["ENCODING", "CHARSET"];
+pub(super) const ENCODING: [&str; 2] = ["ENCODING", "CHARSET"];
 
-fn rewrite_text(
+pub(super) fn rewrite_text(
     field: &'static str,
     (old, new): (&str, &str),
     line: &ContentLine,
@@ -429,8 +436,6 @@ pub(super) struct Groups {
     members: HashMap<String, usize>,
     /// The groups with a country code.
     coded: HashSet<String>,
-    /// The groups that lost a line to the edit.
-    touched: HashSet<String>,
     unlabelled: HashSet<String>,
     without_country: HashSet<String>,
 }
@@ -456,7 +461,6 @@ impl Groups {
         Self {
             members,
             coded,
-            touched: HashSet::new(),
             unlabelled: HashSet::new(),
             without_country: HashSet::new(),
         }
@@ -467,11 +471,11 @@ impl Groups {
         if let Some(count) = self.members.get_mut(name) {
             *count = count.saturating_sub(1);
         }
-        self.touched.insert(name.to_string());
     }
 
-    /// Whether the edit leaves the line with nothing to be about.
-    pub(super) fn drops(&self, group: &LineGroup<'_>) -> bool {
+    /// Whether the edit leaves the line with nothing to be about. `emptied`
+    /// are the groups that lost their last line to it.
+    pub(super) fn drops(&self, group: &LineGroup<'_>, emptied: &HashSet<String>) -> bool {
         let line = &group.logical;
         if group.nested || !is_companion(line) {
             return false;
@@ -479,14 +483,34 @@ impl Groups {
         let Some(name) = line_group_prefix(line).map(str::to_ascii_lowercase) else {
             return false;
         };
-        let empty = self.touched.contains(&name) && self.members.get(&name) == Some(&0);
-        empty
+        emptied.contains(&name)
             || if property_is(line, "X-ABLABEL") {
                 self.unlabelled.contains(&name)
             } else {
                 self.without_country.contains(&name)
             }
     }
+}
+
+/// The groups that had a line, and have none after the lines that go (`goes`)
+/// are replaced with `written`. Every property counts, whoever edits it.
+pub(super) fn emptied(groups: &[LineGroup<'_>], goes: &[bool], written: &str) -> HashSet<String> {
+    let name = |group: &LineGroup<'_>| {
+        (!group.nested && !is_companion(&group.logical))
+            .then(|| line_group_prefix(&group.logical).map(str::to_ascii_lowercase))
+            .flatten()
+    };
+    let mut emptied = HashSet::new();
+    let mut left = logical_line_groups(written)
+        .filter_map(|group| name(&group))
+        .collect::<HashSet<_>>();
+    for (group, goes) in groups.iter().zip(goes) {
+        if let Some(name) = name(group) {
+            if *goes { &mut emptied } else { &mut left }.insert(name);
+        }
+    }
+    emptied.retain(|name| !left.contains(name));
+    emptied
 }
 
 /// What a submitted list does to the card.
@@ -523,9 +547,7 @@ pub(super) fn edit_list<'a, T: Listed>(
         .enumerate()
         .filter(|(_, group)| !group.nested && property_is(&group.logical, T::PROPERTY))
         .filter_map(|(index, group)| {
-            let mut line = split_content_line(&group.logical).ok()?;
-            line.encoded_backslash_is_literal =
-                line.is_quoted_printable() && version == VCardVersion::V21;
+            let line = read_line(&group.logical, version)?;
             let shown = read_row(&group.logical, &line, &mut ids)?;
             Some(Row {
                 index,
@@ -765,7 +787,9 @@ mod tests {
             addresses: Some(form.addresses.clone()),
             ..ContactPatch::default()
         };
-        let written = vcard_from_patch(&current, &source, &patch).expect("writable");
+        let written = vcard_from_patch(&current, &source, &patch)
+            .expect("writable")
+            .unwrap_or_else(|| source.clone());
         let mut again = read(&written);
         for card in [&mut form, &mut again] {
             card.emails.iter_mut().for_each(|row| row.id = None);
@@ -1052,7 +1076,9 @@ mod tests {
         let mut changed = current.phones[0].clone();
         changed.value = "3".into();
         changed.is_primary = false;
-        let written = vcard_from_patch(&current, source, &patch(vec![changed])).expect("written");
+        let written = vcard_from_patch(&current, source, &patch(vec![changed]))
+            .expect("written")
+            .expect("changed");
         assert!(
             written.contains("TEL;DERIVED=true;PREF=1:1\r\nTEL:3\r\n"),
             "{written}"

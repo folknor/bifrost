@@ -218,6 +218,12 @@ error is returned.
 - **`contact_update`**: fetches, applies `ContactPatch` and PUTs under the
   shared precondition rules
   ([dav-core/writes.md](dav-core/writes.md#validators-and-preconditions)).
+  Every field is compared with what the card shows, so a form that sends the
+  whole contact back edits only what the user changed. An update that changes
+  nothing sends no PUT, and beside a move it is a move-only patch. A caller
+  version is then answered by the strong tag of the GET: another tag is
+  `ConcurrencyConflict`, and a weak or missing one, which RFC 6352 section
+  6.3.2.3 doesn't allow, is `Unsupported`.
   Capabilities advertise `MutationConcurrency::ExpectedVersion` for it and
   `contact_delete_if_version`. Another address book relocates through
   [dav-core/writes.md "Relocation"](dav-core/writes.md#relocation); since the
@@ -386,7 +392,7 @@ client.
   a value. The prefix stays on its own entry. The `X-ABLabel` line goes when
   the user sets another label, because those clients show it in place of TYPE,
   and `X-ABADR` goes when the country changes. Both go with the last line of
-  their group. If a relabelled entry shares its group, it leaves the group, and
+  their group, whichever properties the group held. If a relabelled entry shares its group, it leaves the group, and
   so does an address whose new country the code doesn't fit while it still fits
   another address there.
 - **Preference**: the lowest valid v4 ordinal within each EMAIL, TEL or ADR
@@ -404,13 +410,39 @@ client.
   or containing the reserved `PREF`, is refused with `LabelUnsupported`. Both
   are `UnsupportedReason::DataRepresentation`, so a user can correct the
   fields without losing address text or changing the preferred entry.
-- **ORG and TITLE**: the first non-empty TITLE in the same group as the
-  current ORG (ungrouped lines share a default group) fills that
+- **ORG and TITLE** (`vcard/jobs.rs`): the first non-empty TITLE in the same
+  group as the current ORG (ungrouped lines share a default group) fills that
   organization's title. Other titles become organizations with empty names,
-  so each job title survives an edit; the writer emits them as TITLE lines,
-  adding a group when one follows a named organization with no title. ORG's `;` structure
-  is preserved, but `ContactOrganization.name` joins components, so the writer
-  cannot tell a literal semicolon from a separator.
+  so each job title survives an edit. An ORG without any text shows nothing.
+  - **Edits** follow the shared list rule, with an id made from both lines. A
+    changed list is written ahead of END in the submitted order, after any
+    read-only row, and each of the two lines on its own: one whose text is
+    unchanged is written byte for byte, and a changed one keeps its group and
+    the parameters that still fit. `SORT-AS` spells the old name and goes, and
+    so do `ENCODING` and `CHARSET`, and on a TITLE that was a URI and is no
+    longer one `VALUE` and `MEDIATYPE`. A
+    line the row gains takes the group only.
+  - **A title that would join the organization before it** changes its group:
+    a grouped one loses it, and an ungrouped one gets `standalone`, or
+    `standalone2` and so on when other properties use that name.
+  - **Components**: `ContactOrganization.name` joins the non-empty components
+    with `;`, so the writer can't tell a literal semicolon from a separator,
+    and an edit of a name is best effort. Components still there at either end
+    of the new name keep their place, and their wire text as under Renaming.
+    Between them, as many
+    texts as before are corrections in place, and otherwise each text becomes
+    a component, in the empty ones first. A department doesn't become the
+    company because the company was removed.
+  - **`DERIVED`** on either line makes the row read-only. An edit that would
+    make two such lines read as one job is refused.
+- **NOTE** (`vcard/note.rs`): the last line with text is the note shown, and an
+  edit changes or removes that line alone, keeping its group and the
+  parameters that still fit, as on a TITLE.
+  A clear can therefore bring up an earlier note, as on JMAP: the user did not
+  ask to lose a note they never saw. Line breaks compare as LF. A `DERIVED`
+  note stays: a new text is written after it, and a clear is refused, as is a
+  new text when the note is cut off at the end of the card and nothing can
+  follow it.
 - **N**: the create path writes the whole display name as the family part
   (N is mandatory in 3.0). A display name can be a company, a department or a
   person in any name order, so it is never split into guessed parts.
@@ -419,7 +451,8 @@ client.
   change is the shared rule
   ([types/contact.md "Renaming a contact"](types/contact.md#renaming-a-contact)),
   with these additions:
-  - A blank name clears every component.
+  - A blank name clears every component. If no name line holds any text
+    or `SORT-AS`, it changes nothing.
   - The name the card already shows leaves every name line, translations
     included.
   - An empty or missing N stays when the card had a display name, because
@@ -434,8 +467,8 @@ client.
   carry.
 - **PHOTO**: both inline forms are read; the last decodable value wins and
   malformed ones are ignored. A `photo` patch replaces or clears the inline
-  form, a `photo_url` patch the URI form; untouched PHOTO lines keep their
-  parameters and folding. Reads report `ContactPhotoState`: `Absent` when no
+  form, a `photo_url` patch the URI form; the value the card shows changes
+  nothing, and untouched PHOTO lines keep their parameters and folding. Reads report `ContactPhotoState`: `Absent` when no
   PHOTO holds inline data (a URI-only PHOTO is `photo_url`), `Present` for the
   last decodable one, `Unavailable` when a PHOTO was neither a URL nor
   decodable and none was. The two lanes are external URI and inline bytes, and
@@ -507,10 +540,11 @@ reader still unescapes a PHOTO URI, which is lossless because a valid URI has a 
 the field, which `write_error` maps to a local `Request(Malformed)`. An
 update refuses before its GET: `check_patch` runs the same patch writers
 against no card, for every version, since no encoder refusal depends on the
-card's version, group prefixes or N. The FN the writer synthesizes for a 3.0 or
+card's version, group prefixes or N. Only the refusals about `DERIVED` lines
+come after it. The FN the writer synthesizes for a 3.0 or
 4.0 card that has none comes from the server's N, not from the caller, so it drops the
 controls TEXT cannot carry instead of failing the edit; the N line is kept
-verbatim there. A move whose patch changes no content renders no body at all.
+verbatim there. An update that changes nothing synthesizes none.
 
 ## Address book sync
 

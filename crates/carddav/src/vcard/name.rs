@@ -137,7 +137,8 @@ mod tests {
                 ..ContactPatch::default()
             },
         )
-        .expect("a rename does not fail on the server's name");
+        .expect("a rename does not fail on the server's name")
+        .unwrap_or_else(|| source.clone());
         let reread = contact_from_vcard("/ab/1.vcf".into(), None, None, &written).unwrap();
         assert_eq!(
             reread.display_name.as_deref(),
@@ -320,6 +321,37 @@ mod tests {
                 assert!(rename(version, "FN:Jane\r\nSORT-STRING:J", new).is_empty());
             }
         }
+    }
+
+    /// A nameless contact stays as it is when a form sends its blank name back.
+    #[test]
+    fn a_blank_name_changes_no_card_without_one() {
+        for body in ["FN:\r\nN:;;;;", "N:;", "FN:  ", "TEL:1"] {
+            let source = format!("BEGIN:VCARD\r\nVERSION:3.0\r\n{body}\r\nEND:VCARD\r\n");
+            let current = contact_from_vcard("/ab/1.vcf".into(), None, None, &source).unwrap();
+            for name in [None, Some(String::new()), Some("  ".to_string())] {
+                let patch = ContactPatch {
+                    display_name: Some(name),
+                    ..ContactPatch::default()
+                };
+                assert_eq!(vcard_from_patch(&current, &source, &patch), Ok(None));
+            }
+        }
+    }
+
+    /// FN is one text, so its semicolons are part of a name.
+    #[test]
+    fn a_name_of_separators_is_cleared() {
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:;\r\nEND:VCARD\r\n";
+        let current = contact_from_vcard("/ab/1.vcf".into(), None, None, source).unwrap();
+        let patch = ContactPatch {
+            display_name: Some(None),
+            ..ContactPatch::default()
+        };
+        assert_eq!(
+            vcard_from_patch(&current, source, &patch),
+            Ok(Some(source.replace("FN:;", "FN:")))
+        );
     }
 
     /// Kept components read back as they were from the N line itself, whatever

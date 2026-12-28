@@ -1097,6 +1097,7 @@ mod tests {
                                 etag,
                             )
                         }),
+                        notes: Some(Some("New".into())),
                         ..Default::default()
                     },
                 )
@@ -1123,6 +1124,99 @@ mod tests {
                     "\"fresh\""
                 })
             );
+        }
+    }
+
+    /// A form sends every field back. One nobody edited writes nothing, in
+    /// place or beside a move, and still answers the caller's version.
+    #[tokio::test]
+    async fn an_unedited_form_writes_nothing() {
+        use bifrost_types::account::Account as _;
+
+        // LF line endings, no FN and a hidden second note: a rewrite of any
+        // of it would show.
+        let body = "BEGIN:VCARD\nVERSION:3.0\nN:Lovelace;Ada;;;\nEMAIL:a@x\nTEL:1\n\
+            item1.ORG;LANGUAGE=en:Acme;;Unit\nitem1.TITLE:Lead\nADR:;;Main;Oslo;;;\n\
+            NOTE:one\nNOTE:two\nPHOTO;ENCODING=b;TYPE=JPEG:AQID\n\
+            PHOTO;VALUE=uri;X-A=1:https://x.test/a.jpg\nEND:VCARD\n";
+        let home = "https://dav.example.test/books/home/";
+        let conflict = bifrost_types::AccountErrorKind::ConcurrencyConflict;
+        let unsupported =
+            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactUpdate);
+        for (tag, expected, move_to, outcome) in [
+            (Some("\"a\""), None, None, Ok("GET")),
+            (None, None, None, Ok("GET")),
+            (Some("\"a\""), Some("a"), None, Ok("GET")),
+            (Some("\"b\""), Some("a"), None, Err(&conflict)),
+            (Some("W/\"a\""), Some("a"), None, Err(&unsupported)),
+            (None, Some("a"), None, Err(&unsupported)),
+            (Some("\"a\""), None, Some(home), Ok("GET MOVE")),
+        ] {
+            let mut headers = HeaderMap::new();
+            if let Some(tag) = tag {
+                headers.insert("etag", http::header::HeaderValue::from_static(tag));
+            }
+            let url = "https://dav.example.test/books/work/one.vcf";
+            let response = |status, headers, body: &str| DavResponse {
+                retry_after: None,
+                status,
+                headers,
+                body: body.to_string(),
+                url: bifrost_dav_core::DavHref::parse(url).expect("test DAV URL"),
+            };
+            let script = dav_script(
+                std::iter::once(response(StatusCode::OK, headers, body))
+                    .chain(move_to.map(|_| response(StatusCode::CREATED, HeaderMap::new(), ""))),
+            );
+            let client = Arc::new(CardDavClient::with_account_net(
+                "https://dav.example.test",
+                scripted_dav_net(&script),
+            ));
+            let account = crate::account::CardDavAccount::for_tests(
+                client,
+                "https://dav.example.test/books/work/",
+            );
+            let shown = crate::vcard::contact_from_vcard(url.into(), None, None, body)
+                .expect("the card reads");
+            let result = account
+                .contact_update(
+                    bifrost_types::ContactId(url.into()),
+                    bifrost_types::ContactPatch {
+                        address_book_id: move_to
+                            .map(|book: &str| bifrost_types::AddressBookId(book.into())),
+                        expected_version: expected.map(|tag: &str| {
+                            bifrost_types::ServerVersion::etag(
+                                bifrost_types::Protocol::CardDav,
+                                bifrost_types::ObjectType::Contact,
+                                tag,
+                            )
+                        }),
+                        display_name: Some(shown.display_name),
+                        emails: Some(shown.emails),
+                        phones: Some(shown.phones),
+                        organizations: Some(shown.organizations),
+                        addresses: Some(shown.addresses),
+                        notes: Some(shown.notes),
+                        photo_url: Some(shown.photo_url),
+                        photo: Some(shown.photo.photo().cloned()),
+                    },
+                )
+                .await;
+            let methods = transcripts(&script)
+                .iter()
+                .map(|request| request.method.as_str().to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            match outcome {
+                Ok(expected) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    assert_eq!(methods, expected);
+                }
+                Err(kind) => {
+                    assert_eq!(result.unwrap_err().kind(), kind);
+                    assert_eq!(methods, "GET");
+                }
+            }
         }
     }
 
@@ -2431,6 +2525,10 @@ mod tests {
                     .expect("test DAV URL"),
             },
         ]);
+        let restated = bifrost_types::ContactPatch {
+            notes: Some(Some("New".into())),
+            ..patch_to("https://dav.example.test/books/work/")
+        };
         let client = Arc::new(CardDavClient::with_account_net(
             "https://dav.example.test",
             scripted_dav_net(&script),
@@ -2440,7 +2538,7 @@ mod tests {
             "https://dav.example.test/books/work/",
         );
         let updated = account
-            .contact_update(contact(), patch_to("https://dav.example.test/books/work/"))
+            .contact_update(contact(), restated)
             .await
             .expect("restating the current address book is not a move");
         assert_eq!(updated.id(), Some(&contact()));

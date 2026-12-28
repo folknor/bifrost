@@ -922,16 +922,22 @@ impl Account for CardDavAccount {
                 &raw.data,
             )
             .map_err(|error| project_error(AccountOperation::ContactUpdate, &error))?;
-            // A body is rendered only when it will be written: a move-only
-            // patch writes none, so the server's card cannot fail a render
-            // nobody needs.
-            let render = || {
-                vcard_from_patch(&current, &raw.data, &patch)
-                    .map_err(|error| write_error(AccountOperation::ContactUpdate, error))
-            };
+            // What the patch says is compared with the card, since a form
+            // sends every field back. Comparing the bodies instead would not
+            // do: the writer re-emits line endings, so an unchanged card can
+            // differ from the fetched one.
+            let content = vcard_from_patch(&current, &raw.data, &patch)
+                .map_err(|error| write_error(AccountOperation::ContactUpdate, error))?;
             let url = client.resolve_url(&contact.0);
             let Some(target_addressbook) = relocation else {
-                let data = render()?;
+                let Some(data) = content else {
+                    // Saving a form nobody edited leaves the server's card,
+                    // its version and its other clients alone.
+                    if let Some(expected) = expected_etag {
+                        verify_unwritten_version(expected, current.version.as_ref())?;
+                    }
+                    return Ok(bifrost_types::ContactUpdated::identified(contact));
+                };
                 return client
                     .put_vcard(
                         &url,
@@ -955,14 +961,10 @@ impl Account for CardDavAccount {
                     // contact.
                     .map(|_| bifrost_types::ContactUpdated::identified(contact));
             };
-            // A content patch riding along with the move needs a write of its
-            // own; a move-only patch does not, and must not be charged a
-            // partial-failure verdict for a leg it never needed.
-            let content = if patch_changes_content(&patch) {
-                Some(render()?)
-            } else {
-                None
-            };
+            // An edit riding along with the move needs a write of its own. A
+            // move whose fields say what the card already shows does not, and
+            // must not be charged a partial-failure verdict for a leg it never
+            // needed.
             let source = RelocationSource {
                 url: &url,
                 etag: current
@@ -1325,25 +1327,33 @@ impl Account for CardDavAccount {
     }
 }
 
-/// Whether the patch changes anything other than which collection the contact
-/// lives in.
-///
-/// Derived by zeroing the relocation field and comparing against an empty
-/// patch, rather than enumerating the content fields: a field added to
-/// `ContactPatch` is then covered automatically, where a hand-listed check
-/// would silently stop noticing it.
-///
-/// Comparing SERIALIZED bytes is not equivalent and was tried first. The vCard
-/// writer re-emits line endings, so a move-only patch compares unequal to the
-/// fetched body and earns a redundant write plus the partial-failure verdict
-/// that rides on it.
-fn patch_changes_content(patch: &ContactPatch) -> bool {
-    let content = ContactPatch {
-        address_book_id: None,
-        expected_version: None,
-        ..patch.clone()
-    };
-    content != ContactPatch::default()
+/// Answer a caller's version for an update that writes nothing, so that no
+/// request carries it as a precondition. The read that showed there is nothing
+/// to write has to be of that version: another read, or a write of the same
+/// text, could speak for a different one. RFC 6352 section 6.3.2.3 requires a
+/// strong entity tag on every GET of a card; on a server that sends none the
+/// guard cannot be kept, and the caller is told so.
+fn verify_unwritten_version(
+    expected: &str,
+    read: Option<&bifrost_types::ServerVersion>,
+) -> Result<(), AccountError> {
+    use bifrost_types::EntityTag;
+
+    let operation = AccountOperation::ContactUpdate;
+    match read.and_then(bifrost_types::ServerVersion::entity_tag) {
+        Some(tag @ EntityTag::Strong(_)) => {
+            if tag.clone().normalized() == EntityTag::parse(expected).normalized() {
+                Ok(())
+            } else {
+                Err(bifrost_dav_core::changed_elsewhere_error(
+                    operation,
+                    "the contact changed since the version the caller read",
+                    bifrost_dav_core::DavProtocol::CardDav,
+                ))
+            }
+        }
+        _ => Err(unsupported_error(operation)),
+    }
 }
 
 fn contact_addressbook_url(client: &CardDavClient, contact: &ContactId) -> Option<String> {
