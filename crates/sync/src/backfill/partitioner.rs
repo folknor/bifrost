@@ -4,7 +4,7 @@
 //! `InventoryPartitioning` facts into the `InventoryPartition` list the
 //! runner requests, with no intermediate representation:
 //! - `time_windows`: newest-first, exponentially-widening time windows
-//!   ending in an open-ended tail.
+//!   open at both ends of time.
 //! - `uid_windows`: newest-first half-open UID windows of one UIDVALIDITY
 //!   epoch, walking from the advertised maximum UID down to 1.
 //! - `page_windows`: forward page-count windows over a positionally
@@ -41,41 +41,38 @@ pub fn default_time_boundaries() -> Vec<Duration> {
     ]
 }
 
-/// Plan newest-first time windows ending at `now`, one per boundary plus a
-/// final window open at its lower end. Windows chain back to back: each
-/// window's `from` is the next window's `to`.
+/// Plan newest-first time windows that together cover all time: one per
+/// boundary, measured back from `now`, plus a final window. Windows chain
+/// back to back: each window's `from` is the next window's `to`. The newest
+/// window has no upper edge and the oldest no lower one.
 ///
-/// Server clock skew is expressed by shifting `now` before calling; there
-/// is no separate skew parameter because skew only ever moved the anchor.
+/// `now` therefore only places the cuts. A wrong local clock makes windows
+/// larger or smaller and never leaves an object outside the plan, and an
+/// object dated in the future is in the newest window. For an inventory that
+/// ends at an instant, give the newest window that upper edge yourself with
+/// `TimeWindow::new`.
+///
 /// Window edges are whole seconds, the resolution `TimeWindow` carries.
-/// A boundary that runs off the start of the representable range leaves
-/// that window open at its lower end.
+/// A boundary that runs off the start of the representable range ends the
+/// plan with a window open at its lower end.
 ///
 /// # Panics
 /// If `boundaries` is not ascending, a window would be reversed.
 #[must_use]
 pub fn time_windows(boundaries: &[Duration], now: Timestamp) -> Vec<InventoryPartition> {
     let mut partitions = Vec::with_capacity(boundaries.len() + 1);
-    let mut prev_to = now;
-    for boundary in boundaries {
-        let from = SignedDuration::try_from(*boundary)
-            .ok()
-            .and_then(|d| now.checked_sub(d).ok())
-            .unwrap_or(Timestamp::MIN);
-        partitions.push(time_window(from, prev_to));
-        prev_to = from;
+    let mut to = None;
+    let cuts = boundaries.iter().map_while(|boundary| {
+        let back = SignedDuration::try_from(*boundary).ok()?;
+        Some(now.checked_sub(back).ok()?.as_second())
+    });
+    for from in cuts.map(Some).chain([None]) {
+        partitions.push(InventoryPartition::Time(
+            TimeWindow::new(from, to).expect("time boundaries must be ascending"),
+        ));
+        to = from;
     }
-    partitions.push(time_window(Timestamp::MIN, prev_to));
     partitions
-}
-
-/// Only the LOWER edge is open at the minimum instant; an upper edge that
-/// reached it stays a concrete bound, as it always has.
-fn time_window(from: Timestamp, to: Timestamp) -> InventoryPartition {
-    let from = (from != Timestamp::MIN).then(|| from.as_second());
-    InventoryPartition::Time(
-        TimeWindow::new(from, Some(to.as_second())).expect("time boundaries must be ascending"),
-    )
 }
 
 /// Plan newest-first half-open UID windows `[from, to)` of `chunk` UIDs
@@ -307,7 +304,7 @@ mod tests {
         let InventoryPartition::Time(first) = &plan[0] else {
             panic!("expected time partitions");
         };
-        assert_eq!(first.to(), Some(now().as_second()));
+        assert_eq!(first.to(), None, "the newest window is open above");
         for window in plan.windows(2) {
             let (InventoryPartition::Time(newer), InventoryPartition::Time(older)) =
                 (&window[0], &window[1])
@@ -327,20 +324,15 @@ mod tests {
     }
 
     #[test]
-    fn a_saturated_boundary_opens_only_the_lower_edge() {
-        let plan = time_windows(&[Duration::MAX, Duration::MAX], now());
+    fn a_boundary_before_all_time_ends_the_plan() {
+        let window = |from, to| InventoryPartition::Time(TimeWindow::new(from, to).unwrap());
+        let day = Duration::from_secs(86_400);
+        let cut = Some(now().as_second() - 86_400);
         assert_eq!(
-            plan,
-            vec![
-                InventoryPartition::Time(TimeWindow::new(None, Some(now().as_second())).unwrap()),
-                InventoryPartition::Time(
-                    TimeWindow::new(None, Some(Timestamp::MIN.as_second())).unwrap()
-                ),
-                InventoryPartition::Time(
-                    TimeWindow::new(None, Some(Timestamp::MIN.as_second())).unwrap()
-                ),
-            ]
+            time_windows(&[day, Duration::MAX, Duration::MAX], now()),
+            vec![window(cut, None), window(None, cut)]
         );
+        assert_eq!(time_windows(&[], now()), vec![window(None, None)]);
     }
 
     #[test]

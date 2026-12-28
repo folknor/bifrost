@@ -58,6 +58,8 @@ pub(crate) struct StubAccount {
     /// Records the `(keyword, value)` of the last `set_keyword` call so
     /// flag-convenience dispatch (e.g. `mark_mdn_sent`) can be observed.
     pub(crate) last_set_keyword: std::sync::Mutex<Option<(String, bool)>>,
+    /// The one clock reading `server_clocks` yields.
+    pub(crate) clock: Option<bifrost_types::ServerClockReading>,
 }
 
 /// Sentinel ObjectId an `inventory_stream` / `changes_stream`
@@ -78,6 +80,7 @@ impl StubAccount {
             describe_called: AtomicBool::new(false),
             last_set_keyword: std::sync::Mutex::new(None),
             directory_call: std::sync::Mutex::new(None),
+            clock: None,
         }
     }
 
@@ -95,6 +98,7 @@ impl StubAccount {
             describe_called: AtomicBool::new(false),
             last_set_keyword: std::sync::Mutex::new(None),
             directory_call: std::sync::Mutex::new(None),
+            clock: None,
         }
     }
 }
@@ -175,6 +179,11 @@ impl Account for StubAccount {
     fn set_priority(&self, _priority: Priority) {}
 
     fn set_bandwidth_cap(&self, _bps: Option<bifrost_types::BandwidthCap>) {}
+
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        let reading = self.clock.clone()?;
+        Some(Box::pin(stream::iter([reading])))
+    }
 
     fn describe_cursor(&self, _cursor: &ChangeCursor) -> CursorDescriptor {
         self.describe_called.store(true, Ordering::SeqCst);

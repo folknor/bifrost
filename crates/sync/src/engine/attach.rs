@@ -1020,6 +1020,25 @@ impl SyncEngine {
             )),
         );
 
+        let (clock_health_tx, _) = watch::channel(crate::ClockHealth::default());
+        let clock = crate::clock::ClockWorker {
+            current: Arc::clone(&current),
+            generation: account_generation_rx.clone(),
+            delivery: Arc::clone(&delivery),
+            subscriber_notify: Arc::clone(&subscriber_notify),
+            shutdown: shutdown.clone(),
+            health: clock_health_tx.clone(),
+            skew_warn: self.config.clock.skew_warn,
+        };
+        spawn(
+            crate::engine::context::WorkerRole::ClockAdvisory,
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::ClockAdvisory,
+                clock.run(),
+            )),
+        );
+
         // Spawn the multiplexer.
         let multiplexer_cancel = shutdown.child_token();
         let mux = Multiplexer {
@@ -1124,6 +1143,7 @@ impl SyncEngine {
             deferred_schema_reset,
             scope_tokens: Arc::clone(&scope_tokens),
             push_health_tx,
+            clock_health_tx,
             multiplexer: MultiplexerHandle {
                 cancel: multiplexer_cancel,
             },

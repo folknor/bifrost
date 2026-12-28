@@ -277,6 +277,11 @@ impl DavDispatch {
         self.net.set_bandwidth_cap(bps);
     }
 
+    /// The account's `server_clocks` door.
+    pub fn server_clocks(&self) -> bifrost_types::AccountStream<bifrost_types::ServerClockReading> {
+        self.net.server_clocks()
+    }
+
     /// Start a request the caller will finish with its own headers and body.
     #[must_use]
     pub fn request(&self, method: Method, url: &str) -> DavRequest {

@@ -487,6 +487,7 @@ impl Net {
             meter,
             policy,
             priority: Mutex::new(priority),
+            server_clocks: crate::server_clock::ServerClocks::new(),
         })
     }
 
@@ -656,6 +657,7 @@ pub(crate) struct AccountNetInner {
     pub(crate) priority: Mutex<Priority>,
     /// Shared per-id payload admission, independent of handle registration.
     pub(crate) bandwidth_budget: BandwidthBudget,
+    pub(crate) server_clocks: crate::server_clock::ServerClocks,
 }
 
 enum Registration<'a> {
@@ -1130,6 +1132,15 @@ impl AccountNet {
             .priority
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clock readings of the servers that answered this account, retained
+    /// ones first: `Account::server_clocks` for an account that owns this
+    /// handle. Clones share the readings, and so does every open over one
+    /// supplied `AccountNet`. The stream does not keep the handle alive and
+    /// ends with its last clone.
+    pub fn server_clocks(&self) -> bifrost_types::AccountStream<bifrost_types::ServerClockReading> {
+        self.inner.server_clocks.subscribe()
     }
 
     /// The account this handle is scoped to.

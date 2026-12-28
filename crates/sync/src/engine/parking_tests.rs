@@ -196,6 +196,7 @@ impl Harness {
                 lanes: Vec::new(),
             })
             .0,
+            clock_health_tx: watch::channel(crate::ClockHealth::default()).0,
             multiplexer: MultiplexerHandle {
                 cancel: CancellationToken::new(),
             },

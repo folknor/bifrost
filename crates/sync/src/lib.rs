@@ -24,6 +24,7 @@
 pub mod backfill;
 mod backoff;
 pub mod cancel;
+mod clock;
 mod consumer;
 pub mod control;
 pub mod cursor;
@@ -89,8 +90,8 @@ pub use repair::{DEFAULT_REPAIR_BUDGET, RepairResolution, run_repair_pass};
 // Engine configuration knobs.
 pub use scheduler::{BudgetGate, ConcurrencyBudget, Scheduler, WorkKind};
 pub use types::{
-    BackfillConfig, EngineConfig, Incarnation, MultiplexerConfig, MutationConfig, PushConfig,
-    SchedulerConfig,
+    BackfillConfig, ClockConfig, EngineConfig, Incarnation, MultiplexerConfig, MutationConfig,
+    PushConfig, SchedulerConfig,
 };
 
 // Engine-side control implementation, exposed so tests / consumers
@@ -114,3 +115,5 @@ pub use delivery::{ChangesReceiver, EventScope, MultiplexerEvent};
 pub use engine::supervisor::{ReopenRequest, ReopenSender, Stamp};
 
 pub use push::health::{PushHealth, PushLaneHealth, PushLaneState};
+
+pub use clock::{ClockHealth, ClockState, ServerClockHealth};

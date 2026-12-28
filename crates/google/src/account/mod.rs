@@ -500,6 +500,10 @@ impl Account for GoogleAccount {
         self.client.account_net().set_bandwidth_cap(bps);
     }
 
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        Some(self.client.account_net().server_clocks())
+    }
+
     fn describe_cursor(&self, cursor: &ChangeCursor) -> CursorDescriptor {
         let valid =
             decode_gmail_state_for_profile(&cursor.server_state, &self.profile.email_address)

@@ -68,24 +68,25 @@ fn page_count_plan_walks_in_order() {
     );
 }
 
-/// Server clock skew is applied by shifting the planning instant: every
-/// bounded edge moves by exactly the skew, and the open tail stays open.
+/// A wrong local clock moves the cuts and leaves nothing out: an object dated
+/// long after the planning instant is still in exactly one window.
 #[test]
-fn a_shifted_now_shifts_every_bounded_edge() {
-    let skew = jiff::SignedDuration::from_hours(1); // server one hour ahead
-    let no_skew = time_windows(&default_time_boundaries(), fixed_now());
-    let with_skew = time_windows(
-        &default_time_boundaries(),
-        fixed_now().checked_add(skew).unwrap(),
-    );
-    assert_eq!(no_skew.len(), with_skew.len());
-    for (lhs, rhs) in no_skew.iter().zip(with_skew.iter()) {
-        let (lhs, rhs) = (time(lhs), time(rhs));
-        assert_eq!(rhs.to().unwrap() - lhs.to().unwrap(), 3600);
-        match (lhs.from(), rhs.from()) {
-            (Some(f0), Some(f1)) => assert_eq!(f1 - f0, 3600),
-            (None, None) => {}
-            other => panic!("open edges must stay open: {other:?}"),
+fn a_wrong_clock_leaves_no_object_outside_the_plan() {
+    let right = fixed_now().as_second();
+    for error in [-400 * 86_400, -3600, 0, 3600, 400 * 86_400] {
+        let now = Timestamp::from_second(right + error).unwrap();
+        let plan = time_windows(&default_time_boundaries(), now);
+        for dated in [0, right - 1, right, right + 60, right + 10 * 365 * 86_400] {
+            let holding = plan.iter().filter(|window| {
+                let window = time(window);
+                window.from().is_none_or(|from| from <= dated)
+                    && window.to().is_none_or(|to| dated < to)
+            });
+            assert_eq!(
+                holding.count(),
+                1,
+                "clock off by {error}, object at {dated}"
+            );
         }
     }
 }

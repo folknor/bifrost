@@ -412,6 +412,7 @@ pub struct ChangesLane {
 pub struct LifecycleLane {
     pub scope_lifecycle_stream: Option<ScopeLifecycleStreamHook>,
     pub scope_wakes: Option<tokio::sync::broadcast::Sender<CursorScope>>,
+    pub server_clocks: Option<tokio::sync::broadcast::Sender<bifrost_types::ServerClockReading>>,
     pub viewed_scopes: Mutex<Vec<Vec<CursorScope>>>,
     pub close: Option<CloseHook>,
 }
@@ -1136,6 +1137,14 @@ impl Account for StubAccount {
             return stalled(items, gate, probe.as_ref());
         }
         Box::pin(stream::iter(items))
+    }
+
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        let receiver = self.lanes.lifecycle.server_clocks.as_ref()?.subscribe();
+        Some(Box::pin(stream::unfold(receiver, |mut receiver| async {
+            let reading = receiver.recv().await.ok()?;
+            Some((reading, receiver))
+        })))
     }
 
     fn scope_wakes(&self) -> Option<AccountStream<CursorScope>> {

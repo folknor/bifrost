@@ -216,10 +216,17 @@ impl HttpTransport {
     }
 
     // `bifrost-types` is an optional dependency pulled in by `sync`, the only
-    // caller of this method.
+    // caller of these two methods.
     #[cfg(feature = "sync")]
     pub(crate) fn set_bandwidth_cap(&self, bps: Option<bifrost_types::BandwidthCap>) {
         self.net.set_bandwidth_cap(bps);
+    }
+
+    #[cfg(feature = "sync")]
+    pub(crate) fn server_clocks(
+        &self,
+    ) -> bifrost_types::AccountStream<bifrost_types::ServerClockReading> {
+        self.net.server_clocks()
     }
 
     async fn send(

@@ -95,6 +95,18 @@ bring a scope's next sync attempt forward. Hints may be skipped under load or
 arrive after the scope moved on, so consumers still poll normally and apply
 lifecycle checks to any work they schedule from a hint.
 
+`Account::server_clocks` optionally exposes readings of the clocks of the
+account's servers, taken from answers it receives anyway. A subscription
+yields the newest retained reading of each server first and can skip one that a
+newer one replaced. The default is `None`. A `ServerClockReading` has a
+`ClockOffset`, server minus local, as an interval. JMAP, Google and Graph
+forward
+[the readings of bifrost-net](../net/observability.md#server-clock-readings).
+CalDAV and CardDAV use the default. IMAP merges those of its composed DAV
+accounts. IMAP and SMTP define no way to read the
+server's time: INTERNALDATE is a message's date, which the client that appended
+it can have chosen.
+
 `Account::defer_changes` lets a provider return a local capacity miss before
 an installed change cursor is driven; the default permits the drive. The
 check may record demand, returns promptly without provider I/O or a held

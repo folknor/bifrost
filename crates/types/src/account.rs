@@ -550,6 +550,24 @@ pub trait Account: Send + Sync {
         None
     }
 
+    /// Subscribe to observations of this account's server clocks, made on
+    /// responses the account receives anyway. Returns `None` if no protocol
+    /// of the account tells the server's time.
+    ///
+    /// A subscription first yields the newest retained reading of each
+    /// server, then newer ones. A reading that a newer one of the same server
+    /// replaced may be skipped, and two subscriptions can yield one reading
+    /// twice: compare [`crate::ServerClockReading::received`]. The offset
+    /// says that two clocks differ, not which one is wrong. Subscribing does
+    /// no provider I/O.
+    ///
+    /// Implementations owning a `bifrost_net::AccountNet` forward its
+    /// `server_clocks`, and a composed account merges those of its legs.
+    #[admission(exempt)]
+    fn server_clocks(&self) -> Option<AccountStream<crate::ServerClockReading>> {
+        None
+    }
+
     /// Which inventory partition shape this account can serve for
     /// `scope`. Implementations that do not override this keep the
     /// original full-pass behavior.

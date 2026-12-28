@@ -2134,6 +2134,18 @@ impl SyncEngine {
             .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))
     }
 
+    /// Observe whether the account's servers agree with the local clock,
+    /// including from a late subscriber.
+    pub fn clock_health(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<watch::Receiver<crate::ClockHealth>, Error> {
+        self.accounts
+            .get(account_id)
+            .map(|s| s.clock_health_tx.subscribe())
+            .ok_or_else(|| Error::AccountNotAttached(account_id.clone()))
+    }
+
     /// Server-side subscription teardown. Clears the account's push intent
     /// too, so no later reopen asks for any of it again.
     ///

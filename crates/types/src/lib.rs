@@ -20,6 +20,8 @@ pub mod calendar;
 pub mod capabilities;
 pub mod closing;
 pub use closing::ClosingAccount;
+pub mod clock;
+pub use clock::{ClockOffset, ClockSource, ServerClockReading};
 pub mod cloud;
 pub mod compose;
 pub mod contact;
@@ -81,11 +83,12 @@ pub use capabilities::{
 // Calendar primitives.
 pub use calendar::{
     AttendeeRole, Calendar, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance,
-    EventAttendee, EventAvailability, EventCreate, EventId, EventOrganizer, EventPatch, EventRange,
-    EventRecurrence, EventReminder, EventSearchRequest, EventStatus, EventTime, EventTimeError,
-    EventTimeKind, EventVisibility, RecurrenceDay, RecurrenceEdit, RecurrenceEnd,
-    RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError, RecurrenceUntil, ReminderOffset,
-    ReminderRelativeTo, ReminderTrigger, RsvpStatus, is_scheduling_uri,
+    EventAttendee, EventAvailability, EventCreate, EventDuration, EventEnd, EventId,
+    EventOrganizer, EventPatch, EventRange, EventRecurrence, EventReminder, EventSearchRequest,
+    EventStatus, EventTime, EventTimeError, EventTimeKind, EventVisibility, RecurrenceDay,
+    RecurrenceEdit, RecurrenceEnd, RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError,
+    RecurrenceUntil, ReminderOffset, ReminderRelativeTo, ReminderTrigger, RsvpStatus,
+    is_scheduling_uri,
 };
 
 // Cloud-storage attachment hosting.

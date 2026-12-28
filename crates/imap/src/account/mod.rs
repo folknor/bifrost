@@ -1043,6 +1043,19 @@ impl Account for ImapAccount {
             .set_cap(bps.map(bifrost_types::BandwidthCap::get));
     }
 
+    // Account: neither IMAP nor SMTP tells the server's time. INTERNALDATE is
+    // a message's date, which the client that appended it can have chosen, and
+    // no other response has one. Only the composed DAV accounts, whose HTTP
+    // answers are dated, know a server clock.
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        let legs: Vec<_> = [&self.contacts, &self.calendars]
+            .into_iter()
+            .flatten()
+            .filter_map(|leg| leg.server_clocks())
+            .collect();
+        (!legs.is_empty()).then(|| Box::pin(futures::stream::select_all(legs)) as _)
+    }
+
     // Account: names the per-mailbox throttle keys engine work consumes; direct users pace themselves.
     //
     // IMAP's only narrower-than-account throttle is the per-mailbox one
@@ -2885,6 +2898,38 @@ mod directory_forwarding_tests {
     };
     use super::*;
     use crate::connection::test_support::{driver_pair, preauth_greeting};
+
+    /// Mail alone has no server clock; each composed DAV account adds its own.
+    #[tokio::test]
+    async fn server_clocks_are_those_of_the_dav_legs() {
+        use futures::StreamExt as _;
+        let leg = |origin: &str| {
+            let zero = bifrost_types::ClockOffset::new(Default::default(), Default::default());
+            let mut stub = StubAccount::new(Vec::new());
+            stub.clock = Some(bifrost_types::ServerClockReading::new(
+                bifrost_types::ClockSource::new(origin),
+                zero.expect("ordered bounds"),
+                tokio::time::Instant::now(),
+                std::time::SystemTime::now(),
+            ));
+            Some(Arc::new(stub) as Arc<dyn Account>)
+        };
+        let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        let mail = ImapAccount::new(scripted_account_parts(conn, 1));
+        assert!(mail.server_clocks().is_none());
+
+        let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+        let composed = ImapAccount::new(ImapAccountParts {
+            contacts: leg("https://contacts.test"),
+            calendars: leg("https://calendars.test"),
+            ..scripted_account_parts(conn, 1)
+        });
+        let clocks = composed.server_clocks().expect("both legs have a clock");
+        let readings: Vec<_> = clocks.collect().await;
+        let mut origins: Vec<_> = readings.iter().map(|r| r.source.as_str()).collect();
+        origins.sort_unstable();
+        assert_eq!(origins, ["https://calendars.test", "https://contacts.test"]);
+    }
 
     #[tokio::test]
     async fn directory_search_forwards_arguments_and_page_from_carddav() {

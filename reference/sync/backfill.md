@@ -67,23 +67,26 @@ remaining reader can reach. Planning
 (`backfill/plan.rs::backfill_plan_for`) maps the account's advertised
 `InventoryPartitioning` straight to a list of `InventoryPartition`s through
 three pure, published window planners in `backfill/partitioner.rs`:
-`time_windows` for `TimeWindowed` (the default boundaries back from the
-planning instant, plus a final window open at its lower end), `uid_windows`
+`time_windows` for `TimeWindowed` (cuts at the default boundaries back from
+the planning instant, with the newest window open above and the oldest open
+below), `uid_windows`
 for `UidRange` (newest-first chunks of `BackfillConfig::uid_range_chunk`), and
 `page_windows` for a `PageCount` with a known total (forward chunks).
 `Full` falls through as a single partition. There is no engine-side policy
 object: the account is the only party that knows which dimension its
-inventory can be cut along, and server clock skew, where a consumer calls a
-planner itself, is applied by shifting the instant it passes in. The engine
-itself plans from the local clock unshifted: nothing in the workspace measures
-server clock skew, so `BackfillConfig::clock_skew_warn` is currently read by
-nothing and no producer emits `WarningKind::ClockSkew`. Both are kept for a
-measured-skew advisory that is not built. A plain HTTP `Date` header is not a
-sufficient source on its own (intermediaries may add or replace it, and a
-cached response's `Date` predates the request), and a frontend's clock need
-not be the clock that stamps the inventory's timestamps, so a measured offset
-must not shift backfill planning unless the account binds it to that
-inventory's time semantics. No protocol
+inventory can be cut along.
+
+Time windows cover all time, so a wrong local clock only moves the cuts. A
+newest window ending at the local now would leave out mail dated after it,
+which a slow clock or a future-dated message produces, and the user would
+never see it. The engine therefore needs no
+[server clock offset](clock.md) for planning, and does not use one: a
+frontend's clock need not be the clock that dated the inventory. A provider
+that serves `InventoryPartition::Time` must leave out a missing edge rather
+than substitute its own current time. To plan an inventory that ends at an
+instant, clip the newest window with `TimeWindow::new`.
+
+No protocol
 crate in this workspace advertises `PageCount`: JMAP Email reports `Full`,
 because its inventory pages `Email/query` by
 `anchor` rather than by integer position (see

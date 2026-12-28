@@ -1146,7 +1146,13 @@ impl ChangeDelivery {
     }
 
     /// Announce a warning without an acknowledgement obligation.
-    pub fn publish_warning(&self, scope: EventScope, mut warning: bifrost_types::Warning) {
+    pub fn publish_warning(&self, scope: EventScope, warning: bifrost_types::Warning) {
+        // This constructor cannot carry checkpoint evidence. Status delivery is
+        // advisory and does not advance a cursor when no receiver is present.
+        let _ = self.publish_unacked(Self::warning_event(scope, warning));
+    }
+
+    fn warning_event(scope: EventScope, mut warning: bifrost_types::Warning) -> MultiplexerEvent {
         // The publisher supplies the affected delivery domain even when the
         // warning has no narrower identity. Keep that account attribution so
         // users can locate an advisory in their account, while preserving any
@@ -1158,12 +1164,26 @@ impl ChangeDelivery {
                 EventScope::Account => bifrost_types::ErrorScope::Account,
             });
         }
-        // This constructor cannot carry checkpoint evidence. Status delivery is
-        // advisory and does not advance a cursor when no receiver is present.
-        let _ = self.publish_unacked(MultiplexerEvent::unacked(
-            scope,
-            Arc::new(SyncEvent::Warning(warning)),
-        ));
+        MultiplexerEvent::unacked(scope, Arc::new(SyncEvent::Warning(warning)))
+    }
+
+    /// Announce a warning only if a numbered receiver takes it, and say
+    /// whether one did: for a warning whose publisher keeps it and offers it
+    /// again. Presence, allowance and enqueue are one cut under the delivery
+    /// lock, so no receiver can leave in between. A refused offer reaches
+    /// nobody, or each retry would repeat it to the observers.
+    pub(crate) fn offer_warning(&self, scope: EventScope, warning: bifrost_types::Warning) -> bool {
+        let state = self.guard();
+        if state.tx.is_none() || state.numbered.is_empty() {
+            return false;
+        }
+        let Some(permit) = self.queues.try_advisory() else {
+            return false;
+        };
+        let event = Self::warning_event(scope, warning);
+        state.enqueue(permit, None, &event);
+        state.broadcast(event);
+        true
     }
 
     /// Announce termination without an acknowledgement obligation.

@@ -208,12 +208,15 @@ crates/sync/src/
                           // filters_*, identities_*, ...);
                           // announce_page_loss
     tests.rs              // the module's unit tests
+  clock.rs                // ClockHealth; Judge policy and the ClockWorker
+  clock_tests.rs          // clock verdict, warning and cutover tests
   control.rs              // SyncControl + record_checkpoint hook
   error.rs                // engine Error wrapping AccountError + Warning
   inventory_walk.rs       // shared barrier judgement, resume and warning state
   types.rs                // EngineConfig, MultiplexerConfig,
                           // BackfillConfig, MutationConfig, PushConfig,
-                          // SchedulerConfig, Incarnation, AccountGeneration
+                          // ClockConfig, SchedulerConfig, Incarnation,
+                          // AccountGeneration
   recovery/
     mod.rs                // shared recovery dispatch entry points
     plan.rs               // plan_recovery + RecoveryPlan, failure effects,

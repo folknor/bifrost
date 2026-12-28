@@ -691,6 +691,13 @@ impl Account for GraphAccount {
         }
     }
 
+    // Shared mailboxes and EWS send through the same AccountNet, so their
+    // servers are in these readings too.
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        let account_net = self.mailboxes.primary().account_net()?;
+        Some(account_net.server_clocks())
+    }
+
     /// The Outlook mailbox budget each unit of work is charged to - the same
     /// budget the REST funnel and the `$batch` subresponse classifiers stamp
     /// on that work's throttles, computed from the same client. A move also

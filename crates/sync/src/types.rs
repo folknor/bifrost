@@ -14,6 +14,7 @@ pub struct EngineConfig {
     pub scheduler: SchedulerConfig,
     pub multiplexer: MultiplexerConfig,
     pub backfill: BackfillConfig,
+    pub clock: ClockConfig,
     pub push: PushConfig,
     pub mutation: MutationConfig,
     /// Budget for each detach phase: worker exit, ack writer drain, reopen
@@ -61,6 +62,7 @@ impl Default for EngineConfig {
             scheduler: SchedulerConfig::default(),
             multiplexer: MultiplexerConfig::default(),
             backfill: BackfillConfig::default(),
+            clock: ClockConfig::default(),
             push: PushConfig::default(),
             mutation: MutationConfig::default(),
             detach_timeout: Duration::from_secs(5),
@@ -132,14 +134,6 @@ pub struct BackfillConfig {
     /// Items per window when an account advertises
     /// `InventoryPartitioning::PageCount` without its own page size.
     pub page_count_chunk: u32,
-    /// Intended threshold for a server clock-skew advisory
-    /// (`WarningKind::ClockSkew`). Currently read by nothing: no code measures
-    /// server clock skew, so no clock-skew warning is ever emitted and backfill
-    /// plans from the unshifted local clock. Kept for that advisory; this field
-    /// is not necessarily its final home, since the warning is account health
-    /// rather than backfill policy. See `reference/sync/backfill.md` (backfill planning)
-    /// for why an HTTP `Date` header alone is not an adequate measurement.
-    pub clock_skew_warn: Duration,
     /// Upper bound on registered backfill pages that eligible numbered
     /// receivers have yet to read. A value of zero is floored to one.
     ///
@@ -161,8 +155,27 @@ impl Default for BackfillConfig {
         Self {
             uid_range_chunk: 5000,
             page_count_chunk: 1000,
-            clock_skew_warn: Duration::from_secs(5 * 60),
             lane_capacity: crate::engine::backfill_bound::DEFAULT_BACKFILL_CAPACITY,
+        }
+    }
+}
+
+/// Server clock advisory config.
+#[derive(Debug, Clone, Copy)]
+pub struct ClockConfig {
+    /// How far a server clock may be from the local one before
+    /// `SyncEngine::clock_health` reports it as skewed and the change stream
+    /// gets a `WarningKind::ClockSkew`. Default 5 minutes, the difference
+    /// that Kerberos sign-in tolerates by default. A reading is
+    /// accurate to a few seconds, so a threshold that small never finds a
+    /// clock healthy.
+    pub skew_warn: Duration,
+}
+
+impl Default for ClockConfig {
+    fn default() -> Self {
+        Self {
+            skew_warn: Duration::from_secs(5 * 60),
         }
     }
 }

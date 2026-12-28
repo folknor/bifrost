@@ -557,6 +557,7 @@ fn exempt_methods_are_named_and_stay_live_after_close() {
             "push_withdraw_scope",
             "rebaseline_domain",
             "scope_wakes",
+            "server_clocks",
             "set_bandwidth_cap",
             "set_priority",
             "set_viewed_scopes",

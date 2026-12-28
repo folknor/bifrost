@@ -70,6 +70,7 @@ pub(crate) struct AccountSlot {
     /// recovery request is judged against `current`, never against this.
     pub account_generation_tx: watch::Sender<crate::types::AccountGeneration>,
     pub push_health_tx: watch::Sender<crate::push::health::PushHealth>,
+    pub clock_health_tx: watch::Sender<crate::ClockHealth>,
     pub push_topology_tx: watch::Sender<crate::engine::PushTopologyGeneration>,
     pub push_retired_tx: watch::Sender<crate::types::AccountGeneration>,
     pub reopen_lock: Arc<tokio::sync::Mutex<()>>,
@@ -176,6 +177,8 @@ pub(crate) enum WorkerRole {
     ReopenListener,
     /// Polls the bandwidth meter into the control's observed-bps atomic.
     BandwidthFeed,
+    /// Judges server clocks against the local one and announces a skew.
+    ClockAdvisory,
     /// Retries the teardown of orphaned push subscriptions on a timer.
     OrphanTeardownRetrier,
     /// Runs rebaseline repair attempts and re-evaluates the account demand.

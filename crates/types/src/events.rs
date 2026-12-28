@@ -56,7 +56,9 @@ pub struct Partition(pub Vec<u8>);
 #[non_exhaustive]
 pub enum InventoryPartition {
     Full,
-    /// Half-open Unix epoch-second window.
+    /// Half-open Unix epoch-second window. A missing edge is no restriction:
+    /// leave it out of the query. Putting the current time in place of a
+    /// missing upper edge would hide objects dated after it.
     Time(crate::TimeWindow),
     /// Half-open UID window carrying its (message view, UIDVALIDITY) epoch.
     Uid(crate::UidWindow),
@@ -101,7 +103,9 @@ pub enum InventoryPartitioning {
     /// Only the original full `inventory_stream(scope)` pass is
     /// supported.
     Full,
-    /// Account can honor `InventoryPartition::Time` windows.
+    /// Account can honor `InventoryPartition::Time` windows, including the
+    /// open upper edge of the newest one and the open lower edge of the
+    /// oldest.
     TimeWindowed,
     /// Account can honor `InventoryPartition::Uid` ranges. `max_uid`
     /// is optional because some protocol impls only know it after a

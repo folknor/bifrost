@@ -30,6 +30,7 @@ use crate::net::{AccountNet, into_byte_stream, wrap_delivery, wrap_metered};
 use crate::rate::{RateGeneration, RateLimitGovernor};
 use crate::redirect::FollowRedirects;
 use crate::retry::RetryPolicy;
+use crate::server_clock::LocalInstant;
 use crate::trace::{TraceExchange, TraceOutcome};
 
 mod admission;
@@ -1633,6 +1634,10 @@ impl Exchange<'_> {
             dispatched_attempts = dispatched_attempts.saturating_add(1);
             span.record("attempts", dispatched_attempts);
 
+            // The account's own service answers a credentialed attempt. A
+            // session URL or a hop to another origin has no credentials.
+            let credentialed = admitted.bearer.is_some() || hop.headers.contains_key(AUTHORIZATION);
+            let sent = LocalInstant::now();
             let dispatched = account.net().dispatch().send(request);
             let dispatched = async {
                 header_clock
@@ -1646,9 +1651,18 @@ impl Exchange<'_> {
             // The moment this attempt's headers arrived: every
             // `Retry-After` the response carries is anchored here, before
             // any body drain, sleep or caller can delay its reading.
-            let received = tokio::time::Instant::now();
+            let arrival = LocalInstant::now();
+            let received = arrival.monotonic;
             match dispatched {
                 Ok(r) => {
+                    // An error page can be a gateway's, whose clock is not
+                    // the service's.
+                    if credentialed && r.status().is_success() {
+                        account
+                            .inner
+                            .server_clocks
+                            .observe(&hop.url, r.headers(), sent, arrival);
+                    }
                     trace.finish_attempt(TraceOutcome::Response(r.status()));
                     crate::telemetry::attempt_answered(
                         &hop.method,
@@ -2490,6 +2504,59 @@ mod tests {
 
         assert_eq!(response.body, Bytes::from_static(b"recovered"));
         assert_eq!(script.requests().len(), 2);
+    }
+
+    /// Only a success of the account's own service tells its clock: an error
+    /// can be a gateway's page, and an uncredentialed answer another party's.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_credentialed_success_leaves_a_server_clock_reading() {
+        use futures::{FutureExt, StreamExt};
+        // An hour ahead, so that a reading is told from one that took the
+        // local time.
+        let mut headers = HeaderMap::new();
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(3600);
+        headers.insert(http::header::DATE, hv(&httpdate::fmt_http_date(ahead)));
+        let answer = |status| canned_with_headers(status, headers.clone(), b"");
+        let script = ScriptedDispatch::new([
+            answer(StatusCode::BAD_GATEWAY),
+            answer(StatusCode::OK),
+            answer(StatusCode::OK),
+            answer(StatusCode::OK),
+        ]);
+        let account = scripted_account(
+            &script,
+            NetConfig::default(),
+            Vec::new(),
+            RetryPolicy::disabled(),
+        );
+        let mut readings = account.server_clocks();
+
+        let _ = account.get("https://gateway.test/").send().await;
+        let session = account
+            .get("https://session.test/")
+            .without_bearer_auth()
+            .send();
+        session.await.expect("session answer");
+        assert!(readings.next().now_or_never().is_none());
+
+        account
+            .get("https://bearer.test/")
+            .send()
+            .await
+            .expect("bearer answer");
+        account
+            .get("https://basic.test/")
+            .without_bearer_auth()
+            .header("Authorization", "Basic dTpw")
+            .send()
+            .await
+            .expect("basic answer");
+        for source in ["https://bearer.test", "https://basic.test"] {
+            let reading = readings.next().now_or_never().flatten().expect(source);
+            assert_eq!(reading.source.as_str(), source);
+            let minutes = reading.offset.midpoint().as_mins();
+            assert!((59..=60).contains(&minutes), "{minutes}");
+        }
     }
 
     fn in_flight_reset() -> Canned {

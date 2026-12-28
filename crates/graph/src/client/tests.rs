@@ -1090,6 +1090,34 @@ fn opened_account_forwards_bandwidth_cap() {
     assert_eq!(client.account_net().unwrap().bandwidth_cap(), None);
 }
 
+#[tokio::test]
+async fn opened_account_reports_the_clock_of_its_service() {
+    use bifrost_net::test_support::{ScriptedDispatch, canned_with_headers, scripted_net};
+    use bifrost_types::Account;
+    use futures::StreamExt;
+
+    let mut headers = http::HeaderMap::new();
+    let date = http::HeaderValue::from_static("Mon, 28 Dec 2026 12:00:00 GMT");
+    headers.insert(http::header::DATE, date);
+    let wire = ScriptedDispatch::new([canned_with_headers(http::StatusCode::OK, headers, b"{}")]);
+    let client = GraphClient::with_net(
+        scripted_net(&wire, bifrost_net::NetConfig::default()),
+        "https://graph.test/v1.0",
+        Arc::new(StaticTokenSource::new("token", None)),
+    )
+    .open_transport(AccountId("graph-clock".to_string()))
+    .unwrap();
+    let account_net = client.account_net().expect("account net attached");
+    let me = account_net.get("https://graph.test/v1.0/me");
+    me.send().await.expect("scripted answer");
+
+    let mut readings = opened_shape_account(&client)
+        .server_clocks()
+        .expect("Graph dates its answers");
+    let reading = readings.next().await.expect("a retained reading");
+    assert_eq!(reading.source.as_str(), "https://graph.test");
+}
+
 #[test]
 fn same_id_reattach_preserves_forwarded_bandwidth_cap() {
     use bifrost_types::Account;

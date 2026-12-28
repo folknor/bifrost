@@ -1,8 +1,8 @@
 # Trace context, telemetry and metrics
 
 How net propagates W3C Trace Context on its wire paths, the tracing spans and
-events it emits per exchange and per streamed body, and the optional
-metrics. The ambient `TraceContext` type is in
+events it emits per exchange and per streamed body, the server clock readings
+it takes from answers, and the optional metrics. The ambient `TraceContext` type is in
 [types/account.md](../types/account.md#trace-context); the
 engine's task handoffs are in
 [sync/observability.md](../sync/observability.md), "Spans and metrics".
@@ -108,6 +108,37 @@ request that started it. Starting and joining a flight are debug events at
 the caller; the flight records `outcome` once: `refreshed`,
 `failed_kept_token`, `failed`, or `failed_terminal` (warn, with error kind
 and consecutive failures).
+
+## Server clock readings
+
+Net compares the `Date` of eligible answers with the local clock
+(`server_clock.rs`) and hands the readings out through
+`AccountNet::server_clocks`. It keeps the newest reading per origin for late
+subscribers. It has no threshold and gives no verdict: the engine does, in
+[sync/clock.md](../sync/clock.md). No request is sent only to read the time.
+
+An answer is a reading only if it meets these conditions:
+
+- The attempt had credentials and its URL is `https`. Such an answer is from
+  the account's own service, and RFC 9111 section 3.5 keeps shared caches from
+  reusing it. Session URLs and redirects to another origin have no credentials.
+- The status is a success. A gateway can write an error page, and its clock is
+  not the service's.
+- It has exactly one valid `Date` and no `Age`. Only a cache adds `Age`, and
+  the `Date` beside it is from another exchange.
+- The exchange took at most 10s from dispatch to response headers. Waits for
+  admission before the dispatch do not count, and an upload's do.
+
+A TLS-intercepting proxy or a reverse proxy can still replace `Date` with its
+own time (RFC 9110 section 6.6.1). A reading says what the answering host
+claims.
+
+The server dated its answer at an unknown moment of the exchange, so a reading
+is an interval, server minus local. It is anchored on the wall clock at
+receipt and widened by the length of the exchange and by the one-second
+resolution of `Date`. The length is the longer of the monotonic and the wall
+measurement: a clock set back during the exchange shortens the one, and a
+machine that slept can shorten the other.
 
 ## Metrics
 

@@ -37,6 +37,8 @@ The subsystem pages, one line each:
   contract, authoritative reads and debt persistence
 - [errors.md](sync/errors.md): engine errors, termination and warning
   dispatch, throttle observation
+- [clock.md](sync/clock.md): the server clock advisory, its health watch and
+  its warnings
 - [observability.md](sync/observability.md): spans, metrics and the file map
 
 ## Consumer controls and injected push
@@ -105,6 +107,7 @@ SyncEngine
     Ack writer task         -> AckRequest -> CheckpointStore
     Control applier task    -> priority / bandwidth-cap watchers
     Bandwidth feed (optional) -> BandwidthMeter -> control atomic
+    Clock advisory          -> Account::server_clocks -> clock health / warning
     Reopen listener         -> worker queue + slot lifecycle inbox -> serial dispatch
     Mutation campaigns      -> bulk_set_flags retry loop
   Shared:

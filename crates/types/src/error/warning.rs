@@ -130,11 +130,14 @@ pub enum WarningKind {
     /// absorbed by transport retries is not a consumer warning at all. Kept
     /// as published surface; removing it is the owner's call.
     Throttled,
-    /// A server clock observed to differ from the local clock by more than the
-    /// consumer's threshold. No producer in this workspace emits it yet: no
-    /// code measures server clock skew. The unit shape is not a commitment;
-    /// an eventual producer may carry the signed offset and its uncertainty.
-    ClockSkew,
+    /// A server clock differs from the local clock by more than the consumer's
+    /// threshold. It does not say which of the two is wrong. The engine sends
+    /// one per incident; the current state of every server is
+    /// `SyncEngine::clock_health`'s to report.
+    ClockSkew {
+        source: crate::ClockSource,
+        offset: crate::ClockOffset,
+    },
     BlobNotByteStream,
     /// No built-in producer currently emits this variant, and what would
     /// count as a skipped read-back is not defined here. Kept as published

@@ -709,6 +709,10 @@ impl Account for JmapAccount {
         self.client.transport().set_bandwidth_cap(bps);
     }
 
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        Some(self.client.transport().server_clocks())
+    }
+
     fn describe_cursor(&self, cursor: &ChangeCursor) -> CursorDescriptor {
         let mut descriptor = describe_cursor_support(cursor);
         if self.is_unregistered_foreign_scope(&cursor.scope) {
