@@ -1030,6 +1030,15 @@ impl Account for CalDavAccount {
             let Some(schedule_outbox_url) = schedule_outbox_url else {
                 return Err(unsupported_error(AccountOperation::EventRsvp));
             };
+            // Neither the event GET nor the scheduling probe can send a reply.
+            // A dropped POST or PUT still needs reconciliation.
+            let read_error = |error: AccountError| {
+                error
+                    .into_builder()
+                    .idempotency_override(true)
+                    .try_build()
+                    .expect("valid RSVP read failure")
+            };
             let current = Self::fetch_event_from_url(
                 Arc::clone(&client),
                 default_calendar_url,
@@ -1037,7 +1046,8 @@ impl Account for CalDavAccount {
                 event.clone(),
                 AccountOperation::EventRsvp,
             )
-            .await?;
+            .await
+            .map_err(read_error)?;
             let attendee_index = rsvp_attendee(&current, &rsvp_addresses)
                 .map_err(|_| unsupported_error(AccountOperation::EventRsvp))?;
             let organizer = current
@@ -1056,9 +1066,11 @@ impl Account for CalDavAccount {
             // resource the PARTSTAT change itself sends it, unless the
             // organizer delegates to the client (RFC 6638 section 3.2.2.3).
             let explicit = match rsvp_agent(&current) {
-                Some(ScheduleAgent::Server) => {
-                    !client.auto_schedules(&url).await.map_err(scoped)?
-                }
+                Some(ScheduleAgent::Server) => !client
+                    .auto_schedules(&url)
+                    .await
+                    .map_err(scoped)
+                    .map_err(read_error)?,
                 Some(ScheduleAgent::Client) => true,
                 None => return Err(unsupported_error(AccountOperation::EventRsvp)),
             };
@@ -2219,6 +2231,64 @@ mod tests {
         assert!(second.next().await.is_none());
         assert!(account.scope_lifecycle_stream().next().await.is_none());
         account.close().await.expect("repeated close succeeds");
+    }
+
+    #[tokio::test]
+    async fn calendar_drop_retries_only_the_rsvp_reads() {
+        use bifrost_dav_core::test_support::dav_dropped_after_send;
+        use bifrost_types::RecoveryClass;
+        use http::Method;
+        let url = "https://dav.example.test/cal/event.ics";
+        for method in [Method::POST, Method::GET, Method::OPTIONS] {
+            let write = method == Method::POST;
+            let mut steps = Vec::new();
+            if method != Method::GET {
+                let agent = if write { ";SCHEDULE-AGENT=CLIENT" } else { "" };
+                steps.push(
+                    DavResponse {
+                        retry_after: None,
+                        status: StatusCode::OK,
+                        headers: HeaderMap::new(),
+                        body: format!(
+                            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                        UID:rsvp\r\nDTSTART:20260601T120000Z\r\n\
+                        ORGANIZER{agent}:mailto:boss@example.test\r\n\
+                        ATTENDEE:mailto:me@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                        ),
+                        url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+                    }
+                    .into(),
+                );
+            }
+            let attempts = if write {
+                1
+            } else {
+                bifrost_net::RetryPolicy::default().max_attempts
+            };
+            steps.extend((0..attempts).map(|_| dav_dropped_after_send()));
+            let script = dav_script(steps);
+            let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
+            let mut account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
+            account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+            let error = account
+                .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
+                .await
+                .unwrap_err();
+            assert_eq!(transcripts(&script).last().unwrap().method, method);
+            assert_eq!(error.operation(), Some(AccountOperation::EventRsvp));
+            assert_eq!(error.scope().and_then(ErrorScope::object_id), Some(url));
+            if write {
+                assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            } else {
+                assert!(
+                    matches!(error.recovery(), RecoveryClass::Retry(advice)
+                    if advice.disposition == bifrost_types::RetryDisposition::SameRequest),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

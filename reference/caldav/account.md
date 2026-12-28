@@ -241,6 +241,10 @@ user expects to answer for the identity the organizer invited.
 non-blank `schedule-outbox-URL`. A plain RFC 4791 store advertises `false`.
 The method checks the same prerequisites before fetching the event.
 
+A dropped event GET or OPTIONS probe returns `Retry(SameRequest)` under
+`EventRsvp`. Neither request sends a reply. An in-flight drop on the outbox
+POST or event PUT requires reconciliation.
+
 An Outlook user expects each RSVP to send one answer. The organizer's
 `SCHEDULE-AGENT` determines who sends it (RFC 6638 sections 3.2.2.3 and
 7.1). The attendee's agent doesn't control replies.

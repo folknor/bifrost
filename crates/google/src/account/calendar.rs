@@ -1027,7 +1027,14 @@ pub(crate) fn rsvp_if_version(
             .calendar()
             .get(&event_url(client.calendar_base(), &calendar_id, &event_id))
             .await
-            .map_err(|error| event_error(error, AccountOperation::EventRsvp, event.0.clone()))?;
+            .map_err(|error| {
+                // No attendee PATCH could have reached Google during this GET.
+                event_error(error, AccountOperation::EventRsvp, event.0.clone())
+                    .into_builder()
+                    .idempotency_override(true)
+                    .try_build()
+                    .expect("valid RSVP read failure")
+            })?;
         rsvp_google_attendees_for_self(&mut current.attendees, &self_email, response_status)?;
         let patch = GoogleEventPatch {
             attendees: current.attendees,
@@ -3782,6 +3789,53 @@ mod tests {
             .as_deref(),
             Some("2026-06-02")
         );
+    }
+
+    #[tokio::test]
+    async fn calendar_drop_retries_only_the_rsvp_read() {
+        for write in [true, false] {
+            let mut steps = Vec::new();
+            if write {
+                steps.push(canned_json(
+                    StatusCode::OK,
+                    json!({
+                        "attendees": [{"email": "self@example.test", "self": true}]
+                    }),
+                ));
+            }
+            steps.push(Canned::Error(bifrost_net::Error::Network {
+                message: "connection reset".into(),
+                transmission_state: bifrost_types::TransmissionState::InFlight,
+                source: None,
+            }));
+            let (client, script) = scripted_client(steps);
+            let error = rsvp(
+                client,
+                "self@example.test".into(),
+                EventId(join_event_id("primary", "e1")),
+                RsvpStatus::Accepted,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                script.requests().last().unwrap().method,
+                if write {
+                    http::Method::PATCH
+                } else {
+                    http::Method::GET
+                }
+            );
+            assert_eq!(error.operation(), Some(AccountOperation::EventRsvp));
+            if write {
+                assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            } else {
+                assert!(
+                    matches!(error.recovery(), RecoveryClass::Retry(advice)
+                    if advice.disposition == bifrost_types::RetryDisposition::SameRequest),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -22,7 +22,8 @@ renaming the operation the caller invoked. It is set on the push id
 translation (see
 [push.md "REST-to-EWS id translation"](push.md#rest-to-ews-id-translation)),
 the REST move-destination proof, mixed-move id translation, the public
-category read-back and the structured-send draft lookup.
+category read-back, the structured-send draft lookup and the
+[event change-key read before deletion](calendar-contacts.md#event-identity-versions-and-deletes).
 
 The `GraphError::Net` arm re-decodes Graph's error envelope before
 delegating. bifrost-net never returns a 4xx or 5xx as a response (its retry

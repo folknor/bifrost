@@ -541,6 +541,10 @@ attendee, RSVP is `Unsupported(EventRsvp)`: the event state has no target.
 `Delegated`, `Unknown` and future statuses are `Unsupported(EventRsvp)` before
 the fetch, since Google has no safe mapping.
 
+A dropped attendee GET returns `Retry(SameRequest)` under `EventRsvp`.
+Google hasn't received a reply yet. A drop during the PATCH requires
+reconciliation because Google may have sent the reply.
+
 ### Event versions
 
 Event updates, `event_delete_if_version` and `event_rsvp_if_version` send

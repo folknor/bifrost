@@ -1363,12 +1363,9 @@ pub(crate) async fn delete_if_version(
     // an Outlook user deleting a meeting removed elsewhere expects it gone
     // from view, which the consumer does when `permits_absence_inference`
     // holds for the event, while an `Ok(())` would claim this call deleted it.
-    let scoped = |error| {
-        graph_error::into_account_error(
-            error,
-            GraphErrorContext::graph(AccountOperation::EventDelete)
-                .with_scope(bifrost_types::ErrorScope::Event { id: event.clone() }),
-        )
+    let context = || {
+        GraphErrorContext::graph(AccountOperation::EventDelete)
+            .with_scope(bifrost_types::ErrorScope::Event { id: event.clone() })
     };
     let etag = if let Some(version) = &expected_version {
         Some(
@@ -1391,7 +1388,7 @@ pub(crate) async fn delete_if_version(
                 EVENT_TIMEZONE_PREFER,
             )
             .await
-            .map_err(scoped)?;
+            .map_err(|error| graph_error::into_account_error(error, context().idempotent()))?;
         // The versionless door deletes this event by identity; the read only
         // lends it a guard against a change made since. A change key Graph
         // omitted leaves the delete unguarded rather than refused: an Outlook
@@ -1438,7 +1435,7 @@ pub(crate) async fn delete_if_version(
             .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
             .await
     };
-    result.map_err(scoped)
+    result.map_err(|error| graph_error::into_account_error(error, context()))
 }
 
 pub(crate) async fn rsvp(
@@ -3588,6 +3585,49 @@ mod tests {
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventDelete)
         );
         assert!(client.take_rest_requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn calendar_drop_retries_only_the_delete_read() {
+        use bifrost_net::test_support::{Canned, canned};
+        use bifrost_types::RecoveryClass;
+        for write in [true, false] {
+            let client = crate::client::GraphClient::new("token");
+            let mut steps = Vec::new();
+            if write {
+                steps.push(canned(
+                    http::StatusCode::OK,
+                    br#"{"id":"one","changeKey":"fresh"}"#,
+                ));
+            }
+            steps.push(Canned::Error(bifrost_net::Error::Network {
+                message: "connection reset".into(),
+                transmission_state: bifrost_types::TransmissionState::InFlight,
+                source: None,
+            }));
+            client.script_wire(steps, bifrost_net::RetryPolicy::disabled());
+            let account = GraphAccount::new_for_tests(
+                client.clone(),
+                super::super::PushMode::GraphSubscriptions,
+            );
+            let error = delete_if_version(account, EventId("calendar::one".into()), None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                client.take_rest_requests().last().unwrap().method,
+                if write { "DELETE" } else { "GET" }
+            );
+            assert_eq!(error.operation(), Some(AccountOperation::EventDelete));
+            if write {
+                assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            } else {
+                assert!(
+                    matches!(error.recovery(), RecoveryClass::Retry(advice)
+                    if advice.disposition == bifrost_types::RetryDisposition::SameRequest),
+                    "{error:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
