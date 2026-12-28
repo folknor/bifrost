@@ -1,12 +1,9 @@
 //! Drive the socket upgrade and the real SMTP/LMTP sessions in memory.
+use super::super::net::tls_tests::endpoints;
 use super::*;
-use crate::transport::smtp::{Certificate, CertificateStore, TlsVersion};
+use crate::transport::smtp::CertificateStore;
 use bifrost_net_core::{AccountId, BandwidthMeter};
-use straumr_tls::{
-    straumr_crypto::ec::{CurveId, EcdsaPrivateKey},
-    tls::{Connection, Identity, ServerConfig, ServerPolicy, SigningKey},
-    x509::{CertSigner, DistinguishedName, Time, Validity},
-};
+use straumr_tls::tls::Connection;
 use tokio::io::{AsyncRead, AsyncReadExt, duplex};
 
 const BANNER: &[u8] = b"220 mail.example\r\n";
@@ -18,33 +15,6 @@ async fn expect(stream: &mut (impl AsyncRead + Unpin), bytes: &[u8]) {
     let mut buf = vec![0; bytes.len()];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(buf, bytes);
-}
-
-fn endpoints() -> (ServerConfig, TlsParameters, straumr_tls::x509::Certificate) {
-    let key = EcdsaPrivateKey::from_bytes(CurveId::P256, &[7; 32]).unwrap();
-    let cert = straumr_tls::x509::Certificate::self_signed_general(
-        &CertSigner::Ecdsa(&key),
-        &DistinguishedName::common_name("mail.example"),
-        &Validity::new(
-            Time::utc(2000, 1, 1, 0, 0, 0),
-            Time::utc(2099, 1, 1, 0, 0, 0),
-        ),
-        1,
-        false,
-        &["mail.example"],
-    )
-    .unwrap();
-    let identity = Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key)).unwrap();
-    let server = ServerConfig::builder(ServerPolicy::public(), identity)
-        .build()
-        .unwrap();
-    let tls = TlsParameters::builder("mail.example".to_owned())
-        .certificate_store(CertificateStore::None)
-        .add_root_certificate(Certificate::from_der(cert.to_der().to_vec()).unwrap())
-        .set_min_tls_version(TlsVersion::Tlsv13)
-        .build()
-        .unwrap();
-    (server, tls, cert)
 }
 
 /// The relay stops reading, the write of the body times out with the end of

@@ -348,9 +348,12 @@ fn output_that_is_owed_goes_out_with_a_flush_but_not_with_giving_up() {
         let worker = std::thread::spawn(move || {
             let peer = Blocking::new(peer);
             let mut peer = straumr_tls::TlsStream::new(peer, Connection::server(&server)).unwrap();
-            let (mut heard, mut byte) = (Vec::new(), [0]);
-            while let Ok(1) = peer.read(&mut byte) {
-                heard.push(byte[0]);
+            let mut heard = Vec::new();
+            let end = peer.read_to_end(&mut heard);
+            if give_up {
+                assert_eq!(end.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            } else {
+                end.expect("close_notify after flushing the pending record");
             }
             heard
         });

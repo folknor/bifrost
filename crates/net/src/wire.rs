@@ -958,7 +958,8 @@ mod tests {
         }
         for (read, sent) in [(&b""[..], false), (&b"ma"[..], true)] {
             let (client, _peer) = tokio::io::duplex(2048);
-            let transport = Transport::origin(client.compat(), Protocol::Http1);
+            let mut transport = Transport::origin(client.compat(), Protocol::Http1);
+            transport.tls_peer = Some(straumr_http::TlsPeer::Origin);
             let client = Client::tokio(Config {
                 connector: Arc::new(Peer(Mutex::new(Some(Ok(transport))))),
                 ..Config::default()
@@ -968,6 +969,10 @@ mod tests {
             request.body = straumr_http::Body::tokio(read.chain(Failing), Some(4));
             let error = client.send(request).await.expect_err("reader failed");
             assert_eq!(error.kind(), ErrorKind::RequestBody);
+            assert!(
+                error.tls().is_none(),
+                "reader error attributed to the origin"
+            );
             let error = send_error(error);
             // Half a message may have been acted on. Nothing at all was not.
             let expected = if sent {

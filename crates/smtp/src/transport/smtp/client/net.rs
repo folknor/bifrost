@@ -22,6 +22,14 @@ use super::{ConnectionState, DEFAULT_TLS_HANDSHAKE_TIMEOUT, TlsParameters};
 use crate::transport::smtp::{Error, error};
 use bifrost_net_core::BandwidthDirection;
 
+#[cfg(test)]
+pub(super) mod tls_tests;
+
+#[cfg(test)]
+type TlsSocket = Box<dyn tls_tests::Socket>;
+#[cfg(not(test))]
+type TlsSocket = TcpStream;
+
 /// A network stream
 pub(crate) struct NetworkStream {
     inner: Option<InnerNetworkStream>,
@@ -49,7 +57,7 @@ enum InnerNetworkStream {
     #[cfg(unix)]
     Unix(UnixStream),
     /// Encrypted TCP stream
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<TlsSocket>>),
     /// Test-only scripted in-process peer.
     #[cfg(any(test, feature = "test-support"))]
     Transcript(crate::transport::smtp::test_support::TranscriptStream),
@@ -252,6 +260,8 @@ impl NetworkStream {
                     return Err(error::internal("TCP stream missing during TLS upgrade"));
                 };
 
+                #[cfg(test)]
+                let tcp_stream: TlsSocket = Box::new(tcp_stream);
                 let tls = Self::upgrade_tls_impl(tcp_stream, tls_parameters)?;
                 self.inner = Some(InnerNetworkStream::Tls(Box::new(tls)));
                 self.state = ConnectionState::Ok;
