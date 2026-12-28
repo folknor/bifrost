@@ -77,9 +77,9 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-sync, bifrost-net and bifrost-types
 
-- `SyncEngine::clock_health` says whether a JMAP, Google or Graph account's
-  servers agree with this computer's clock, and the change stream warns once
-  when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.
+- `SyncEngine::clock_health` says whether JMAP, Google, Graph, CalDAV and
+  CardDAV servers agree with this computer's clock. The change stream warns
+  once when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.
 - Set `EngineConfig::clock.skew_warn` instead of
   `BackfillConfig::clock_skew_warn`. The default is still 5 minutes.
 - Implement `Account::server_clocks` in your own provider to take part. Over

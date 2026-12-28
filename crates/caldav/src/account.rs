@@ -437,6 +437,10 @@ impl Account for CalDavAccount {
         self.client.set_bandwidth_cap(bps);
     }
 
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        Some(self.client.server_clocks())
+    }
+
     fn describe_cursor(&self, _cursor: &ChangeCursor) -> CursorDescriptor {
         CursorDescriptor {
             cost_class: CostClass::Medium,
@@ -2532,6 +2536,7 @@ mod tests {
         let client = CalDavClient::with_account_net("https://dav.example.test", net.clone());
         let account = CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
 
+        assert!(account.server_clocks().is_some());
         account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(4_096));
         assert_eq!(net.bandwidth_cap(), Some(4_096));
         account.set_priority(Priority::Background);

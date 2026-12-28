@@ -122,6 +122,12 @@ impl CalDavClient {
         self.dav.set_bandwidth_cap(bps);
     }
 
+    pub(crate) fn server_clocks(
+        &self,
+    ) -> bifrost_types::AccountStream<bifrost_types::ServerClockReading> {
+        self.dav.server_clocks()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_account_net(base_url: &str, net: AccountNet) -> Self {
         Self {

@@ -552,6 +552,10 @@ impl Account for CardDavAccount {
         self.client.set_bandwidth_cap(bps);
     }
 
+    fn server_clocks(&self) -> Option<AccountStream<bifrost_types::ServerClockReading>> {
+        Some(self.client.server_clocks())
+    }
+
     fn describe_cursor(&self, _cursor: &ChangeCursor) -> CursorDescriptor {
         CursorDescriptor {
             cost_class: CostClass::Medium,
@@ -2911,6 +2915,7 @@ mod tests {
         let account =
             CardDavAccount::for_tests(Arc::new(client), "https://dav.example.test/books/");
 
+        assert!(account.server_clocks().is_some());
         account.set_bandwidth_cap(bifrost_types::BandwidthCap::new(4_096));
         assert_eq!(net.bandwidth_cap(), Some(4_096));
         account.set_priority(Priority::Background);
