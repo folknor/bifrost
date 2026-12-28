@@ -976,6 +976,70 @@ mod connector_tests {
         probe.assert_exhausted();
     }
 
+    /// The same 550 to a login and to each command of the transaction.
+    #[tokio::test]
+    async fn a_refused_login_is_told_from_a_refused_message() {
+        use crate::transport::smtp::SmtpCommandPhase as Phase;
+        use crate::transport::smtp::authentication::Mechanism;
+        use crate::{AsyncTransport, Transport};
+
+        let login = Phase::Auth {
+            mechanism: Some(Mechanism::Plain),
+        };
+        let exchange = [
+            ("AUTH PLAIN AHVzZXIAcGFzcw==\r\n", "235 ok\r\n", login),
+            ("EHLO client\r\n", "250 peer\r\n", Phase::Hello),
+            ("MAIL FROM:<a@peer>\r\n", "250 ok\r\n", Phase::MailFrom),
+            ("RCPT TO:<b@peer>\r\n", "250 ok\r\n", Phase::RcptTo),
+            ("DATA\r\n", "354 go\r\n", Phase::DataCommand),
+        ];
+        let envelope = crate::address::Envelope::new(
+            Some("a@peer".parse().unwrap()),
+            vec!["b@peer".parse().unwrap()],
+        )
+        .unwrap();
+        for (refused, &(command, _, phase)) in exchange.iter().enumerate() {
+            // A refused EHLO is tried again as HELO.
+            if phase == Phase::Hello {
+                continue;
+            }
+            let connector = ScriptedConnector::new(move || {
+                let mut script = Transcript::new("220 peer\r\n")
+                    .expect("EHLO client\r\n", "250-peer\r\n250 AUTH PLAIN\r\n");
+                for (command, reply, _) in &exchange[..refused] {
+                    script = script.expect(command, reply);
+                }
+                script
+                    .expect(command, "550 no\r\n")
+                    .expect("QUIT\r\n", "221 bye\r\n")
+            });
+            let hello = ClientId::Domain("client".into());
+            let blocking = crate::SmtpTransport::builder_dangerous("invalid")
+                .hello_name(hello.clone())
+                .password("user", "pass")
+                .dangerous_allow_insecure_auth(true)
+                .authentication(vec![Mechanism::Plain])
+                .scripted_connector(connector.clone())
+                .build()
+                .send_raw(&envelope, b"mail")
+                .unwrap_err();
+            let tokio = AsyncSmtpTransport::builder_dangerous("invalid")
+                .hello_name(hello)
+                .password("user", "pass")
+                .dangerous_allow_insecure_auth(true)
+                .authentication(vec![Mechanism::Plain])
+                .scripted_connector(connector)
+                .build()
+                .send_raw(&envelope, b"mail")
+                .await
+                .unwrap_err();
+            for error in [blocking, tokio] {
+                assert_eq!(error.status().map(u16::from), Some(550), "{error:?}");
+                assert_eq!(error.phase(), Some(phase));
+            }
+        }
+    }
+
     #[test]
     fn blocking_scripted_connector_drives_smtp_and_lmtp_without_sockets() {
         for lmtp in [false, true] {

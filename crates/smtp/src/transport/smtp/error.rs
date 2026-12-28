@@ -72,57 +72,48 @@ pub(crate) struct SmtpAttempt {
     pub(crate) transmission_state: SmtpTransmissionState,
 }
 
-/// Coarse command phase at the point an SMTP transport error was constructed.
+/// The step of an SMTP or LMTP session that failed, from [`Error::phase`].
 ///
-/// Carried on `Error::Inner` directly: a missed `with_phase` call cannot
-/// silently degrade the classifier because the phase is part of the value,
-/// not a side-channel decoration on `SmtpErrorContext`.
-///
-/// The 16 variants cover every wire-side command boundary the bifrost SMTP
-/// driver actually crosses. `DataCommand` distinguishes the `DATA` command-
-/// write/read from the body upload (`DataBody`) and from the final reply
-/// after the dot terminator (`DataFinal`), so the LMTP DATA-command negative
-/// reply does not get misclassified as a body-side transport drop.
-///
-/// Some variants (`Connect`, `Greeting`, `Hello`, `StartTls`, `BdatBody`,
-/// `Noop`, `Vrfy`, `Expn`, `Rset`) describe phases the driver crosses but
-/// does not yet decorate with `with_phase` because the corresponding call
-/// sites currently propagate the raw `Error` upward without funneling
-/// through `into_account_error`. They are present so that future per-phase
-/// classifier refinements (e.g. tagging connect-time transport drops as
-/// `Connect`) do not require widening the enum and breaking the exhaustive
-/// match in the classifier.
-#[allow(dead_code)]
+/// A sender with a queue reads it to tell a refused account from a refused
+/// message, which reply codes alone do not: a server may answer AUTH with any
+/// 5xx. Up to and including [`Auth`](Self::Auth) the session failed, so every
+/// waiting message would meet the same refusal. From
+/// [`MailFrom`](Self::MailFrom) on it was this message's transaction. A server
+/// can still object to the account there, such as with 530 to a client that
+/// has not logged in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SmtpCommandPhase {
-    Connect,
+#[non_exhaustive]
+// pub: callers separate account failures from message failures.
+pub enum SmtpCommandPhase {
+    /// The server's greeting.
     Greeting,
+    /// EHLO, HELO or LHLO, after STARTTLS and AUTH too.
     Hello,
+    /// The STARTTLS command and the TLS handshake after it.
     StartTls,
-    /// The AUTH exchange. `mechanism` is the SASL rung the exchange was
-    /// running when it failed, as it appears on the wire (`PLAIN`,
-    /// `SCRAM-SHA-256-PLUS`, ...), or `None` for auth-phase faults raised
-    /// before a rung was chosen (local policy refusing plaintext AUTH, no
-    /// compatible mechanism, an OAuth token source that cannot resolve).
-    ///
-    /// It is a payload on the variant rather than a separate field on
-    /// `Error` so that stamping the AUTH phase forces a decision about the
-    /// mechanism at every call site, the same reason the phase itself lives
-    /// on the value rather than on `SmtpErrorContext`.
+    /// The login, its preparation on this side included.
+    // The mechanism is a payload rather than a field of `Error`, so that
+    // whoever stamps the phase has to decide about it.
     Auth {
+        /// The SASL mechanism in use. `None` for a failure before one was
+        /// chosen: plaintext AUTH refused by local policy, no mechanism in
+        /// common, or a token source that cannot resolve.
         mechanism: Option<crate::transport::smtp::authentication::Mechanism>,
     },
+    /// MAIL FROM.
     MailFrom,
+    /// RCPT TO.
     RcptTo,
+    /// The DATA command and its reply, before any content is sent.
     DataCommand,
+    /// Sending the content after DATA.
     DataBody,
+    /// The reply to the content sent after DATA.
     DataFinal,
+    /// Sending the content with BDAT, and the replies to that.
     BdatBody,
+    /// The status that LMTP gives each recipient after the content.
     LmtpFinalStatus,
-    Noop,
-    Vrfy,
-    Expn,
-    Rset,
 }
 
 impl Error {
@@ -214,8 +205,14 @@ impl Error {
         self.inner.preclassified_account_error.as_deref().cloned()
     }
 
-    #[cfg_attr(not(feature = "account-error"), allow(dead_code))]
-    pub(crate) fn phase(&self) -> Option<SmtpCommandPhase> {
+    /// The step of the session that failed, whether the server refused it, the
+    /// connection broke or this client would not go on.
+    ///
+    /// `None` if there was no session to fail: the server could not be reached
+    /// or implicit TLS could not be set up. Also `None` for what is no part of
+    /// a login or a send, such as the NOOP of a connection test or the use of
+    /// a transport that was shut down.
+    pub fn phase(&self) -> Option<SmtpCommandPhase> {
         self.inner.phase
     }
 

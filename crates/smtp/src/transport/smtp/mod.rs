@@ -235,7 +235,7 @@ pub use self::client::{CertificateStore, Tls, TlsParameters, TlsParametersBuilde
 pub use self::pool::PoolConfig;
 // pub: SMTP transports return rich protocol errors, send options, and builders.
 pub use self::{
-    error::{Error, ErrorKind},
+    error::{Error, ErrorKind, SmtpCommandPhase},
     extension::SendOptions,
     surface::{LmtpTransport, LmtpTransportBuilder, SmtpTransport, SmtpTransportBuilder},
 };

@@ -6,6 +6,20 @@ runtime. Internal work stays in the git history.
 
 ## Unreleased
 
+### All crates
+
+- A PEM client identity can have its key as PKCS#1 or SEC 1, not only PKCS#8.
+
+### bifrost-caldav
+
+- A property line with a parameter that has no value is malformed even where
+  another parameter follows, and its resource is reported as unreadable.
+
+### bifrost-smtp
+
+- Ask `Error::phase` which step of the session failed, to tell a refused
+  login from a refused message whatever code the server used.
+
 ### bifrost-imap and bifrost-types
 
 - Set `ImapAccountConfig::folder_roles` to disable guesses per role or

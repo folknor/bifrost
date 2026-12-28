@@ -58,13 +58,23 @@ invalid author and Sender combinations.
 
 ## Command phase
 
-Every wire error from a send driver has an `SmtpCommandPhase`, attached with
-`with_phase` on `Error::Inner`, for transport failures and server rejections
-alike. Its variants are the wire boundaries the driver crosses: `Connect`,
-`Greeting`, `Hello`, `StartTls`, `Auth`, `MailFrom`, `RcptTo`,
+Every wire error from a session or send driver has an `SmtpCommandPhase`,
+attached with `with_phase` on `Error::Inner`, for transport failures and
+server rejections alike. Its variants are the wire boundaries the driver
+crosses: `Greeting`, `Hello`, `StartTls`, `Auth`, `MailFrom`, `RcptTo`,
 `DataCommand` (the `DATA` command write and reply), `DataBody` (body
-upload), `DataFinal` (the reply after the terminator), `BdatBody`,
-`LmtpFinalStatus`, `Noop`, `Vrfy`, `Expn` and `Rset`.
+upload), `DataFinal` (the reply after the terminator), `BdatBody` and
+`LmtpFinalStatus`.
+
+`Error::phase()` is public, on the direct error type with and without
+`account-error`. A sender that works through a queue uses it to stop at a
+refused login and to charge a refused message to that message alone, which
+an enterprise user expects of both: up to `Auth` the session failed, from
+`MailFrom` on it was one transaction. Reply codes cannot decide this, since
+a server may refuse AUTH with any 5xx. The phase says which command was
+refused, not why, so a 530 to `MAIL FROM` is still a `MailFrom` failure.
+Errors from before the greeting, such as a failed dial or implicit TLS
+handshake, have no phase, nor do errors outside a login and a send.
 
 Phases feed `classify_response`, including the recipient-lane split. An
 undecorated rejection would make the pipelined path classify a relay
