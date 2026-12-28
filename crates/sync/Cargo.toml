@@ -56,6 +56,6 @@ async-stream = { workspace = true }
 # when the crate is tested on its own.
 tokio = { workspace = true, features = ["test-util"] }
 bifrost-imap = { path = "../imap" }
-bifrost-jmap = { path = "../jmap", features = ["sync"] }
+bifrost-jmap = { path = "../jmap" }
 bifrost-google = { path = "../google" }
 bifrost-graph = { path = "../graph" }

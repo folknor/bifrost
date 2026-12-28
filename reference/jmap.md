@@ -53,7 +53,8 @@ per-RFC implementation plans.
 
 ## Public surface
 
-The only external surface is `bifrost_jmap::sync`, with the `sync` feature:
+The only external surface is `bifrost_jmap::sync`, exported under default
+features (see [feature gates](jmap/protocol.md#feature-gates)):
 
 - `JmapAccountFactory`, registered as `Arc<dyn AccountFactory>`
 - `JmapAccountFactoryBuilder`, the open-time builder

@@ -456,11 +456,26 @@ Each gates:
 - `PushObject` / `PushNotification` variants
 - test modules
 
-`sync` enables neither `contacts` nor `calendars`. What the Account layer
-does with a PIM feature off is on
+`sync` gates the Account layer, the crate's only public module, and enables
+`mail`, `blob`, `quota` and `websockets`, which the layer cannot work without
+and which export nothing by themselves. A consumer chooses among three
+features, all on by default:
+
+| Selection | Result |
+|---|---|
+| defaults | Account with mail, contacts and calendars |
+| no defaults, `contacts` or `calendars` | Account with mail and that family |
+| no defaults, `sync` | mail-only Account |
+| no defaults, without any of the three | builds, exports nothing |
+
+`contacts` and `calendars` each enable `sync` because a family is reachable
+only through the Account: a user who trims one family expects the rest to
+work, not an empty crate. `sync` enables neither of them. What the Account
+layer does with a PIM feature off is on
 [account.md](account.md#optional-families-at-open). The
 `jmap-calendars-off`, `jmap-contacts-off` and `sync-pim-off-and-smtp-tokio`
-sweeps build and test the reduced shapes.
+sweeps build and test the reduced shapes, and `tests/public_surface.rs` fails
+to compile if the defaults or either family stop exporting the factory.
 
 ## Testing over a scripted wire
 

@@ -39,15 +39,20 @@ tracing = { workspace = true, features = ["std"], optional = true }
 tokio-util = { workspace = true, features = ["rt"], optional = true }
 
 [features]
-default = ["websockets", "mail", "calendars", "contacts", "blob", "quota"]
+# `sync` is the Account layer, the crate's only public surface. The two
+# optional families are reachable only through it, so each enables it: asking
+# for a family must never build a crate that exports nothing. `sync` alone is
+# the mail-only Account.
+default = ["sync", "calendars", "contacts"]
+calendars = ["sync"]
+contacts = ["sync"]
+# Prerequisites of `sync`. They expose nothing by themselves.
 websockets = [
     "tokio",
     "dep:straumr-ws",
     "dep:tokio-util",
 ]
 mail = []
-calendars = []
-contacts = []
 blob = []
 quota = []
 sync = [

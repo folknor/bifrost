@@ -30,7 +30,6 @@ sweeps = [
     "jmap-calendars-off",
     "jmap-contacts-off",
     "no-default",
-    "jmap-sync",
     "sync-pim-off-and-smtp-tokio",
     "install-shape",
 ]
@@ -44,9 +43,8 @@ test_threads = 0
 
 # Baseline: every member, default features. Unification across the workspace
 # selection donates the non-default features that in-workspace consumers ask
-# for - bifrost-sync pulls `bifrost-jmap/sync`, bifrost-imap pulls
-# `bifrost-smtp/tokio`, and dav-core's dev-dependency pulls
-# `bifrost-net/test-support`. The following sweeps cover SMTP's optional
+# for - bifrost-imap pulls `bifrost-smtp/tokio`, and dav-core's
+# dev-dependency pulls `bifrost-net/test-support`. The following sweeps cover SMTP's optional
 # DKIM and tracing features and the workspace's optional metrics.
 [[check]]
 name = "workspace"
@@ -88,25 +86,26 @@ features = ["bifrost-net-core/metrics", "bifrost-net/metrics", "bifrost-sync/met
 # sibling member cannot donate the features back and quietly turn this into a
 # fourth copy of the default sweep.
 #
-# This is the default feature set MINUS `calendars`, plus `sync`, so the
-# Account impl's calendars-off arms (the factory resolving no calendar route,
-# the disabled calendar doors) are typechecked and tested too. The zero-feature
-# build is `jmap-no-default`'s job.
+# This is the default feature set MINUS `calendars`, so the Account impl's
+# calendars-off arms (the factory resolving no calendar route, the disabled
+# calendar doors) are typechecked and tested too. Only the family is named: it
+# has to enable `sync` and everything under it itself, and
+# `crates/jmap/tests/public_surface.rs` fails to compile if it does not. The
+# zero-feature build is `no-default`'s job.
 [[check]]
 name = "jmap-calendars-off"
 packages = ["bifrost-jmap"]
 no_default_features = true
-features = ["websockets", "mail", "contacts", "blob", "quota", "sync"]
+features = ["contacts"]
 feature_unification = "selected"
 
-# The mirror image: default features plus `sync`, MINUS `contacts`. With the
-# calendars-off leg above it proves neither PIM family leans on the other's
-# code.
+# The mirror image: default features MINUS `contacts`. With the calendars-off
+# leg above it proves neither PIM family leans on the other's code.
 [[check]]
 name = "jmap-contacts-off"
 packages = ["bifrost-jmap"]
 no_default_features = true
-features = ["websockets", "mail", "calendars", "blob", "quota", "sync"]
+features = ["calendars"]
 feature_unification = "selected"
 
 # bifrost-jmap, bifrost-smtp and bifrost-imap each with NO features, resolved
@@ -126,23 +125,12 @@ packages = ["bifrost-jmap", "bifrost-smtp", "bifrost-imap"]
 no_default_features = true
 feature_unification = "package"
 
-# bifrost-jmap with its `sync` feature, resolved per package. The workspace sweep
-# only builds `sync` because bifrost-sync donates it through unification, so a
-# focused `brokkr test -p bifrost-jmap` never compiled `crates/jmap/src/sync/`
-# at all. `package` resolution makes the feature request explicit here and also
-# proves `sync` enables everything it needs itself rather than leaning on a
-# sibling.
-[[check]]
-name = "jmap-sync"
-packages = ["bifrost-jmap"]
-features = ["sync"]
-feature_unification = "package"
-
 # Two no-default shapes folded into one package-mode entry, for the same reason
 # as `no-default`. bifrost-jmap with `sync` and neither `contacts` nor
 # `calendars`: the Account impl built for a mail-only consumer. `sync` does not
 # enable the PIM features, so this shape is reachable by any dependent that
-# turns default features off; it did not compile until it was checked.
+# turns default features off; it did not compile until it was checked. It also
+# proves `sync` enables everything it needs itself.
 # bifrost-smtp with `tokio` alone: the async transport without the
 # account-error layer. The tokens are package-qualified so each routes to its
 # own package only (`brokkr man check feature-projection`); bare `sync` and

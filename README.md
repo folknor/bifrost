@@ -45,7 +45,7 @@ surface.
 
 | Crate | Description |
 |---|---|
-| [`bifrost-jmap`](crates/jmap) | JMAP mail, contacts, calendars, and sieve (RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14); enable the `sync` feature to expose the `Account` API |
+| [`bifrost-jmap`](crates/jmap) | JMAP mail, contacts, calendars, and sieve (RFC 8620 / 8621 / 8887 / 9404 / 9425 / 9610 / 9670, calendars draft-26, sieve draft-14) |
 | [`bifrost-imap`](crates/imap) | IMAP mail (daaki-derived, tokio + straumr-tls), with SMTP submission, ManageSieve filters, and optional CalDAV / CardDAV composition (`dav` feature, on by default) |
 | [`bifrost-google`](crates/google) | Gmail mail, Google Calendar, and People contacts |
 | [`bifrost-graph`](crates/graph) | Microsoft Graph mail, calendars, and contacts, with Exchange Web Services and Autodiscover where Graph falls short |
@@ -54,8 +54,10 @@ surface.
 
 Two feature flags matter when choosing account crates:
 
-- **`bifrost-jmap`**: enable `features = ["sync"]`. Without `sync`, the crate
-  exports no public items.
+- **`bifrost-jmap`**: default features export the `Account` API with mail,
+  contacts, and calendars. For mail only, set `default-features = false` and
+  enable `sync`. `contacts` and `calendars` each add their family and enable
+  `sync` themselves.
 - **`bifrost-imap`**: default features enable `dav` (composed CalDAV and
   CardDAV sub-accounts, which pull in `bifrost-net` and the HTTP stack). Set
   `default-features = false` for a mail-only, HTTP-free build.
@@ -87,7 +89,7 @@ an `Account` directly.
 [dependencies]
 bifrost-types = "0.2"
 bifrost-imap = "0.2"
-# For JMAP, enable `sync` to expose `bifrost_jmap::sync::JmapAccountFactory`:
+# For JMAP. Release 0.2.0 needs `sync` named; later releases enable it by default:
 # bifrost-jmap = { version = "0.2", features = ["sync"] }
 # Optional multi-account sync engine:
 # bifrost-sync = "0.2"
