@@ -207,21 +207,6 @@ treatment. Until it is settled a patch carrying one all-day bound is refused
 established, such a patch could be written in the untouched bound's zone and
 ordered against it.
 
-## BUG-743 - A genuine JMAP or CalDAV time edit cannot say whether its length is nominal days or exact hours
-
-**Reported by:** codex spar of T-calzone, proposal (not a defect in the change).
-
-The shared model carries an event's extent as two bounds only. An echo of a
-read now keeps the stored duration (JMAP writes no time field, CalDAV keeps
-DURATION), but a genuine edit, or a create from a projected event, derives the
-duration from the two bounds: JMAP writes the most whole days that fit, so a
-24-hour recurring meeting the caller meant as `PT24H` is written `P1D` and its
-later occurrences follow DST instead of elapsed time. Fixing it means carrying
-extent intent on `CalendarEvent` / `EventPatch` / `EventCreate` (for example a
-`Duration { days, exact }` beside or instead of `end`), projected by every
-provider. A shared-model product decision; nobody has ruled on it.
-
-
 ## BUG-805 - Verify EWS FindItem threading for long public-folder References
 
 **Reported by:** codex link of BUG-684, lateral. Suspected, unverified
@@ -248,3 +233,148 @@ CalDAV now writes an information-only recipient as
 import table maps `NON-PARTICIPANT` to a resource recipient regardless of
 `CUTYPE`, so an Exchange-backed CalDAV server or an Outlook import may book
 the person as a resource. Check against a live Exchange-backed server.
+
+## BUG-1196 - Graph extended-property clears use a DELETE that Graph does not document
+
+**Reported by:** the Graph scheduled-send work (lateral). Needs live Graph.
+
+`draft_update` (`crates/graph/src/account/pim/drafts.rs`, clearing In-Reply-To
+or References) and `set_extended_property` with `None`
+(`delete_extended_property` in `crates/graph/src/account/pim/messages.rs`) send
+`DELETE /messages/{id}/singleValueExtendedProperties/{propertyId}`. Microsoft's
+v1.0 reference for `singleValueLegacyExtendedProperty` reportedly lists only
+create and get, and a shipping client (bkaankose/Wino-Mail,
+`OutlookDraftUpdates.cs`) states that Graph cannot clear the deferred send
+time. If Graph refuses the DELETE, the update errors after its PATCH landed. If
+it answers 404 for the unsupported path, both doors can read that as already
+clear (`draft_update` once a probe finds the draft, the batch path outright),
+so a saved clear did not happen and the reply still threads. Check whether
+Graph honours the DELETE.
+
+## BUG-1197 - A dropped read before a JMAP RSVP or event delete is reported as a write to reconcile
+
+**Reported by:** the JMAP recurrence spelling work (spar lateral).
+
+`get_raw_event` (`crates/jmap/src/sync/calendar_ops.rs`), used by
+`rsvp_if_version` and through `read_event_for_write` by the delete and
+occurrence paths, maps its error with `to_acct_err(operation)`. `EventRsvp` is
+`CheckAndDedupe` and `EventDelete` is `CheckTarget`, so a connection lost
+during the read, before any `CalendarEvent/set` exists, derives `Reconcile`
+instead of `Retry`: the user is told to check whether an answer or deletion
+happened when nothing was sent. The neighbouring identity and property reads
+already use `pre_write_read_error`. `get_raw_event` also serves the plain
+`get`, where the override is harmless.
+
+## BUG-1198 - JMAP meeting writes use draft-26 participant properties on RFC 8984 servers
+
+**Reported by:** the JMAP recurrence spelling work (lateral). Read from Cyrus
+source, not run.
+
+`write_event_create` and `new_participant`
+(`crates/jmap/src/sync/calendar_mapping.rs`) write
+`organizerCalendarAddress` and `calendarAddress`, and
+`participant_identity_addresses` (`calendar_ops.rs`) reads `calendarAddress`
+only. Stable Cyrus 3.8 has `replyTo` and no `organizerCalendarAddress`, and its
+`ParticipantIdentity` answers `sendTo`. A create naming an organizer would be
+refused with `invalidProperties`, and an RSVP would find no matching identity.
+Versions that offer the jscalendarbis capability are unaffected, since every
+calendar call names it.
+
+## BUG-1199 - CalDAV reads a bound naming two time zones under the first one, silently
+
+**Reported by:** the CalDAV valueless-parameter work (lateral).
+
+A `DTSTART;TZID=Europe/Oslo;TZID=America/New_York:` line, or `TZID=A,B`,
+projects on the first zone: `event_time_from_property`
+(`crates/caldav/src/ical.rs`) never asks `Prop::param_conflicts`. The same
+conflict on RDATE or EXDATE marks the recurrence `incomplete`. No client is
+known to write it.
+
+## BUG-1201 - A Graph directory search cursor does not pin its query
+
+**Reported by:** the Graph directory projection work (lateral).
+
+`DirectoryCursor` (`crates/graph/src/paging.rs`) holds the page URL, skip count
+and mode, and `directory_search` (`crates/graph/src/account/contacts.rs`)
+ignores `query` when resuming, so a changed query silently returns the rest of
+the old search. Graph mail search and Google directory search bind it. Two
+tests resume with a changed or empty query and expect the old walk
+(`directory_search_resumed_header_comes_from_cursor_even_with_empty_query`,
+`directory_search_only_unsupported_initial_query_falls_back_once`).
+
+## BUG-1202 - Cancelling a filed JMAP schedule can leave two sendable drafts of one message
+
+**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
+
+A scheduled `draft_send` with an origination instant that keeps its Sent copy
+submits a staging Email in the draft's place. If retiring the draft failed at
+send time, `cancel_scheduled_send` returns the staging Email to Drafts with
+`$draft` (`restore_cancel` and `settle_inner` in
+`crates/jmap/src/sync/pim/filed_send.rs`) while the original is still there.
+The held path retires the original first; the filed path does not, and a filed
+staging Email has no keyword naming its draft.
+
+## BUG-1203 - An edit of a restored JMAP staging Email keeps the link to the original draft
+
+**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
+
+`ReplacementStamp::keywords` (`crates/jmap/src/sync/pim/draft_update.rs`)
+copies every stored keyword except the draft-save one, so a draft saved from a
+staging Email that a cancel returned to Drafts carries
+`$bifrost-sent-for-<digest>`. Once that edit is sent, a `draft_send` of a
+surviving original takes it for its own earlier send, retires the original and
+reports it sent. Needs the situation of BUG-1202 plus an edit.
+
+## BUG-1204 - A restamped JMAP `draft_send` drops the draft's keywords from the sent message
+
+**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
+
+The staging import in `draft_send_at`
+(`crates/jmap/src/sync/pim/submission.rs`) gives the staging Email only its
+link keyword, `$seen` and any hold keywords. A flag, priority or custom keyword
+the user set on the draft is missing from the Sent copy, while a send without
+an origination instant keeps them.
+
+## BUG-1205 - A TLS alert at the WebSocket upgrade is reported as a network failure
+
+**Reported by:** the net proxy work (spar finding). Not reproduced.
+
+`connect_tunnel` (`crates/net/src/proxy.rs`) classifies errors only until
+CONNECT is answered and returns the proxy's TLS stream bare. On `ws` an alert
+then reaches `connect_ws_inner` (`crates/jmap/src/client_ws.rs`) as an I/O
+error and becomes `Transport(Network)`; an origin demanding a client
+certificate over TLS 1.3 sends its alert at just that point. It is retried as
+unsent either way, but the user sees a network problem instead of a TLS one.
+The origin half can use `bifrost_net::tls::TlsError::of` there; the proxy half
+needs a returned stream that keeps classifying.
+
+## BUG-1206 - A huge IMAP or SMTP timeout panics
+
+**Reported by:** the net huge-timeout work (lateral). Found by grep; not every
+duration was traced to a public setting.
+
+`Instant::now() + timeout` is unchecked in `crates/imap/src/connection/`,
+`crates/imap/src/account/submission.rs` (fed by the public `with_timeout`) and
+`AsyncDeadline::new` in
+`crates/smtp/src/transport/smtp/client/async_net.rs`, so `Duration::MAX` as
+"no timeout" panics. `checked_add` alone is not enough, since Tokio panics
+rounding up an instant close to the last one: limit the duration first, as
+`bounded_budget` (`crates/net/src/exchange.rs`) does. Public durations also go
+unlimited into `tokio::time::timeout` (body read timeout in
+`crates/net/src/net.rs`, connect timeout in `proxy.rs`, `connect_ws` in the
+JMAP client); only a value computed to end within a millisecond of the last
+instant panics there.
+
+## BUG-1207 - An IMAP pipeline deadline discards the answers already received
+
+**Reported by:** the shared-folder discovery bound work (lateral). Read from
+code.
+
+At its deadline `Pipeline::execute_raw`
+(`crates/imap/src/connection/pipeline/mod.rs`) returns
+`PipelineError::Timeout` with no per-command results, while a BYE or lost
+connection keeps them. In shared-folder discovery, one stalled rights burst
+loses every answer of that prefix, so a share already reported unreadable is
+registered as selectable. Enforcing the deadline in the driver, as one more
+failure that ends the batch, would keep completed results.
+`reference/imap/connection.md` states the current contract.

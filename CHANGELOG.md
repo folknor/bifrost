@@ -16,6 +16,15 @@ runtime. Internal work stays in the git history.
   unreadable. It reads as empty, and an update keeps the line as it was.
 - A `TZID` with an empty value reads as no time zone instead of an empty name.
 
+### bifrost-carddav
+
+- Old vCards that name an encoding without `ENCODING=` (`PHOTO;BASE64:`,
+  `NOTE;QUOTED-PRINTABLE:`) show their photo and text, and the encoding no
+  longer appears as a label.
+- A photo link is read as `photo_url` even when the card marks it as binary.
+- Editing a card whose last note is a cut-off quoted-printable one no longer
+  loses the end of the card or the edit.
+
 ### bifrost-jmap
 
 - The `Account` API is exported under default features. Naming
@@ -52,6 +61,36 @@ runtime. Internal work stays in the git history.
 - `scheduled_sends_list` lists the queued sends of your own and each
   configured shared mailbox.
 - `CancelSendReceipt::WithdrawalUnconfirmed` now carries a `DraftRestoration`.
+
+### bifrost-types and every calendar provider
+
+- `EventCreate::end` and `EventPatch::end` take an `EventEnd`: `At(time)` for a
+  bound, `After(duration)` for a length. Add `.into()` to an `EventTime` you
+  pass today.
+- `CalendarEvent` gains `duration`, an `EventDuration` that keeps whole days
+  apart from elapsed hours. JMAP and CalDAV fill it in. Google and Graph leave
+  it `None`.
+- A 24-hour repeating meeting can be written as 24 hours rather than one day on
+  JMAP and CalDAV. Use `CalendarEvent::restated_end()` to copy an event without
+  changing which one it is.
+- An event can be given a new length without sending its start.
+
+### bifrost-sync, bifrost-net and bifrost-types
+
+- `SyncEngine::clock_health` says whether a JMAP, Google or Graph account's
+  servers agree with this computer's clock, and the change stream warns once
+  when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.
+- Set `EngineConfig::clock.skew_warn` instead of
+  `BackfillConfig::clock_skew_warn`. The default is still 5 minutes.
+- Implement `Account::server_clocks` in your own provider to take part. Over
+  an `AccountNet`, forward its `server_clocks`.
+- `time_windows` leaves the newest window open at the top, so mail dated after
+  the local clock's now is no longer missed. Clip that window with
+  `TimeWindow::new` if you need an inventory that ends at an instant.
+- If your provider advertises `TimeWindowed`, treat a missing window edge as no
+  limit. A folder that already finished its first download is not walked
+  again. To redo it, call `CheckpointStore::invalidate_scope` with
+  `PurgeLane::Backfill` while the account is detached.
 
 ### bifrost-smtp
 

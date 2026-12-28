@@ -155,7 +155,6 @@ instruction:
 - the region repair lane, and the idempotency salt payload
 - `RequestCost`, `Net::detach_account`, `AccountNet::bearer`
 - `PauseReason::TenantThrottle`
-- clock skew's knob and warning (STR-147)
 
 #### AUD-Q7 - Should the two big type shapes change?
 

@@ -70,6 +70,17 @@ happen, plus one surface gap that matters if the consumer relies on it.
 
 Nothing hermetic can settle these.
 
+- **Graph scheduled sends: live Exchange Online verification.** Cancel,
+  reschedule and listing (`crates/graph/src/account/pim/scheduled.rs`) rest on
+  reports, not on a run of our own (`reference/graph/mail-writes.md`
+  "Scheduled send"): a held message stays `isDraft` under the same id with
+  `mfSubmitted` set, refuses PATCH and move, and stops when deleted. Probe
+  those, plus the server-side copy with its deferred time moved, and that
+  delivery moves it to a new id.
+- **JMAP recurrence spelling: verify the property check against live servers.**
+  `settle_rule_spelling` (`crates/jmap/src/sync/calendar_ops.rs`) and the Cyrus
+  jscalendarbis capability rest on upstream source. Check that a legacy-only
+  server refuses an unknown `/get` property with `invalidArguments`.
 - **Graph public-folder mail writes over EWS: live Exchange verification.**
   The chain is built and hermetically pinned; these remain unverified and
   need a live EWS-enabled server (behaviour is described in
@@ -228,17 +239,35 @@ by the yardstick, then build.
   folder, as every Graph contact read and write already does, where Graph
   documents folder-qualified routes for non-default folders.
 
-## 5. Low priority
+### Proposals
 
+Not defects.
+
+- **Compile the `bifrost-jmap` Account layer always.** `mail`, `blob`, `quota`,
+  `websockets`, the implicit `tokio` and `debug` name internal code, and the
+  only public module is `sync`, so with default features off a build can export
+  nothing. Keeping only `contacts` and `calendars` as features would make zero
+  features the mail-only Account and drop most of the `cfg` gates and the
+  `sync`-off `allow(dead_code)`. Every `features = ["sync"]` line in a
+  dependent would have to go, and each removed feature must lose its gates too
+  (some are in `client_ws.rs`), or behaviour compiles out silently.
+- **IMAP LIST-MYRIGHTS (RFC 8440).** On servers advertising it, shared-folder
+  discovery could ask `LIST "" "<prefix>*" RETURN (MYRIGHTS)` once per prefix
+  instead of a LIST plus MYRIGHTS bursts. Needs the capability, a typed return
+  option, admission, MYRIGHTS classified as solicited by LIST, and the ordinary
+  probe for folders whose rights the server omits.
+
+## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **Test gaps in the SMTP and TLS teardown.** No test runs
-  `NetworkStream::flush` or `shutdown` over real TLS, since that variant
-  holds a `TcpStream`: the ceiling test uses the transcript's own flag. The
-  net-core test of `close_unless_owed` does not check that a clean close
-  sends the alert, and the upload-reader test in `wire.rs` sets no
-  `tls_peer`.
+- **Some tests read the host trust store.** Tests calling `Net::new` with
+  default trust (`crates/net/src/net.rs` and `proxy.rs`, the JMAP client,
+  transport and factory, `crates/google/src/transport.rs`) and every scripted
+  net (`Net::new_with_dispatch` builds its shared connector with platform
+  roots) fail on a host without a CA bundle, though none checks a real
+  certificate. Building the scripted connector without platform roots covers
+  most of them.
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
   (`crates/dav-core/src/query.rs`), which is complete against any server
