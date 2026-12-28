@@ -151,7 +151,9 @@ explicitly when sync progress only needs to live in the current process.
 The builder methods:
 
 - `budget(ConcurrencyBudget)`: sets `EngineConfig::budget`.
-- `config(EngineConfig)`: replaces the whole config.
+- `config(EngineConfig)` replaces the whole config and applies the shared
+  [timeout limit](net.md#timeout-limit) to detach and reopen budgets, poll
+  intervals and the orphan teardown retry interval.
 - `with_bandwidth_registry(Arc<bifrost_net_core::BandwidthRegistry>)`
   configures slot-owned payload budgets. Use one registry across the builder,
   every Net and the IMAP factory.

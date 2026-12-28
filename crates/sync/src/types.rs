@@ -7,7 +7,9 @@ use bifrost_types::Account;
 
 use crate::scheduler::budget::ConcurrencyBudget;
 
-/// Top-level engine configuration. Cloned into every `AccountSlot`.
+/// Top-level engine configuration. The builder limits detach and reopen
+/// timeouts, poll intervals and the orphan teardown retry interval to
+/// [`bifrost_net_core::time_limit::LONGEST`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub budget: ConcurrencyBudget,

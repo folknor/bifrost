@@ -11,6 +11,36 @@ use crate::mutation::campaign::{
     should_forward_engine_recovery, unresolved_readback_ids,
 };
 
+#[test]
+fn engine_bounds_consumer_waits_at_construction() {
+    use bifrost_net_core::time_limit::LONGEST;
+    use std::time::Duration;
+
+    let mut config = crate::EngineConfig {
+        detach_timeout: Duration::MAX,
+        reopen_step_timeout: Duration::MAX,
+        ..Default::default()
+    };
+    config.multiplexer.poll_initial = Duration::MAX;
+    config.multiplexer.poll_min = Duration::MAX;
+    config.multiplexer.poll_max = Duration::MAX;
+    config.push.orphan_teardown_retry_interval = Some(Duration::MAX);
+    config.clock.skew_warn = Duration::MAX;
+
+    let engine = crate::SyncEngine::builder(Arc::new(crate::InMemoryCheckpointStore::new()))
+        .config(config)
+        .build()
+        .unwrap();
+    let config = &engine.config;
+    assert_eq!(config.detach_timeout, LONGEST);
+    assert_eq!(config.reopen_step_timeout, LONGEST);
+    assert_eq!(config.multiplexer.poll_initial, LONGEST);
+    assert_eq!(config.multiplexer.poll_min, LONGEST);
+    assert_eq!(config.multiplexer.poll_max, LONGEST);
+    assert_eq!(config.push.orphan_teardown_retry_interval, Some(LONGEST));
+    assert_eq!(config.clock.skew_warn, Duration::MAX);
+}
+
 fn idle_worker(role: WorkerRole) -> WorkerTask {
     let join = tokio::spawn(async {});
     WorkerTask {

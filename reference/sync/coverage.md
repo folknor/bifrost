@@ -272,10 +272,10 @@ operator waiver is load-bearing rather than a nicety.
 
 ### Publication identity
 
-Coverage reaches the durable record through the per-account `PendingCoverage`
-ledger, keyed by an
-engine-issued `AckToken`. It cannot ride `Checkpoint`, which is a published
-type crossing the broadcast channel and back through `ack`.
+An `AckToken` identifies a publication in the account's `PendingCoverage` ledger.
+Numbered subscribers receive the token on their bounded queues and pass it
+back to `SyncEngine::ack`. Observers receive a broadcast copy of the event
+without the token.
 
 Keying by scope is unsound: two backfill partitions of one scope are in flight
 together, and the second's report overwrites the first's. Keying by `Checkpoint`
@@ -706,16 +706,16 @@ obligation has healed; an id alone would only prove the object still exists. The
 engine validates it (one entry, matching id, right request kind), keeps the id,
 and drops the rest.
 
-**One publication, and one writer request, PER SCOPE.** A pass plans across
-every repairable obligation in the ledger, which can span scopes, so the
-recovered ids are grouped by the scope they were recovered from and each group
-is broadcast as its own `MultiplexerEvent` with `EventScope::Cursor(scope)`.
-`MultiplexerEvent::scope` is the routing key a consumer files or filters on, so one batch stamped with whichever
-scope happened to be recovered first delivers scope B's ids as scope A's, or
-drops them. The RESOLUTIONS are grouped the same way, which is what keeps
-discharge honest after the split: an obligation discharges only on an
-acknowledgement of the batch that actually carried its id, never on a sibling
-scope's batch. Within a scope the pass is still all-or-nothing.
+**One publication and one writer request per scope.** A pass plans across
+all repairable obligations in the ledger. The engine groups recovered ids
+by scope and publishes each group as a separate `MultiplexerEvent` with
+`EventScope::Cursor(scope)`. Consumers route events by
+`MultiplexerEvent::scope`. Combining groups under the first scope would
+cause consumers to misfile or discard ids from other scopes.
+
+The engine groups resolutions by the same scope. Only acknowledgement of
+the batch containing an id can discharge its obligation. Within a scope
+the pass remains all-or-nothing.
 
 Discharge happens on the consumer's explicit `ack` acknowledgement
 of the repair publication,

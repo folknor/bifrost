@@ -1168,13 +1168,11 @@ async fn reattach_phased(
         // need a snapshot-and-restore on abort that races that writer.
         // Their deletion happens after the cutover, where an abort can no
         // longer occur.
-        // Through the account's single writer, NOT `ctx.store` directly. A
-        // direct write races the ack writer, which is concurrently persisting
-        // acknowledged checkpoints - including ones this very reattach caused,
-        // because `run_establish` hands `changes_tx` to `InventoryFusion` and a
-        // replacement inventory pass broadcasts checkpoint-bearing batches
-        // before the cutover. The writer also marks these scopes provisional so
-        // an abort deletes only rows no acknowledgement has claimed.
+        // DeferToCutover postpones every replacement inventory walk until
+        // after the topology marker. Acknowledgements for earlier publications
+        // can still race these inserts. Use the account's single writer to
+        // serialize both and mark the inserts provisional so an abort deletes
+        // only rows no acknowledgement has claimed.
         //
         // The compensation is owed from BEFORE the first insert, synchronously,
         // so a drop parked inside an insert (whose request may already be

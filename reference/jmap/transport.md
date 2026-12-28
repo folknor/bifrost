@@ -152,9 +152,10 @@ makes every capability value an object.
 `x_capabilities() -> Option<&T>` for callers that only decline to act, and
 `x_capability_state() -> CapabilityState<'_, T>` (`Absent` / `Malformed` /
 `Present`) for callers that classify. `CoreCapabilityState` is the core
-block's alias. `Session::capability_config::<C>()` is a convenience bridge by
-serde round trip; it returns `None` for a malformed block before reparsing, so
-a permissive config struct cannot turn malformed into present.
+block's alias. `Session::capability_config::<C>()` clones the matching
+configuration from the session or primary account through `C::config`.
+The method returns `None` for a malformed block. For account capabilities
+it also rejects a malformed session block for the same URI.
 
 To add a capability:
 

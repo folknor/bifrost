@@ -116,11 +116,10 @@ impl Guard<'_> {
     }
 }
 
-/// Whether `keyword` lies in the namespace bifrost reserves for the markers
-/// it owns on Emails: the hold of a scheduled send that declined its Sent
-/// copy (`$bifrost-held`, `$bifrost-hold-<digest>`) and the staging marker
-/// of a restamped `draft_send` (`$bifrost-sent-for-<digest>`). RFC 8621
-/// keywords are case-insensitive, so the match is too.
+/// Bifrost reserves every Email keyword beginning with `$bifrost-`, including
+/// markers such as `$bifrost-held`, `$bifrost-sent-for-<digest>` and
+/// `$bifrost-consumed`. RFC 8621 keywords are case-insensitive, so the
+/// prefix match is too.
 ///
 /// The namespace is private: caller flag writes naming it are refused
 /// (`reserved_flag_refusal`), and the public flag views (hydrated messages,

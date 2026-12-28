@@ -248,7 +248,19 @@ impl SyncEngineBuilder {
     }
 
     #[must_use]
-    pub fn config(mut self, config: EngineConfig) -> Self {
+    pub fn config(mut self, mut config: EngineConfig) -> Self {
+        use bifrost_net_core::time_limit::bounded;
+
+        // Limit consumer waits before workers copy them or add them to an
+        // Instant. Clock skew is a comparison threshold, never a timer.
+        config.detach_timeout = bounded(config.detach_timeout);
+        config.reopen_step_timeout = bounded(config.reopen_step_timeout);
+        let poll = &mut config.multiplexer;
+        poll.poll_initial = bounded(poll.poll_initial);
+        poll.poll_min = bounded(poll.poll_min);
+        poll.poll_max = bounded(poll.poll_max);
+        let retry = &mut config.push.orphan_teardown_retry_interval;
+        *retry = retry.map(bounded);
         self.config = config;
         self
     }
