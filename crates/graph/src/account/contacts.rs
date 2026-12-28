@@ -206,7 +206,8 @@ async fn read_card(
         .get_json::<GraphContact>(Resource::Outlook, &path)
         .await
         .map_err(|error| {
-            graph_error::into_account_error(error, contact_context(operation, contact))
+            // A dropped etag GET can be retried. No DELETE has been sent.
+            graph_error::into_account_error(error, contact_context(operation, contact).idempotent())
         })?;
     Ok(contact_from_graph(card))
 }
@@ -3288,6 +3289,43 @@ mod tests {
                 .url
                 .ends_with("/contacts/contact-1/photo/$value")
         );
+    }
+
+    #[tokio::test]
+    async fn contact_delete_retries_only_a_dropped_etag_read() {
+        use bifrost_net::test_support::{Canned, canned};
+        use bifrost_types::{ErrorScope, RecoveryClass, RetryDisposition, TransmissionState};
+
+        for method in ["GET", "DELETE"] {
+            let (client, account) = test_account();
+            let mut steps = Vec::new();
+            if method == "DELETE" {
+                steps.push(canned(
+                    http::StatusCode::OK,
+                    br#"{"id":"contact-1","@odata.etag":"\"fresh\""}"#,
+                ));
+            }
+            steps.push(Canned::Error(bifrost_net::Error::Network {
+                message: "connection reset".into(),
+                transmission_state: TransmissionState::InFlight,
+                source: None,
+            }));
+            client.script_wire(steps, bifrost_net::RetryPolicy::disabled());
+            let id = ContactId("contact-1".into());
+            let error = delete(account, id.clone()).await.unwrap_err();
+            assert_eq!(client.take_rest_requests().last().unwrap().method, method);
+            assert_eq!(error.operation(), Some(AccountOperation::ContactDelete));
+            assert_eq!(error.scope(), Some(&ErrorScope::Contact { id }));
+            if method == "GET" {
+                assert!(
+                    matches!(error.recovery(), RecoveryClass::Retry(advice)
+                    if advice.disposition == RetryDisposition::SameRequest),
+                    "{error:?}"
+                );
+            } else {
+                assert!(matches!(error.recovery(), RecoveryClass::Reconcile(_)));
+            }
+        }
     }
 
     /// A contact already gone fails the delete as NotFound scoped to that

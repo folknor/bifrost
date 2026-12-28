@@ -44,6 +44,7 @@ pub(crate) enum GmailResource {
     Blob,
     PubSubWatch,
     Calendar,
+    Event,
     Contact,
 }
 
@@ -58,6 +59,7 @@ impl GmailResource {
             Self::Vacation => Some(ResourceKind::Vacation),
             Self::PubSubWatch => Some(ResourceKind::PushSubscription),
             Self::Calendar => Some(ResourceKind::Calendar),
+            Self::Event => Some(ResourceKind::Event),
             Self::Contact => Some(ResourceKind::Contact),
             // `Blob` NotFound semantically means the parent message
             // cannot be opened; classify as the parent's message kind so
@@ -327,13 +329,13 @@ impl GmailErrorContext {
         ctx
     }
 
-    pub(crate) fn calendar_event(operation: AccountOperation, id: impl Into<String>) -> Self {
+    pub(crate) fn calendar_event(operation: AccountOperation, id: bifrost_types::EventId) -> Self {
         let mut ctx = Self::base(operation);
         ctx.surface = crate::quota::ApiSurface::Calendar;
-        ctx.scope = Some(ErrorScope::Calendar {
-            id: (id.into()).into(),
-        });
-        ctx.resource = Some(GmailResource::Calendar);
+        // A missing event lets the caller settle that event alone. Its
+        // composite id says nothing about the absence of the calendar.
+        ctx.scope = Some(ErrorScope::Event { id });
+        ctx.resource = Some(GmailResource::Event);
         ctx
     }
 
@@ -2408,21 +2410,31 @@ mod tests {
     }
 
     #[test]
-    fn not_found_calendar_event_uses_calendar_resource_and_scope_id() {
+    fn not_found_calendar_event_uses_event_resource_and_scope_id() {
         let err = gmail_response(404, &body_with_reason("notFound"));
         let acc = into_account_error(
             err,
-            GmailErrorContext::calendar_event(AccountOperation::EventGet, "calendar::event"),
+            GmailErrorContext::calendar_event(
+                AccountOperation::EventGet,
+                bifrost_types::EventId("calendar::event".into()),
+            ),
         );
         assert!(matches!(
             acc.kind(),
-            AccountErrorKind::NotFound(ResourceKind::Calendar)
+            AccountErrorKind::NotFound(ResourceKind::Event)
         ));
+        assert_eq!(
+            acc.scope(),
+            Some(&ErrorScope::Event {
+                id: bifrost_types::EventId("calendar::event".into()),
+            })
+        );
+        assert!(!acc.permits_absence_inference(ResourceKind::Calendar));
         assert!(acc.chain().iter().any(|cause| {
             matches!(
                 cause,
                 Cause::Request(RequestCause::NotFound {
-                    what: ResourceKind::Calendar,
+                    what: ResourceKind::Event,
                     id: Some(id),
                     ..
                 }) if id == "calendar::event"

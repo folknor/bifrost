@@ -219,7 +219,7 @@ pub(crate) fn get(
             .calendar()
             .get(&url)
             .await
-            .map_err(|error| event_error(error, AccountOperation::EventGet, event.0.clone()))?;
+            .map_err(|error| event_error(error, AccountOperation::EventGet, event))?;
         event_from_google(calendar_id, event, AccountOperation::EventGet)
     })
 }
@@ -363,7 +363,7 @@ pub(crate) fn update(
                 ))
                 .await
                 .map_err(|error| {
-                    event_error(error, AccountOperation::EventUpdate, event.0.clone())
+                    event_error(error, AccountOperation::EventUpdate, event.clone())
                 })?;
             if_match = Some(prepare_snapshot_patch(
                 &current,
@@ -394,7 +394,7 @@ pub(crate) fn update(
                 )
                 .await
                 .map_err(|error| {
-                    event_error(error, AccountOperation::EventUpdate, event.0.clone())
+                    event_error(error, AccountOperation::EventUpdate, event.clone())
                 })?;
             let acknowledged = response.status().is_success();
             let destination = crate::client::parse_json_response::<serde_json::Value>(
@@ -410,7 +410,7 @@ pub(crate) fn update(
                     .ok_or_else(|| crate::Error::missing_field("id", MOVED_WITHOUT_ID))?;
                 Ok((id.to_owned(), answer))
             })
-            .map_err(|error| event_error(error, AccountOperation::EventUpdate, event.0.clone()));
+            .map_err(|error| event_error(error, AccountOperation::EventUpdate, event.clone()));
             // Outlook users expect a moved event to remain addressable. Use
             // the server's destination id for both the follow-up and the result.
             // Acknowledging a move without naming it still saves a move-only
@@ -454,7 +454,7 @@ pub(crate) fn update(
                         moved_error(event_error(
                             error,
                             AccountOperation::EventUpdate,
-                            join_event_id(&calendar_id, &native_event_id),
+                            EventId(join_event_id(&calendar_id, &native_event_id)),
                         ))
                     })?;
                 if_match = Some(
@@ -510,7 +510,7 @@ pub(crate) fn update(
             let error = event_error(
                 error,
                 AccountOperation::EventUpdate,
-                join_event_id(&calendar_id, &native_event_id),
+                target_event_id.clone(),
             );
             if moved {
                 moved_event_patch_error(error, &event, target_event_id.clone())
@@ -985,10 +985,10 @@ pub(crate) fn delete_if_version(
                 bifrost_net::ReplayPolicy::Never,
             )
             .await
-            .map_err(|error| event_error(error, AccountOperation::EventDelete, event.0.clone()))?;
+            .map_err(|error| event_error(error, AccountOperation::EventDelete, event.clone()))?;
         crate::client::check_response_status(response, crate::quota::ApiSurface::Calendar)
             .await
-            .map_err(|error| event_error(error, AccountOperation::EventDelete, event.0))
+            .map_err(|error| event_error(error, AccountOperation::EventDelete, event))
     })
 }
 
@@ -1029,7 +1029,7 @@ pub(crate) fn rsvp_if_version(
             .await
             .map_err(|error| {
                 // No attendee PATCH could have reached Google during this GET.
-                event_error(error, AccountOperation::EventRsvp, event.0.clone())
+                event_error(error, AccountOperation::EventRsvp, event.clone())
                     .into_builder()
                     .idempotency_override(true)
                     .try_build()
@@ -1050,13 +1050,11 @@ pub(crate) fn rsvp_if_version(
                 bifrost_net::ReplayPolicy::Never,
             )
             .await
-            .map_err(|error| event_error(error, AccountOperation::EventRsvp, event.0.clone()))?;
+            .map_err(|error| event_error(error, AccountOperation::EventRsvp, event.clone()))?;
         let _: GoogleEvent =
             crate::client::parse_json_response(response, crate::quota::ApiSurface::Calendar)
                 .await
-                .map_err(|error| {
-                    event_error(error, AccountOperation::EventRsvp, event.0.clone())
-                })?;
+                .map_err(|error| event_error(error, AccountOperation::EventRsvp, event))?;
         Ok(())
     })
 }
@@ -2813,7 +2811,7 @@ fn collection_error(error: crate::Error, operation: AccountOperation) -> Account
     error::into_account_error(error, GmailErrorContext::calendar_collection(operation))
 }
 
-fn event_error(error: crate::Error, operation: AccountOperation, id: String) -> AccountError {
+fn event_error(error: crate::Error, operation: AccountOperation, id: EventId) -> AccountError {
     error::into_account_error(error, GmailErrorContext::calendar_event(operation, id))
 }
 
@@ -5124,6 +5122,12 @@ mod tests {
             error.kind(),
             AccountErrorKind::Authorization(bifrost_types::AccessErrorKind::PermissionDenied)
         ));
+        assert!(error.chain().iter().any(|cause| matches!(
+            cause,
+            Cause::Access(bifrost_types::AccessCause::PermissionDenied {
+                resource: Some(bifrost_types::ResourceKind::Event),
+            })
+        )));
         assert_eq!(error.kind(), direct_error.kind());
         assert_eq!(error.recovery(), direct_error.recovery());
         assert_eq!(error.message_key(), direct_error.message_key());
@@ -5135,8 +5139,8 @@ mod tests {
 
         assert_eq!(
             error.scope(),
-            Some(&bifrost_types::ErrorScope::Calendar {
-                id: (join_event_id("destination", "event-1")).into()
+            Some(&bifrost_types::ErrorScope::Event {
+                id: EventId(join_event_id("destination", "event-1"))
             })
         );
         assert_eq!(error.scope(), direct_error.scope());
@@ -5238,7 +5242,7 @@ mod tests {
         assert!(
             matches!(error.leg_recovery(), RecoveryClass::Retry(a) if a.disposition == bifrost_types::RetryDisposition::SameRequest)
         );
-        let Some(bifrost_types::ErrorScope::Calendar { id }) = error.scope() else {
+        let Some(bifrost_types::ErrorScope::Event { id }) = error.scope() else {
             panic!("continuation must name the destination event");
         };
         assert_eq!(id.0, join_event_id("destination", "event-1"));
@@ -5346,8 +5350,8 @@ mod tests {
         );
         assert_eq!(
             error.scope(),
-            Some(&bifrost_types::ErrorScope::Calendar {
-                id: ("source::event-1".to_string()).into()
+            Some(&bifrost_types::ErrorScope::Event {
+                id: EventId("source::event-1".into())
             })
         );
         assert_eq!(script.requests().len(), 1);

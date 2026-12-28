@@ -247,6 +247,10 @@ invent a Message subject on 403 or 404, and a 404 with neither keeps the
 generic status error. Users expect permission and absence reports to name only
 known resources.
 
+Requests for a specific event use `ErrorScope::Event` with its composite id.
+A 404 names the event so a caller checking absence keeps the calendar.
+After a move, a failed PATCH names the destination event.
+
 ## Multi-step writes
 
 These producers attach partial-commit records, each described with its
