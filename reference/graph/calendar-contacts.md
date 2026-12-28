@@ -344,6 +344,27 @@ as `recurrenceTimeZone`, `Unsupported` when unresolvable), so a 09:00 New York
 meeting made weekly stays at 09:00 New York. Under a version naming the
 fetch, a body left empty sends no PATCH.
 
+### Stated lengths
+
+Graph stores two bounds, so a length (`EventEnd::After`) is written as the end
+it reaches; see
+[types/calendar.md "Event length"](../types/calendar.md#event-length). An
+edited start has its own clock. With the start absent or copied from the read,
+the length runs from the fetched start:
+
+- **Timed**: days are counted in the series zone, else
+  `originalStartTimeZone`, not on the UTC clock a one-off is shown on. When
+  neither resolves, elapsed time is written in UTC and days are refused.
+- **All-day**: days are counted from the civil start `read_all_day_clock`
+  reads, and both midnights are sent. The new end isn't compared with the
+  shown one, because a date shown on the UTC clock can be the real date asked
+  for. With `is_all_day` false beside a copied start, the length runs from that
+  civil midnight.
+
+An end equal to the stored one, on the clock it was counted on, isn't sent. A
+length that needs the fetched start under a caller version not naming the fetch
+is `ConcurrencyConflict`.
+
 ### All-day mode
 
 For an all-day create or update, `graph_bounds` writes both dates at midnight

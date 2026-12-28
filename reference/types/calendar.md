@@ -1,8 +1,8 @@
 # Calendar times, ranges and recurrence
 
 This page covers the shared calendar vocabulary every calendar provider
-writes against: parsed event times, the range planning rule and row guard,
-recurrence rules and their observed text, recurrence edits, occurrence keys
+writes against: parsed event times, event lengths, the range planning rule and row
+guard, recurrence rules and their observed text, recurrence edits, occurrence keys
 and calendar rights. Each provider's wire mapping is in its own reference.
 
 ## Calendar times and range guard
@@ -85,6 +85,59 @@ limits, such as Google's requirement for both bounds.
 keeps nominal days separate from exact hours. `Absolute` has a `Timestamp`.
 Invalid provider triggers stay explicit `Unparsed` observations, so event
 detail can report damaged data without inventing or dropping an alarm.
+
+### Event length
+
+`EventDuration` is a length in two parts: whole nominal `days` on the wall
+clock, then `exact` elapsed time. `P1D` and `PT24H` are different values. A
+weekly 09:00 to 09:00 meeting ends at 09:00 all year with the first, and an
+hour off across a daylight-saving change with the second. Two bounds cannot
+say which was meant.
+
+A read has both facts. `CalendarEvent::end` is the bound to show.
+`CalendarEvent::duration` is the event's known length, the default for the
+occurrences a series master generates; an occurrence with its own extent has
+its own:
+
+| Provider | `duration` |
+|---|---|
+| JMAP | always: the stored `duration`, `PT0S` when absent |
+| CalDAV with DURATION | the DURATION, even when its end can't be resolved |
+| CalDAV with DTEND | elapsed time between two known instants or whole days between two dates, which RFC 5545 section 3.8.5.3 gives every occurrence; `None` for floating or unresolved bounds |
+| Google, Graph | `None`: they store two bounds and no length |
+
+A write states one of the two, as `EventEnd`, so an end and a length can't
+contradict each other:
+
+- **`EventEnd::At(time)`**: where the first occurrence ends. It doesn't say how
+  a length of a day or more behaves across a transition. How JMAP turns the
+  pair into a length is in
+  [jmap/calendar-contacts.md "Writing start and end"](../jmap/calendar-contacts.md#writing-start-and-end).
+- **`EventEnd::After(duration)`**: the length of every occurrence. JMAP and
+  CalDAV store it. A patch can send it with no `start`, which resizes the
+  event from its stored start, and one equal to the stored length is no
+  change.
+
+On an all-day event a length must be one or more whole days. Google and Graph
+write the end the length reaches from the start (`EventEnd::resolve`), and how
+later occurrences of a day or more behave is then the server's rule. That loss
+is accepted, since an Outlook user saving such a meeting expects it saved.
+`resolve` counts days from the resolved start as `zoned_end` does. With no days
+it counts from the start's own instant, so a start in the second pass of a
+fall-back hour stays there. It gives no end where the clock it needs is
+unknown.
+
+`CalendarEvent::restated_end()` is the end to write when copying an event, or
+when patching it beside an unmoved start: the length when there is one, else
+the bound. Two events give their bound though they have a length:
+
+- **Start and end in different zones**: a flight keeps its arrival clock. JMAP
+  then writes most whole days wherever a nominal day fits.
+- **All-day with a length that isn't whole days**: the copy gets the dates
+  shown. A zero-length one has no valid end to write and is refused.
+
+Send `duration` itself to choose the length. When you move a start, send
+`After(duration)` if there is one and a moved bound otherwise.
 
 ### Event ranges
 

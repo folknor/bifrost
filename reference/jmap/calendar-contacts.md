@@ -236,7 +236,9 @@ an invented date.
   wherever the user is, as Outlook shows it.
 - A server event with no `start` projects an empty start and
   `CalendarEvent.end` `None`. An absent `duration` is RFC 8984's `PT0S`, so an
-  event with a start always has an end.
+  event with a start always has an end. `CalendarEvent.duration` is the stored
+  duration as written, also on an all-day event that stores hours and shows
+  whole dates.
 - All-day ends follow the exclusive `EventTime` contract: inbound end is
   `start + duration` days (a single all-day event is start D, end D+1,
   `P1D`), uniform with CalDAV, Google and Graph. JSCalendar has no DATE type,
@@ -293,9 +295,10 @@ the exact instant the duration reaches, so Oslo `02:45` plus `PT30M` reads as
 
 ### Writing start and end
 
-JSCalendar derives the end from `start` + `duration`, so a time patch must
-carry both `start` and `end`; a one-bound patch is `Unsupported` rather than
-dropping the change or keeping a stale duration. Time patches emit the
+JSCalendar derives the end from `start` + `duration`, so a time patch that
+states its end as a bound must have both `start` and `end`; a one-bound patch
+is `Unsupported` rather than dropping the change or keeping a stale duration.
+A stated length needs no start (see [Stated lengths](#stated-lengths)). Time patches emit the
 matching `showWithoutTime`, so a date cannot leave a timed event at midnight.
 
 | Input | Outcome |
@@ -339,9 +342,9 @@ end. An update whose `start` and `end` say the same thing as the stored
 event's projection (same mode, wall clocks, zones and resolved instants, read
 by the pre-read whose state pins the write) writes no time field:
 re-deriving would re-encode a stored `PT24H` as `P1D` and move later
-occurrences across DST. A genuine edit takes the most-whole-days inverse;
-whether the caller meant nominal days or exact hours is not in the shared
-model.
+occurrences across DST. A genuine edit of the two bounds takes the
+most-whole-days inverse, since two bounds don't say whether nominal days or
+exact hours were meant.
 
 `update` reads the current event (`CalendarEvent/get`, before hydration, so
 an event whose recurrence is unrepresentable does not block the patch) when
@@ -351,6 +354,23 @@ resulting mode unless `EventPatch::is_all_day` requests a conversion; a
 metadata or recurrence-only patch keeps the stored mode. Changing mode on a
 series or an edited occurrence needs both a start and a nonblank end, because
 an Outlook user expects the selected dates or times to define the new span.
+
+### Stated lengths
+
+`EventEnd::After` is written as the `duration` it states: a nominal day is
+`P1D` and 24 hours are `PT86400S`, on create, on a series and on one
+occurrence. The rules around it:
+
+- A length equal to the stored one writes no `duration`, whatever the stored
+  spelling. Guests get no update for it, and an occurrence that inherits its
+  length keeps following the series. The start, when it moved, is written
+  alone.
+- An all-day event takes one or more whole days, refused as
+  `Request(Malformed)` naming `end` otherwise. An all-day event that stores
+  hours accepts those hours back as an echo, but not under a mode change.
+- The end must be representable from the start the event will have, counted as
+  [Reading a duration](#reading-a-duration) counts it. An event with no start
+  can't be given a length (`Unsupported`).
 
 ### Offset starts and fixed zones
 

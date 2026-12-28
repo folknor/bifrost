@@ -11,6 +11,7 @@ use bifrost_types::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bifrost_types::calendar::EventEnd;
 #[cfg(test)]
 use bifrost_types::{
     AccountErrorKind, Cause, Protocol, ProtocolErrorKind, TransmissionState, WireCause,
@@ -225,17 +226,16 @@ pub(crate) fn get(
 
 pub(crate) fn create(
     client: Arc<GmailClient>,
-    event: EventCreate,
+    mut event: EventCreate,
 ) -> AccountFuture<Result<bifrost_types::Created<EventId>, AccountError>> {
     Box::pin(async move {
         refuse_partial_create(&event)?;
         reject_create_organizer(&event)?;
-        reject_unusable_write_times(
-            AccountOperation::EventCreate,
-            Some(&event.start),
-            Some(&event.end),
-            Some(event.is_all_day()),
-        )?;
+        let operation = AccountOperation::EventCreate;
+        let all_day = Some(event.is_all_day());
+        reject_unusable_write_times(operation, Some(&event.start), None, all_day)?;
+        event.end = end_from_start(operation, &event.start, &event.end)?.into();
+        reject_unusable_write_times(operation, Some(&event.start), event.end.bound(), all_day)?;
         let body = google_event_from_create(&event)?;
         let calendar_id = event.calendar_id.0.clone();
         let encoded = bifrost_net::url::encode_path_component(&calendar_id);
@@ -283,7 +283,7 @@ pub(crate) fn update(
 ) -> AccountFuture<Result<bifrost_types::EventUpdated, AccountError>> {
     // Before the versioned no-field check and the snapshot planning read it:
     // a copied recurrence that writes no schedule is no change.
-    let patch = patch.without_recurrence_echo();
+    let mut patch = patch.without_recurrence_echo();
     Box::pin(async move {
         validate_recurrence_input(&patch)?;
         let expected = patch
@@ -318,11 +318,17 @@ pub(crate) fn update(
         // times and attendee statuses cannot be repaired by moving the event,
         // so refusing them afterwards would strand it in the destination.
         let (mut google_patch, partial_mode) = if has_field_patch {
+            let operation = AccountOperation::EventUpdate;
+            let mode = patch.is_all_day;
+            if let (Some(start), Some(end)) = (&patch.start, &patch.end) {
+                reject_unusable_write_times(operation, Some(start), None, mode)?;
+                patch.end = Some(end_from_start(operation, start, end)?.into());
+            }
             reject_unusable_write_times(
-                AccountOperation::EventUpdate,
+                operation,
                 patch.start.as_ref(),
-                patch.end.as_ref(),
-                patch.is_all_day,
+                patch.end.as_ref().and_then(EventEnd::bound),
+                mode,
             )?;
             (
                 Some(google_event_from_patch(&patch, None)?),
@@ -333,7 +339,13 @@ pub(crate) fn update(
         };
         // A moved start is judged against the stored rule (see
         // `prepare_snapshot_patch`), which only the snapshot holds.
+        // A length still here has no start beside it: it runs from the stored
+        // one, which only the snapshot holds.
         let needs_snapshot = patch.changes_recurrence()
+            || patch
+                .end
+                .as_ref()
+                .is_some_and(|end| end.duration().is_some())
             || partial_mode.is_some()
             || patch
                 .attendees
@@ -569,6 +581,12 @@ fn prepare_snapshot_patch(
     mode: Option<bool>,
     wire: &mut GoogleEventPatch,
 ) -> Result<String, AccountError> {
+    // Rebuilt for each snapshot: the destination of a move may hold another
+    // start, or an end the source already had.
+    let resized = patch.end.as_ref().filter(|end| end.duration().is_some());
+    if resized.is_some() {
+        wire.end = None;
+    }
     let etag = write_snapshot(
         current,
         caller,
@@ -586,6 +604,9 @@ fn prepare_snapshot_patch(
             .map(event_time)
             .unwrap_or_else(unknown_event_time)
     };
+    if let Some(end) = resized {
+        wire.end = resized_end(current, &stored_start(), end)?;
+    }
     // Judged against this snapshot, so a move re-runs it at the destination.
     let written_rule = match patch.rule_edit() {
         Some(rule) => Some(rule.clone()),
@@ -654,6 +675,55 @@ fn prepare_snapshot_patch(
     Ok(etag)
 }
 
+/// The end bound Google is sent for an end the caller stated either way.
+/// Google stores two bounds and no length, so a length becomes the end of the
+/// first occurrence: whether a later one of a day or more keeps the wall
+/// clock or the hours across a daylight-saving change is Google's rule. An
+/// Outlook user saving such a meeting expects it saved, not refused.
+fn end_from_start(
+    operation: AccountOperation,
+    start: &EventTime,
+    end: &EventEnd,
+) -> Result<EventTime, AccountError> {
+    let zone = start
+        .timezone()
+        .and_then(|zone| jiff::tz::TimeZone::get(zone).ok());
+    end.resolve(start, zone.as_ref()).ok_or_else(|| {
+        caller_input_error(
+            operation,
+            "Google Calendar event length cannot be measured from its start: an all-day event \
+             needs whole days, and a timed one a known time zone"
+                .to_string(),
+        )
+    })
+}
+
+/// The end to write for a length sent with no start, or `None` when the
+/// stored event already ends there. An `endTimeUnspecified` event does not:
+/// its stored `end` is a placeholder.
+fn resized_end(
+    current: &GoogleEvent,
+    start: &EventTime,
+    end: &EventEnd,
+) -> Result<Option<GoogleEventTime>, AccountError> {
+    if is_blank_time(start) {
+        return Err(unsupported_event_update(
+            "Google event has no start to measure a length from",
+        ));
+    }
+    let end = end_from_start(AccountOperation::EventUpdate, start, end)?;
+    let wire = google_time(&end, end.is_all_day());
+    let held = current.end_time_unspecified != Some(true)
+        && current.end.as_ref().is_some_and(|stored| {
+            if end.is_all_day() {
+                wire_date(stored).is_some() && wire_date(stored) == wire_date(&wire)
+            } else {
+                wire_instant(stored).is_some() && wire_instant(stored) == end.resolved_instant()
+            }
+        });
+    Ok((!held).then_some(wire))
+}
+
 /// What an update checks against the stored event before it writes.
 #[derive(Clone, Copy)]
 struct SnapshotChecks<'a> {
@@ -677,7 +747,11 @@ struct SnapshotChecks<'a> {
 /// sending one bound in a kind the stored other bound does not share would
 /// leave the event half converted, and one sending none cannot convert it.
 fn partial_mode_request(patch: &EventPatch) -> Option<bool> {
-    let end = patch.end.as_ref().filter(|time| !is_blank_time(time));
+    let end = patch
+        .end
+        .as_ref()
+        .and_then(EventEnd::bound)
+        .filter(|time| !is_blank_time(time));
     if patch.start.is_some() && end.is_some() {
         return None;
     }
@@ -1681,6 +1755,8 @@ fn event_from_google(
         location: event.location,
         start,
         end,
+        // Google stores two bounds and says nothing of the length.
+        duration: None,
         status: event_status(event.status.as_deref()),
         availability: availability(event.transparency.as_deref()),
         visibility: visibility(event.visibility.as_deref()),
@@ -1735,7 +1811,10 @@ fn google_event_from_create(event: &EventCreate) -> Result<GoogleEventPatch, Acc
         start: Some(google_time(&event.start, event.is_all_day())),
         // A blank end never reaches here: `reject_unusable_write_times`
         // refuses it on create.
-        end: Some(google_time(&event.end, event.is_all_day())),
+        end: event
+            .end
+            .bound()
+            .map(|end| google_time(end, event.is_all_day())),
         status: Some(google_event_status(event.status).to_string()),
         attendees: google_attendees(&event.attendees, AccountOperation::EventCreate)?,
         recurrence: recurrence_lines(
@@ -1774,10 +1853,12 @@ fn google_event_from_patch(
         // An empty `end` is the projection's "no end" for an
         // `endTimeUnspecified` event (see `reject_unusable_write_times`), so
         // echoing it back leaves the stored end alone: it is omitted rather
-        // than sent as `dateTime: ""`.
+        // than sent as `dateTime: ""`. A length with no start is left out
+        // too: `prepare_snapshot_patch` writes it from the stored start.
         end: patch
             .end
             .as_ref()
+            .and_then(EventEnd::bound)
             .filter(|time| !is_blank_time(time))
             .map(|time| google_time(time, patch.is_all_day.unwrap_or(time.is_all_day()))),
         status: patch
@@ -2775,6 +2856,7 @@ mod tests {
 
     use super::*;
     use bifrost_types::RecurrenceEdit;
+    use bifrost_types::calendar::EventDuration;
 
     /// Caller input Google Calendar cannot express is refused before any
     /// request, as the caller's fault - never `Protocol(MissingField)`, which
@@ -3266,7 +3348,11 @@ mod tests {
             EventId(join_event_id("primary", "e1")),
             EventPatch {
                 start: Some(EventTime::parse("2026-06-02T09:00:00+02:00", zone.clone()).unwrap()),
-                end: Some(EventTime::parse("2026-06-02T10:00:00+02:00", zone).unwrap()),
+                end: Some(
+                    EventTime::parse("2026-06-02T10:00:00+02:00", zone)
+                        .unwrap()
+                        .into(),
+                ),
                 recurrence: Some(RecurrenceEdit::Rule(
                     "FREQ=DAILY;UNTIL=20260609T090000".parse().unwrap(),
                 )),
@@ -3468,6 +3554,107 @@ mod tests {
                 "RRULE:FREQ=DAILY",
                 "EXDATE;TZID=America/New_York:20260609T090000"
             ])
+        );
+    }
+
+    fn sent_body(script: &ScriptedDispatch, index: usize) -> Value {
+        serde_json::from_slice(script.requests()[index].body.as_deref().expect("body"))
+            .expect("json")
+    }
+
+    /// BITES a length on a provider that stores two bounds: a day keeps the
+    /// wall clock across the spring change and 24 hours do not.
+    #[tokio::test]
+    async fn a_length_is_written_as_the_end_it_reaches() {
+        let day = EventDuration::from_days(1);
+        let hours = EventDuration::elapsed(std::time::Duration::from_secs(86_400));
+        for (length, end) in [
+            (day, "2026-03-29T09:00:00+02:00"),
+            (hours, "2026-03-29T10:00:00+02:00"),
+        ] {
+            let start = json!({"dateTime": "2026-03-28T09:00:00+01:00", "timeZone": "Europe/Oslo"});
+            let (client, script) = scripted_client(vec![
+                canned_json(StatusCode::OK, stored_event(start)),
+                canned_json(StatusCode::OK, json!({})),
+            ]);
+            let patch = EventPatch {
+                end: Some(length.into()),
+                ..EventPatch::default()
+            };
+            let _ = update(client, EventId(join_event_id("primary", "e1")), patch)
+                .await
+                .expect("a resize with no start");
+            assert_eq!(
+                sent_body(&script, 1),
+                json!({"end": {"dateTime": end, "timeZone": "Europe/Oslo"}})
+            );
+
+            let (client, script) =
+                scripted_client(vec![canned_json(StatusCode::OK, json!({"id": "e1"}))]);
+            let mut event = create_with("2026-03-28T09:00:00", "");
+            event.start = event.start.with_timezone(Some("Europe/Oslo".into()));
+            event.end = length.into();
+            let _ = create(client, event).await.expect("created");
+            assert_eq!(sent_body(&script, 0)["end"]["dateTime"], end);
+        }
+
+        let (client, script) = scripted_client(Vec::new());
+        let mut event = create_with("2026-06-02", "");
+        event.end = hours.into();
+        create(client, event)
+            .await
+            .expect_err("an all-day event has whole days");
+        assert!(script.requests().is_empty());
+    }
+
+    /// A resize to the length the event already has sends nothing, unless the
+    /// stored end is only Google's placeholder. After a calendar move it is
+    /// judged again: the destination's start gives another end.
+    #[tokio::test]
+    async fn a_resize_is_judged_on_the_event_it_writes_over() {
+        let event = |etag: &str, start: &str, end: &str| {
+            json!({
+                "id": "e1", "etag": etag,
+                "start": {"dateTime": start}, "end": {"dateTime": end},
+            })
+        };
+        let patch = |seconds: u64, calendar: Option<&str>| EventPatch {
+            calendar_id: calendar.map(Into::into),
+            end: Some(EventDuration::elapsed(std::time::Duration::from_secs(seconds)).into()),
+            ..EventPatch::default()
+        };
+        let id = || EventId(join_event_id("primary", "e1"));
+        let held = event("\"v1\"", "2026-06-02T09:00:00Z", "2026-06-02T10:00:00Z");
+        let (client, script) = scripted_client(vec![canned_json(StatusCode::OK, held.clone())]);
+        let _ = update(client, id(), patch(3600, None)).await.expect("echo");
+        assert_eq!(script.requests().len(), 1);
+
+        let mut placeholder = event("\"v1\"", "2026-06-02T09:00:00Z", "2026-06-02T09:00:00Z");
+        placeholder["endTimeUnspecified"] = json!(true);
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, placeholder),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let _ = update(client, id(), patch(0, None)).await.expect("an end");
+        assert_eq!(
+            sent_body(&script, 1)["end"]["dateTime"],
+            "2026-06-02T09:00:00Z"
+        );
+
+        let (client, script) = scripted_client(vec![
+            canned_json(StatusCode::OK, held),
+            canned_json(
+                StatusCode::OK,
+                event("\"moved\"", "2026-06-02T11:00:00Z", "2026-06-02T11:30:00Z"),
+            ),
+            canned_json(StatusCode::OK, json!({})),
+        ]);
+        let _ = update(client, id(), patch(3600, Some("other")))
+            .await
+            .expect("moved and resized");
+        assert_eq!(
+            sent_body(&script, 2)["end"]["dateTime"],
+            "2026-06-02T12:00:00Z"
         );
     }
 
@@ -5496,7 +5683,7 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
             status: EventStatus::Tentative,
             availability: EventAvailability::Free,
             visibility: EventVisibility::Default,
@@ -5524,7 +5711,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -5577,7 +5764,7 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -5631,10 +5818,10 @@ mod tests {
                     "2026-06-02".to_string(),
                     Some("UTC".to_string()),
                 )),
-                end: Some(EventTime::from_observed(
-                    "2026-06-03".to_string(),
-                    Some("UTC".to_string()),
-                )),
+                end: Some(
+                    EventTime::from_observed("2026-06-03".to_string(), Some("UTC".to_string()))
+                        .into(),
+                ),
                 ..EventPatch::default()
             },
             None,
@@ -5783,10 +5970,9 @@ mod tests {
                 "2026-06-02T09:00:00+01:00".to_string(),
                 None,
             )),
-            end: Some(EventTime::from_observed(
-                "2026-06-02T10:00:00+01:00".to_string(),
-                None,
-            )),
+            end: Some(
+                EventTime::from_observed("2026-06-02T10:00:00+01:00".to_string(), None).into(),
+            ),
             recurrence: Some(RecurrenceEdit::Set(recurrence)),
             ..EventPatch::default()
         };
@@ -5814,7 +6000,7 @@ mod tests {
             ),
             (
                 EventPatch {
-                    end: date(),
+                    end: date().map(Into::into),
                     ..EventPatch::default()
                 },
                 Some(true),
@@ -5829,14 +6015,14 @@ mod tests {
             (
                 EventPatch {
                     start: timed(),
-                    end: blank(),
+                    end: blank().map(Into::into),
                     ..EventPatch::default()
                 },
                 Some(false),
             ),
             (
                 EventPatch {
-                    end: blank(),
+                    end: blank().map(Into::into),
                     ..EventPatch::default()
                 },
                 None,
@@ -5844,7 +6030,7 @@ mod tests {
             (
                 EventPatch {
                     start: date(),
-                    end: date(),
+                    end: date().map(Into::into),
                     is_all_day: Some(true),
                     ..EventPatch::default()
                 },
@@ -5873,7 +6059,7 @@ mod tests {
             (
                 json!({"dateTime": "2026-06-02T09:00:00Z"}),
                 EventPatch {
-                    end: Some(write_time("2026-06-04")),
+                    end: Some(write_time("2026-06-04").into()),
                     ..EventPatch::default()
                 },
             ),
@@ -5926,7 +6112,7 @@ mod tests {
             client,
             EventId(join_event_id("primary", "e1")),
             EventPatch {
-                end: Some(write_time("2026-06-05")),
+                end: Some(write_time("2026-06-05").into()),
                 ..EventPatch::default()
             },
         )
@@ -5983,7 +6169,7 @@ mod tests {
                 EventId(join_event_id("primary", "e1")),
                 EventPatch {
                     start,
-                    end,
+                    end: end.map(Into::into),
                     ..EventPatch::default()
                 },
             )
@@ -6023,7 +6209,7 @@ mod tests {
             EventId(join_event_id("primary", "e1")),
             EventPatch {
                 calendar_id: Some(CalendarId("destination".to_string())),
-                end: Some(write_time("2026-06-02")),
+                end: Some(write_time("2026-06-02").into()),
                 ..EventPatch::default()
             },
         )
@@ -6068,7 +6254,7 @@ mod tests {
             description: None,
             location: None,
             start: write_time(start),
-            end: write_time(end),
+            end: write_time(end).into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -6086,7 +6272,7 @@ mod tests {
         let value = serde_json::to_value(
             google_event_from_patch(
                 &EventPatch {
-                    end: Some(write_time("")),
+                    end: Some(write_time("").into()),
                     ..EventPatch::default()
                 },
                 None,
@@ -6104,7 +6290,7 @@ mod tests {
         let value = serde_json::to_value(
             google_event_from_patch(
                 &EventPatch {
-                    end: Some(write_time("2026-06-02T13:00:00Z")),
+                    end: Some(write_time("2026-06-02T13:00:00Z").into()),
                     ..EventPatch::default()
                 },
                 None,
@@ -6177,7 +6363,7 @@ mod tests {
         let patch = EventPatch {
             title: Some(Some("Renamed".to_string())),
             start: Some(write_time("2026-06-02T12:00:00Z")),
-            end: Some(write_time("")),
+            end: Some(write_time("").into()),
             ..EventPatch::default()
         };
 
@@ -6324,10 +6510,13 @@ mod tests {
                 format!("{day}T09:00:00+02:00"),
                 Some("Europe/Oslo".to_string()),
             )),
-            end: Some(EventTime::from_observed(
-                format!("{day}T10:00:00+02:00"),
-                Some("Europe/Oslo".to_string()),
-            )),
+            end: Some(
+                EventTime::from_observed(
+                    format!("{day}T10:00:00+02:00"),
+                    Some("Europe/Oslo".to_string()),
+                )
+                .into(),
+            ),
             ..EventPatch::default()
         };
         let (client, script) = scripted_client(vec![snapshot()]);
@@ -6377,10 +6566,7 @@ mod tests {
                 start,
                 Some("Europe/Oslo".to_string()),
             )),
-            end: Some(EventTime::from_observed(
-                end,
-                Some("Europe/Oslo".to_string()),
-            )),
+            end: Some(EventTime::from_observed(end, Some("Europe/Oslo".to_string())).into()),
             ..EventPatch::default()
         };
         let moved = || at("2026-06-01T10:00:00+02:00", "2026-06-01T11:00:00+02:00");
@@ -6636,7 +6822,7 @@ mod tests {
         let patch = EventPatch {
             calendar_id: Some(CalendarId("destination".to_string())),
             start: Some(write_time("2026-06-02T12:00:00Z")),
-            end: Some(write_time("2026-06-02T13:00:00")),
+            end: Some(write_time("2026-06-02T13:00:00").into()),
             ..EventPatch::default()
         };
 
@@ -6677,7 +6863,7 @@ mod tests {
             EventId(join_event_id("primary", "e1")),
             EventPatch {
                 title: Some(Some("Renamed".to_string())),
-                end: read.end,
+                end: read.end.map(Into::into),
                 ..EventPatch::default()
             },
         )

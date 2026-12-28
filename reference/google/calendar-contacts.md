@@ -367,6 +367,15 @@ hour, from JMAP or CalDAV) is written as that instant with its offset in the
 zone, or UTC when a historical offset has seconds, since Google would read a
 bare `dateTime` as the first pass.
 
+A length (`EventEnd::After`) is written as the end it reaches, with days
+counted in the start's `timeZone`; see
+[types/calendar.md "Event length"](../types/calendar.md#event-length). Beside
+a `start` it is resolved before any request and always sent. With no `start` it
+runs from the stored one: the event is read, the PATCH has the read's etag, and
+after a move the end is computed again from the destination's start. An end
+computed that way and equal to the stored one isn't sent, unless the stored one
+is an `endTimeUnspecified` placeholder. A length the start can't place is `Request(Malformed)`.
+
 Google encodes all-day versus timed in the `date` or `dateTime` shape. A patch
 with fewer than both bounds (an empty `end` doesn't count) that asks for a mode
 (its `is_all_day`, else the kind of its start, else its end) is checked against

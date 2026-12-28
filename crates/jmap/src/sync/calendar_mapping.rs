@@ -21,7 +21,8 @@ use crate::calendar_event::{
 use crate::core::SetCreate;
 use bifrost_types::calendar::recurrence_dates;
 use bifrost_types::calendar::{
-    AttendeeKind, OccurrenceKey, RecurrenceDate, RecurrenceEndKind, RecurrenceUntil, SeriesClock,
+    AttendeeKind, EventDuration, EventEnd, OccurrenceKey, RecurrenceDate, RecurrenceEndKind,
+    RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
     AccountError, AccountOperation, AttendeeRole, Calendar, CalendarAddress, CalendarEvent,
@@ -712,6 +713,7 @@ fn master_from_jmap(
         location: first_location(event.locations()),
         start,
         end,
+        duration: stored_length(raw_duration),
         status: event_status(event.status()),
         availability: availability(event.free_busy_status()),
         visibility: visibility(event.privacy()),
@@ -932,6 +934,7 @@ pub(super) fn event_context_from_patch<'a>(
             patch
                 .end
                 .as_ref()
+                .and_then(EventEnd::bound)
                 .filter(|time| !time.is_unspecified())
                 .map(EventTime::is_all_day)
         })
@@ -1010,8 +1013,9 @@ pub(super) fn jmap_patch_from_event_patch(
         }
     }
     // JSCalendar models the end as `start` + `duration`; there is no
-    // standalone end property. Recomputing one bound requires the other, so a
-    // patch carrying only `start` or only `end` cannot be applied losslessly
+    // standalone end property. A length is that property and stands alone.
+    // Recomputing it from one bound requires the other, so a
+    // patch carrying only `start` or only an end bound cannot be applied losslessly
     // without reading the current event. Reject rather than silently keep a
     // stale duration (start-only) or drop the change entirely (end-only).
     //
@@ -1027,15 +1031,18 @@ pub(super) fn jmap_patch_from_event_patch(
     // and timeZone still apply, duration is untouched, and a blank end with
     // no start is a no-op for the time fields.
     validate_start(patch.start.as_ref(), context.is_all_day, operation)?;
-    let end_is_blank = patch.end.as_ref().is_some_and(is_blank_time);
-    let end = patch.end.as_ref().filter(|end| !is_blank_time(end));
+    let length = patch.end.as_ref().and_then(EventEnd::duration);
+    let bound = patch.end.as_ref().and_then(EventEnd::bound);
+    let end_is_blank = bound.is_some_and(is_blank_time);
+    let end = bound.filter(|end| !is_blank_time(end));
     let stored_mode = context
         .current
         .and_then(JmapCalendarEvent::show_without_time)
         .unwrap_or(false);
     // An Outlook user changing the event kind expects explicit new bounds.
     // Converting an old timed interval could guess the wrong all-day dates.
-    if context.is_all_day != stored_mode && (patch.start.is_none() || end.is_none()) {
+    let mode_changes = context.is_all_day != stored_mode;
+    if mode_changes && (patch.start.is_none() || (end.is_none() && length.is_none())) {
         return Err(unsupported(
             operation,
             "JMAP event mode changes must set both start and end",
@@ -1090,6 +1097,46 @@ pub(super) fn jmap_patch_from_event_patch(
     };
     match (&patch.start, end) {
         _ if echoed => {}
+        (start, None) if let Some(length) = length => {
+            let start_echoed = start
+                .as_ref()
+                .zip(stored_start)
+                .is_some_and(|(start, stored)| fixed_echo || same_time(start, stored));
+            if start.is_some() && !start_echoed {
+                let written = written_start.as_ref().expect("patch supplies a start");
+                let (start, zone) = jmap_time_from_shared(written, context.is_all_day, operation)?;
+                out.start(start);
+                out.time_zone(zone);
+            }
+            // The stored length sent back is no change, whatever its
+            // spelling: restating it would pin an occurrence that inherits it
+            // and tell guests of a reschedule. A length the new mode does not
+            // allow is refused even when it is the stored one.
+            let stored = context
+                .current
+                .and_then(|event| stored_length(event.duration().unwrap_or("PT0S")));
+            let legal = !mode_changes || !context.is_all_day || length.is_whole_days();
+            if stored != Some(length) || !legal {
+                out.duration(stated_duration(
+                    length,
+                    written_start.as_ref(),
+                    context.is_all_day,
+                    operation,
+                )?);
+            } else if start.is_some() && !start_echoed {
+                // The kept length must still be reachable from the new start.
+                let stored = context
+                    .current
+                    .and_then(JmapCalendarEvent::duration)
+                    .unwrap_or("PT0S");
+                refuse_unreachable_end(
+                    stored,
+                    written_start.as_ref(),
+                    context.is_all_day,
+                    operation,
+                )?;
+            }
+        }
         (Some(start), Some(end)) => {
             let all_day = context.is_all_day;
             let written = written_start.as_ref().expect("patch supplies a start");
@@ -1771,7 +1818,7 @@ pub(super) fn write_event_create(
     // zero-length event the caller never asked for. The caller must supply the
     // end it wants (`Unsupported`, matching bifrost-google's create).
     validate_start(Some(&event.start), event.is_all_day(), operation)?;
-    if is_blank_time(&event.end) {
+    if event.end.bound().is_some_and(is_blank_time) {
         return Err(unsupported(
             operation,
             "JMAP cannot create an event with no end: JSCalendar derives the end from start + duration, so an empty end would be stored as a zero-length event; a create needs an explicit end",
@@ -1790,13 +1837,13 @@ pub(super) fn write_event_create(
     }
     target.start(start);
     target.time_zone(zone);
-    target.duration(duration_on_written_clock(
-        &event.start,
-        &written,
-        &event.end,
-        event.is_all_day(),
-        operation,
-    )?);
+    target.duration(match event.end.duration() {
+        Some(length) => stated_duration(length, Some(&written), event.is_all_day(), operation)?,
+        None => {
+            let end = event.end.bound().expect("an end is a bound or a length");
+            duration_on_written_clock(&event.start, &written, end, event.is_all_day(), operation)?
+        }
+    });
     target.show_without_time(event.is_all_day());
     target.status(jmap_event_status(event.status));
     target.free_busy_status(jmap_availability(event.availability));
@@ -3052,6 +3099,90 @@ pub(super) fn event_duration(
     duration_on_written_clock(start, start, end, is_all_day, operation)
 }
 
+/// The length a stored `duration` states, nominal days apart from elapsed
+/// time. `None` past what the shared type holds.
+fn stored_length(duration: &str) -> Option<EventDuration> {
+    let (days, exact) = duration
+        .parse::<InboundDuration>()
+        .ok()?
+        .nominal_days_and_exact()?;
+    Some(EventDuration::new(
+        days.try_into().ok()?,
+        exact.try_into().ok()?,
+    ))
+}
+
+/// The JSCalendar `duration` for a length the caller stated: its days and
+/// elapsed time as given, so 24 hours stay `PT86400S` and follow elapsed time
+/// in later occurrences where `P1D` follows the wall clock. `start` is the
+/// start the event will hold, which the end must be reachable from. An all-day
+/// length is whole days, as an Outlook user picks dates.
+fn stated_duration(
+    length: EventDuration,
+    start: Option<&EventTime>,
+    is_all_day: bool,
+    operation: AccountOperation,
+) -> Result<CalendarDuration, AccountError> {
+    let refuse = |message: &str| malformed_time(operation, "end", message.to_string());
+    if is_all_day && !length.is_whole_days() {
+        return Err(refuse(
+            "a JMAP all-day event must last one or more whole days",
+        ));
+    }
+    let exact = jiff::SignedDuration::try_from(length.exact).map_err(|_| refuse(OUT_OF_RANGE))?;
+    let duration = wire_duration(i64::from(length.days), exact, operation)?;
+    refuse_unreachable_end(duration.as_str(), start, is_all_day, operation)?;
+    Ok(duration)
+}
+
+const OUT_OF_RANGE: &str = "JMAP calendar event time is outside the representable range";
+
+/// Refuse a `duration` whose end the calendar cannot hold from `start`,
+/// measured as a read measures it: such an event would not read back.
+fn refuse_unreachable_end(
+    duration: &str,
+    start: Option<&EventTime>,
+    is_all_day: bool,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    let start = start.filter(|start| !is_blank_time(start)).ok_or_else(|| {
+        unsupported(
+            operation,
+            "JMAP event has no start to measure a length from",
+        )
+    })?;
+    let (wall, zone) = jmap_time_from_shared(&resolve_bound(start.clone()), is_all_day, operation)?;
+    end_from_start_duration(&wall.to_string(), duration, is_all_day, zone.as_deref())
+        .map(|_| ())
+        .ok_or_else(|| malformed_time(operation, "end", OUT_OF_RANGE.to_string()))
+}
+
+/// Render whole days and non-negative elapsed time as a `Duration`.
+fn wire_duration(
+    days: i64,
+    elapsed: jiff::SignedDuration,
+    operation: AccountOperation,
+) -> Result<CalendarDuration, AccountError> {
+    let seconds = elapsed.as_secs();
+    let fraction = elapsed.subsec_nanos();
+    let day_part = if days > 0 {
+        format!("{days}D")
+    } else {
+        String::new()
+    };
+    let text = if days > 0 && elapsed.is_zero() {
+        format!("P{day_part}")
+    } else if fraction == 0 {
+        format!("P{day_part}T{seconds}S")
+    } else {
+        // RFC 8984 fractional seconds carry no trailing zeros.
+        let digits = format!("{fraction:09}");
+        format!("P{day_part}T{seconds}.{}S", digits.trim_end_matches('0'))
+    };
+    text.parse::<CalendarDuration>()
+        .map_err(|error| malformed_time(operation, "end", error.into()))
+}
+
 fn duration_on_written_clock(
     start: &EventTime,
     written: &EventTime,
@@ -3095,32 +3226,9 @@ fn duration_on_written_clock(
         if elapsed.is_negative() {
             return Err(before_start());
         }
-        let seconds = elapsed.as_secs();
-        let fraction = elapsed.subsec_nanos();
-        let day_part = if days > 0 {
-            format!("{days}D")
-        } else {
-            String::new()
-        };
-        let text = if days > 0 && elapsed.is_zero() {
-            format!("P{day_part}")
-        } else if fraction == 0 {
-            format!("P{day_part}T{seconds}S")
-        } else {
-            // RFC 8984 fractional seconds carry no trailing zeros.
-            let digits = format!("{fraction:09}");
-            format!("P{day_part}T{seconds}.{}S", digits.trim_end_matches('0'))
-        };
-        text.parse::<CalendarDuration>()
-            .map_err(|error| malformed_time(operation, "end", error.into()))
+        wire_duration(days, elapsed, operation)
     };
-    let out_of_range = || {
-        malformed_time(
-            operation,
-            "end",
-            "JMAP calendar event time is outside the representable range".to_string(),
-        )
-    };
+    let out_of_range = || malformed_time(operation, "end", OUT_OF_RANGE.to_string());
     // RFC 8984 section 1.4.6, the inverse of `local_end`: as many whole days
     // as land the written start's wall clock, resolved in `zone`, at or
     // before the end, then the exact time that remains. Subtracting the two

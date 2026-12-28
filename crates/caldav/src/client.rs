@@ -1408,7 +1408,8 @@ mod tests {
                     end: bifrost_types::EventTime::from_observed(
                         "2026-06-02T10:00:00Z".to_string(),
                         None,
-                    ),
+                    )
+                    .into(),
                     status: bifrost_types::EventStatus::Confirmed,
                     availability: bifrost_types::EventAvailability::Busy,
                     visibility: bifrost_types::EventVisibility::Default,
@@ -1490,7 +1491,8 @@ mod tests {
                 end: bifrost_types::EventTime::from_observed(
                     "2026-06-02T10:00:00Z".to_string(),
                     None,
-                ),
+                )
+                .into(),
                 status: bifrost_types::EventStatus::Confirmed,
                 availability: bifrost_types::EventAvailability::Busy,
                 visibility: bifrost_types::EventVisibility::Default,
@@ -1735,7 +1737,8 @@ mod tests {
                 end: bifrost_types::EventTime::from_observed(
                     "2026-06-02T10:00:00Z".to_string(),
                     None,
-                ),
+                )
+                .into(),
                 status: bifrost_types::EventStatus::Confirmed,
                 availability: bifrost_types::EventAvailability::Busy,
                 visibility: bifrost_types::EventVisibility::Default,

@@ -1508,6 +1508,7 @@ fn write_error(operation: AccountOperation, error: WriteError) -> AccountError {
     if error.reason == crate::ical::REPEATED_HOUR
         || error.reason == crate::ical::RULE_OFF_CLOCK
         || error.reason == crate::ical::ZONE_DEFINITION
+        || error.reason == crate::ical::FRACTIONAL_LENGTH
     {
         return unsupported_error(operation)
             .into_builder()
@@ -4339,6 +4340,7 @@ mod tests {
             location: None,
             start: time(start),
             end: Some(time(end)).filter(|end| !end.value().is_empty()),
+            duration: None,
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,

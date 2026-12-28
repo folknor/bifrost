@@ -135,7 +135,7 @@ fn event_create() -> EventCreate {
         description: None,
         location: None,
         start: event_time(),
-        end: event_time(),
+        end: event_time().into(),
         status: EventStatus::Confirmed,
         availability: bifrost_types::EventAvailability::Busy,
         visibility: bifrost_types::EventVisibility::Default,

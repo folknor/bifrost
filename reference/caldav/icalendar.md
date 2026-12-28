@@ -101,6 +101,12 @@ or a time part on a DATE start, projects no end. A DURATION end attaches the
 exact instant it lands on, so one in the second pass of a fall-back stays
 there.
 
+`CalendarEvent.duration` is that DURATION split into its two parts, given even
+when the end is `None` for an unevaluable definition. For a DTEND it is the
+length RFC 5545 section 3.8.5.3 gives every occurrence: elapsed time between
+two known instants, whole days between two dates, `None` for floating or
+unresolved bounds.
+
 No `DTEND` and no resolvable `DURATION` projects `end` as `None`. No `DTSTART`
 projects an empty start.
 
@@ -328,6 +334,17 @@ The end rules:
   5545 section 3.8.2.2), so it is written as no `DTEND` and no `DURATION`, the
   zero-length form of section 3.6.1, and reads back with no end. A VEVENT with
   a reminder relative to its end refuses that write (section 3.6.6).
+- **Stated length** (`EventEnd::After`): written as a `DURATION` in its own two
+  parts and not checked against an instant, since a nominal day can be 23
+  hours. It reads no zone, so a resize beside a kept start works under a
+  definition the evaluator can't read. A zero length is written as the
+  zero-length form above, under the same reminder rule. On a date start only
+  one or more whole days are accepted. A fraction of a second is `Unsupported`.
+- **Stated length over a stored DTEND**: written as a `DTEND` where that says
+  the same, elapsed time between known instants or whole days between dates,
+  in the stored DTEND's own zone. An event another client keeps as DTEND then
+  stays one when its start moves. A nominal day on a timed event becomes a
+  `DURATION`.
 - **Empty end on create**: writes no DTEND (zero-length for a DATE-TIME
   start, one day for a DATE start), which RFC 5545 allows.
 - **Empty start**: refused as malformed on create and patch; there is no
@@ -420,6 +437,9 @@ changes nothing:
   explicit end change removes DURATION before emitting DTEND. A kept DURATION
   with no DTEND is only shape-checked (an hour DURATION under a DATE start is
   no valid end).
+- **Stated length equal to the stored one**: keeps the stored `DURATION`, also
+  when the start moves, unless it has a time part and the start becomes a date.
+  A stored `DTEND` is kept while the start keeps its line.
 - **Echoed start** (`start_is_echo`): keeps the stored `DTSTART` line
   verbatim. An echo is a zoneless instant restated as the same instant, a
   zoned one with the same TZID, wall clock and instant, a start under a

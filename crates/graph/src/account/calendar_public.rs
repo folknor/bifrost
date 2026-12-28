@@ -1025,6 +1025,7 @@ fn project(
             .value("End")
             .map(|_| time("End", "EndTimeZone").map(|end| on_own_clock(end, "EndTimeZone")))
             .transpose()?,
+        duration: None,
         status: if node.value("IsCancelled").as_deref() == Some("true") {
             EventStatus::Cancelled
         } else {
@@ -1561,7 +1562,7 @@ mod tests {
             description: None,
             location: None,
             start: query().start,
-            end: query().end,
+            end: query().end.into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,

@@ -5,9 +5,11 @@
 //! etags, recurrence text, and provenance while keeping the shared
 //! Account surface small.
 
+pub mod extent;
 pub mod range;
 pub mod recurrence;
 pub mod recurrence_dates;
+pub use extent::{EventDuration, EventDurationError, EventEnd};
 pub use range::{RangeWindow, RangeWindowError, Transition, ViewerZone, ViewerZoneError};
 pub use recurrence::{
     RecurrenceDay, RecurrenceEnd, RecurrenceEndKind, RecurrenceRule, RecurrenceRuleError,
@@ -824,8 +826,20 @@ pub struct CalendarEvent {
     /// `endTimeUnspecified`, an iCalendar VEVENT with neither DTEND nor a
     /// resolvable DURATION, a JSCalendar event with no `start` to measure a
     /// duration from, or a tombstone. Echoing it into `EventPatch::end`
-    /// leaves the stored end alone.
+    /// leaves the stored end alone. To write an end back, use
+    /// [`restated_end`](Self::restated_end), which keeps the length.
     pub end: Option<EventTime>,
+    /// The event's length where the provider gives one, nominal days apart
+    /// from elapsed time: the default for the occurrences a series master
+    /// generates, while an occurrence with its own extent has its own.
+    ///
+    /// JMAP always gives one. CalDAV gives one for a DURATION, and for a DTEND
+    /// where RFC 5545 fixes it: elapsed time between two known instants, whole
+    /// days between two dates. `None` on Google and Graph, which store two
+    /// bounds and no length, and for a floating DTEND, whose elapsed time
+    /// depends on the viewer. It may be present with no `end`, when the zone
+    /// the end falls in could not be read.
+    pub duration: Option<EventDuration>,
     pub status: EventStatus,
     pub availability: EventAvailability,
     pub visibility: EventVisibility,
@@ -905,7 +919,7 @@ pub struct EventCreate {
     pub description: Option<String>,
     pub location: Option<String>,
     pub start: EventTime,
-    pub end: EventTime,
+    pub end: EventEnd,
     pub status: EventStatus,
     pub availability: EventAvailability,
     pub visibility: EventVisibility,
@@ -940,7 +954,10 @@ pub struct EventPatch {
     pub description: Option<Option<String>>,
     pub location: Option<Option<String>>,
     pub start: Option<EventTime>,
-    pub end: Option<EventTime>,
+    /// A length ([`EventEnd::After`]) may be sent with no `start`: the event
+    /// is resized from its stored start. One equal to the stored length is no
+    /// change.
+    pub end: Option<EventEnd>,
     /// Explicit conversion of stored bounds. This is an operation, not the
     /// type of any supplied time: supplied dates and date-times carry that
     /// themselves. Providers may require both bounds for a conversion.
@@ -1355,7 +1372,7 @@ mod tests {
         EventTime::from_observed(value.to_string(), None)
     }
 
-    fn event(start: &str, end: &str, expected_all_day: bool) -> CalendarEvent {
+    pub(super) fn event(start: &str, end: &str, expected_all_day: bool) -> CalendarEvent {
         assert_eq!(time(start).is_all_day(), expected_all_day);
         CalendarEvent {
             id: EventId("/cal/one.ics".to_string()),
@@ -1373,6 +1390,7 @@ mod tests {
             location: None,
             start: time(start),
             end: Some(time(end)).filter(|end| !end.value.is_empty()),
+            duration: None,
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,

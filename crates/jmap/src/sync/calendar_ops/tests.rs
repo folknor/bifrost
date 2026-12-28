@@ -5,7 +5,7 @@ use crate::calendar_event::{
     CalendarEvent as JmapCalendarEvent, CalendarEventCreate, CalendarEventId, CalendarEventPatch,
 };
 use crate::sync::page_cursor::PageKind;
-use bifrost_types::calendar::{AttendeeKind, OccurrenceKey, ViewerZone};
+use bifrost_types::calendar::{AttendeeKind, EventDuration, OccurrenceKey, ViewerZone};
 use bifrost_types::{
     AccountError, AccountErrorKind, AccountOperation, AttendeeRole, CalendarAddress, CalendarEvent,
     CalendarId, CalendarProvenance, EventAttendee, EventAvailability, EventCreate, EventId,
@@ -697,6 +697,7 @@ fn event(start: &str, end: &str, expected_all_day: bool) -> CalendarEvent {
         location: None,
         start: time(start),
         end: Some(time(end)).filter(|end| !end.value().is_empty()),
+        duration: None,
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -824,7 +825,7 @@ fn create_and_patch_refuse_unparseable_times() {
     let error = patch_with_patch_context(
         &EventPatch {
             start: Some(time("2026-06-02T12:00:00Z")),
-            end: Some(time("garbage")),
+            end: Some(time("garbage").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -834,7 +835,7 @@ fn create_and_patch_refuse_unparseable_times() {
     let error = patch_with_patch_context(
         &EventPatch {
             start: Some(time("garbage")),
-            end: Some(time("")),
+            end: Some(time("").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -1098,7 +1099,7 @@ fn rekey_gate(
     let patch = EventPatch {
         start: Some(start.clone()),
         // An empty end keeps the stored duration (the time patch rule).
-        end: Some(EventTime::from_observed(String::new(), None)),
+        end: Some(EventTime::from_observed(String::new(), None).into()),
         recurrence: supplied.map(|recurrence| {
             if recurrence.is_schedule_empty() {
                 RecurrenceEdit::Clear
@@ -1323,7 +1324,7 @@ async fn malformed_excluded_dates_are_incomplete_and_block_schedule_writes() {
         for patch in [
             EventPatch {
                 start: Some(time("2026-06-01T10:00:00")),
-                end: Some(time("2026-06-01T11:00:00")),
+                end: Some(time("2026-06-01T11:00:00").into()),
                 ..Default::default()
             },
             EventPatch {
@@ -1371,7 +1372,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
         description: None,
         location: None,
         start: monday.clone(),
-        end: time("2026-05-31T20:30:00-04:00"),
+        end: time("2026-05-31T20:30:00-04:00").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -1405,7 +1406,7 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     assert_eq!(master.start.resolved_instant(), monday.instant());
     assert_eq!(
         master.end.as_ref().and_then(EventTime::resolved_instant),
-        event.end.instant()
+        event.end.bound().and_then(EventTime::instant)
     );
     assert_eq!(master.recurrence.exdate, event.recurrence.exdate);
     let saved =
@@ -1429,12 +1430,12 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
     assert!(!replaced.properties.contains_key("timeZone"));
     assert!(rekey_gate(&time("2026-06-01T00:45:00+01:00"), None, &fixed_read).is_err());
 
-    event.end = time("2026-06-01T01:30:00");
+    event.end = time("2026-06-01T01:30:00").into();
     assert!(
         jmap_create_from_event(&event, op).is_err(),
         "end has no zone of its own"
     );
-    event.end = time("2026-06-01T00:30:00Z");
+    event.end = time("2026-06-01T00:30:00Z").into();
     let update = rekey_gate(
         &monday,
         Some(&event.recurrence),
@@ -2210,7 +2211,7 @@ fn create_payload_stamps_jscalendar_types() {
         description: None,
         location: Some("Room".to_string()),
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -2257,7 +2258,7 @@ fn event_patch_recomputes_duration_from_both_bounds() {
     let patch = patch_with_patch_context(
         &EventPatch {
             start: Some(time("2026-06-02T12:00:00Z")),
-            end: Some(time("2026-06-02T13:30:00Z")),
+            end: Some(time("2026-06-02T13:30:00Z").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -2281,7 +2282,7 @@ fn create_with(start: &str, end: &str) -> EventCreate {
         description: None,
         location: None,
         start: time(start),
-        end: time(end),
+        end: time(end).into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -2366,7 +2367,7 @@ fn patch_with_an_empty_start_is_malformed() {
     let error = patch_with_patch_context(
         &EventPatch {
             start: Some(time("")),
-            end: Some(time("2026-06-02T13:00:00Z")),
+            end: Some(time("2026-06-02T13:00:00Z").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -2388,7 +2389,7 @@ fn patch_echoing_start_with_an_empty_end_omits_duration() {
         &EventPatch {
             title: Some(Some("Renamed".to_string())),
             start: Some(time("2026-06-02T12:00:00Z")),
-            end: Some(time("")),
+            end: Some(time("").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -2408,7 +2409,7 @@ fn patch_with_only_an_empty_end_writes_no_time_fields() {
     let patch = patch_with_patch_context(
         &EventPatch {
             title: Some(Some("Renamed".to_string())),
-            end: Some(time("")),
+            end: Some(time("").into()),
             ..EventPatch::default()
         },
         AccountOperation::EventUpdate,
@@ -2426,7 +2427,7 @@ fn event_patch_rejects_single_bound_time_change() {
             ..EventPatch::default()
         },
         EventPatch {
-            end: Some(time("2026-06-02T13:00:00Z")),
+            end: Some(time("2026-06-02T13:00:00Z").into()),
             ..EventPatch::default()
         },
     ] {
@@ -2527,7 +2528,7 @@ fn a_rule_that_does_not_generate_the_start_is_refused() {
     // A start moved onto the pattern with the rule passes.
     let patch = EventPatch {
         start: Some(time("2026-06-02T09:00:00")),
-        end: Some(time("2026-06-02T10:00:00")),
+        end: Some(time("2026-06-02T10:00:00").into()),
         recurrence: Some(set("FREQ=WEEKLY;BYDAY=TU")),
         ..Default::default()
     };
@@ -2854,7 +2855,7 @@ fn typed_time_patches_own_the_wire_mode_without_a_sibling_flag() {
             };
             let patch = EventPatch {
                 start: Some(time(start)),
-                end: Some(time(end)),
+                end: Some(time(end).into()),
                 ..EventPatch::default()
             };
             let context = event_context_from_patch(&patch, Some(&current));
@@ -2885,7 +2886,7 @@ fn calendar_wire_mode_changes_require_two_nonblank_bounds() {
             let patch = EventPatch {
                 is_all_day: Some(!stored_mode),
                 start,
-                end,
+                end: end.map(Into::into),
                 ..Default::default()
             };
             let error = jmap_patch_from_event_patch(
@@ -3207,7 +3208,7 @@ async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
         EventId("e1".into()),
         EventPatch {
             start: Some(time("2026-06-01T10:00:00")),
-            end: Some(time("2026-06-01T11:00:00")),
+            end: Some(time("2026-06-01T11:00:00").into()),
             ..Default::default()
         },
     )
@@ -3236,7 +3237,7 @@ async fn an_update_that_would_undo_an_exception_is_refused_after_the_read() {
         EventId("e1".into()),
         EventPatch {
             start: Some(time("2026-06-01T09:00:00")),
-            end: Some(time("2026-06-01T11:00:00")),
+            end: Some(time("2026-06-01T11:00:00").into()),
             ..Default::default()
         },
     )
@@ -3388,7 +3389,7 @@ async fn an_occurrence_echo_writes_nothing_it_did_not_change() {
         EventPatch {
             title: Some(Some("Retitled".into())),
             start: Some(read.start.clone()),
-            end: read.end.clone(),
+            end: read.end.clone().map(Into::into),
             attendees: Some(read.attendees.clone()),
             ..Default::default()
         },
@@ -3563,12 +3564,12 @@ async fn meeting_scheduling_update_distinguishes_reschedules_from_personal_edits
         };
         if reschedule {
             patch.start = Some(time("2026-06-01T10:00:00"));
-            patch.end = Some(time("2026-06-01T11:00:00"));
+            patch.end = Some(time("2026-06-01T11:00:00").into());
         } else if origin {
             patch.calendar_id = Some(CalendarId("other".into()));
             patch.visibility = Some(EventVisibility::Private);
             patch.start = Some(time("2026-06-01T09:00:00"));
-            patch.end = Some(time("2026-06-01T10:00:00"));
+            patch.end = Some(time("2026-06-01T10:00:00").into());
             patch.status = Some(EventStatus::Confirmed);
         }
         update(transport.account(), EventId("e1".into()), patch)
@@ -3632,7 +3633,7 @@ async fn meeting_scheduling_occurrence_uses_effective_changes() {
             EventId(format!("e1#{key}")),
             EventPatch {
                 start: Some(time(start)),
-                end: Some(time(end)),
+                end: Some(time(end).into()),
                 title: Some(Some("Moved".into())),
                 availability: Some(EventAvailability::Free),
                 ..Default::default()
@@ -4317,7 +4318,7 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
             location: None,
             // On the rule's hour, so only the unmappable part refuses it.
             start: time("2026-06-02T09:00:00Z"),
-            end: time("2026-06-02T10:00:00Z"),
+            end: time("2026-06-02T10:00:00Z").into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -5235,7 +5236,7 @@ fn scheduling_regression_create_writes_mailbox_organizer() {
         description: None,
         location: None,
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -5278,7 +5279,7 @@ fn scheduling_regression_create_merges_equivalent_uri_organizer() {
         description: None,
         location: None,
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -5440,7 +5441,7 @@ fn create_payload_does_not_synthesize_uid() {
         description: None,
         location: None,
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Tentative,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -5482,7 +5483,7 @@ fn create_payload_writes_privacy() {
         description: None,
         location: None,
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Confidential,
@@ -5502,7 +5503,7 @@ fn create_payload_writes_recurrence_rules_as_objects() {
         description: None,
         location: None,
         start: time("2026-06-02T12:00:00Z"),
-        end: time("2026-06-02T13:00:00Z"),
+        end: time("2026-06-02T13:00:00Z").into(),
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
@@ -5687,7 +5688,7 @@ fn a_fall_back_end_survives_a_read_modify_write() {
     let read = series_from_jmap(day.clone(), op).expect("series").master;
     let echo = EventPatch {
         start: Some(read.start.clone()),
-        end: read.end.clone(),
+        end: read.end.clone().map(Into::into),
         ..EventPatch::default()
     };
     let built =
@@ -5709,10 +5710,9 @@ fn a_fall_back_end_survives_a_read_modify_write() {
             "2026-06-01T12:00:00",
             Some("Europe/Oslo".into()),
         )),
-        end: Some(EventTime::from_observed(
-            "2026-06-02T12:00:00",
-            Some("Europe/Oslo".into()),
-        )),
+        end: Some(
+            EventTime::from_observed("2026-06-02T12:00:00", Some("Europe/Oslo".into())).into(),
+        ),
         ..EventPatch::default()
     };
     let built = jmap_patch_from_event_patch(
@@ -5738,6 +5738,119 @@ fn a_fall_back_end_survives_a_read_modify_write() {
         "2026-10-25T01:15:00Z".parse().unwrap(),
     );
     assert!(jmap_time_from_shared(&second_pass, false, op).is_err());
+}
+
+/// BITES the length a caller states: a day and 24 hours name the same first
+/// end in most weeks, and are written as what was asked on create, on a resize
+/// with no start and on a move. The stored length sent back writes nothing.
+#[test]
+fn a_stated_length_is_written_as_nominal_days_or_exact_hours() {
+    let hours = |hours: u64| EventDuration::elapsed(std::time::Duration::from_secs(hours * 3600));
+    let day = EventDuration::from_days(1);
+    for (length, wire) in [(day, "P1D"), (hours(24), "PT86400S")] {
+        let mut create = create_with("2026-06-02T09:00:00", "2026-06-03T09:00:00");
+        create.start = oslo("2026-06-02T09:00:00");
+        create.end = length.into();
+        assert_eq!(create_payload(&create).properties["duration"], wire);
+    }
+
+    let op = AccountOperation::EventUpdate;
+    let stored = |duration: &str, all_day: bool| {
+        jmap_event(json!({
+            "id": "e1",
+            "start": if all_day { "2026-06-02T00:00:00" } else { "2026-06-02T09:00:00" },
+            "timeZone": "Europe/Oslo",
+            "showWithoutTime": all_day,
+            "duration": duration,
+        }))
+    };
+    let patch = |event: &JmapCalendarEvent, start: Option<EventTime>, length: EventDuration| {
+        let patch = EventPatch {
+            start,
+            end: Some(length.into()),
+            ..EventPatch::default()
+        };
+        jmap_patch_from_event_patch(&patch, &event_context_from_patch(&patch, Some(event)), op)
+            .map(|patch| patch.properties)
+    };
+    let timed = stored("PT24H", false);
+    let read = series_from_jmap(timed.clone(), op).expect("series").master;
+    assert_eq!(read.duration, Some(hours(24)));
+    assert_eq!(read.restated_end(), Some(hours(24).into()));
+
+    let resized = patch(&timed, None, day).expect("resize");
+    assert_eq!(resized["duration"], "P1D");
+    assert_eq!(resized.len(), 1, "{resized:?}");
+    assert!(patch(&timed, None, hours(24)).expect("echo").is_empty());
+    let echo = patch(&timed, Some(read.start), hours(24)).expect("full echo");
+    for name in ["start", "timeZone", "duration"] {
+        assert!(!echo.contains_key(name), "{name}");
+    }
+    let moved = patch(&timed, Some(oslo("2026-06-04T09:00:00")), hours(24)).expect("move");
+    assert_eq!(moved["start"], "2026-06-04T09:00:00");
+    assert!(!moved.contains_key("duration"));
+
+    // A kept length must fit after the new start too.
+    let last = Some(time("9999-12-31T09:00:00"));
+    assert!(patch(&timed, last, hours(24)).is_err());
+
+    // An all-day event that stores hours shows whole dates. The hours echo,
+    // a real day is a change, and nothing but days can be written.
+    let odd = stored("PT1H", true);
+    let read = series_from_jmap(odd.clone(), op).expect("series").master;
+    assert_eq!(read.duration, Some(hours(1)));
+    assert_eq!(
+        read.restated_end().and_then(|end| end.bound().cloned()),
+        read.end
+    );
+    assert!(patch(&odd, None, hours(1)).expect("echo").is_empty());
+    assert_eq!(patch(&odd, None, day).expect("a day")["duration"], "P1D");
+    for length in [hours(24), EventDuration::ZERO] {
+        let error = patch(&odd, None, length).expect_err("not whole days");
+        assert_malformed_field(&error, "end");
+    }
+    // Turned all-day, even the stored 24 hours are not a day.
+    let flipped = EventPatch {
+        start: Some(time("2026-06-02")),
+        end: Some(hours(24).into()),
+        ..EventPatch::default()
+    };
+    let context = event_context_from_patch(&flipped, Some(&timed));
+    assert!(jmap_patch_from_event_patch(&flipped, &context, op).is_err());
+    assert!(patch(&timed, None, EventDuration::from_days(u32::MAX)).is_err());
+}
+
+/// The stored length sent back on one occurrence is not pinned to it, so it
+/// keeps following the series.
+#[tokio::test]
+async fn an_occurrence_keeps_inheriting_a_length_sent_back() {
+    let transport = ScriptedQueryTransport::new(Vec::new())
+        .with_origin()
+        .with_overrides(json!({"2026-06-08T09:00:00": {"title": "Swapped"}}));
+    let id = || EventId("e1#2026-06-08T09:00:00".into());
+    let read = get(transport.account(), id()).await.expect("reads");
+    let length = read.duration.expect("JMAP gives a length");
+    let patch = |length: EventDuration| EventPatch {
+        start: Some(read.start.clone()),
+        end: Some(length.into()),
+        ..Default::default()
+    };
+    update(transport.account(), id(), patch(length))
+        .await
+        .expect("an echo");
+    assert!(sent_set(&transport).is_none());
+    update(
+        transport.account(),
+        id(),
+        patch(EventDuration::from_days(1)),
+    )
+    .await
+    .expect("a resize");
+    let set = sent_set(&transport).expect("written");
+    assert_eq!(
+        set["update"]["e1"]["recurrenceOverrides/2026-06-08T09:00:00"],
+        json!({"title": "Swapped", "duration": "P1D"})
+    );
 }
 
 /// An explicit-instant start pairs with a zoned end in a known zone, and an
@@ -6013,7 +6126,7 @@ fn partial_recurrence_refuses_unsafe_snapshots_and_clock_edits() {
             (None, Some(false)),
         ] {
             let mut patch = patch(edit.clone());
-            patch.end = start.as_ref().map(|_| time("2026-06-01T10:00:00"));
+            patch.end = start.as_ref().map(|_| time("2026-06-01T10:00:00").into());
             patch.start = start;
             patch.is_all_day = is_all_day;
             assert!(
@@ -6085,10 +6198,9 @@ fn partial_recurrence_rule_cutoff_uses_the_authored_clock() {
             "2026-06-01T09:00:00",
             Some("America/New_York".into()),
         )),
-        end: Some(EventTime::from_observed(
-            "2026-06-01T10:00:00",
-            Some("America/New_York".into()),
-        )),
+        end: Some(
+            EventTime::from_observed("2026-06-01T10:00:00", Some("America/New_York".into())).into(),
+        ),
         recurrence: Some(RecurrenceEdit::Rule(
             format!("FREQ=WEEKLY;UNTIL={until}").parse().expect("rule"),
         )),

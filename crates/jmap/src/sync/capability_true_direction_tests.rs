@@ -1634,7 +1634,7 @@ async fn calendar_doors(account: &dyn bifrost_types::Account, wire: &Wire, repor
                 description: None,
                 location: None,
                 start: time(),
-                end: time(),
+                end: time().into(),
                 status: bifrost_types::EventStatus::Confirmed,
                 availability: bifrost_types::EventAvailability::Busy,
                 visibility: bifrost_types::EventVisibility::Default,

@@ -7,7 +7,8 @@ use bifrost_dav_core::content_line::{
 
 use bifrost_types::calendar::recurrence_dates as shared_dates;
 use bifrost_types::calendar::{
-    AttendeeKind, OccurrenceKey, RecurrenceDate, RecurrenceRule, RecurrenceUntil, SeriesClock,
+    AttendeeKind, EventDuration, EventEnd, OccurrenceKey, RecurrenceDate, RecurrenceRule,
+    RecurrenceUntil, SeriesClock,
 };
 use bifrost_types::{
     AttendeeRole, CalendarAddress, CalendarEvent, CalendarId, CalendarProvenance, EventAttendee,
@@ -310,6 +311,14 @@ fn project_event(
                 .and_then(|duration| event_end_from_duration(&start, duration, zones))
         })
         .filter(|end| !end.value().is_empty());
+    let duration = match dtend {
+        Some(_) => end.as_ref().and_then(|end| length_between(&start, end)),
+        None => props
+            .first("DURATION")
+            .and_then(shared_dates::RfcDuration::parse)
+            .filter(|duration| !(start.is_all_day() && duration.has_time))
+            .and_then(|duration| EventDuration::try_from(duration).ok()),
+    };
     let organizer = props
         .first_with_name("ORGANIZER")
         .and_then(organizer_from_property);
@@ -384,6 +393,7 @@ fn project_event(
         location,
         start: consumer_bound(start, zones),
         end: end.map(|end| consumer_bound(end, zones)),
+        duration,
         status: event_status(props.first("STATUS")),
         availability: event_availability(props.first("TRANSP")),
         visibility: event_visibility(props.first("CLASS")),
@@ -445,19 +455,31 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
         "location",
         event.location.as_deref(),
     )?;
-    let (zones, [start_name, end_name]) =
-        vtimezone::Zones::for_create([event.start.timezone(), event.end.timezone()]).ok_or(
-            WriteError {
-                field: "timezone",
-                reason: ZONE_DEFINITION,
-            },
-        )?;
+    let (zones, [start_name, end_name]) = vtimezone::Zones::for_create([
+        event.start.timezone(),
+        event.end.bound().and_then(EventTime::timezone),
+    ])
+    .ok_or(WriteError {
+        field: "timezone",
+        reason: ZONE_DEFINITION,
+    })?;
     let bind = |time: &EventTime, name: Option<String>| {
         let time = name.map_or_else(|| time.clone(), |name| relabel(time.clone(), Some(name)));
         resolve_in(time, &zones)
     };
     let start = bind(&event.start, start_name);
-    let end = bind(&event.end, end_name);
+    let length = event.end.duration();
+    // For a length, the end it reaches is only what the VTIMEZONE must cover.
+    let end = match event.end.bound() {
+        Some(end) => bind(end, end_name),
+        None => {
+            let zone = start.timezone().and_then(|name| zones.zone(name));
+            event
+                .end
+                .resolve(&start, zone.as_ref())
+                .unwrap_or_else(default_time)
+        }
+    };
     let rule = parsed_write_rule(&event.recurrence)?;
     let wire = wire_clock(&start, &zones);
     let fixed = fallback_offset(&start, &wire, &zones)
@@ -473,7 +495,10 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
         })
         .map(|offset| FixedStart::allocate(offset, "", &zones, end.timezone()));
     push_written_start(&mut vevent, &start, &zones, fixed.as_ref())?;
-    push_end_after(&mut vevent, &start, &end, &zones)?;
+    match length {
+        Some(length) => vevent.extend(duration_line(length, &start)?),
+        None => push_end_after(&mut vevent, &start, &end, &zones)?,
+    }
     vevent.push(format!("STATUS:{}", ical_event_status(event.status)));
     vevent.push(format!("TRANSP:{}", transparency(event.availability)));
     if let Some(classification) = classification(event.visibility) {
@@ -500,7 +525,11 @@ pub(crate) fn create_to_ical(event: &EventCreate, uid: &str) -> Result<String, W
     // Checked on the body as the server will read it, through the VTIMEZONE
     // written beside the bounds. Resolved zones order by instant. A bare
     // component for an unknown zone orders by the wall clocks written.
-    let end_written = (!end.value().is_empty()).then_some(&end);
+    let end_written = match length {
+        Some(length) => WrittenEnd::Length(length),
+        None if end.value().is_empty() => WrittenEnd::Kept,
+        None => WrittenEnd::Bound(&end),
+    };
     let written_start = fixed.as_ref().map(|fixed| fixed.label(&start));
     check_written_bounds(
         &body,
@@ -700,11 +729,16 @@ pub(crate) fn patch_to_ical(
     let current_start = master_start.clone();
     let current_end = current.end.clone().map(bind_end);
     merged.start = bind_start(merged.start);
-    merged.end = bind_end(merged.end);
+    // Empty for a length, which is resolved below where it needs to be.
+    let mut merged_end = merged
+        .end
+        .bound()
+        .cloned()
+        .map_or_else(default_time, bind_end);
     // A projected definition is safe to echo on its own resource. Copying it
     // into a different resource uses create, where the zone can be installed
     // without changing the meaning of any retained TZID references.
-    for (field, bound) in [("start", &merged.start), ("end", &merged.end)] {
+    for (field, bound) in [("start", &merged.start), ("end", &merged_end)] {
         if bound.timezone().is_some_and(vtimezone::is_copy_label) {
             return Err(PatchError::Write(WriteError {
                 field,
@@ -781,6 +815,44 @@ pub(crate) fn patch_to_ical(
     let start_written = (patch.start.is_some() || patch.is_all_day.is_some())
         && !start_echo
         && (patch.start.is_some() || !merged.start.value().is_empty());
+    let stored_dtend = master
+        .props
+        .iter()
+        .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"));
+    let stored_duration = master
+        .props
+        .iter()
+        .filter(|_| !stored_dtend)
+        .find(|prop| prop.name.eq_ignore_ascii_case("DURATION"));
+    let states_duration = stored_duration.is_some();
+    // A stated length is written unless the body already gives the event that
+    // length in the mode it is written in: a DURATION runs from the start
+    // wherever it moves, a DTEND only while the start keeps its line.
+    let mut length = None;
+    if let Some(asked) = merged.end.duration() {
+        let line = duration_line(asked, &merged.start);
+        let held = current.duration == Some(asked);
+        let kept = if stored_dtend {
+            held && !start_written && !mode_flip
+        } else {
+            held && !(merged.start.is_all_day()
+                && stored_duration
+                    .and_then(|prop| shared_dates::RfcDuration::parse(&prop.value))
+                    .is_some_and(|stored| stored.has_time))
+        };
+        // A kept length must still be reachable from a start that moves.
+        if !kept || start_written {
+            line?;
+        }
+        if !kept {
+            match length_as_dtend(asked, &merged.start, stored_end_tzid.as_deref(), &zones)
+                .filter(|_| stored_dtend && current.duration.is_some())
+            {
+                Some(end) => merged_end = end,
+                None => length = Some(asked),
+            }
+        }
+    }
     let wire = wire_clock(&merged.start, &zones);
     let fixed = if let Some(offset) = start_written
         .then(|| fallback_offset(&merged.start, &wire, &zones))
@@ -822,7 +894,7 @@ pub(crate) fn patch_to_ical(
             }
             needs_fixed
         };
-        needs_fixed.then(|| FixedStart::allocate(offset, raw_ical, &zones, merged.end.timezone()))
+        needs_fixed.then(|| FixedStart::allocate(offset, raw_ical, &zones, merged_end.timezone()))
     } else {
         None
     };
@@ -834,28 +906,25 @@ pub(crate) fn patch_to_ical(
     // states its end as a DURATION, is left as the DURATION: rewriting it as
     // DTEND would stop a nominal day following DST in later occurrences of a
     // series.
-    let states_duration = !master
-        .props
-        .iter()
-        .any(|prop| prop.name.eq_ignore_ascii_case("DTEND"))
-        && master
-            .props
-            .iter()
-            .any(|prop| prop.name.eq_ignore_ascii_case("DURATION"));
     let duration_kept = states_duration
-        && current_end.as_ref() == Some(&merged.end)
+        && current_end.as_ref() == Some(&merged_end)
         && (current_start == merged.start || start_echo);
-    let mut end_written = false;
+    let mut end_written = WrittenEnd::Kept;
+    if let Some(length) = length {
+        replacements.extend(duration_line(length, &merged.start)?);
+        replace_names.extend(["DTEND", "DURATION"]);
+        end_written = WrittenEnd::Length(length);
+    }
     if patch.end.is_some() || mode_flip {
         // An empty end is "not stated", and it leaves the stored DTEND and
         // DURATION exactly as they are: the projection yields no end for a
         // body with no DTEND and no DURATION, and ALSO for a DURATION it
         // cannot resolve, so neither an echoed `None` (merged here as the
         // empty time) nor an explicit empty end may delete either.
-        if !merged.end.value().is_empty() && !duration_kept {
-            push_end_after(&mut replacements, &merged.start, &merged.end, &zones)?;
+        if !merged_end.value().is_empty() && !duration_kept {
+            push_end_after(&mut replacements, &merged.start, &merged_end, &zones)?;
             replace_names.extend(["DTEND", "DURATION"]);
-            end_written = true;
+            end_written = WrittenEnd::Bound(&merged_end);
         }
     }
     if let Some(status) = patch.status {
@@ -1044,7 +1113,7 @@ pub(crate) fn patch_to_ical(
     // rewritten for what it never touched. A kept DURATION runs from the
     // start as written, so a moved 12:00 + PT1H meeting is not ordered against
     // its stale projected end.
-    let body = if !start_written && !end_written {
+    let body = if !start_written && matches!(end_written, WrittenEnd::Kept) {
         body
     } else {
         let written_start = fixed.as_ref().map(|fixed| fixed.label(&merged.start));
@@ -1052,8 +1121,8 @@ pub(crate) fn patch_to_ical(
             &body,
             target,
             start_written.then_some(written_start.as_ref().unwrap_or(&merged.start)),
-            end_written.then_some(&merged.end),
-            (&merged.start, &merged.end),
+            end_written,
+            (&merged.start, &merged_end),
         )
         .map_err(|refusal| match refusal {
             BoundsRefusal::Write(error) => PatchError::Write(error),
@@ -1544,16 +1613,22 @@ pub(crate) fn patch_event(current: &CalendarEvent, patch: &EventPatch) -> EventC
         },
         // An `EventCreate` end is not optional, so no end merges as the empty
         // time, which every writer here reads as "write no DTEND".
-        end: patch
-            .end
-            .clone()
-            .or_else(|| current.end.clone())
-            .map(|time| {
-                patch
-                    .is_all_day
-                    .map_or_else(|| time.clone(), |all_day| time.converted(all_day))
-            })
-            .unwrap_or_else(default_time),
+        // A length has no mode to convert.
+        end: match patch.end.as_ref().and_then(EventEnd::duration) {
+            Some(length) => length.into(),
+            None => patch
+                .end
+                .as_ref()
+                .and_then(EventEnd::bound)
+                .or(current.end.as_ref())
+                .map(|time| {
+                    patch
+                        .is_all_day
+                        .map_or_else(|| time.clone(), |all_day| time.converted(all_day))
+                })
+                .unwrap_or_else(default_time)
+                .into(),
+        },
         status: patch.status.unwrap_or(current.status),
         availability: patch.availability.unwrap_or(current.availability),
         visibility: patch.visibility.unwrap_or(current.visibility),
@@ -2531,6 +2606,85 @@ fn event_end_from_duration(
     ))
 }
 
+/// The length a DTSTART and DTEND pair gives: RFC 5545 section 3.8.5.3 gives
+/// every occurrence the exact time between them, so a 09:00 to 09:00 series is
+/// 24 elapsed hours, not a nominal day. `None` for floating bounds, which are
+/// a different time apart for each viewer, for an unresolved zone and for a
+/// pair that runs backwards.
+fn length_between(start: &EventTime, end: &EventTime) -> Option<EventDuration> {
+    if let (bifrost_types::EventTimeKind::Date(from), bifrost_types::EventTimeKind::Date(to)) =
+        (start.kind(), end.kind())
+    {
+        let days = (to - from).get_days();
+        return u32::try_from(days).ok().map(EventDuration::from_days);
+    }
+    let elapsed = end
+        .resolved_instant()?
+        .duration_since(start.resolved_instant()?);
+    elapsed.try_into().ok().map(EventDuration::elapsed)
+}
+
+/// The `DURATION` line for a stated length, `None` for a zero one, which
+/// iCalendar spells as a timed event with neither end property (see
+/// `check_written_bounds`). `start` is the start the event will hold.
+fn duration_line(length: EventDuration, start: &EventTime) -> Result<Option<String>, WriteError> {
+    let refuse = |reason| WriteError {
+        field: "end",
+        reason,
+    };
+    let local = start
+        .local_datetime()
+        .ok_or(refuse("is a length on an event with no usable start"))?;
+    if start.is_all_day() && !length.is_whole_days() {
+        return Err(refuse("must be one or more whole days on an all-day event"));
+    }
+    let duration =
+        shared_dates::RfcDuration::try_from(length).map_err(|_| refuse(FRACTIONAL_LENGTH))?;
+    duration
+        .day_span()
+        .and_then(|days| local.checked_add(days).ok())
+        .and_then(|end| end.checked_add(duration.exact).ok())
+        .ok_or(refuse("is outside the representable range"))?;
+    Ok((!length.is_zero()).then(|| format!("DURATION:{duration}")))
+}
+
+/// A length as the DTEND that means the same, for a body that states its end
+/// that way: elapsed time between known instants, or whole days between
+/// dates. An event another client keeps as DTEND then stays one when its start
+/// moves. In the stored DTEND's own zone, so a flight keeps its arrival clock.
+/// `None` where only a DURATION says it.
+fn length_as_dtend(
+    length: EventDuration,
+    start: &EventTime,
+    stored_tzid: Option<&str>,
+    zones: &vtimezone::Zones,
+) -> Option<EventTime> {
+    if start.is_all_day() {
+        return EventEnd::After(length).resolve(start, None);
+    }
+    if length.days > 0 || length.is_zero() {
+        return None;
+    }
+    let name = start.timezone().filter(|name| !name.is_empty());
+    let zone = name.and_then(|name| zones.zone(name));
+    if name.is_some() && zone.is_none() {
+        return None;
+    }
+    let end = EventEnd::After(length).resolve(start, zone.as_ref())?;
+    let at = end.resolved_instant()?;
+    Some(
+        match stored_tzid.and_then(|name| Some((name, zones.zone(name)?))) {
+            Some((name, zone)) => EventTime::zoned_at(zone.to_datetime(at), name, at),
+            None => end,
+        },
+    )
+}
+
+/// The `WriteError` reason for a length with a fraction of a second, which
+/// iCalendar has no spelling for.
+pub(crate) const FRACTIONAL_LENGTH: &str =
+    "has a fraction of a second, which an iCalendar DURATION cannot carry";
+
 /// The `WriteError` reason for an explicit instant in the second pass of a
 /// fall-back hour; `write_error` maps it to a data-representation refusal, not
 /// a malformed request, because the instant is valid and only its zone cannot
@@ -2663,6 +2817,17 @@ impl From<WriteError> for BoundsRefusal {
     }
 }
 
+/// What a writer did about an event's end.
+#[derive(Debug, Clone, Copy)]
+enum WrittenEnd<'a> {
+    /// Nothing: the stored end stands, or none was stated.
+    Kept,
+    /// Wrote this bound, as a DTEND or a second-pass `DURATION`.
+    Bound(&'a EventTime),
+    /// Wrote this length, as a `DURATION` or (zero) as no end at all.
+    Length(EventDuration),
+}
+
 /// A written `DTSTART` / `DTEND`, read the way the server reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WireTime {
@@ -2745,15 +2910,23 @@ fn wire_time(prop: &Prop, zones: &vtimezone::Zones) -> Option<WireTime> {
 ///   every `DTEND` and `DURATION` of the VEVENT is removed and the event is
 ///   written as zero-length. An Outlook user can save a zero-length
 ///   appointment; it reads back with no end.
+/// - A length the caller stated is not checked against an instant: a nominal
+///   day may be 23 hours. A zero one is written as that same zero-length
+///   event, and refused on a date, which would then last a day.
 /// - A kept `DURATION` with no `DTEND` is not ordered against anything, only
 ///   checked for shape: a time part under a date start is no valid end.
 fn check_written_bounds(
     body: &str,
     target: usize,
     start: Option<&EventTime>,
-    end: Option<&EventTime>,
+    end: WrittenEnd<'_>,
     asked: (&EventTime, &EventTime),
 ) -> Result<String, BoundsRefusal> {
+    let zero_length = matches!(end, WrittenEnd::Length(length) if length.is_zero());
+    let end = match end {
+        WrittenEnd::Bound(end) => Some(end),
+        WrittenEnd::Kept | WrittenEnd::Length(_) => None,
+    };
     let blocks = parse_vevents(body).map_err(|_| BoundsRefusal::Unreadable)?;
     let block = blocks.get(target).ok_or(BoundsRefusal::Unreadable)?;
     let zones = vtimezone::Zones::of(body);
@@ -2821,6 +2994,31 @@ fn check_written_bounds(
             reason: ZONE_DEFINITION,
         }
         .into());
+    }
+    // A reminder relative to the end needs a DTEND or DURATION (RFC 5545
+    // section 3.6.6), and the zero-length form has neither: refused rather
+    // than written with a reminder the server drops.
+    let refuse_end_relative_alarm = || {
+        let end_relative = block.alarms.iter().flatten().any(|prop| {
+            prop.name == "TRIGGER"
+                && prop
+                    .param("RELATED")
+                    .is_some_and(|related| related.eq_ignore_ascii_case("END"))
+        });
+        if end_relative {
+            return Err(WriteError {
+                field: "end",
+                reason: "must follow start while a reminder is relative to the end",
+            });
+        }
+        Ok(())
+    };
+    if zero_length {
+        if matches!(start_wire, WireTime::Date(_)) {
+            return Err(UNORDERED.into());
+        }
+        refuse_end_relative_alarm()?;
+        return Ok(body.to_string());
     }
     let Some(end_prop) = pick_datetime(&named("DTEND")) else {
         let Some(duration) = block
@@ -2894,22 +3092,7 @@ fn check_written_bounds(
             {
                 return Err(UNORDERED.into());
             }
-            // A reminder relative to the end needs a DTEND or DURATION
-            // (RFC 5545 section 3.6.6), and the zero-length form has neither:
-            // refused rather than written with a reminder the server drops.
-            let end_relative = block.alarms.iter().flatten().any(|prop| {
-                prop.name == "TRIGGER"
-                    && prop
-                        .param("RELATED")
-                        .is_some_and(|related| related.eq_ignore_ascii_case("END"))
-            });
-            if end_relative {
-                return Err(WriteError {
-                    field: "end",
-                    reason: "must follow start while a reminder is relative to the end",
-                }
-                .into());
-            }
+            refuse_end_relative_alarm()?;
             let removed = block
                 .props
                 .iter()
@@ -4321,7 +4504,7 @@ mod tests {
             &EventPatch {
                 title: Some(Some("renamed".to_string())),
                 start: Some(current.start.clone()),
-                end: Some(end),
+                end: Some(end.into()),
                 ..EventPatch::default()
             },
         )
@@ -4332,10 +4515,13 @@ mod tests {
         let moved = patch_to_ical(
             &current,
             &EventPatch {
-                end: Some(EventTime::from_observed(
-                    "2026-10-25T05:00:00".to_string(),
-                    Some("Europe/Oslo".to_string()),
-                )),
+                end: Some(
+                    EventTime::from_observed(
+                        "2026-10-25T05:00:00".to_string(),
+                        Some("Europe/Oslo".to_string()),
+                    )
+                    .into(),
+                ),
                 ..EventPatch::default()
             },
         )
@@ -4356,7 +4542,7 @@ mod tests {
             &EventPatch {
                 title: Some(Some("renamed".to_string())),
                 start: Some(inside.start.clone()),
-                end: Some(inside_end),
+                end: Some(inside_end.into()),
                 ..EventPatch::default()
             },
         )
@@ -4384,7 +4570,7 @@ mod tests {
                     "2026-10-25T02:40:00".to_string(),
                     Some("Europe/Oslo".to_string()),
                 )),
-                end: Some(end.clone()),
+                end: Some(end.clone().into()),
                 ..EventPatch::default()
             },
         )
@@ -4396,7 +4582,7 @@ mod tests {
         let created = create_to_ical(
             &EventCreate {
                 start: inside.start.clone(),
-                end,
+                end: end.into(),
                 ..writable_create()
             },
             "uid-1",
@@ -4450,6 +4636,188 @@ mod tests {
         );
     }
 
+    fn hours(hours: u64) -> EventDuration {
+        EventDuration::elapsed(std::time::Duration::from_secs(hours * 3600))
+    }
+
+    fn resize(length: EventDuration) -> EventPatch {
+        EventPatch {
+            end: Some(length.into()),
+            ..EventPatch::default()
+        }
+    }
+
+    fn event_with(lines: &str) -> CalendarEvent {
+        parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            &format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\n{lines}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            ),
+        )
+    }
+
+    /// BITES the projected length. A DTEND across a transition fixes the exact
+    /// time of every occurrence, a DURATION its own two parts; a floating pair
+    /// fixes nothing.
+    #[test]
+    fn a_length_is_read_where_the_resource_fixes_one() {
+        let read = |lines: &str| event_with(lines).duration;
+        for (lines, length) in [
+            (
+                "DTSTART;TZID=Europe/Oslo:20260328T090000\r\nDTEND;TZID=Europe/Oslo:20260329T090000\r\n",
+                Some(hours(23)),
+            ),
+            (
+                "DTSTART;TZID=Europe/Oslo:20260328T090000\r\nDURATION:P1D\r\n",
+                Some(EventDuration::from_days(1)),
+            ),
+            (
+                "DTSTART;TZID=Europe/Oslo:20260328T090000\r\nDURATION:PT24H\r\n",
+                Some(hours(24)),
+            ),
+            (
+                "DTSTART;VALUE=DATE:20260328\r\nDTEND;VALUE=DATE:20260330\r\n",
+                Some(EventDuration::from_days(2)),
+            ),
+            ("DTSTART:20260328T090000\r\nDTEND:20260329T090000\r\n", None),
+            ("DTSTART;VALUE=DATE:20260328\r\nDURATION:PT24H\r\n", None),
+            ("DTSTART:20260328T090000Z\r\n", None),
+            ("DTSTART:20260328T090000Z\r\nDURATION:-PT1H\r\n", None),
+        ] {
+            assert_eq!(read(lines), length, "{lines}");
+        }
+    }
+
+    /// BITES the stated length on the wire: created and resized as the
+    /// DURATION asked for, kept when it is the stored one.
+    #[test]
+    fn a_stated_length_is_written_as_the_duration_it_is() {
+        for (length, line) in [
+            (EventDuration::from_days(1), "DURATION:P1D\r\n"),
+            (hours(24), "DURATION:PT24H\r\n"),
+        ] {
+            let mut create =
+                zoned_create("2026-03-28T09:00:00", "2026-03-28T10:00:00", "Europe/Oslo");
+            create.end = length.into();
+            let body = super::create_to_ical(&create, "u1").expect("created");
+            assert!(body.contains(line), "{body}");
+            assert!(!body.contains("DTEND"), "{body}");
+        }
+
+        let stored = duration_event("DTSTART;TZID=Europe/Oslo:20260328T090000", "P1DT0H");
+        let day = EventDuration::from_days(1);
+        let kept = patch_to_ical(
+            &stored,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-04-02T09:00:00",
+                    Some("Europe/Oslo".into()),
+                )),
+                ..resize(day)
+            },
+        )
+        .expect("a move keeping the length");
+        assert!(kept.contains("DTSTART;TZID=Europe/Oslo:20260402T090000"));
+        assert!(kept.contains("DURATION:P1DT0H\r\n"), "{kept}");
+        let last = EventPatch {
+            start: Some(EventTime::from_observed("9999-12-31T09:00:00", None)),
+            ..resize(day)
+        };
+        assert!(patch_to_ical(&stored, &last).is_err());
+        // The same length on a date start cannot keep the time part.
+        let all_day = patch_to_ical(
+            &stored,
+            &EventPatch {
+                is_all_day: Some(true),
+                ..resize(day)
+            },
+        )
+        .expect("a day turned all-day");
+        assert!(all_day.contains("DURATION:P1D\r\n"), "{all_day}");
+        let exact = patch_to_ical(&stored, &resize(hours(24))).expect("resized");
+        assert!(exact.contains("DURATION:PT24H\r\n"), "{exact}");
+        assert!(!exact.contains("P1D"), "{exact}");
+    }
+
+    /// An event kept as DTEND stays one while the length means the same:
+    /// untouched when the length is the stored one, and moved with its start,
+    /// each bound in its own zone. A nominal day is a DURATION.
+    #[test]
+    fn a_length_over_a_dtend_event_keeps_the_dtend_where_it_says_the_same() {
+        const FLIGHT: &str = "DTSTART;TZID=America/New_York:20260602T180000\r\nDTEND;TZID=Europe/London:20260603T060000\r\n";
+        let flight = event_with(FLIGHT);
+        assert_eq!(flight.duration, Some(hours(7)));
+        let echo = patch_to_ical(&flight, &resize(hours(7))).expect("echo");
+        assert_eq!(Some(echo), flight.raw_ical);
+        let moved = patch_to_ical(
+            &flight,
+            &EventPatch {
+                start: Some(EventTime::from_observed(
+                    "2026-06-04T18:00:00",
+                    Some("America/New_York".into()),
+                )),
+                ..resize(hours(7))
+            },
+        )
+        .expect("moved");
+        assert!(
+            moved.contains("DTEND;TZID=Europe/London:20260605T060000"),
+            "{moved}"
+        );
+        assert!(!moved.contains("DURATION"), "{moved}");
+        let day = patch_to_ical(&flight, &resize(EventDuration::from_days(1))).expect("a day");
+        assert!(day.contains("DURATION:P1D\r\n"), "{day}");
+        assert!(!day.contains("DTEND"), "{day}");
+
+        let dates = event_with("DTSTART;VALUE=DATE:20260602\r\nDTEND;VALUE=DATE:20260603\r\n");
+        let longer = patch_to_ical(&dates, &resize(EventDuration::from_days(3))).expect("longer");
+        assert!(longer.contains("DTEND;VALUE=DATE:20260605"), "{longer}");
+    }
+
+    /// A zero length is neither end property, and is refused where that would
+    /// mean something else: a date start would last a day, and a reminder
+    /// relative to the end would lose its anchor. No zone is read for it, nor
+    /// for a DURATION beside a kept start.
+    #[test]
+    fn a_length_is_refused_only_where_ical_cannot_say_it() {
+        let hour = duration_event("DTSTART;TZID=Europe/Oslo:20260602T090000", "PT1H");
+        let empty = patch_to_ical(&hour, &resize(EventDuration::ZERO)).expect("zero");
+        assert!(
+            !empty.contains("DURATION") && !empty.contains("DTEND"),
+            "{empty}"
+        );
+        let alarmed = event_with(
+            "DTSTART;TZID=Europe/Oslo:20260602T090000\r\nDURATION:PT1H\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT5M\r\nEND:VALARM\r\n",
+        );
+        assert!(patch_to_ical(&alarmed, &resize(EventDuration::ZERO)).is_err());
+        let half = EventDuration::elapsed(std::time::Duration::from_millis(500));
+        assert!(matches!(
+            patch_to_ical(&hour, &resize(half)),
+            Err(PatchError::Write(WriteError { reason, .. })) if reason == FRACTIONAL_LENGTH
+        ));
+        assert!(patch_to_ical(&hour, &resize(EventDuration::from_days(u32::MAX))).is_err());
+        let date = event_with("DTSTART;VALUE=DATE:20260602\r\nDURATION:P1D\r\n");
+        for length in [EventDuration::ZERO, hours(24)] {
+            assert!(patch_to_ical(&date, &resize(length)).is_err());
+        }
+        let startless = event_with("DURATION:PT1H\r\n");
+        assert!(patch_to_ical(&startless, &resize(hours(2))).is_err());
+
+        let odd_zone = parse_event(
+            "/cal/one.ics".to_string(),
+            CalendarId("/cal/".to_string()),
+            None,
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Office\r\nBEGIN:STANDARD\r\nDTSTART:20200101T000000\r\nRRULE:FREQ=MONTHLY\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u4\r\nDTSTART;TZID=Office:20260328T090000\r\nDURATION:PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        );
+        assert_eq!(odd_zone.end, None);
+        assert_eq!(odd_zone.restated_end(), Some(hours(1).into()));
+        let resized = patch_to_ical(&odd_zone, &resize(hours(2))).expect("resized");
+        assert!(resized.contains("DURATION:PT2H\r\n"), "{resized}");
+        patch_to_ical(&odd_zone, &resize(EventDuration::ZERO)).expect("no zone needed");
+    }
+
     /// A patch orders its bounds by the VTIMEZONE the resource carries, the
     /// definition the server reads them through: on a resource bifrost created
     /// (the tz database's transitions) Oslo 02:45 -> 03:15 on the
@@ -4463,7 +4831,7 @@ mod tests {
         };
         let bounds = |start: &str, end: &str| EventPatch {
             start: Some(oslo(start)),
-            end: Some(oslo(end)),
+            end: Some(oslo(end).into()),
             ..EventPatch::default()
         };
         let created = super::create_to_ical(
@@ -4514,7 +4882,7 @@ mod tests {
                 "2026-07-01T08:00:00Z".to_string(),
                 Some("Europe/Oslo".to_string()),
             )),
-            end: Some(oslo("2026-07-01T12:00:00")),
+            end: Some(oslo("2026-07-01T12:00:00").into()),
             ..EventPatch::default()
         };
         let body = patch_to_ical(&fixed, &explicit).expect("encoded on the resource clock");
@@ -4695,7 +5063,7 @@ mod tests {
         let body = patch_to_ical(
             &stored,
             &EventPatch {
-                end: stored.end.clone(),
+                end: stored.end.clone().map(Into::into),
                 start: Some(EventTime::from_observed(
                     "2026-07-01T08:30:00".to_string(),
                     Some("Europe/Paris".to_string()),
@@ -4751,7 +5119,7 @@ mod tests {
             &stored,
             &EventPatch {
                 start: Some(york("2026-07-01T09:00:00")),
-                end: Some(york("2026-07-01T10:00:00")),
+                end: Some(york("2026-07-01T10:00:00").into()),
                 ..EventPatch::default()
             },
         )
@@ -4782,10 +5150,13 @@ mod tests {
                     "2026-07-01T09:00:00".to_string(),
                     Some("Office Zone".to_string()),
                 )),
-                end: Some(EventTime::from_observed(
-                    "2026-07-01T10:00:00".to_string(),
-                    Some("Office Zone".to_string()),
-                )),
+                end: Some(
+                    EventTime::from_observed(
+                        "2026-07-01T10:00:00".to_string(),
+                        Some("Office Zone".to_string()),
+                    )
+                    .into(),
+                ),
                 ..EventPatch::default()
             },
         )
@@ -4824,10 +5195,13 @@ mod tests {
         let body = patch_to_ical(
             &stored,
             &EventPatch {
-                end: Some(EventTime::from_observed(
-                    "2026-07-01T10:30:00".to_string(),
-                    Some("America/New_York".to_string()),
-                )),
+                end: Some(
+                    EventTime::from_observed(
+                        "2026-07-01T10:30:00".to_string(),
+                        Some("America/New_York".to_string()),
+                    )
+                    .into(),
+                ),
                 ..EventPatch::default()
             },
         )
@@ -4908,7 +5282,7 @@ mod tests {
             super::create_to_ical(
                 &EventCreate {
                     start: EventTime::from_observed("2026-06-02".to_string(), None),
-                    end: EventTime::from_observed("2026-06-02".to_string(), None),
+                    end: EventTime::from_observed("2026-06-02".to_string(), None).into(),
                     ..writable_create()
                 },
                 "u1",
@@ -5567,7 +5941,7 @@ mod tests {
         assert!(!oslo.recurrence.incomplete);
         let copy = EventCreate {
             start: oslo.start.clone(),
-            end: oslo.end.clone().unwrap(),
+            end: oslo.end.clone().unwrap().into(),
             recurrence: oslo.recurrence.clone(),
             ..writable_create()
         };
@@ -5601,7 +5975,7 @@ mod tests {
         );
         let copy = EventCreate {
             start: gmt.start.clone(),
-            end: gmt.end.clone().unwrap(),
+            end: gmt.end.clone().unwrap().into(),
             ..writable_create()
         };
         super::create_to_ical(&copy, "u4").expect("copied");
@@ -5613,7 +5987,8 @@ mod tests {
             end: EventTime::from_observed(
                 "2026-06-01T10:00:00".to_string(),
                 Some("Etc/GMT-1".to_string()),
-            ),
+            )
+            .into(),
             ..writable_create()
         };
         let body = super::create_to_ical(&relabelled, "u5").expect("label only");
@@ -5662,7 +6037,7 @@ mod tests {
         assert!(!original.recurrence.incomplete);
         let copy = EventCreate {
             start: original.start.clone(),
-            end: original.end.clone().unwrap(),
+            end: original.end.clone().unwrap().into(),
             recurrence: original.recurrence.clone(),
             ..writable_create()
         };
@@ -6038,7 +6413,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02".to_string(), None),
-                end: EventTime::from_observed("2026-06-03".to_string(), None),
+                end: EventTime::from_observed("2026-06-03".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -6586,7 +6961,7 @@ mod tests {
     fn date_cutoffs_survive_a_fixed_zone_annotation_on_an_all_day_start() {
         let mut event = writable_create();
         event.start = EventTime::parse("2026-06-01", Some("Etc/UTC".into())).unwrap();
-        event.end = EventTime::parse("2026-06-02", None).unwrap();
+        event.end = EventTime::parse("2026-06-02", None).unwrap().into();
         event.recurrence.rrule = Some("FREQ=DAILY;UNTIL=20260605".into());
 
         let body = create_to_ical(&event, "u1");
@@ -6606,7 +6981,9 @@ mod tests {
             let mut event = writable_create();
             event.start =
                 EventTime::parse(format!("2026-06-01T00:30:00{input_offset}"), None).unwrap();
-            event.end = EventTime::parse("2026-06-01T03:30:00+03:00", None).unwrap();
+            event.end = EventTime::parse("2026-06-01T03:30:00+03:00", None)
+                .unwrap()
+                .into();
             event.recurrence = EventRecurrence {
                 rrule: Some("FREQ=WEEKLY;BYDAY=MO;UNTIL=20260629T003000".into()),
                 rdate: vec![RecurrenceDate::from(key("2026-06-02T00:30:00"))],
@@ -6642,7 +7019,7 @@ mod tests {
             // A copy built from the read-back fields keeps every time.
             let copy = EventCreate {
                 start: stored.start.clone(),
-                end: stored.end.clone().unwrap(),
+                end: stored.end.clone().unwrap().into(),
                 recurrence: stored.recurrence.clone(),
                 ..writable_create()
             };
@@ -6653,7 +7030,7 @@ mod tests {
             assert_eq!(copied.recurrence, stored.recurrence);
             assert_eq!(
                 stored.end.as_ref().unwrap().resolved_instant(),
-                event.end.instant()
+                event.end.bound().and_then(EventTime::instant)
             );
             assert_eq!(stored.recurrence.rrule.as_deref(), Some(rule.as_str()));
             assert_eq!(stored.recurrence.rdate, event.recurrence.rdate);
@@ -6694,7 +7071,9 @@ mod tests {
     fn a_same_instant_utc_restatement_of_a_resource_local_start_is_written() {
         let mut event = writable_create();
         event.start = EventTime::parse("2026-06-01T00:30:00+05:30", None).unwrap();
-        event.end = EventTime::parse("2026-06-01T03:30:00+05:30", None).unwrap();
+        event.end = EventTime::parse("2026-06-01T03:30:00+05:30", None)
+            .unwrap()
+            .into();
         event.recurrence = EventRecurrence {
             rrule: Some("FREQ=WEEKLY;BYDAY=MO;COUNT=3".into()),
             ..EventRecurrence::default()
@@ -6830,7 +7209,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -6855,7 +7234,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -6881,7 +7260,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00+02:00".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00+02:00".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00+02:00".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -6911,7 +7290,8 @@ mod tests {
                 end: EventTime::from_observed(
                     "2026-06-02T13:00:00Z".to_string(),
                     Some("Europe/Oslo".to_string()),
-                ),
+                )
+                .into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -6945,7 +7325,7 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed(start.to_string(), Some(zone.to_string())),
-            end: EventTime::from_observed(end.to_string(), Some(zone.to_string())),
+            end: EventTime::from_observed(end.to_string(), Some(zone.to_string())).into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -7033,7 +7413,8 @@ mod tests {
                 end: EventTime::from_observed(
                     "2026-01-15T13:00:00Z".to_string(),
                     Some("Europe/Oslo".to_string()),
-                ),
+                )
+                .into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -7065,7 +7446,8 @@ mod tests {
                 end: EventTime::from_observed(
                     "2026-06-02T13:00:00Z".to_string(),
                     Some("Custom/Bogus".to_string()),
-                ),
+                )
+                .into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -7202,7 +7584,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
                 status: EventStatus::Tentative,
                 availability: EventAvailability::Free,
                 visibility: EventVisibility::Private,
@@ -8259,7 +8641,7 @@ mod tests {
                 description: None,
                 location: None,
                 start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+                end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -8354,10 +8736,9 @@ mod tests {
         let body = patch_to_ical(
             &current,
             &EventPatch {
-                end: Some(EventTime::from_observed(
-                    "2026-06-02T14:00:00Z".to_string(),
-                    None,
-                )),
+                end: Some(
+                    EventTime::from_observed("2026-06-02T14:00:00Z".to_string(), None).into(),
+                ),
                 ..EventPatch::default()
             },
         )
@@ -8744,7 +9125,8 @@ mod tests {
                 end: EventTime::from_observed(
                     "2026-06-02T13:00:00Z".to_string(),
                     Some("Europe/Oslo:Main".to_string()),
-                ),
+                )
+                .into(),
                 status: EventStatus::Confirmed,
                 availability: EventAvailability::Busy,
                 visibility: EventVisibility::Default,
@@ -8766,7 +9148,7 @@ mod tests {
             description: None,
             location: None,
             start: EventTime::from_observed("2026-06-02T12:00:00Z".to_string(), None),
-            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None),
+            end: EventTime::from_observed("2026-06-02T13:00:00Z".to_string(), None).into(),
             status: EventStatus::Confirmed,
             availability: EventAvailability::Busy,
             visibility: EventVisibility::Default,
@@ -8833,8 +9215,9 @@ mod tests {
         let mut event = writable_create();
         event.end = EventTime::from_observed(
             "2026-06-02T13:00:00Z\nX-EVIL:1".to_string(),
-            event.end.timezone().map(str::to_owned),
-        );
+            event.start.timezone().map(str::to_owned),
+        )
+        .into();
         assert_eq!(refusal(&event).field, "end");
     }
 
@@ -9083,7 +9466,7 @@ mod tests {
     #[test]
     fn an_empty_end_on_create_writes_no_dtend() {
         let mut event = writable_create();
-        event.end = EventTime::from_observed(String::new(), Some("Europe/Oslo".to_string()));
+        event.end = EventTime::from_observed(String::new(), Some("Europe/Oslo".to_string())).into();
         let body = super::create_to_ical(&event, "uid-1").expect("an empty end is writable");
         assert!(!body.contains("DTEND"), "{body}");
         assert!(
@@ -9110,7 +9493,7 @@ mod tests {
     fn an_empty_end_on_a_patch_leaves_the_stored_end_untouched() {
         let empty_end = EventPatch {
             title: Some(Some("Renamed".to_string())),
-            end: Some(EventTime::from_observed(String::new(), None)),
+            end: Some(EventTime::from_observed(String::new(), None).into()),
             ..EventPatch::default()
         };
         let body = patch_to_ical(&patch_target(), &empty_end).expect("splices");

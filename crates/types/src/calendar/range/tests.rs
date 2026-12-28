@@ -50,6 +50,7 @@ fn event(start: &str, end: &str) -> CalendarEvent {
         location: None,
         start: time(start),
         end: Some(time(end)),
+        duration: None,
         status: EventStatus::Confirmed,
         availability: EventAvailability::Busy,
         visibility: EventVisibility::Default,
