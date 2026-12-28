@@ -182,10 +182,9 @@ pub(crate) fn get(
                 id: ContactId(consumer_id.clone()),
             },
         )?;
-        contact_from_jmap(contacts.id().as_str(), card, operation).map(|mut card| {
-            card.version = Some(version);
-            qualify_card(&contacts, card)
-        })
+        let mut card = contact_from_jmap(contacts.id().as_str(), card);
+        card.version = Some(version);
+        Ok(qualify_card(&contacts, card))
     })
 }
 
@@ -307,8 +306,8 @@ pub(crate) fn update(
     })
 }
 
-/// Read once and pin every edit to that state. Keep the raw card so an
-/// unrepresentable postal address cannot prevent a change to another field.
+/// Read once and pin every edit to that state. The raw card has what the
+/// shared one doesn't show, so an edit can keep it.
 async fn read_for_update(
     contacts: &ContactRoute,
     id: &ContactCardId,
@@ -527,8 +526,7 @@ async fn get_cards(
         requested,
         &not_found,
         response.into_list(),
-        operation,
-    )?;
+    );
     for card in &mut cards {
         card.version = Some(version.clone());
     }
@@ -556,8 +554,7 @@ fn reconcile_cards(
     requested: Vec<String>,
     not_found: &[ContactCardId],
     list: Vec<JmapContactCard>,
-    operation: AccountOperation,
-) -> Result<(Vec<ContactCard>, Vec<String>), AccountError> {
+) -> (Vec<ContactCard>, Vec<String>) {
     let not_found = not_found
         .iter()
         .map(ToString::to_string)
@@ -578,12 +575,12 @@ fn reconcile_cards(
     for (id, answer) in answers {
         match answer {
             crate::core::answer::IdAnswer::Ok(card) => {
-                cards.push(contact_from_jmap(account, card, operation)?);
+                cards.push(contact_from_jmap(account, card));
             }
             _ => failed_ids.push(id),
         }
     }
-    Ok((cards, failed_ids))
+    (cards, failed_ids)
 }
 
 /// An address book without a usable id fails the listing it came from
@@ -622,22 +619,12 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Resu
 
 /// Project a JSContact card onto the shared `ContactCard`.
 ///
-/// Two different failure policies live here on purpose. Postal addresses
-/// REJECT: `addresses` returns an `Err` that becomes `Unsupported`, because a
-/// recognized RFC 9553 component kind the shared address has no field for
-/// would otherwise be accepted and then dropped, silently moving a house
-/// number out of the address.
-///
-/// Everything else - emails, phones, notes, media, the name - SKIPS: each
-/// projector is a `filter_map` whose `?` discards an entry it cannot read
+/// No card is refused: an Outlook user expects to see the contact, whatever
+/// one of its entries holds. Each projector discards an entry it cannot read
 /// (a non-object value, a missing `address` / `number` / `name` string) and
-/// keeps the rest of the card. That asymmetry is accepted, not an
-/// inconsistency waiting to be tidied. These are unordered multi-valued
-/// collections in which one junk entry says nothing about the others, and a
-/// server that emits one malformed phone would otherwise make the whole
-/// contact unreadable - including its name and its addresses. An address is
-/// a single structured value whose parts only mean anything together, so a
-/// component it cannot place makes the address itself untrustworthy.
+/// keeps the rest of the card. These are unordered multi-valued collections in
+/// which one junk entry says nothing about the others. An address shows the
+/// text of a part without a field of its own as a street line (`street_line`).
 ///
 /// The accepted cost is that a skipped value is invisible: the caller sees a
 /// card with one fewer email and no signal that one was dropped. Changing
@@ -645,11 +632,7 @@ fn address_book_from_jmap(book: crate::address_book::AddressBook) -> crate::Resu
 /// `ContactCard` shape, which is a `bifrost-types` surface question, not a
 /// local fix here.
 /// `account` holds the card, and is part of what names its entries.
-fn contact_from_jmap(
-    account: &str,
-    card: JmapContactCard,
-    operation: AccountOperation,
-) -> Result<ContactCard, AccountError> {
+fn contact_from_jmap(account: &str, card: JmapContactCard) -> ContactCard {
     let native = card
         .id()
         .map(ContactCardId::into_string)
@@ -662,9 +645,7 @@ fn contact_from_jmap(
         account,
         card: &native,
     };
-    let addresses = unranked(
-        addresses(owner, card.addresses()).map_err(|message| unsupported(operation, message))?,
-    );
+    let addresses = unranked(addresses(owner, card.addresses()));
     let emails = unranked(emails(owner, card.emails()));
     let phones = unranked(phones(owner, card.phones()));
     let organizations = merge::organizations(
@@ -672,7 +653,7 @@ fn contact_from_jmap(
         card.organizations(),
         card.property("titles").and_then(Value::as_object),
     );
-    Ok(ContactCard {
+    ContactCard {
         id: ContactId(native.clone()),
         address_book_id: address_book_id.clone(),
         native_id: native.clone(),
@@ -695,7 +676,7 @@ fn contact_from_jmap(
         photo_url: merge::Field::Photo.read(card.media()),
         // JSContact media are projected as a URL; their bytes are not fetched.
         photo: bifrost_types::ContactPhotoState::NotRead,
-    })
+    }
 }
 
 // A contact copied into JMAP must keep the submitted labels, formatted
@@ -842,7 +823,8 @@ fn jmap_patch_from_contact_patch(
         merge::patch_organizations(&mut out, owner, card, new)?;
     }
     if let Some(new) = &patch.addresses {
-        merge::patch_addresses(&mut out, card, addresses(owner, card.addresses()).ok(), new);
+        let stored = addresses(owner, card.addresses());
+        merge::patch_addresses(&mut out, card, stored, new);
     }
     if let Some(new) = &patch.notes {
         merge::Field::Note.patch(&mut out, card, new.as_deref());
@@ -1221,74 +1203,47 @@ fn phones(owner: Owner<'_>, values: Option<&Map<String, Value>>) -> Vec<Shown<Co
     apply_preferred(entries)
 }
 
-/// RFC 9553 address-component kinds that make up a street line, in the order
-/// the shared `ContactAddress.street` lines preserve.
-const STREET_COMPONENTS: &[&str] = &[
-    "room",
-    "apartment",
-    "floor",
-    "building",
-    "number",
-    "name",
-    "block",
-    "direction",
-    "landmark",
-    "postOfficeBox",
-];
-
 /// RFC 9553 address-component kinds that map onto a dedicated shared scalar.
 const SCALAR_COMPONENTS: &[&str] = &["locality", "region", "postcode", "country"];
 
-fn addresses(
-    owner: Owner<'_>,
-    values: Option<&Map<String, Value>>,
-) -> Result<Vec<Shown<ContactAddress>>, &'static str> {
-    let entries: Vec<Shown<ContactAddress>> = values
+/// Text between two parts of an ordered address, and no part itself.
+fn is_separator(component: &Value) -> bool {
+    component["kind"] == "separator"
+}
+
+/// The street line a component shows. That is the text of every part without a
+/// field of its own: also a district, or a kind this crate doesn't know. An
+/// Outlook user writes those between the street and the city, and an address
+/// without one, or no contact at all, is worse than a line of an unusual kind.
+/// The writer selects by the same rule, so an edited line keeps its kind.
+fn street_line(component: &Value) -> Option<&str> {
+    let scalar = component["kind"]
+        .as_str()
+        .is_some_and(|kind| SCALAR_COMPONENTS.contains(&kind));
+    if scalar || is_separator(component) {
+        return None;
+    }
+    component["value"].as_str()
+}
+
+fn addresses(owner: Owner<'_>, values: Option<&Map<String, Value>>) -> Vec<Shown<ContactAddress>> {
+    let entries = values
         .into_iter()
         .flatten()
-        .filter_map(|(key, value)| Some((key, value.as_object()?)))
-        .map(|(key, object)| {
+        .filter_map(|(key, value)| {
+            let object = value.as_object()?;
             let components = object
                 .get("components")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_object)
-                .collect::<Vec<_>>();
-            // The accepted set is exactly the projected set. RFC 9553 defines
-            // further kinds (`district`, `subdistrict`, `separator`) that the
-            // shared `ContactAddress` has no field for and that folding into
-            // `street` would misplace, so they are rejected rather than
-            // accepted and dropped.
-            if components.iter().any(|component| {
-                component
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .is_none_or(|kind| {
-                        !STREET_COMPONENTS.contains(&kind) && !SCALAR_COMPONENTS.contains(&kind)
-                    })
-            }) {
-                return Err("JMAP address contains an unsupported address component");
-            }
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let component = |kind: &str| {
-                components.iter().find_map(|component| {
-                    (component.get("kind").and_then(Value::as_str) == Some(kind))
-                        .then(|| component.get("value").and_then(Value::as_str))
-                        .flatten()
-                        .map(ToString::to_string)
-                })
+                components
+                    .iter()
+                    .filter(|component| component["kind"] == kind)
+                    .find_map(|component| component["value"].as_str())
+                    .map(ToString::to_string)
             };
-            let street = components
-                .iter()
-                .filter_map(|component| {
-                    component
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .filter(|kind| STREET_COMPONENTS.contains(kind))
-                        .and_then(|_| component.get("value").and_then(Value::as_str))
-                        .map(ToString::to_string)
-                })
-                .collect();
             let mut row = ContactAddress {
                 id: None,
                 kind: first_set(object.get("contexts")),
@@ -1296,7 +1251,11 @@ fn addresses(
                     .get("full")
                     .and_then(Value::as_str)
                     .map(ToString::to_string),
-                street,
+                street: components
+                    .iter()
+                    .filter_map(street_line)
+                    .map(ToString::to_string)
+                    .collect(),
                 locality: component("locality"),
                 region: component("region"),
                 postal_code: component("postcode"),
@@ -1304,14 +1263,14 @@ fn addresses(
                 is_primary: false,
             };
             row.id = Some(address_id(owner.entry("addresses", key), &row));
-            Ok(Shown {
+            Some(Shown {
                 key: key.clone(),
                 rank: pref_rank(object),
                 row,
             })
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(apply_preferred(entries))
+        .collect();
+    apply_preferred(entries)
 }
 
 /// The member of a set (`contexts`, `features`) that stands for it.
@@ -1452,7 +1411,6 @@ mod tests {
             let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let client = crate::client::Client::with_transport(
                 UnansweredGetTransport {
-                    // The address is one the shared card cannot carry.
                     get_answer: answered.then(|| {
                         json!({"accountId": "primary", "state": "s1", "notFound": [], "list": [{
                             "id": "c1",
@@ -1580,7 +1538,8 @@ mod tests {
     async fn contact_merge_keeps_hidden_titles_and_links() {
         let card = json!({
             "organizations":{"a":{"name":"A","units":[{"name":"Lab"}]},"b":{"name":"B"}},
-            "titles":{"t0":{"name":"Free"},"x":{"organizationId":"a","name":"Old","kind":"role"},
+            "titles":{"r":{"organizationId":"a","name":"Project lead","kind":"role"},
+                "t0":{"name":"Free"},"x":{"organizationId":"a","name":"Old","kind":"title"},
                 "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
             "localizations":{"fr":{"titles/x/name":"Ancien","titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}}
         });
@@ -1597,31 +1556,33 @@ mod tests {
             id,
             ..org(name, title)
         };
-        let b = row(read_as("b", "z"), "B", "Other");
-        let a = row(read_as("a", "x"), "A", "Old");
+        let mut read = card.clone();
+        read["id"] = json!("c1");
+        let read = contact_from_jmap("primary", serde_json::from_value(read).unwrap());
+        let [a, b] = <[_; 2]>::try_from(read.organizations).unwrap();
+        assert_eq!(a, row(a.id.clone(), "A", "Old"));
+        assert_eq!(b, row(b.id.clone(), "B", "Other"));
         let changed = edit_card(
             card.clone(),
-            patch(vec![b.clone(), row(read_as("a", "x"), "A", "New")]),
+            patch(vec![b.clone(), row(a.id.clone(), "A", "New")]),
         )
         .await
         .unwrap();
         assert_eq!(
             changed,
             json!({"titles":{
-            "t0":{"name":"Free"},"x":{"organizationId":"a","name":"New","kind":"role"},
+            "r":{"organizationId":"a","name":"Project lead","kind":"role"},
+            "t0":{"name":"Free"},"x":{"organizationId":"a","name":"New","kind":"title"},
             "y":{"organizationId":"a","name":"Hidden"},"z":{"organizationId":"b","name":"Other"}},
             "localizations/fr":{"titles/y/name":"Cache","organizations/a/units/0/name":"Labo"}})
         );
         assert_eq!(
-            edit_card(card.clone(), patch(vec![a, b.clone()])).await,
+            edit_card(card.clone(), patch(vec![a.clone(), b.clone()])).await,
             None
         );
-        let renamed = edit_card(
-            card.clone(),
-            patch(vec![row(read_as("a", "x"), "AA", "Old"), b.clone()]),
-        )
-        .await
-        .unwrap();
+        let renamed = edit_card(card.clone(), patch(vec![row(a.id, "AA", "Old"), b.clone()]))
+            .await
+            .unwrap();
         assert_eq!(
             renamed,
             json!({"organizations":{"a":{"name":"AA","units":[{"name":"Lab"}]},"b":{"name":"B"}}})
@@ -1629,7 +1590,8 @@ mod tests {
         let removed = edit_card(card, patch(vec![b])).await.unwrap();
         assert_eq!(
             removed["titles"],
-            json!({"t0":{"name":"Free"},"y":{"name":"Hidden"},"z":{"organizationId":"b","name":"Other"}})
+            json!({"r":{"name":"Project lead","kind":"role"},"t0":{"name":"Free"},
+                "y":{"name":"Hidden"},"z":{"organizationId":"b","name":"Other"}})
         );
         assert_eq!(removed["organizations"], json!({"b":{"name":"B"}}));
         let free = json!({"titles":{"t0":{"name":"Free"},"other":{"organizationId":"o0","name":"Detached"}}});
@@ -1742,9 +1704,7 @@ mod tests {
             JmapContactCard {
                 properties: card.as_object().unwrap().clone(),
             },
-            AccountOperation::ContactUpdate,
-        )
-        .unwrap();
+        );
         let patch = ContactPatch {
             emails: Some(read.emails),
             phones: Some(read.phones),
@@ -2598,9 +2558,7 @@ mod tests {
             // Empty is exactly what an omitted `notFound` decodes to.
             &[],
             vec![card("c1")],
-            AccountOperation::ContactsList,
-        )
-        .expect("supported cards");
+        );
 
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].id.0, "c1");
@@ -2619,9 +2577,7 @@ mod tests {
             requested,
             &[ContactCardId::new("c0"), ContactCardId::new("c0")],
             vec![card("c1")],
-            AccountOperation::ContactsList,
-        )
-        .expect("supported cards");
+        );
 
         assert_eq!(cards.len(), 1);
         assert_eq!(failed_ids, vec!["c0".to_string(), "c2".to_string()]);
@@ -2636,14 +2592,8 @@ mod tests {
             properties: serde_json::from_value(json!({ "name": {"full": "Nobody"} }))
                 .expect("object"),
         };
-        let (cards, failed_ids) = reconcile_cards(
-            "primary",
-            vec!["c0".to_string()],
-            &[],
-            vec![id_less],
-            AccountOperation::ContactsList,
-        )
-        .expect("supported cards");
+        let (cards, failed_ids) =
+            reconcile_cards("primary", vec!["c0".to_string()], &[], vec![id_less]);
 
         assert!(cards.is_empty(), "no ContactId(\"\") row may be minted");
         assert_eq!(failed_ids, vec!["c0".to_string()]);
@@ -2677,8 +2627,7 @@ mod tests {
             .expect("object"),
         };
 
-        let contact = contact_from_jmap("primary", card, AccountOperation::ContactGet)
-            .expect("supported card");
+        let contact = contact_from_jmap("primary", card);
         assert_eq!(contact.id.0, "c1");
         // JMAP has no auto-collected corpus; every card routes to Main.
         assert_eq!(contact.corpus, ContactCorpus::Main);
@@ -2728,8 +2677,7 @@ mod tests {
             .expect("object"),
         };
 
-        let contact = contact_from_jmap("primary", card, AccountOperation::ContactGet)
-            .expect("supported card");
+        let contact = contact_from_jmap("primary", card);
 
         let primary_emails: Vec<&str> = contact
             .emails
@@ -2777,8 +2725,7 @@ mod tests {
             }))
             .expect("object"),
         };
-        let contact = contact_from_jmap("primary", card, AccountOperation::ContactGet)
-            .expect("supported card");
+        let contact = contact_from_jmap("primary", card);
         assert!(
             !contact.emails[0].is_primary,
             "an absent pref is least preferred, never promoted to primary"
@@ -2973,9 +2920,7 @@ mod tests {
             JmapContactCard {
                 properties: fields.clone(),
             },
-            AccountOperation::ContactGet,
-        )
-        .unwrap();
+        );
         assert!(read.emails[0].id.take().is_some());
         assert!(read.phones[0].id.take().is_some());
         assert!(read.addresses[0].id.take().is_some());
@@ -3080,48 +3025,42 @@ mod tests {
         );
     }
 
+    /// An ordered address like that of RFC 9553 figure 33, and kinds nobody
+    /// defined.
     #[test]
-    fn address_components_without_a_shared_field_reject_rather_than_vanish() {
-        // These are valid RFC 9553 kinds, so a "did we recognize it" check
-        // passes them; the shared ContactAddress still has nowhere to put
-        // them, and accepting them silently would hand back a lossy address.
-        for kind in ["district", "subdistrict", "separator"] {
-            let addresses: Map<String, Value> = serde_json::from_value(json!({
-                "a1": {"components": [
-                    {"kind": "name", "value": "1 Example St"},
-                    {"kind": kind, "value": "opaque"}
-                ]}
-            }))
-            .expect("addresses");
-            let owner = Owner {
-                account: "primary",
-                card: "c1",
-            };
-            assert_eq!(
-                super::addresses(owner, Some(&addresses)).err(),
-                Some("JMAP address contains an unsupported address component"),
-                "{kind} must not be accepted and dropped"
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_address_component_rejects_contact_hydration() {
-        let card = JmapContactCard {
-            properties: serde_json::from_value(json!({
-                "id": "c1",
-                "addresses": {"a1": {"components": [
-                    {"kind": "future-component", "value": "opaque"}
-                ]}}
-            }))
-            .expect("card"),
-        };
-        let error = contact_from_jmap("primary", card, AccountOperation::ContactGet)
-            .expect_err("unknown component must reject");
-        assert!(matches!(
-            error.kind(),
-            bifrost_types::AccountErrorKind::Unsupported(AccountOperation::ContactGet)
-        ));
+    fn an_address_shows_every_part_and_no_separator() {
+        let page = [
+            json!({"id": "c1", "addresses": {"a": {
+            "isOrdered": true, "defaultSeparator": ", ", "components": [
+                {"kind": "block", "value": "2-7"}, {"kind": "separator", "value": "-"},
+                {"kind": "number", "value": "2"}, {"kind": "separator", "value": " "},
+                {"kind": "subdistrict", "value": "Marunouchi"},
+                {"kind": "district", "value": "Otemachi"},
+                {"kind": "locality", "value": "Chiyoda-ku"},
+                {"kind": "region", "value": "Tokyo"}, {"kind": "separator", "value": " "},
+                {"kind": "postcode", "value": "100-8994"}
+            ]}}}),
+            json!({"id": "c2", "name": {"full": "Ada"}, "addresses": {"a": {"components": [
+                {"kind": "future", "value": "Pod 7"}, {"value": "Dock"}, {"kind": 3, "value": "Gate"},
+                {"kind": "district"}, "junk", null, {"kind": "locality", "value": "Oslo"}
+            ]}}}),
+        ];
+        let (cards, failed_ids) = reconcile_cards(
+            "primary",
+            vec!["c1".into(), "c2".into()],
+            &[],
+            page.into_iter()
+                .map(|card| serde_json::from_value(card).expect("card"))
+                .collect(),
+        );
+        assert!(failed_ids.is_empty());
+        let address = &cards[0].addresses[0];
+        assert_eq!(address.street, ["2-7", "2", "Marunouchi", "Otemachi"]);
+        assert_eq!(address.locality.as_deref(), Some("Chiyoda-ku"));
+        assert_eq!(address.region.as_deref(), Some("Tokyo"));
+        assert_eq!(address.postal_code.as_deref(), Some("100-8994"));
+        assert_eq!(cards[1].addresses[0].street, ["Pod 7", "Dock", "Gate"]);
+        assert_eq!(cards[1].addresses[0].locality.as_deref(), Some("Oslo"));
     }
 
     #[test]

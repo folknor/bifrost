@@ -108,21 +108,24 @@ project media as `photo_url` and never fetch bytes, so `photo` is
 
 The projection follows RFC 9553's object shape: postal fields are
 `AddressComponent` entries under `Address.components`, and job titles are
-`Title` objects linked to an `Organization` by `organizationId`. The two
-halves of a card fail differently:
+`Title` objects linked to an `Organization` by `organizationId`. No card is
+refused for what it holds, since an Outlook user expects to see the contact:
 
-- **Postal addresses refuse.** The accepted component kinds are exactly the
-  projected ones: the street-line kinds and `locality`, `region`, `postcode`
-  and `country`. Any other kind, RFC 9553 kinds the shared address has no
-  field for (`district`, `subdistrict`, `separator`) included, fails the whole
-  card `Unsupported`, because an address's parts only mean something
-  together.
-- **Everything else skips.** An email, phone, note, media entry or name part
-  whose required string is missing or whose value is not an object is
-  discarded and the rest returned, so a `ContactCard` may have fewer entries
-  than the server holds with no signal. These are unordered collections where
-  one junk entry says nothing about the others, and failing the contact would
-  cost its name and addresses too.
+- **An address shows the text of every kind of part.** `locality`, `region`,
+  `postcode` and `country` have fields of their own, which show the first
+  component of the kind with a string value. A component of another kind is a
+  street line, in the card's order. That includes `district` and
+  `subdistrict`, which an Outlook user writes between the street and the city,
+  an unknown kind and a missing one. A `separator` is formatting and isn't
+  shown.
+- **A role isn't a job title.** A title counts when its `kind` is `title` or
+  absent, the default of RFC 9553 section 2.2.5. A `role` is an assignment,
+  such as leading a project, and the shared card has no field for it.
+- **What can't be read is skipped.** An email, phone, address, note, media
+  entry or name part whose required string is missing or whose value is not an
+  object is discarded and the rest returned, so a `ContactCard` may have fewer
+  entries than the server holds with no signal. These are unordered collections
+  where one junk entry says nothing about the others.
 
 RFC 9553 `pref` is a 1 to 100 ranking where the lower number is preferred.
 Email, phone and address projections mark as primary the entry with the lowest
@@ -159,11 +162,11 @@ showed, so another entry can appear on the next read.
   photo stays even when you clear the URL or add a photo. The client
   leaves logos and sounds alone.
 - `notes` selects the first note with string text.
-- Each named organization shows the first linked title with a string name.
-  Its row names the organization and that title. If another title is shown
-  by the time of the write, a new title is a `ConcurrencyConflict` and a
-  cleared one does nothing. A renamed organization loses `sortAs`. Removing
-  an organization removes its displayed title and unlinks any other titles
+- Each named organization shows the first linked job title with a string
+  name. Editing or clearing it changes no role. The row names the
+  organization and that title. If another title is shown by the time of the
+  write, a new title is a `ConcurrencyConflict` and a cleared one does
+  nothing. A renamed organization loses `sortAs`. Removing an organization removes its displayed title and unlinks any other titles
   from it. Unlinked titles stay on the card.
 - Emails, phones, addresses and organizations follow the shared rule
   ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)).
@@ -175,13 +178,15 @@ showed, so another entry can appear on the next read.
   work. A label of another sort, or none, replaces them all, because one the
   user never saw could contradict it.
 - A street line keeps its component kind, and a new one has kind `name`. A
-  changed component loses its `phonetic`. When a component is added whose
-  place isn't known, `isOrdered` becomes false.
+  changed component loses its `phonetic`, and gets kind `name` if it had none.
+- A separator stays between the two components it was written for, and goes
+  when they no longer stand together. Between two that changed places only
+  blank ones stay. When the place of an added or moved component isn't
+  known, `isOrdered` becomes false and every separator goes.
 - An address cleared of everything it showed is removed unless its
   coordinates, country code or time zone remain. A new address without any
   part is refused before I/O (`FieldConstraint::Empty`), since RFC 9553
   has no such address.
-- A list sent for a card whose addresses the reader refuses replaces them all.
 - Translations of edited or removed values go with the old values, and so do
   all those of an address changed in more than its preference. Other
   translation paths stay.
