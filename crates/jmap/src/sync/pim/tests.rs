@@ -3248,7 +3248,7 @@ struct SendTransport {
     /// The `Email/changes` list (`updated` or `destroyed`) naming the
     /// created Email; `None` reports only an unrelated Email updated.
     cleanup_touched: Option<&'static str>,
-    /// The writer behind a cleanup mismatch is a rival send: from then on
+    /// A rival sends at a cleanup mismatch or source retirement: from then on
     /// the eligibility query finds its submission.
     cleanup_rival: bool,
     /// `Email/changes` from the create state answers a first page with
@@ -3327,6 +3327,8 @@ struct SendTransport {
     restore_mismatches: Arc<std::sync::atomic::AtomicUsize>,
     /// Keywords a held Email carries beside its hold.
     held_links: Vec<String>,
+    /// A concurrent edit to the payload when source-draft is destroyed.
+    links_after_retirement: Option<Vec<String>>,
     /// Replace the `Mailbox/get` rows.
     mailbox_rows: Option<serde_json::Value>,
     /// The `mailboxIds` of an Email, over the default of Drafts alone.
@@ -3404,6 +3406,7 @@ impl SendTransport {
             held_statuses: Vec::new(),
             restore_mismatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             held_links: Vec::new(),
+            links_after_retirement: None,
             mailbox_rows: None,
             placements: HashMap::new(),
             keyword_rows: HashMap::new(),
@@ -3901,7 +3904,12 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                     email["keywords"] = serde_json::json!({
                                         hold.as_str(): true, digest.as_str(): true
                                     });
-                                    for link in &self.held_links {
+                                    let links = self
+                                        .links_after_retirement
+                                        .as_ref()
+                                        .filter(|_| !self.writes_to("source-draft").is_empty())
+                                        .unwrap_or(&self.held_links);
+                                    for link in links {
                                         email["keywords"][link.as_str()] = serde_json::json!(true);
                                     }
                                     email["mailboxIds"] = serde_json::json!({"drafts": true});
@@ -3938,6 +3946,10 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 }
                 "Email/set" => {
                     if let Some(destroyed) = args["destroy"].as_array() {
+                        if self.cleanup_rival && destroyed[0] == "source-draft" {
+                            self.rival_sent
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if self.cleanup_reply == Some("drop") {
                             return Err(crate::test_wire::Refused::lost("cleanup drop"));
                         }
@@ -5529,7 +5541,11 @@ async fn a_consumed_draft_is_never_sent_again() {
 
 /// The keywords of a payload held in place of the draft `source-draft`.
 fn source_links() -> Vec<String> {
-    let source = EmailId::new("source-draft");
+    links_for("source-draft")
+}
+
+fn links_for(id: &str) -> Vec<String> {
+    let source = EmailId::new(id);
     vec![
         super::staged_send::staging_keyword(&source)
             .as_str()
@@ -5659,9 +5675,7 @@ async fn cancelling_a_held_payload_never_leaves_two_drafts() {
 #[tokio::test]
 async fn a_refused_reschedule_hands_an_unrestorable_payload_to_the_sweep() {
     for refused in [vec![], vec!["source-draft"]] {
-        let mut transport = SendTransport::new(true, false, false, false);
-        transport.held_message_id = Some("held@example.test");
-        transport.held_links = source_links();
+        let mut transport = refused_held_replacement();
         transport.write_refused = refused.clone();
         reschedule_against(&transport)
             .await
@@ -5675,6 +5689,80 @@ async fn a_refused_reschedule_hands_an_unrestorable_payload_to_the_sweep() {
                 .iter()
                 .all(|marker| marker.starts_with("$bifrost-withdrawn-"))
         );
+    }
+}
+
+fn refused_held_replacement() -> SendTransport {
+    let mut transport = SendTransport::new(true, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport.held_links = source_links();
+    transport
+}
+
+#[tokio::test]
+async fn restore_claim_rechecks_for_a_rival_after_retiring_the_source() {
+    let mut transport = refused_held_replacement();
+    transport.cleanup_rival = true;
+    reschedule_against(&transport)
+        .await
+        .expect_err("replacement refused");
+    assert_eq!(transport.writes_to("source-draft"), ["destroy"]);
+    assert_eq!(transport.calls("EmailSubmission/query").len(), 2);
+    assert_eq!(transport.writes_to("email-old").len(), 1, "claim only");
+}
+
+#[tokio::test]
+async fn restore_claim_reserves_all_three_guarded_attempts_after_retirement() {
+    let transport = refused_held_replacement();
+    transport
+        .restore_mismatches
+        .store(2, std::sync::atomic::Ordering::Relaxed);
+    reschedule_against(&transport)
+        .await
+        .expect_err("replacement refused");
+    assert_eq!(transport.writes_to("source-draft"), ["destroy"]);
+    assert_eq!(transport.calls("EmailSubmission/query").len(), 4);
+    assert_eq!(
+        transport.writes_to("email-old").len(),
+        4,
+        "claim and three restores"
+    );
+    assert_eq!(held_restore_patch(&transport)["keywords/$draft"], true);
+    assert!(markers_of(&transport).is_empty());
+}
+
+/// Retirement proves nothing about a different draft. Only a verifiable
+/// new link gives the sweep a draft to settle.
+#[tokio::test]
+async fn restore_claim_releases_dispatch_without_restoring_a_changed_or_lost_link() {
+    for (links, defer) in [
+        (links_for("other-draft"), true),
+        (Vec::new(), false),
+        (vec![source_links().remove(0)], false),
+    ] {
+        let mut transport = refused_held_replacement();
+        transport.links_after_retirement = Some(links);
+        reschedule_against(&transport)
+            .await
+            .expect_err("replacement refused");
+        assert_eq!(transport.writes_to("source-draft"), ["destroy"]);
+        assert!(transport.writes_to("other-draft").is_empty());
+        let writes = transport.writes_to("email-old");
+        assert_eq!(writes.len(), 2, "claim and release");
+        let dispatch = writes[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .find(|key| key.starts_with("keywords/$bifrost-dispatching-"))
+            .unwrap();
+        let mut expected = serde_json::json!({(dispatch): null});
+        if defer {
+            let cancel = &transport.calls("EmailSubmission/set")[0];
+            let withdrawal = &cancel["onSuccessUpdateEmail"]["old-submission"];
+            let marker = withdrawal.as_object().unwrap().keys().next().unwrap();
+            expected[marker] = serde_json::json!(true);
+        }
+        assert_eq!(held_restore_patch(&transport), expected);
     }
 }
 
