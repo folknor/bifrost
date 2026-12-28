@@ -187,7 +187,7 @@ async fn draft_send_stamps_one_message_id_on_the_wire_the_sent_copy_and_the_rece
 const DRAFT_FLAG_ROWS: &str = "* 1 FETCH (UID 1 FLAGS (\\Draft Stale))\r\n\
     * 2 FETCH (UID 4 FLAGS (Foreign))\r\n";
 const DRAFT_FLAGS: &str = "* 1 FETCH (UID 1 FLAGS (\\Draft \\Deleted \\Seen \\Flagged \
-    $Important ProjectBlue projectblue $Bifrost-Held))\r\n";
+    $Important ProjectBlue projectblue $Bifrost-Draft-Save-01))\r\n";
 
 /// The Sent copy takes the flags the draft has when it is read, not those
 /// about the draft itself nor a bifrost marker.
@@ -301,6 +301,7 @@ async fn draft_discard_on_a_bare_server_retries_a_failed_post_send_discard() {
         ..scripted_account_parts(conn, 1)
     });
     let script = tokio::spawn(async move {
+        serve_discard_preflight(&mut server, "\\Draft").await;
         let line = read_line(&mut server).await;
         assert!(line.contains("SELECT"), "expected SELECT, got {line}");
         respond(
@@ -360,4 +361,69 @@ async fn draft_discard_on_a_bare_server_retries_a_failed_post_send_discard() {
     .expect("draft_discard must finish")
     .expect("the retried discard completes");
     let _server = script.await.unwrap();
+}
+
+// A stale writer can put `\Draft` back even after the message went out.
+const PROTECTED_FLAGS: &[&str] = &[
+    "$Bifrost-Held",
+    "\\Draft $BIFROST-HELD",
+    "\\Draft $Bifrost-Consumed",
+    "\\Draft $Bifrost-Rescheduling",
+    "\\Draft $Bifrost-Withdrawing-01",
+    "\\Draft $Bifrost-Withdrawn-01",
+    "\\Draft $Bifrost-Dispatching-01",
+    "\\Draft $Bifrost-Cancelling-01",
+];
+
+#[tokio::test(start_paused = true)]
+async fn protected_draft_send_never_dials_smtp() {
+    for flags in PROTECTED_FLAGS {
+        let sent = draft_send_under_deadlines(
+            "IMAP4rev1 UIDPLUS",
+            |cfg| cfg,
+            false,
+            |mut server| async move {
+                let row = format!("* 1 FETCH (UID 1 FLAGS ({flags}))\r\n");
+                serve_draft_preflight(&mut server, SAVED_DRAFT, "", &row).await;
+                server
+            },
+        )
+        .await;
+        assert_eq!(sent.dials, 0, "{flags}");
+        let error = sent.outcome.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::DraftSend)
+        );
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::RequestShape)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_draft_discard_stops_before_store() {
+    for flags in PROTECTED_FLAGS {
+        let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+        let mut parts = scripted_account_parts(conn, 1);
+        parts.capabilities.pim_methods.draft_discard = true;
+        let script = tokio::spawn(async move {
+            serve_discard_preflight(&mut server, flags).await;
+            server
+        });
+        let error =
+            crate::account::compose::draft_discard(ImapAccount::new(parts), scripted_draft())
+                .await
+                .unwrap_err();
+        let _server = script.await.unwrap();
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::DraftDiscard)
+        );
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::RequestShape)
+        );
+    }
 }

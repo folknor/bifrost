@@ -5,7 +5,8 @@ use super::error::{folder_preflight_err, op_err, pim_malformed, restamp, stamp_i
 use super::mail_actions::{delete_messages, folder_progress_error};
 use super::message_targets::pim_operand;
 use super::{DecodedObjectId, ImapAccount, decode_object_id};
-use crate::types::Flag;
+use crate::types::{FetchAttr, FetchResponse, Flag};
+use bifrost_types::compose::draft_markers;
 use bifrost_types::compose::{
     Address, CorrelationToken, DraftDiscardFailure, DraftHandle, DraftPatch, RecipientNotAccepted,
     SendReceipt, SendRequest, SentCopy, SentCopyNotFiled, SubmissionRef,
@@ -348,7 +349,17 @@ pub(super) fn draft_send_with_clock(
         // unsent timeout: the draft is untouched and the send may be retried.
         let preflight = async {
             require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
-            fetch_full_message(&account, &decoded).await
+            let walk = account.begin_walk(&decoded.folder);
+            let (mut fetch, flags) =
+                fetch_draft(&account, &walk, &decoded, AccountOperation::DraftSend).await?;
+            let body = super::hydration::decode_body(&mut fetch).ok_or_else(|| {
+                folder_preflight_err(&walk, AccountOperation::DraftSend)(crate::Error::Provider(
+                    crate::error::ProviderFailure::Missing(
+                        "draft message body not returned by FETCH".into(),
+                    ),
+                ))
+            })?;
+            Ok::<_, AccountError>((body, flags))
         };
         let (raw, draft_flags) = match deadline {
             None => preflight.await?,
@@ -624,13 +635,9 @@ pub(super) async fn append_to_sent_or_fallback(
 /// (bifrost's JMAP doors write them, and one mailbox can be reached over both
 /// protocols), so it never travels to another.
 fn inherited_flags(draft: Vec<Flag>) -> Vec<Flag> {
-    const RESERVED: &str = "$bifrost-";
     let mut inherited: Vec<Flag> = Vec::new();
     for flag in draft {
-        let reserved = flag
-            .as_imap_str()
-            .get(..RESERVED.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(RESERVED));
+        let reserved = draft_markers::is_reserved_keyword(flag.as_imap_str());
         let writable = matches!(
             crate::types::flag::StoreFlag::from_observed(&flag),
             Ok(Some(_))
@@ -738,19 +745,17 @@ fn sent_copy_warning(err: &dyn std::fmt::Display, what: &str) -> bifrost_types::
     .with_protocol_detail(DiagnosticText::support_only(err.to_string()))
 }
 
-/// One-shot raw `BODY[]` full-message fetch. Hydration returns a parsed
-/// projection, not verbatim octets, so `draft_send` needs this dedicated
-/// fetch to recover the exact RFC 5322 bytes of a saved draft. The draft's
-/// flags come with them, for the Sent copy. A reply without FLAGS reads as
-/// none: a send does not fail over flags.
-async fn fetch_full_message(
+/// Read current flags before either draft action. Send also needs the exact
+/// RFC 5322 bytes, which hydration would turn into a parsed projection.
+async fn fetch_draft(
     account: &ImapAccount,
+    walk: &super::FolderWalk,
     decoded: &DecodedObjectId,
-) -> Result<(bytes::Bytes, Vec<Flag>), AccountError> {
-    let walk = account.begin_walk(&decoded.folder);
+    op: AccountOperation,
+) -> Result<(FetchResponse, Vec<Flag>), AccountError> {
     // An interrupted read leaves the outbox free to retry the same send:
     // SMTP submission starts only after this preflight succeeds.
-    let err = folder_preflight_err(&walk, AccountOperation::DraftSend);
+    let err = folder_preflight_err(walk, op);
     // A draft id minted by a retained selection is read there. The lease ends
     // with this function, before SMTP: submission never holds the selection.
     let super::Opened {
@@ -760,7 +765,7 @@ async fn fetch_full_message(
         ..
     } = account
         .open_walk(
-            &walk,
+            walk,
             super::SelectPurpose::Read,
             super::Intent::Redeem(decoded.held),
         )
@@ -773,28 +778,33 @@ async fn fetch_full_message(
     // A draft id of another message view is refused the same way, before
     // any FETCH: its UID may name another message in this view.
     if !super::admits(held, account.wire_view(), &selected.mailbox, live, decoded) {
-        return Err(super::error::uidvalidity_changed_error(
-            AccountOperation::DraftSend,
-            &decoded.folder,
-        ));
+        return Err(super::error::uidvalidity_changed_error(op, &decoded.folder));
     }
-    let operand = pim_operand([decoded.uid.get()], AccountOperation::DraftSend)?;
+    let operand = pim_operand([decoded.uid.get()], op)?;
     let uids = operand
         .uid_set()
-        .ok_or_else(|| pim_malformed(AccountOperation::DraftSend, "draft object id has no UID"))?;
-    let responses = conn
-        .connection()
-        .uid_fetch_full_messages(uids, DRAFT_FETCH_BUDGET, account.command_timeout())
-        .await
-        .map_err(err)?;
+        .ok_or_else(|| pim_malformed(op, "draft object id has no UID"))?;
+    let responses = if op == AccountOperation::DraftSend {
+        conn.connection()
+            .uid_fetch_full_messages(uids, DRAFT_FETCH_BUDGET, account.command_timeout())
+            .await
+    } else {
+        conn.connection()
+            .uid_fetch(
+                uids.as_sequence_set(),
+                &[FetchAttr::Uid, FetchAttr::Flags],
+                account.command_timeout(),
+            )
+            .await
+    }
+    .map_err(err)?;
     // The walk selected the Drafts folder on this session, so a row naming
     // another UID is another client's change there: it wakes the folder and
     // is never the draft.
     account
         .observer(&decoded.folder, conn.connection())
         .fetches(&responses, uids.as_sequence_set());
-    // A vanished UID and a provider omitting its body need different errors
-    // in the outbox. Neither can have reached SMTP.
+    // Distinguish a vanished UID from an incomplete provider response.
     let mut fetch = responses
         .into_iter()
         .filter(|fetch| fetch.uid == Some(decoded.uid.get()))
@@ -802,15 +812,29 @@ async fn fetch_full_message(
             super::get::merge_fetch_response(&mut held, later);
             held
         })
-        .ok_or_else(|| super::error::draft_not_found(&decoded.id))?;
-    let body = super::hydration::decode_body(&mut fetch).ok_or_else(|| {
+        .ok_or_else(|| super::error::draft_not_found(&decoded.id, op))?;
+    let flags = fetch.flags.take().ok_or_else(|| {
         err(crate::Error::Provider(
-            crate::error::ProviderFailure::Missing(
-                "draft message body not returned by FETCH".into(),
-            ),
+            crate::error::ProviderFailure::Missing("draft FLAGS not returned by FETCH".into()),
         ))
     })?;
-    Ok((body, fetch.flags.unwrap_or_default()))
+    // Deleting a scheduled message does not cancel its submission. A user
+    // opening the same mailbox over IMAP expects no second send and no loss
+    // of the scheduled message, even if another writer restored `\Draft`.
+    if flags
+        .iter()
+        .any(|flag| draft_markers::blocks_draft(flag.as_imap_str()))
+    {
+        return Err(super::error::unsupported(op)
+            .into_builder()
+            .scope(bifrost_types::ErrorScope::Message {
+                id: decoded.id.clone(),
+            })
+            .unsupported_reason(bifrost_types::UnsupportedReason::RequestShape)
+            .try_build()
+            .expect("valid draft refusal"));
+    }
+    Ok((fetch, flags))
 }
 
 /// Stamp each not-accepted recipient's error with the send call's operation.
@@ -860,6 +884,8 @@ pub(crate) fn draft_discard(
         )?;
         let id = decode_object_id(&ObjectId(draft.0), AccountOperation::DraftDiscard)?;
         require_draft_folder(&account, &id, AccountOperation::DraftDiscard).await?;
+        let walk = account.begin_walk(&id.folder);
+        fetch_draft(&account, &walk, &id, AccountOperation::DraftDiscard).await?;
         delete_messages(&account, vec![id], AccountOperation::DraftDiscard)
             .await
             .map(|_| ())

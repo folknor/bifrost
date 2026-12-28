@@ -115,6 +115,7 @@ async fn partial_commit_draft_discard_expunge_failure_marks_deleted() {
     parts.capabilities.pim_methods.draft_discard = true;
     let account = ImapAccount::new(parts);
     let script = tokio::spawn(async move {
+        crate::account::scripted_tests::serve_discard_preflight(&mut server, "\\Draft").await;
         let line = read_line(&mut server).await;
         respond(&mut server,&format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Deleted)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&line))).await;
         let line = read_line(&mut server).await;
@@ -205,6 +206,10 @@ async fn draft_fetch_failures_are_unsent_submission_preflight() {
     for (rows, expected) in [
         (
             Some("* 1 FETCH (UID 1 FLAGS (\\Seen))\r\n"),
+            AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
+        ),
+        (
+            Some("* 1 FETCH (UID 1 BODY[] {3}\r\nabc)\r\n"),
             AccountErrorKind::Protocol(ProtocolErrorKind::MissingField),
         ),
         (Some(""), AccountErrorKind::NotFound(ResourceKind::Message)),

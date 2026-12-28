@@ -282,17 +282,30 @@ Drafts role under the [account policy](account.md#account-roles). Shared
 folders qualify by declaration or allowed leaf-name match. Other handles get
 `Request(Malformed)` before fetch, submission or deletion, and the `\Draft`
 flag alone is not enough: an enterprise user expects draft actions never to
-send and delete an ordinary message passed as a draft. `draft_discard` uses
-the shared removal path ([mail.md](mail.md#removal-and-the-plain-expunge-fallback)).
+send and delete an ordinary message passed as a draft.
+
+Both actions check the target UID's FLAGS before any write. A
+[JMAP scheduled send](../jmap/send.md#held-schedules) keeps its submission
+even if IMAP deletes the message. To prevent a second send or the loss of
+that message, both actions return `Unsupported(RequestShape)` for a hold,
+a scheduling operation marker or a consumed draft. The check ignores ASCII
+case and applies even if a client restored `\Draft`. A response that omits
+FLAGS for the message gives `Protocol(MissingField)`.
+
+IMAP can only check markers the server exposes at fetch time. It cannot
+query JMAP submissions. An unmarked message in Drafts remains eligible
+even without `\Draft`. Standalone `draft_discard` fetches UID and FLAGS
+before [removal](mail.md#removal-and-the-plain-expunge-fallback).
+`draft_update` is unsupported.
 
 ### Draft send
 
 `draft_send` is fetch, send and discard. A one-shot raw `BODY[]` and FLAGS
 fetch, bounded by `DRAFT_FETCH_BUDGET` (64 MiB) through `FetchLimit`, recovers
-the verbatim octets and the flags for the Sent copy (a reply without FLAGS
-counts as none); split responses for the UID are folded and a whole-message
-body is required, never a partial chunk. The headers build the envelope, and
-`Bcc` is folded into RCPT and stripped from the body.
+the verbatim octets and the flags for the Sent copy. IMAP merges split
+responses for the UID and requires the whole message body. IMAP builds the
+envelope from the headers, includes `Bcc` in RCPT and strips it from the
+body.
 
 Drafts discovery, selection and retrieval are submission preflight: failures
 keep their read classification and report `Unsent` for `DraftSend`, so an

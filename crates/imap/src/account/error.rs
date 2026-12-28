@@ -1730,9 +1730,9 @@ fn fetched_message_not_found(
     .expect("valid account error classification")
 }
 
-/// A vanished draft is a message absence, with the SMTP submission unsent.
-pub(super) fn draft_not_found(id: &bifrost_types::ObjectId) -> AccountError {
-    fetched_message_not_found(id, AccountOperation::DraftSend, TransmissionState::Unsent)
+/// A vanished draft is a message absence, before submission or removal.
+pub(super) fn draft_not_found(id: &bifrost_types::ObjectId, op: AccountOperation) -> AccountError {
+    fetched_message_not_found(id, op, TransmissionState::Unsent)
 }
 
 /// One rejected scope in the `push_subscribe` failed lane.

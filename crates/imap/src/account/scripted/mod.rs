@@ -2,8 +2,8 @@
 
 mod test_support;
 
-// Also used by the push owner tests.
-pub(super) use test_support::session_account;
+// Also used by the compose and push owner tests.
+pub(super) use test_support::{serve_discard_preflight, session_account};
 
 mod blob;
 

@@ -79,8 +79,10 @@ use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailPatch, EmailSet
 use crate::mailbox::MailboxId;
 use crate::sync::mail_set::{Guard, execute};
 
-/// The fixed keyword every held Email carries.
-pub(super) const HOLD_KEYWORD: &str = "$bifrost-held";
+pub(super) use bifrost_types::compose::draft_markers::HOLD_KEYWORD;
+use bifrost_types::compose::draft_markers::{
+    DISPATCHING_PREFIX, WITHDRAWN_PREFIX, is_operation_marker,
+};
 
 /// The prefix of the digest keyword binding a hold to its Email.
 const DIGEST_PREFIX: &str = "$bifrost-hold-";
@@ -200,8 +202,6 @@ pub(super) fn attach_withdrawn(
     true
 }
 
-const WITHDRAWN_PREFIX: &str = "$bifrost-withdrawn-";
-const DISPATCHING_PREFIX: &str = "$bifrost-dispatching-";
 const WITHDRAWAL_LEASE_SECONDS: u64 = 3600;
 
 pub(super) struct Intent {
@@ -269,13 +269,7 @@ pub(in crate::sync) fn operation_markers(email: &Email) -> Vec<Keyword> {
     email
         .keywords()
         .into_iter()
-        .filter(|keyword| {
-            keyword.starts_with(WITHDRAWN_PREFIX)
-                || keyword.starts_with(DISPATCHING_PREFIX)
-                || keyword.starts_with(super::filed_send::WITHDRAWING_PREFIX)
-                || keyword.starts_with(super::filed_send::CANCELLING_PREFIX)
-                || keyword.eq_ignore_ascii_case(super::filed_send::RESCHEDULING_KEYWORD)
-        })
+        .filter(|keyword| is_operation_marker(keyword))
         .map(|keyword| Keyword::parse(keyword).expect("decoded Email keyword"))
         .collect()
 }

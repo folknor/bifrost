@@ -9,6 +9,47 @@ use bytes::Bytes;
 
 use crate::ids::{ObjectId, PrincipalId};
 
+/// Private message state shared by providers that can see the same mailbox.
+/// A stale draft flag cannot make a scheduled or consumed message editable.
+#[doc(hidden)]
+pub mod draft_markers {
+    pub const HOLD_KEYWORD: &str = "$bifrost-held";
+    pub const CONSUMED_KEYWORD: &str = "$bifrost-consumed";
+    pub const RESCHEDULING_KEYWORD: &str = "$bifrost-rescheduling";
+    pub const WITHDRAWING_PREFIX: &str = "$bifrost-withdrawing-";
+    pub const CANCELLING_PREFIX: &str = "$bifrost-cancelling-";
+    pub const WITHDRAWN_PREFIX: &str = "$bifrost-withdrawn-";
+    pub const DISPATCHING_PREFIX: &str = "$bifrost-dispatching-";
+
+    fn has_prefix(keyword: &str, prefix: &str) -> bool {
+        keyword
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    }
+
+    pub fn is_reserved_keyword(keyword: &str) -> bool {
+        has_prefix(keyword, "$bifrost-")
+    }
+
+    pub fn is_operation_marker(keyword: &str) -> bool {
+        keyword.eq_ignore_ascii_case(RESCHEDULING_KEYWORD)
+            || [
+                WITHDRAWING_PREFIX,
+                CANCELLING_PREFIX,
+                WITHDRAWN_PREFIX,
+                DISPATCHING_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| has_prefix(keyword, prefix))
+    }
+
+    pub fn blocks_draft(keyword: &str) -> bool {
+        keyword.eq_ignore_ascii_case(HOLD_KEYWORD)
+            || keyword.eq_ignore_ascii_case(CONSUMED_KEYWORD)
+            || is_operation_marker(keyword)
+    }
+}
+
 /// Classify a rejected send-as route using the negotiated capability flag.
 ///
 /// An Outlook user should be asked to fix the mailbox only when send-as is

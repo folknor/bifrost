@@ -88,15 +88,9 @@ use crate::mailbox::MailboxId;
 use crate::sync::mail_set::{Guard, execute};
 use bifrost_types::{AccountOperation, DraftRestoration, FolderRole};
 
-/// The fixed keyword every filed Email under a reschedule claim carries.
-pub(super) const RESCHEDULING_KEYWORD: &str = "$bifrost-rescheduling";
-
-/// The prefix of the pre-cancel claim.
-pub(super) const WITHDRAWING_PREFIX: &str = "$bifrost-withdrawing-";
-
-pub(super) const CANCELLING_PREFIX: &str = "$bifrost-cancelling-";
-
-const DISPATCHING_PREFIX: &str = "$bifrost-dispatching-";
+use bifrost_types::compose::draft_markers::{
+    CANCELLING_PREFIX, DISPATCHING_PREFIX, RESCHEDULING_KEYWORD, WITHDRAWING_PREFIX,
+};
 
 /// How long recovery leaves a withdrawing claim to its worker.
 const WITHDRAWING_LEASE_SECONDS: u64 = 3600;

@@ -35,7 +35,7 @@ use bifrost_types::{AccountOperation, Application, StagingOutcome};
 /// submission that would refuse a second send may name the staging Email
 /// rather than this one. Every draft door refuses a consumed Email, and no
 /// caller flag write can remove the marker (the namespace is reserved).
-pub(super) const CONSUMED_KEYWORD: &str = "$bifrost-consumed";
+pub(super) use bifrost_types::compose::draft_markers::CONSUMED_KEYWORD;
 
 const ATTEMPTS: u32 = 3;
 

@@ -127,12 +127,7 @@ impl Guard<'_> {
 /// client that reads a message's flags, edits one and writes the set back
 /// never trips the refusal, and a marker bifrost writes never shows up as
 /// a user flag change.
-pub(crate) fn is_reserved_keyword(keyword: &str) -> bool {
-    const PREFIX: &str = "$bifrost-";
-    keyword
-        .get(..PREFIX.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX))
-}
+pub(crate) use bifrost_types::compose::draft_markers::is_reserved_keyword;
 
 /// The Email's keywords a consumer sees as its flags: every keyword outside
 /// the reserved namespace.
