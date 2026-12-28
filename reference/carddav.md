@@ -392,22 +392,16 @@ client.
   (N is mandatory in 3.0). A display name can be a company, a department or a
   person in any name order, so it is never split into guessed parts.
 - **Renaming**: a `display_name` patch rewrites FN and keeps N in step, so a
-  client that shows or sorts by N does not keep the old name. The first of
-  these that fits applies:
-  1. A name of `None`, or empty or only spaces, clears every part.
-  2. The name the card already shows is no rename: every name line stays,
-     translations included.
-  3. An N that already spells the new name ("Ada Lovelace" or
-     "Lovelace, Ada") stays.
-  4. An empty or missing N stays when the card had a display name, because
-     company cards leave it empty on purpose.
-  5. A change inside one part, by the same number of words with the same
-     commas around them, changes that part alone, and a change of spacing
-     changes none. A part that holds a comma itself is not edited this way. The old display name must show the whole given and family name and
-     fit the parts in exactly one way; removing words must leave the part or be
-     a middle name, title or suffix. Parts the display name did not show stay,
-     since replacing one word is usually a correction.
-  6. Any other name goes whole into the family part, as on create.
+  client that shows or sorts by N does not keep the old name. Which components
+  change is the shared rule
+  ([types/contact.md "Renaming a contact"](types/contact.md#renaming-a-contact)),
+  with these additions:
+  - A blank name clears every component.
+  - The name the card already shows leaves every name line, translations
+    included.
+  - An empty or missing N stays when the card had a display name, because
+    company cards leave it empty on purpose.
+  - A name written undivided goes into the family component, as on create.
 
   A rewritten N replaces every N line and has no parameters. The old name's
   sort keys go on every rename: SORT-STRING, and SORT-AS, which makes an N that

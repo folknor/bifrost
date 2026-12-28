@@ -1043,21 +1043,10 @@ async fn knows_event_property(
     }
 }
 
-/// The error of a read made under a write's operation before anything was
-/// written. Retrying it cannot duplicate a meeting or an answer, so a dropped
-/// connection is a retry, not a write to reconcile.
 fn pre_write_read_error(
     operation: AccountOperation,
 ) -> impl FnOnce(crate::Error) -> AccountError + Send + 'static {
-    move |error| nothing_written(to_acct_err(operation)(error))
-}
-
-fn nothing_written(error: AccountError) -> AccountError {
-    error
-        .into_builder()
-        .idempotency_override(true)
-        .try_build()
-        .expect("valid calendar pre-write read error")
+    move |error| super::error::nothing_written(to_acct_err(operation)(error))
 }
 
 /// Whether this is the signed-in user's own account. A session may name a
@@ -1484,7 +1473,7 @@ async fn get_raw_event(
         },
     )
     .map(|event| (event, version))
-    .map_err(nothing_written)
+    .map_err(super::error::nothing_written)
 }
 
 /// The calendar page walk's parameters for the shared anchored, state-pinned

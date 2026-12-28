@@ -1,29 +1,30 @@
 //! What a new display name does to the structured name (N) a card already has.
 //!
-//! The shared contact model holds one display name, while N holds parts. A user
-//! who corrects a name expects every client to show the correction and the
-//! parts they did not touch to stay, so a correction inside one part changes
-//! that part alone. Any other new name goes whole into the family part, as on
-//! a created card: guessing parts would invent a surname for a company, a
-//! department or a name in another order.
+//! `bifrost_types::contact::name` decides which parts a rename touches. A name
+//! that is none of the old one's parts goes whole into the family part, as on a
+//! created card.
+
+use bifrost_types::contact::name::{NameEdit, NamePart, NamePartKind, edit};
 
 use super::{
-    ContentLine, LineWriter, VCardVersion, VCardWriteError, display_name_from_n, escape_text,
-    raw_components, writable_text,
+    ContentLine, LineWriter, VCardVersion, VCardWriteError, escape_text, raw_components,
+    writable_text,
 };
 
 const FAMILY: usize = 0;
-const GIVEN: usize = 1;
-const ADDITIONAL: usize = 2;
-const PREFIX: usize = 3;
 const SUFFIX: usize = 4;
-const COMPONENTS: usize = 5;
+/// The components of N, in its order.
+const KINDS: [NamePartKind; 5] = [
+    NamePartKind::Family,
+    NamePartKind::Given,
+    NamePartKind::Middle,
+    NamePartKind::Prefix,
+    NamePartKind::Suffix,
+];
+const COMPONENTS: usize = KINDS.len();
 // RFC 9554 repeats parts of the family name and the suffix here.
 const SECONDARY_SURNAME: usize = 5;
 const GENERATION: usize = 6;
-
-const NATURAL: [usize; COMPONENTS] = [PREFIX, GIVEN, ADDITIONAL, FAMILY, SUFFIX];
-const FAMILY_FIRST: [usize; COMPONENTS] = [FAMILY, PREFIX, GIVEN, ADDITIONAL, SUFFIX];
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct Component {
@@ -31,12 +32,6 @@ pub(super) struct Component {
     /// The untouched wire text, where it can be written again as it is. It
     /// keeps a list of names a list.
     wire: Option<String>,
-}
-
-impl Component {
-    fn new(text: String) -> Self {
-        Self { text, wire: None }
-    }
 }
 
 /// The components of the one N line that replaces `lines`, or `None` when
@@ -74,16 +69,16 @@ pub(super) fn rewrite(
     if new.is_empty() {
         return Some(whole(""));
     }
-    if populated.all(|parts| renders(parts, new)) {
+    if populated.all(|parts| spells(parts, new)) {
         return names
             .into_iter()
-            .rfind(|parts| sorts_apart && renders(parts, new));
+            .rfind(|parts| sorts_apart && spells(parts, new));
     }
     // The last N is the one a read shows.
     let edited = names
         .last()
         .zip(current)
-        .and_then(|(parts, current)| edit_one_part(parts, current, new));
+        .and_then(|(parts, current)| corrected(parts, current, new));
     Some(edited.unwrap_or_else(|| whole(new)))
 }
 
@@ -134,86 +129,33 @@ fn components(line: &ContentLine, version: VCardVersion) -> Vec<Component> {
     parts
 }
 
-/// Whether the parts already spell `name`, as "Ada Lovelace" or as the
-/// "Lovelace, Ada" an address book files by.
-fn renders(parts: &[Component], name: &str) -> bool {
-    let mut texts = parts
-        .iter()
-        .map(|part| part.text.clone())
-        .collect::<Vec<_>>();
-    if display_name_from_n(&texts) == name {
-        return true;
-    }
-    if texts[FAMILY].is_empty() || texts[GIVEN].is_empty() {
-        return false;
-    }
-    let family = std::mem::take(&mut texts[FAMILY]);
-    format!("{family}, {}", display_name_from_n(&texts)) == name
+/// Whether the parts already spell `name`.
+fn spells(parts: &[Component], name: &str) -> bool {
+    edit(&name_parts(parts), None, None, name) == NameEdit::Keep
 }
 
-/// Apply a change that lies inside one component, or `None` when it cannot be
-/// assigned to one with certainty. Parts the old display name did not show
-/// (a middle name, "Dr.") stay: replacing one word of a name is usually a
-/// correction, and the user was never shown what else would go.
-fn edit_one_part(parts: &[Component], old: &str, new: &str) -> Option<Vec<Component>> {
-    let old = old.split_whitespace().collect::<Vec<_>>();
-    let new = new.split_whitespace().collect::<Vec<_>>();
-    // Spacing divides no parts, so a change of it alone changes none.
-    if old == new {
-        return Some(parts.to_vec());
-    }
-    let owners = word_owners(parts, &old)?;
-    let same = |(a, b): &(&&str, &&str)| a == b;
-    let head = old.iter().zip(&new).take_while(same).count();
-    let tail = old
-        .iter()
-        .rev()
-        .zip(new.iter().rev())
-        .take_while(same)
-        .count();
-    // With a repeated word the change could sit in more than one place.
-    if head + tail > old.len().min(new.len()) {
-        return None;
-    }
-    let changed = head..old.len() - tail;
-    let replacement = &new[head..new.len() - tail];
-    let part = *owners.get(changed.start)?;
-    if changed.is_empty()
-        || owners[changed.clone()].iter().any(|owner| *owner != part)
-        || parts[part].text.contains(',')
-    {
-        return None;
-    }
-    if replacement.is_empty() {
-        if old[changed.clone()].iter().any(|word| word.contains(',')) {
-            return None;
-        }
-    } else if replacement.len() != changed.len()
-        || !old[changed.clone()]
-            .iter()
-            .zip(replacement)
-            .all(|(old, new)| edge_commas(old) == edge_commas(new) && !bare_word(new).is_empty())
-    {
-        return None;
-    }
-    let mut words = Vec::new();
-    for (index, owner) in owners.iter().enumerate() {
-        if *owner != part {
-            continue;
-        }
-        if changed.contains(&index) {
-            words.extend(replacement.get(index - head).map(|word| bare_word(word)));
-        } else {
-            words.push(bare_word(old[index]));
-        }
-    }
-    // Without its given or family name the hidden parts would become the name.
-    if words.is_empty() && matches!(part, FAMILY | GIVEN) {
-        return None;
-    }
+fn name_parts(parts: &[Component]) -> Vec<NamePart<'_>> {
+    KINDS
+        .into_iter()
+        .zip(parts)
+        .map(|(kind, part)| NamePart {
+            kind,
+            text: &part.text,
+        })
+        .collect()
+}
+
+/// The components after a rename that leaves some of them as they are, or
+/// `None` when the whole name is new.
+fn corrected(parts: &[Component], current: &str, new: &str) -> Option<Vec<Component>> {
+    let (index, text) = match edit(&name_parts(parts), None, Some(current), new) {
+        NameEdit::Unchanged | NameEdit::Keep => return Some(parts.to_vec()),
+        NameEdit::Part { index, text } => (index, text),
+        _ => return None,
+    };
     let mut parts = parts.to_vec();
-    parts[part] = Component::new(words.join(" "));
-    let refinement = match part {
+    parts[index] = Component { text, wire: None };
+    let refinement = match index {
         FAMILY => Some(SECONDARY_SURNAME),
         SUFFIX => Some(GENERATION),
         _ => None,
@@ -222,58 +164,6 @@ fn edit_one_part(parts: &[Component], old: &str, new: &str) -> Option<Vec<Compon
         *refinement = Component::default();
     }
     Some(parts)
-}
-
-/// The component each displayed word comes from. The display name has to show
-/// the whole given and family name, in natural or family-first order, and to
-/// fit the components in exactly one way.
-fn word_owners(parts: &[Component], display: &[&str]) -> Option<Vec<usize>> {
-    const OPTIONAL: [usize; 3] = [ADDITIONAL, PREFIX, SUFFIX];
-    let mut found: Option<Vec<usize>> = None;
-    for order in [NATURAL, FAMILY_FIRST] {
-        for hidden in 0..1_usize << OPTIONAL.len() {
-            let is_hidden = |part: usize| {
-                OPTIONAL
-                    .iter()
-                    .position(|optional| *optional == part)
-                    .is_some_and(|bit| hidden & (1 << bit) != 0)
-            };
-            let (owners, words): (Vec<usize>, Vec<&str>) = order
-                .into_iter()
-                .filter(|part| !is_hidden(*part))
-                .flat_map(|part| component_words(&parts[part].text).map(move |word| (part, word)))
-                .unzip();
-            if !words
-                .iter()
-                .copied()
-                .eq(display.iter().map(|word| bare_word(word)))
-            {
-                continue;
-            }
-            match &found {
-                Some(known) if *known != owners => return None,
-                _ => found = Some(owners),
-            }
-        }
-    }
-    found
-}
-
-/// A component can list several names, divided by commas.
-fn component_words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|ch: char| ch.is_whitespace() || ch == ',')
-        .filter(|word| !word.is_empty())
-}
-
-fn bare_word(word: &str) -> &str {
-    word.trim_matches(',')
-}
-
-fn edge_commas(word: &str) -> (usize, usize) {
-    (
-        word.len() - word.trim_start_matches(',').len(),
-        word.len() - word.trim_end_matches(',').len(),
-    )
 }
 
 #[cfg(test)]

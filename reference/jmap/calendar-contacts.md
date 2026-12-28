@@ -94,7 +94,8 @@ the id from both `list` and `notFound` is retryable
 `Protocol(PartialResponse)`; unrelated objects cannot satisfy the read.
 `contacts::get_cards` reconciles page reads the same way, routing both classes
 into `Page::failed_ids` so the consumer keeps the row instead of reading
-absence as deletion. Contact update and delete make no read first.
+absence as deletion. Contact delete makes no read first, and contact update
+reads only to [rename](#renaming-a-contact).
 
 Create payloads stamp `@type: Card` and the `@type` on nested RFC objects
 (Name, EmailAddress, Phone, Organization, Title, Address, AddressComponent,
@@ -140,16 +141,48 @@ exactly what the destination cannot keep. `contact_create_preflight` answers
 that refusal without the write: the create's own `route_container`, then
 `prepare_create`, with no request.
 
+### Renaming a contact
+
+A card states its name as `full`, as `components`, or as both.
+`contacts/name.rs` reads `full` when it isn't blank, else the components: an
+ordered name in its own order and separators, any other as title, given,
+middle, surnames, generation and credential. A `given` member of `name`, which
+RFC 9553 doesn't define, is the last resort.
+
+An update with a `display_name` reads the raw card first and pins the set to
+the state it read, so a name changed in between is a `ConcurrencyConflict` and
+not written over. JMAP state covers every card of the account, so a change to
+another contact conflicts too. A caller version that differs from the read is
+that conflict before any write. A dropped read or an unanswered id is a retry.
+
+Which components change is the shared rule
+([types/contact.md "Renaming a contact"](../types/contact.md#renaming-a-contact)).
+On the card:
+
+- The name the card shows writes no `name`, also when it was composed, and no
+  set when nothing else changes.
+- A changed component keeps its other members and loses its `phonetic`. In an
+  ordered name a removed one takes along the separator that leaves the name
+  the user typed; if neither does, the name is written undivided.
+- An undivided name is `full` alone. Members of `name` that don't spell it
+  stay.
+- `sortAs` spells the old name and is removed on every rename.
+- Every `localizations` entry for the name goes with a rename or a clear: it
+  translates the old name, and its path can lead into a removed component.
+  Other entries stay.
+- A blank name removes `name`, and on create writes none.
+
 ### Moving a contact
 
 A contact `update` with `address_book_id` moves the card by replacing its
 whole `addressBookIds` map with `{target: true}` in the same `ContactCard/set`
-as the field edits, with no prior read. A JMAP card can be in several books
+as the field edits, with no read of the memberships. A JMAP card can be in several books
 while `ContactCard` reports one (the smallest id), and an enterprise user who
 moves a contact expects it in the target book only; clearing just the reported
 book would leave the others. The server applies the replacement atomically; a
 caller version is sent as `ifInState`, and with none the replacement removes
-memberships added concurrently, which is what a move means. A destination
+memberships added concurrently, which is what a move means. A move beside a
+`display_name` is pinned to the [rename](#renaming-a-contact)'s read instead. A destination
 equal to the reported book on a multi-book card drops the other books, so
 callers leave `address_book_id` unset for an edit that is not a move. A
 vanished card surfaces through `notUpdated` as `NotFound(Contact)`.

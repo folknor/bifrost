@@ -45,6 +45,9 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-jmap
 
+- A contact whose card states its name only in parts shows that name.
+- Renaming a contact fails with `ConcurrencyConflict` when contacts change
+  while it runs. Read the contact again and retry.
 - The `Account` API is exported under default features. Naming
   `features = ["sync"]` still works and is no longer needed.
 - The `contacts` and `calendars` features each enable `sync`. With default
@@ -141,8 +144,20 @@ runtime. Internal work stays in the git history.
 - `draft_send` and `draft_discard` refuse a message that a JMAP account on the
   same mailbox holds for a scheduled send. Sending one made it go out twice.
 
+### bifrost-google, bifrost-jmap and bifrost-types
+
+- Correcting one part of a contact's name changes only that part. Middle
+  names, titles and suffixes are no longer repeated on Google or lost on JMAP.
+  Any other new name, or one where the edited part is not certain, is stored
+  undivided: on Google in the first name, for new contacts too.
+- Sending a contact's unchanged name back leaves it alone.
+- A name of only spaces counts as no name.
+- `bifrost_types::contact::name` is the rule itself, for your own provider.
+
 ### bifrost-google
 
+- A contact shows the name you saved for it, not one from the person's Google
+  profile, in whatever order Google sends them.
 - An error about one event names that event as its scope instead of the whole
   calendar.
 

@@ -38,7 +38,7 @@ and is `Unsupported(ContactUpdate)` before I/O for any other target, groups
 included. Adding a membership would be a copy the card never shows as a move,
 and the only membership to drop is `myContacts`, which hides the contact; an
 enterprise user moving a contact expects it moved or a clear refusal. A
-versioned echo-only patch is refused, since no write would enforce the
+versioned patch of a book echo alone is refused, since no write would enforce the
 version.
 
 ### Contact fields
@@ -48,8 +48,35 @@ writable People `type` field, so a custom label survives a save. Readers fall
 back to the output-only `formattedType` when People returns the literal
 `custom` type with a nonempty label. Preferred values are written as
 `metadata.sourcePrimary`; readers use the merged `metadata.primary`.
-Display-name updates rewrite the first name's given and family split and keep
-unmodeled name fields and other name entries.
+
+People merges the names of every source into one array without a promised
+order, so `account/contacts/name.rs` picks one for reads and writes alike. A
+card shows the contact's own name (a `CONTACT` source, or no source), since a
+user who saved a colleague under a name of their own expects to keep seeing
+it, and else the primary one. Two `CONTACT` names are settled by the primary
+flag, then the source id. A directory card shows the primary name.
+
+`displayName` is output only, so a name is written as its parts:
+
+- **Create** writes the whole name into `givenName`, where People puts a name
+  without a family name. A display name is never split into guessed parts. A
+  blank name writes none.
+- **Rename** follows the shared rule
+  ([types/contact.md "Renaming a contact"](../types/contact.md#renaming-a-contact)),
+  and an undivided name goes into `givenName` alone. A changed part loses its
+  phonetic twin and `phoneticFullName`. Exactly one name is written, without
+  the composed, free-form and metadata members, because People refuses more
+  than one for a contact and leaves a profile's names alone. An update of
+  other fields sends none of the names read.
+- **An unchanged name** leaves both the body and `updatePersonFields`. If
+  nothing else is to be written no PATCH is sent, and the GET answers a caller
+  version: a different source ETag is `ConcurrencyConflict`.
+- **A profile name** shown on a contact without a name of its own is not
+  copied, edited or cleared. A new name becomes the contact's own, undivided.
+
+"Lovelace, Ada" for a contact stored as Ada Lovelace keeps the parts, and
+People goes on showing its own spelling. Which parts People shows, and how, is
+unverified against live Google.
 
 Photos are bytes; the shared `photo_url` is read-only:
 
@@ -93,7 +120,10 @@ The fields leg and photo leg are a multi-step write:
 
 An Outlook user expects acknowledgement that fields were saved even when the
 response can't identify the contact. Replay refetches source metadata and
-converges on the requested values.
+converges on the requested values: a stored rename reads as unchanged, or as
+another spelling of the same parts.
+The name is judged against the person the replay reads, so an edit that also
+unlinked a profile can store the profile's name on replay.
 
 ### Contact versions
 
@@ -111,7 +141,7 @@ rejects a stale source ETag with 400 `failedPrecondition`
 | Unversioned, missing or ambiguous source ETags | The merged `Person.etag`, source metadata unchanged, since the API doesn't say which source a write targets |
 
 `ContactCard.version` is absent for ambiguous or missing source tokens and for
-OTHER_CONTACT. Versioned empty patches and versioned patches with a photo
+OTHER_CONTACT. Versioned empty patches, a book echo alone included, and versioned patches with a photo
 action are refused before I/O (a `Photo` / `ExclusiveWith(ExpectedVersion)`
 violation), because the photo calls can't enforce the token. There is no
 refresh-and-retry of a rejected token. People tokens are opaque JSON values:

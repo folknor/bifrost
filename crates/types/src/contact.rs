@@ -6,6 +6,8 @@
 //! vCard resources. These types keep the shared surface small while
 //! preserving native ids, etags, and protocol provenance for round trips.
 
+pub mod name;
+
 use crate::cursor::ProtocolKind;
 
 /// Engine-facing address book identifier.
@@ -275,6 +277,9 @@ pub struct ContactPatch {
     /// the contact's id; the update call returns the new one in
     /// [`crate::ContactUpdated`].
     pub address_book_id: Option<AddressBookId>,
+    /// A name the contact already shows changes nothing, a change inside one
+    /// part of a stored structured name changes that part alone, and any other
+    /// name is written undivided (see [`name`]). A blank name clears it.
     pub display_name: Option<Option<String>>,
     pub emails: Option<Vec<ContactEmail>>,
     pub phones: Option<Vec<ContactPhone>>,

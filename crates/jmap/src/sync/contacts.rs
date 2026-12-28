@@ -16,6 +16,8 @@ use bifrost_types::{
 };
 use serde_json::{Map, Value, json};
 
+mod name;
+
 #[cfg(test)]
 use crate::account::Account as JmapProtoAccount;
 use crate::address_book::{AddressBookGet, AddressBookId as JmapAddressBookId};
@@ -251,12 +253,26 @@ pub(crate) fn update(
             patch.addresses.as_deref().unwrap_or_default(),
             patch.photo.is_some(),
         )?;
+        let expected = expected.map(ToString::to_string);
         let id = ContactCardId::new(contact.0);
+        let mut card_patch = jmap_patch_from_contact_patch(&patch);
+        let state = if let Some(new) = &patch.display_name {
+            let (card, state) = read_for_rename(&contacts, &id, expected.as_deref()).await?;
+            name::patch(&mut card_patch, &card, new.as_deref());
+            // The name sent back unchanged can be the whole patch. The read
+            // has already checked the contact and the caller's version.
+            if card_patch.properties.is_empty() {
+                return Ok(());
+            }
+            Some(state)
+        } else {
+            expected
+        };
         let mut set = ContactCardSet::new();
-        if let Some(state) = expected {
+        if let Some(state) = state {
             set = set.if_in_state(state);
         }
-        set.update_item(id.clone(), jmap_patch_from_contact_patch(&patch));
+        set.update_item(id.clone(), card_patch);
         let mut response = contacts
             .call(set)
             .await
@@ -271,6 +287,53 @@ pub(crate) fn update(
             ))?;
         Ok(())
     })
+}
+
+/// Read the card a rename edits, and the state the write is pinned to, so a
+/// name changed in between is a conflict and not written over. The card stays
+/// raw: a field the shared card cannot carry must not stop a rename.
+async fn read_for_rename(
+    contacts: &ContactRoute,
+    id: &ContactCardId,
+    expected: Option<&str>,
+) -> Result<(JmapContactCard, String), AccountError> {
+    let operation = AccountOperation::ContactUpdate;
+    let response = contacts
+        .call(ContactCardGet::new().ids([id.clone()]))
+        .await
+        .map_err(|error| super::error::nothing_written(to_acct_err(operation)(error)))?;
+    let state = response.state().to_string();
+    let not_found = response.not_found().contains(id);
+    let answer_context = response.answer_context;
+    let consumer_id = contacts.qualify(id.as_str());
+    let scope = bifrost_types::ErrorScope::Contact {
+        id: ContactId(consumer_id.clone()),
+    };
+    let card = super::single_get::require_one(
+        response.into_list(),
+        |card| card.id().is_some_and(|returned| returned == *id),
+        not_found,
+        answer_context,
+        &consumer_id,
+        operation,
+        scope.clone(),
+    )
+    .map_err(super::error::nothing_written)?;
+    if state.is_empty() {
+        return Err(super::error::contract_violation(
+            operation,
+            Some(scope),
+            "ContactCard/get answered without a usable state",
+        ));
+    }
+    if expected.is_some_and(|expected| expected != state) {
+        return Err(super::error::concurrency_conflict(
+            operation,
+            "the contact changed since the caller's version; read it again before changing it"
+                .into(),
+        ));
+    }
+    Ok((card, state))
 }
 
 pub(crate) fn delete(
@@ -586,7 +649,7 @@ fn contact_from_jmap(
         },
         // JMAP has no auto-collected corpus; every card is personal.
         corpus: ContactCorpus::Main,
-        display_name: display_name(card.name()),
+        display_name: name::display(card.name()),
         emails: emails(card.emails()),
         phones: phones(card.phones()),
         organizations: organizations(
@@ -688,6 +751,8 @@ fn jmap_create_from_contact(contact: &ContactCreate) -> ContactCardCreate {
     create
 }
 
+/// Every field but the name, which is written against the stored card
+/// ([`name::patch`]).
 fn jmap_patch_from_contact_patch(patch: &ContactPatch) -> ContactCardPatch {
     let mut out = ContactCardPatch::default();
     // A move makes the named book the card's sole location: an enterprise
@@ -701,16 +766,6 @@ fn jmap_patch_from_contact_patch(patch: &ContactPatch) -> ContactCardPatch {
     // other books; an edit that is not a move leaves the field `None`.
     if let Some(address_book_id) = &patch.address_book_id {
         out.address_book_ids([JmapAddressBookId::new(address_book_id.0.clone())]);
-    }
-    if let Some(display_name) = &patch.display_name {
-        match display_name {
-            Some(name) => {
-                out.name(name_object(name));
-            }
-            None => {
-                out.set_property("name", Value::Null);
-            }
-        }
     }
     if let Some(emails) = &patch.emails {
         out.emails(email_object(emails));
@@ -755,8 +810,15 @@ fn write_contact_create(target: &mut Map<String, Value>, contact: &ContactCreate
             json!({ address_book_id.0.clone(): true }),
         );
     }
-    if let Some(display_name) = &contact.display_name {
-        target.insert("name".to_string(), Value::Object(name_object(display_name)));
+    if let Some(display_name) = contact
+        .display_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+    {
+        target.insert(
+            "name".to_string(),
+            Value::Object(name::object(display_name)),
+        );
     }
     if !contact.emails.is_empty() {
         target.insert(
@@ -801,13 +863,6 @@ fn write_contact_create(target: &mut Map<String, Value>, contact: &ContactCreate
 /// value reads back as no photo.
 fn photo_media_object(url: &str) -> Value {
     json!({"@type": "Media", "kind": "photo", "uri": url})
-}
-
-fn name_object(display_name: &str) -> Map<String, Value> {
-    let mut name = Map::new();
-    name.insert("@type".to_string(), json!("Name"));
-    name.insert("full".to_string(), Value::String(display_name.to_string()));
-    name
 }
 
 fn email_object(emails: &[ContactEmail]) -> Map<String, Value> {
@@ -934,14 +989,6 @@ fn notes_object(notes: &str) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("n0".to_string(), json!({"@type": "Note", "note": notes}));
     out
-}
-
-fn display_name(name: Option<&Map<String, Value>>) -> Option<String> {
-    let name = name?;
-    name.get("full")
-        .and_then(Value::as_str)
-        .or_else(|| name.get("given").and_then(Value::as_str))
-        .map(ToString::to_string)
 }
 
 /// RFC 9553 s1.5.4: `pref` is a RANKING from 1 to 100 in which the LOWER
@@ -1278,6 +1325,101 @@ mod tests {
                 id: ContactId(crate::sync::foreign::encode_object("primary", "c1")),
             })
         );
+    }
+
+    /// A rename reads the card first and writes against the state it read. An
+    /// unchanged name is not written, alone it writes nothing, and a patch
+    /// without a name reads nothing.
+    #[tokio::test]
+    async fn a_rename_writes_against_the_card_it_read() {
+        let version = |state: &str| {
+            Some(bifrost_types::ServerVersion::jmap_state(
+                "primary",
+                bifrost_types::ObjectType::Contact,
+                state,
+            ))
+        };
+        let run = async |patch: ContactPatch, answered: bool| {
+            let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let client = crate::client::Client::with_transport(
+                UnansweredGetTransport {
+                    // The address is one the shared card cannot carry.
+                    get_answer: answered.then(|| {
+                        json!({"accountId": "primary", "state": "s1", "notFound": [], "list": [{
+                            "id": "c1",
+                            "name": {"components": [
+                                {"kind": "given", "value": "Jane"},
+                                {"kind": "surname", "value": "Doe"}
+                            ]},
+                            "addresses": {"a": {"components": [{"kind": "district", "value": "x"}]}}
+                        }]})
+                    }),
+                    sets: std::sync::Arc::clone(&sets),
+                },
+                contacts_session(),
+                "https://example.test/.well-known/jmap",
+            )
+            .expect("client builds");
+            let result = update(
+                ContactRoute::primary(ContactAccount::new(client, "primary")),
+                ContactId("c1".into()),
+                patch,
+            )
+            .await;
+            let sets = sets.lock().expect("sets").clone();
+            (result, sets)
+        };
+        let rename = |name: &str| ContactPatch {
+            display_name: Some(Some(name.to_string())),
+            ..ContactPatch::default()
+        };
+
+        for expected_version in [None, version("s1")] {
+            let mut patch = rename("Jane Roe");
+            patch.expected_version = expected_version;
+            let (result, sets) = run(patch, true).await;
+            result.expect("renamed");
+            assert_eq!(sets[0]["ifInState"], "s1");
+            assert_eq!(
+                sets[0]["update"]["c1"],
+                json!({"name": {"@type": "Name", "full": "Jane Roe", "components": [
+                    {"kind": "given", "value": "Jane"},
+                    {"kind": "surname", "value": "Roe"}
+                ]}})
+            );
+        }
+
+        let mut noted = rename("Jane Doe");
+        noted.notes = Some(None);
+        let (result, sets) = run(noted, true).await;
+        result.expect("notes cleared");
+        assert_eq!(sets[0]["update"]["c1"], json!({"notes": null}));
+        let (result, sets) = run(rename("Jane Doe"), true).await;
+        result.expect("nothing to write");
+        assert!(sets.is_empty());
+
+        for name in ["Jane Doe", "Jane Roe"] {
+            let mut stale = rename(name);
+            stale.expected_version = version("old");
+            let (result, sets) = run(stale, true).await;
+            assert_eq!(
+                *result.expect_err("stale").kind(),
+                bifrost_types::AccountErrorKind::ConcurrencyConflict
+            );
+            assert!(sets.is_empty());
+        }
+
+        let (result, sets) = run(rename("Jane Roe"), false).await;
+        let error = result.expect_err("unanswered read");
+        assert!(!error.recovery().requires_reconciliation(), "{error:?}");
+        assert!(sets.is_empty());
+        let unnamed = ContactPatch {
+            notes: Some(None),
+            ..ContactPatch::default()
+        };
+        let (result, sets) = run(unnamed, false).await;
+        result.expect("written without a read");
+        assert!(sets[0].get("ifInState").is_none());
     }
 
     fn card(id: &str) -> JmapContactCard {
@@ -2318,6 +2460,11 @@ mod tests {
 
         assert_eq!(create.properties.get("@type"), Some(&json!("Card")));
         assert_eq!(create.properties["name"]["@type"], json!("Name"));
+        let unnamed = jmap_create_from_contact(&ContactCreate {
+            display_name: Some(" ".to_string()),
+            ..ContactCreate::default()
+        });
+        assert!(!unnamed.properties.contains_key("name"));
         let media = create.properties["media"]["photo"]
             .as_object()
             .expect("photo media object");
@@ -2615,13 +2762,11 @@ mod tests {
     #[test]
     fn contact_patch_clears_nullable_scalars_with_null() {
         let patch = jmap_patch_from_contact_patch(&ContactPatch {
-            display_name: Some(None),
             notes: Some(None),
             photo_url: Some(None),
             ..ContactPatch::default()
         });
 
-        assert_eq!(patch.properties.get("name"), Some(&Value::Null));
         assert_eq!(patch.properties.get("notes"), Some(&Value::Null));
         assert_eq!(patch.properties.get("media"), Some(&Value::Null));
     }

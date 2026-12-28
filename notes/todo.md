@@ -87,6 +87,25 @@ Nothing hermetic can settle these.
   "Participant spelling"). On Cyrus 3.8 or 3.12, create and edit a meeting with
   guests, answer it, and check that the server sends the invitations and
   replies.
+- **JMAP delegate RSVP: verify the owner rules against live Cyrus and
+  Stalwart.** How `participant_identity_addresses`
+  (`crates/jmap/src/sync/calendar_ops.rs`) finds the calendar owner rests on
+  server source (`reference/jmap/calendar-contacts.md` "RSVP"). As a delegate on
+  a shared calendar, with both people invited, answer the invitation and create
+  a meeting in the owner's name: check whose row changes and that the reply and
+  invitations are sent, on Cyrus also with the calendar's `shareesActAs` left at
+  its default.
+- **Graph contact rename: do the name parts follow?** A `display_name` patch
+  PATCHes `displayName` alone (`crates/graph/src/account/contacts.rs`), and the
+  read selects no `givenName` or `surname`. Rename a contact that has both and
+  check what Exchange and Outlook then show and sort by. If the old parts stay,
+  other clients show the old name.
+- **Google contact names: verify against live People.** Writing a name rests on
+  the documentation (`reference/google/calendar-contacts.md` "Contact fields").
+  Check that a whole name in `givenName` comes back undivided and how Google
+  Contacts sorts it, whether `unstructuredName` alone would be stored and
+  split better, which parts `displayName` shows and with what commas, and that
+  a contact linked to a profile can be renamed.
 - **vCard 2.1 writes: verify against another client.** An edit of a 2.1 card
   writes 2.1 forms, checked against the specification and bifrost's own reader
   only (`reference/carddav.md` "Writing a vCard 2.1 card"). Edit such a card on
@@ -285,6 +304,11 @@ Not defects.
 ## 5. Low priority
 
 Narrow edge cases, audits with no known defect, and design work.
+
+- **Stale doc comment on the CardDAV search cursor.** Above
+  `contact_search_criteria` (`crates/carddav/src/account.rs`) two doc comments
+  run together, both opening "The digest a `contact_search` page cursor is bound
+  to". The first omits the candidate plan; merge them.
 
 - **Some tests outside bifrost-net read the host trust store.**
   `net_local_hold_paces_without_recording_an_engine_hold`

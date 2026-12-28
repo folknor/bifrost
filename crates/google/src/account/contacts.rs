@@ -13,7 +13,9 @@ use bifrost_types::{
     ContactPhone, ContactProvenance, ContactSearchRequest, ContactUpdated, DirectoryCard, Page,
     ProtocolKind,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
+
+mod name;
 
 use crate::client::GmailClient;
 use crate::people::api::{
@@ -313,7 +315,7 @@ pub(crate) fn update(
                     .map(str::to_owned)
             })
             .transpose()?;
-        let update_fields = update_fields_for_patch(&patch);
+        let mut update_fields = update_fields_for_patch(&patch, patch.display_name.is_some());
         // Pure-local guards first: fail an invalid request cheaply, before
         // the network GET + etag round trip. The destination's eligibility
         // comes before the payload's, so a refusal naming payload fields is
@@ -327,11 +329,22 @@ pub(crate) fn update(
             ));
         }
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
+        let names_written = apply_patch_to_person(&mut person, &patch);
+        update_fields = update_fields_for_patch(&patch, names_written);
         let fields_updated = !update_fields.is_empty();
+        // The name sent back unchanged can be the whole patch. The read then
+        // answers the caller's version, and nothing asks for a writable
+        // contact: a photo beside it is saved as it is without the name.
+        if !fields_updated
+            && let Some(expected) = &expected
+            && require_person_etag(&person)? != *expected
+        {
+            return Err(stale_contact_version(&contact));
+        }
         // Nothing but the fields leg can rename the contact; a photo-only
         // update leaves the id the caller named.
         let mut identity = Identity::Known(contact.clone());
-        if !update_fields.is_empty() {
+        if fields_updated {
             // updateContact requires source metadata and compares the CONTACT
             // source etag. The docs do not say which source to choose when
             // there are several CONTACT sources, so unversioned updates keep
@@ -368,7 +381,6 @@ pub(crate) fn update(
                     ));
                 }
             }
-            apply_patch_to_person(&mut person, &patch);
             person.resource_name = Some(contact.0.clone());
             let encoded = encode_resource_name_path(&contact.0);
             let url = format!(
@@ -770,11 +782,7 @@ pub(crate) fn directory_search(
 /// first email is the key; the rest land in `additional_emails`. The org
 /// tuple comes from `organizations[0]`.
 fn person_to_directory_card(person: Person) -> Option<DirectoryCard> {
-    let display_name = person
-        .names
-        .as_ref()
-        .and_then(|names| names.first())
-        .and_then(|name| name.display_name.clone());
+    let display_name = name::shown_in_directory(person.names.as_deref()).map(str::to_owned);
     let mut emails = person
         .email_addresses
         .unwrap_or_default()
@@ -1047,11 +1055,7 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
     });
     let native = person.resource_name.unwrap_or_default();
     let book_id = book_id_for_corpus(corpus);
-    let display_name = person
-        .names
-        .as_ref()
-        .and_then(|names| names.first())
-        .and_then(|name| name.display_name.clone());
+    let display_name = name::shown(person.names.as_deref()).map(str::to_owned);
     ContactCard {
         id: ContactId(native.clone()),
         address_book_id: Some(AddressBookId(book_id.to_string())),
@@ -1161,8 +1165,9 @@ fn person_from_create(contact: &ContactCreate) -> Person {
         metadata: None,
         names: contact
             .display_name
-            .as_ref()
-            .map(|display_name| vec![name_from_display_name(display_name)]),
+            .as_deref()
+            .and_then(name::whole)
+            .map(|name| vec![name]),
         email_addresses: non_empty(contact.emails.iter().map(|email| EmailAddress {
             value: Some(email.value.clone()),
             kind: email.kind.clone(),
@@ -1197,23 +1202,19 @@ fn person_from_create(contact: &ContactCreate) -> Person {
     }
 }
 
-fn name_from_display_name(display_name: &str) -> Name {
-    let mut parts = display_name.split_whitespace().collect::<Vec<_>>();
-    let family_name = (parts.len() > 1).then(|| parts.pop().unwrap_or_default().to_string());
-    let given_name = (!parts.is_empty()).then(|| parts.join(" "));
-    Name {
-        display_name: None,
-        given_name,
-        family_name,
-        extra: Map::new(),
-    }
-}
-
-fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) {
+/// Whether the patch changes the name, and so whether `names` is written.
+/// Every other body goes without the names read: they can be several, and
+/// People takes one.
+fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> bool {
+    let mut names_written = false;
+    let names = person.names.take();
     if let Some(display_name) = &patch.display_name {
-        person.names = display_name
-            .as_deref()
-            .map(|display_name| patched_names(person.names.take(), display_name));
+        (person.names, names_written) = match name::patch(names.as_deref(), display_name.as_deref())
+        {
+            name::NamePatch::Unchanged => (None, false),
+            name::NamePatch::Clear => (None, true),
+            name::NamePatch::Set(name) => (Some(vec![*name]), true),
+        };
     }
     if let Some(emails) = &patch.emails {
         person.email_addresses = non_empty(emails.iter().map(|email| EmailAddress {
@@ -1248,19 +1249,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) {
             }]
         });
     }
-}
-
-fn patched_names(names: Option<Vec<Name>>, display_name: &str) -> Vec<Name> {
-    let replacement = name_from_display_name(display_name);
-    if let Some(mut names) = names
-        && let Some(first) = names.first_mut()
-    {
-        first.display_name = None;
-        first.given_name = replacement.given_name;
-        first.family_name = replacement.family_name;
-        return names;
-    }
-    vec![replacement]
+    names_written
 }
 
 // Person and Source expose distinct ETags. A unique CONTACT source token is
@@ -1338,9 +1327,9 @@ fn require_merged_person_etag(person: &Person) -> Result<(), AccountError> {
 // relies on this mask to fence off the unmodeled People fields the DTO
 // dropped. Naming a field here that the body does not carry would clear it
 // server-side.
-fn update_fields_for_patch(patch: &ContactPatch) -> String {
+fn update_fields_for_patch(patch: &ContactPatch, names: bool) -> String {
     let mut fields = Vec::new();
-    if patch.display_name.is_some() {
+    if names {
         fields.push("names");
     }
     if patch.emails.is_some() {
@@ -1409,6 +1398,27 @@ fn collection_error(error: crate::Error, operation: AccountOperation) -> Account
 
 fn contact_error(error: crate::Error, operation: AccountOperation, id: String) -> AccountError {
     error::into_account_error(error, GmailErrorContext::contact(operation, id))
+}
+
+/// The caller's version is not the one just read, and nothing was sent.
+fn stale_contact_version(contact: &ContactId) -> AccountError {
+    let context = GmailErrorContext::contact(AccountOperation::ContactUpdate, contact.0.clone());
+    bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::State(
+        bifrost_types::StateCause::ConcurrencyConflict,
+    ))
+    .push_cause(bifrost_types::Cause::Attempt(
+        bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+    ))
+    .operation(AccountOperation::ContactUpdate)
+    .context(context.identity())
+    .scope(ErrorScope::Contact {
+        id: contact.clone(),
+    })
+    .text(bifrost_types::DiagnosticText::support_only(
+        "Google contact changed since the caller read it; refresh before updating it",
+    ))
+    .try_build()
+    .expect("valid account error classification")
 }
 
 /// A People answer lacks a field it must carry (a person read for update with
@@ -1976,7 +1986,7 @@ mod tests {
                 display_name: Some("Ada Lovelace".to_string()),
                 given_name: None,
                 family_name: None,
-                extra: Map::new(),
+                extra: serde_json::Map::new(),
             }]),
             email_addresses: Some(vec![
                 EmailAddress {
@@ -2197,52 +2207,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn name_from_display_name_splits_given_and_family() {
-        let name = name_from_display_name("Ada Byron Lovelace");
-        assert_eq!(name.display_name.as_deref(), None);
-        assert_eq!(name.given_name.as_deref(), Some("Ada Byron"));
-        assert_eq!(name.family_name.as_deref(), Some("Lovelace"));
+    const NAMED_PERSON: &[u8] = br#"{"resourceName":"people/c1","etag":"etag-1","metadata":{"sources":[{"type":"CONTACT","id":"c1","etag":"source-1"}]},"names":[{"displayName":"Ada Doe","givenName":"Ada","familyName":"Doe","metadata":{"primary":false,"source":{"type":"PROFILE","id":"p1"}}},{"displayName":"Jane Q Doe","givenName":"Jane","middleName":"Q","familyName":"Doe","metadata":{"primary":true,"source":{"type":"CONTACT","id":"c1"}}}]}"#;
+
+    #[tokio::test]
+    async fn a_rename_writes_one_name_with_its_other_parts() {
+        let (client, script) =
+            scripted_client_steps(vec![ok_json(NAMED_PERSON), ok_json(SOURCED_PERSON)]);
+        let _ = update(
+            client,
+            ContactId("people/c1".to_string()),
+            ContactPatch {
+                display_name: Some(Some("Jane Q Roe".to_string())),
+                ..ContactPatch::default()
+            },
+        )
+        .await
+        .expect("renamed");
+        let request = &script.requests()[1];
+        let body: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            body["names"],
+            serde_json::json!([{"givenName": "Jane", "middleName": "Q", "familyName": "Roe"}])
+        );
+    }
+
+    /// A form that sends the unchanged name back does not write it, and what
+    /// else the update does is reported without it.
+    #[tokio::test]
+    async fn an_unchanged_name_is_not_written() {
+        let echo = || ContactPatch {
+            display_name: Some(Some("Jane Q Doe".to_string())),
+            ..ContactPatch::default()
+        };
+        let id = || ContactId("people/c1".to_string());
+
+        let (client, script) =
+            scripted_client_steps(vec![ok_json(NAMED_PERSON), ok_json(SOURCED_PERSON)]);
+        let mut patch = echo();
+        patch.notes = Some(Some("met in Oslo".to_string()));
+        let _ = update(client, id(), patch).await.expect("notes stored");
+        let request = &script.requests()[1];
+        let query = request.url.query().unwrap_or_default();
+        assert!(query.contains("updatePersonFields=biographies&"), "{query}");
+        let body: Value = serde_json::from_slice(request.body.as_ref().unwrap()).unwrap();
+        assert!(body.get("names").is_none());
+
+        // Alone it sends nothing, and the read answers the caller's version.
+        for (tag, fresh) in [(None, true), (Some("source-1"), true), (Some("old"), false)] {
+            let (client, script) = scripted_client(NAMED_PERSON);
+            let mut patch = echo();
+            patch.expected_version = tag.map(|tag| {
+                bifrost_types::ServerVersion::etag(
+                    bifrost_types::Protocol::GooglePeople,
+                    bifrost_types::ObjectType::Contact,
+                    tag,
+                )
+            });
+            let result = update(client, id(), patch).await;
+            assert_eq!(script.requests().len(), 1);
+            if fresh {
+                assert_eq!(result.expect("nothing to store").id(), Some(&id()));
+            } else {
+                let error = result.expect_err("stale");
+                assert_eq!(*error.kind(), AccountErrorKind::ConcurrencyConflict);
+                assert_eq!(error.scope(), Some(&ErrorScope::Contact { id: id() }));
+            }
+        }
+
+        // A failed photo after it has no stored fields to report, and the
+        // photo needs no etag, as without the name.
+        let (client, _script) = scripted_client_steps(vec![
+            ok_json(br#"{"resourceName":"people/c1","names":[{"displayName":"Jane Q Doe"}]}"#),
+            Canned::Response {
+                status: StatusCode::FORBIDDEN,
+                headers: http::header::HeaderMap::new(),
+                body: Bytes::from_static(br#"{"error":{"code":403,"message":"photo denied"}}"#),
+            },
+        ]);
+        let mut patch = echo();
+        patch.photo = name_and_photo_patch().photo;
+        let error = update(client, id(), patch).await.expect_err("photo");
+        assert!(matches!(
+            error.kind(),
+            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
+        ));
+        assert!(error.partial_commit().is_none());
     }
 
     #[test]
-    fn display_name_patch_preserves_unmodeled_name_fields() {
-        let mut extra = Map::new();
-        extra.insert("middleName".to_string(), serde_json::json!("Byron"));
-        extra.insert("phoneticGivenName".to_string(), serde_json::json!("Ada"));
-        let mut person = Person {
-            etag: Some("etag".to_string()),
-            names: Some(vec![
-                Name {
-                    display_name: Some("Ada Byron Lovelace".to_string()),
-                    given_name: Some("Ada".to_string()),
-                    family_name: Some("Lovelace".to_string()),
-                    extra,
-                },
-                Name {
-                    display_name: Some("Ada King".to_string()),
-                    given_name: None,
-                    family_name: None,
-                    extra: Map::new(),
-                },
-            ]),
-            ..Person::default()
-        };
-
-        apply_patch_to_person(
-            &mut person,
-            &ContactPatch {
-                display_name: Some(Some("Augusta Ada King".to_string())),
-                ..ContactPatch::default()
-            },
-        );
-
-        let names = person.names.expect("names");
-        assert_eq!(names[0].given_name.as_deref(), Some("Augusta Ada"));
-        assert_eq!(names[0].family_name.as_deref(), Some("King"));
-        assert_eq!(names[0].extra["middleName"].as_str(), Some("Byron"));
-        assert_eq!(names[0].extra["phoneticGivenName"].as_str(), Some("Ada"));
-        assert_eq!(names[1].display_name.as_deref(), Some("Ada King"));
+    fn a_blank_name_creates_a_contact_without_one() {
+        for blank in ["", " "] {
+            let payload = person_from_create(&ContactCreate {
+                display_name: Some(blank.to_string()),
+                ..ContactCreate::default()
+            });
+            assert!(payload.names.is_none());
+        }
+        let payload = person_from_create(&ContactCreate {
+            display_name: Some("Ada Byron Lovelace".to_string()),
+            ..ContactCreate::default()
+        });
+        let name = &payload.names.unwrap()[0];
+        assert_eq!(name.given_name.as_deref(), Some("Ada Byron Lovelace"));
+        assert_eq!(name.family_name, None);
     }
 
     #[test]
@@ -2475,20 +2542,26 @@ mod tests {
     #[test]
     fn update_fields_follow_present_patch_fields() {
         assert_eq!(
-            update_fields_for_patch(&ContactPatch {
-                emails: Some(Vec::new()),
-                notes: Some(None),
-                ..ContactPatch::default()
-            }),
+            update_fields_for_patch(
+                &ContactPatch {
+                    emails: Some(Vec::new()),
+                    notes: Some(None),
+                    ..ContactPatch::default()
+                },
+                false
+            ),
             "emailAddresses,biographies"
         );
         assert_eq!(
-            update_fields_for_patch(&ContactPatch {
-                photo_url: Some(None),
-                photo: Some(None),
-                address_book_id: Some(AddressBookId(CONTACTS_BOOK_ID.to_string())),
-                ..ContactPatch::default()
-            }),
+            update_fields_for_patch(
+                &ContactPatch {
+                    photo_url: Some(None),
+                    photo: Some(None),
+                    address_book_id: Some(AddressBookId(CONTACTS_BOOK_ID.to_string())),
+                    ..ContactPatch::default()
+                },
+                false
+            ),
             ""
         );
     }
@@ -2964,7 +3037,7 @@ mod tests {
                 display_name: Some("No Email".to_string()),
                 given_name: None,
                 family_name: None,
-                extra: Map::new(),
+                extra: serde_json::Map::new(),
             }]),
             ..Person::default()
         };
@@ -2975,7 +3048,7 @@ mod tests {
                 display_name: Some("Ada Lovelace".to_string()),
                 given_name: None,
                 family_name: None,
-                extra: Map::new(),
+                extra: serde_json::Map::new(),
             }]),
             email_addresses: Some(vec![
                 EmailAddress {
@@ -3022,13 +3095,16 @@ mod tests {
         // A photo-only patch needs `updateContactPhoto` (no etag), so
         // `update()` must not require an etag for it: `update_fields` is
         // empty, which is what gates the etag requirement.
-        let fields = update_fields_for_patch(&ContactPatch {
-            photo: Some(Some(bifrost_types::ContactPhoto {
-                data: vec![1, 2, 3],
-                media_type: Some("image/png".to_string()),
-            })),
-            ..ContactPatch::default()
-        });
+        let fields = update_fields_for_patch(
+            &ContactPatch {
+                photo: Some(Some(bifrost_types::ContactPhoto {
+                    data: vec![1, 2, 3],
+                    media_type: Some("image/png".to_string()),
+                })),
+                ..ContactPatch::default()
+            },
+            false,
+        );
         assert_eq!(fields, "");
     }
 }

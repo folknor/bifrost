@@ -335,11 +335,23 @@ writer work (lateral). Read from code.
 `split_content_line` (`crates/carddav/src/vcard.rs`) does not trim parameter
 names or values, so `NOTE; QUOTED-PRINTABLE:` and
 `NOTE;ENCODING = QUOTED-PRINTABLE:` are not recognised as encoded and the text
-shows undecoded. `property_name` keeps the space too, so `END : VCARD` is not
-taken for the end of the card: `vcard_from_patch` writes new properties after
-it, and the `closes_card` test in `logical_line_groups` lets an unfinished
-soft break swallow the line. The spellings are from the 2.1 grammar, not from a
-real export.
+shows undecoded.
+
+The bounds of a card have the same gap. `frame` recognises `BEGIN:VCARD` and
+`END:VCARD` only with no whitespace around the colon, and `bare_property_name`
+keeps a trailing space, so `AGENT :` is not taken for an AGENT and
+`vcard_from_patch` does not take `END : VCARD` for the end of the card:
+
+- `END : VCARD` closing the contact's card: `vcard_from_patch` writes new
+  properties after it, and `Framing::is_structural` lets an unfinished soft
+  break swallow the line.
+- `BEGIN : VCARD` after an `AGENT:`, or `AGENT :` itself: the assistant's card
+  is never opened, so their phones and emails show as the contact's, and an
+  edit of those fields replaces them.
+- `END : VCARD` closing an assistant's card: the contact's later lines count as
+  the assistant's and are not shown.
+
+The spellings are from the 2.1 grammar, not from a real export.
 
 ## BUG-1214 - Sending back an unchanged JMAP attendee list can count as an edit
 
@@ -425,11 +437,11 @@ hostile server.
 2.1 rule taken from its specification.
 
 2.1 unfolding keeps the leading whitespace. `logical_line_groups`
-(`crates/carddav/src/vcard.rs`) and caldata's `LineReader` both drop one
-character, so `NOTE:Meet me` continued as ` tomorrow` on a 2.1 card reads
-`Meet metomorrow`. A fix covers both readers. It risks cards folded the 3.0 way
-under a 2.1 version line, by importers or by bifrost's own writer before it
-wrote 2.1 forms, which would then read with an added space.
+(`crates/carddav/src/vcard.rs`), the one unfolder the CardDAV reader and writer
+share, drops one character whatever the version, so `NOTE:Meet me` continued as
+` tomorrow` on a 2.1 card reads `Meet metomorrow`. A fix risks cards folded the
+3.0 way under a 2.1 version line, by importers or by bifrost's own writer
+before it wrote 2.1 forms, which would then read with an added space.
 
 ## BUG-1225 - A base64 value wrapped without indentation fails the whole card
 
@@ -513,3 +525,55 @@ where `EventTime` kinds and `SeriesClock::of_start` count an empty name as no
 zone. A server would be expected to refuse the write. It takes a caller that
 spells "no zone" as an empty string; no provider read that produces one was
 looked for.
+
+## BUG-1235 - JMAP reads the principals account of a shared owner from the wrong capability
+
+**Reported by:** the delegate RSVP work (scout and lateral). Checked in the code
+and in server source, not run.
+
+`resolve_owner_emails` (`crates/jmap/src/sync/pim/containers.rs`) takes the
+account to send `Principal/get` to from `accountIdForPrincipal` in the primary
+`urn:ietf:params:jmap:principals` block. RFC 9670 puts that property in each
+shared account's `...:principals:owner` block (`reference/jmap/SHARING.md`),
+which `owner_email_plans` reads for `principalId` only. Cyrus 3.8, 3.12 and
+3.14 and Stalwart send it only there, so the value is always absent and the
+call falls back to the mail account. A server that keeps principals in another
+account loses the owner email. `self_principal_lookup` (`sync/factory.rs`)
+already reads the owner block. Cyrus names the shared account itself there, so
+check that it answers `Principal/get` on that account: today's fallback works
+on it, and the new route must not lose that.
+
+## BUG-1236 - Stalwart 0.14 saves a delegate's answer or meeting without sending it
+
+**Reported by:** the delegate RSVP work (spar finding). Read from Stalwart
+source, not run.
+
+At v0.14.0 `CalendarEvent/set`
+(`crates/jmap/src/calendar_event/set.rs` in stalwartlabs/stalwart) builds
+scheduling messages from the signed-in user's addresses, on update and on
+create. A delegate who answers on a manager's calendar, and is not invited
+themselves, is no party to the event as the scheduler sees it: the change is
+saved, no REPLY is sent, and bifrost reports success. The manager's copy says
+accepted and the organizer never hears. A meeting created in the manager's name
+sends no invitations. The spar partner reported that later versions use the
+calendar account's addresses, which has not been checked. The set answer says
+nothing, so bifrost cannot detect it after the fact. Settle whether to refuse,
+if the server version can be told apart, or to record the limit beside "RSVP"
+in `reference/jmap/calendar-contacts.md`, which today says only that dispatch
+is the server's decision.
+
+## BUG-1239 - IMAP flag writes can strip the markers that stop a second send
+
+**Reported by:** the IMAP held draft refusal work (lateral). Read from code.
+
+IMAP `draft_send` and `draft_discard` refuse a message carrying a hold,
+consumed or scheduling marker, but IMAP flag writes do not protect the marker.
+`FlagOp::Set` sends the caller's flags as a replacing STORE
+(`crates/imap/src/account/mutate.rs`), dropping every `$bifrost-` keyword the
+caller did not list, and `Remove`, `Patch` and `set_keyword`
+(`crates/imap/src/account/mail_actions.rs`) accept one by name. JMAP refuses to
+write reserved keywords by name and keeps them across a flag replacement. After
+such a write an IMAP draft send finds nothing to refuse and the message goes out
+twice, and JMAP loses its own record of the hold. It takes one mailbox on a
+JMAP and an IMAP account, a scheduled send declining its Sent copy, and a
+client replacing flags from a view without the marker.

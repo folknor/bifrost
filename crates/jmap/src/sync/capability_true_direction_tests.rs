@@ -1547,7 +1547,14 @@ async fn contact_doors(account: &dyn bifrost_types::Account, wire: &Wire, report
         display_name: Some(Some("Ada L".to_string())),
         ..ContactPatch::default()
     };
-    wire.arm(vec![forbidden("ContactCard/set", CONTACTS)]);
+    wire.arm(vec![
+        ok(
+            "ContactCard/get",
+            CONTACTS,
+            json!({"list": [{"id": "c1", "name": {"full": "Ada"}}], "notFound": []}),
+        ),
+        forbidden("ContactCard/set", CONTACTS),
+    ]);
     report.judge(
         "contact_update",
         wire,

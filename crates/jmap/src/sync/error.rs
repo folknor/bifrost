@@ -1516,6 +1516,21 @@ pub(super) fn concurrency_conflict(operation: AccountOperation, message: String)
         .expect("valid account error classification")
 }
 
+/// The error of a read made under a write's operation before anything was
+/// written. Retrying it cannot duplicate a meeting, an answer or an edit, so a
+/// dropped connection is a retry, not a write to reconcile.
+#[cfg_attr(
+    not(any(feature = "contacts", feature = "calendars")),
+    allow(dead_code, reason = "only the PIM writes read first")
+)]
+pub(super) fn nothing_written(error: AccountError) -> AccountError {
+    error
+        .into_builder()
+        .idempotency_override(true)
+        .try_build()
+        .expect("valid pre-write read error")
+}
+
 pub(super) fn eligibility_conflict(operation: AccountOperation, scope: ErrorScope) -> AccountError {
     concurrency_conflict(
         operation,
