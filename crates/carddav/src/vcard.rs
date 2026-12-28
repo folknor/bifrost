@@ -335,7 +335,13 @@ pub(crate) fn vcard_from_patch(
     // continuations) and fold only the freshly emitted replacement lines, so a
     // long unmodeled folded line round-trips byte for byte.
     let mut out = String::new();
-    let at = insert_at.unwrap_or(preserved.len());
+    let mut at = insert_at.unwrap_or(preserved.len());
+    // A preserved note that ends in an unfinished soft break would absorb the
+    // first new line, so the edit would vanish on the next read. Only the last
+    // property can be in that state; any earlier one has a continuation.
+    if at > 0 && preserved[at - 1].dangling {
+        at -= 1;
+    }
     for (index, group) in preserved.iter().enumerate() {
         if index == at {
             out.push_str(&fold_vcard_lines(std::mem::take(&mut replacement)));
@@ -1138,6 +1144,20 @@ fn decode_quoted_printable(value: &str) -> Vec<u8> {
     decoded
 }
 
+/// The parameter a bare, uppercased token is a value of. The vCard 2.1 grammar
+/// allows bare types only, but its own `SOUND;WAVE;BASE64:` example writes an
+/// encoding bare as well. The encoding and value-location names are closed sets that share no word with the 2.1 types, so the token alone
+/// says which parameter it means. `B` is a 3.0 encoding, where a bare token is
+/// not allowed at all, and an `X-` token could extend any of the three: both
+/// stay labels. An explicit `TYPE=` never reaches this.
+fn bare_param_name(token: &str) -> &'static str {
+    match token {
+        "7BIT" | "8BIT" | "QUOTED-PRINTABLE" | "BASE64" => "ENCODING",
+        "INLINE" | "URL" | "CONTENT-ID" | "CID" => "VALUE",
+        _ => "TYPE",
+    }
+}
+
 /// Split an unfolded logical line into name, parameters, and value.
 ///
 /// Mirrors caldata's `ContentLineParser` quoted-parameter handling (which the
@@ -1164,10 +1184,9 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
     let mut params: Vec<(String, Vec<String>)> = Vec::new();
     while let Some(stripped) = rest.strip_prefix(';') {
         rest = stripped;
-        // A vCard 3.0 (RFC 2426) shorthand allows a bare type value with no
-        // `key=` (`EMAIL;WORK:...`). caldata's strict parser rejects this; to
-        // not regress that real-world shape, a `=`-less param token is read as
-        // a bare TYPE value rather than failing the whole line.
+        // vCard 2.1 allows a value with no `key=` (`EMAIL;WORK:...`), and
+        // cards declaring a later version carry it too, so it is read on
+        // every version. caldata's strict parser rejects it.
         let key_end = rest
             .find(['=', ';', ':'])
             .ok_or_else(|| "vCard parameter is missing a delimiter".to_string())?;
@@ -1184,8 +1203,8 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
             return Err("vCard parameter is missing a key".to_string());
         }
         if !has_value {
-            // Bare param: the token itself is the (TYPE) value.
-            params.push(("TYPE".to_string(), vec![key]));
+            // Bare param: the token itself is the value.
+            params.push((bare_param_name(&key).to_string(), vec![key]));
             continue;
         }
         let mut values = Vec::new();
@@ -1289,6 +1308,9 @@ fn split_components(content: &ContentLine) -> Vec<String> {
 struct LineGroup<'a> {
     logical: Cow<'a, str>,
     physical: Vec<&'a str>,
+    /// Quoted-printable text whose last soft break has no continuation. A line
+    /// written after this group would be read as that continuation.
+    dangling: bool,
 }
 
 impl LineGroup<'_> {
@@ -1301,8 +1323,13 @@ impl LineGroup<'_> {
 }
 
 /// Unfold exactly one leading space or tab on an ordinary fold. A quoted-
-/// printable soft break ends in '=' and may continue without indentation.
+/// printable soft break ends in '=' and may continue without indentation. The
+/// card's closing END:VCARD is never a continuation: a note cut off after its
+/// soft break must not take the end of the card with it when it is edited. The
+/// same text earlier in the card can be wrapped note content and is joined.
 fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
+    let is_quoted_printable =
+        |line: &str| split_content_line(line).is_ok_and(|line| line.is_quoted_printable());
     let mut lines = source.lines().peekable();
     std::iter::from_fn(move || {
         let head = lines.next()?;
@@ -1310,11 +1337,14 @@ fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
         let mut physical = vec![head];
         let mut quoted_printable = None;
         while let Some(&next) = lines.peek() {
+            let closes_card = || {
+                next.trim_end().eq_ignore_ascii_case("END:VCARD")
+                    && lines.clone().skip(1).all(|line| line.trim().is_empty())
+            };
             let soft_break = !next.is_empty()
                 && logical.ends_with('=')
-                && *quoted_printable.get_or_insert_with(|| {
-                    split_content_line(&logical).is_ok_and(|line| line.is_quoted_printable())
-                });
+                && *quoted_printable.get_or_insert_with(|| is_quoted_printable(&logical))
+                && !closes_card();
             if soft_break {
                 logical.to_mut().pop();
                 logical.to_mut().push_str(next);
@@ -1332,7 +1362,13 @@ fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
             physical.push(next);
             lines.next();
         }
-        Some(LineGroup { logical, physical })
+        let dangling = logical.ends_with('=')
+            && quoted_printable.unwrap_or_else(|| is_quoted_printable(&logical));
+        Some(LineGroup {
+            logical,
+            physical,
+            dangling,
+        })
     })
 }
 
@@ -1439,8 +1475,12 @@ enum PhotoLane {
 }
 
 fn photo_lane(value: &str, params: &[(String, Vec<String>)]) -> PhotoLane {
+    // vCard 2.1 spells the marker URL, later versions URI.
     let is_uri_value = params.iter().any(|(key, values)| {
-        key == "VALUE" && values.iter().any(|v| v.eq_ignore_ascii_case("uri"))
+        key == "VALUE"
+            && values
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("uri") || v.eq_ignore_ascii_case("url"))
     });
     // A URI value is not TEXT and carries no escapes, but cards written with
     // TEXT escaping (this crate's own writer once did it) are still in the
@@ -1453,8 +1493,11 @@ fn photo_lane(value: &str, params: &[(String, Vec<String>)]) -> PhotoLane {
     // both appear, the markers contradict each other and the value decides:
     // base64 holds no colon, so a value with one is a link (a one-letter
     // scheme included) and any other is inline bytes, which an inline clear
-    // removes. Otherwise an explicit VALUE=URI is a URL; an explicit binary
-    // marker is inline; then the value's own scheme decides.
+    // removes. Otherwise an explicit VALUE=URI is a URL, and so is a value
+    // that reads as a URI, even under a binary marker: it cannot be base64,
+    // and a user expects the link rather than a photo that failed to load. An
+    // http(s) value that is not a well-formed URI is a link only when no
+    // binary marker says otherwise.
     if data_uri_rest(&unescaped).is_some() {
         return PhotoLane::Other;
     }
@@ -1469,13 +1512,9 @@ fn photo_lane(value: &str, params: &[(String, Vec<String>)]) -> PhotoLane {
     if is_uri_value {
         return PhotoLane::Url(unescaped);
     }
-    if binary {
-        return PhotoLane::Other;
-    }
-    if strip_scheme(&unescaped, "http://").is_some()
-        || strip_scheme(&unescaped, "https://").is_some()
-        || is_bare_uri(&unescaped)
-    {
+    let http = strip_scheme(&unescaped, "http://").is_some()
+        || strip_scheme(&unescaped, "https://").is_some();
+    if is_bare_uri(&unescaped) || (http && !binary) {
         return PhotoLane::Url(unescaped);
     }
     PhotoLane::Other
@@ -1737,6 +1776,213 @@ mod tests {
         assert!(contact.phones.is_empty());
     }
 
+    #[test]
+    fn bare_encoding_markers_decode_on_every_version() {
+        for version in ["VERSION:2.1\r\n", "VERSION:3.0\r\n", "VERSION:4.0\r\n", ""] {
+            // The unindented continuation has no delimiter, so a reader that
+            // misses the soft break fails the whole card on it.
+            let source = format!(
+                concat!(
+                    "BEGIN:VCARD\r\n{}FN;Quoted-Printable:=4Aane=20=\r\nDoe\r\n",
+                    "EMAIL;WORK;QUOTED-PRINTABLE;PREF:jane=40example.test\r\n",
+                    "TEL;HOME;8BIT:+1\r\n",
+                    "ORG;QUOTED-PRINTABLE:Field=3BOffice;Res=65arch\r\n",
+                    "NOTE;TYPE=QUOTED-PRINTABLE:a=3Db\r\nEND:VCARD\r\n",
+                ),
+                version
+            );
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.display_name.as_deref(), Some("Jane Doe"));
+            assert_eq!(contact.emails[0].value, "jane@example.test");
+            assert_eq!(contact.emails[0].kind.as_deref(), Some("work"));
+            assert!(contact.emails[0].is_primary);
+            assert_eq!(contact.phones[0].kind.as_deref(), Some("home"));
+            // An explicit TYPE is a label, whatever word it holds.
+            assert_eq!(contact.notes.as_deref(), Some("a=3Db"));
+
+            let directory = directory_from_vcard(&source).unwrap().unwrap();
+            assert_eq!(directory.email, "jane@example.test");
+            assert_eq!(directory.company.as_deref(), Some("Field;Office"));
+            assert_eq!(directory.department.as_deref(), Some("Research"));
+
+            let updated = vcard_from_patch(
+                &contact,
+                &source,
+                &ContactPatch {
+                    emails: Some(contact.emails.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(!updated.contains("TYPE=quoted-printable"), "{updated}");
+            let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
+            assert_eq!(reread.emails, contact.emails);
+        }
+    }
+
+    #[test]
+    fn bare_tokens_outside_the_encoding_and_value_names_stay_labels() {
+        let contact = parse_contact(
+            "/ab/1.vcf".to_string(),
+            None,
+            None,
+            "BEGIN:VCARD\r\nFN:Ada\r\nEMAIL;TYPE=URL;B;X-FOO:a@example.test\r\nPHOTO;TYPE=BASE64:AQID\r\nEND:VCARD\r\n",
+        );
+        assert_eq!(contact.emails[0].kind.as_deref(), Some("url,b,x-foo"));
+        assert_eq!(contact.photo, ContactPhotoState::Unavailable);
+    }
+
+    #[test]
+    fn bare_photo_markers_pick_the_lane_and_leave_the_media_type() {
+        let clear_url = ContactPatch {
+            photo_url: Some(None),
+            ..Default::default()
+        };
+        let clear_inline = ContactPatch {
+            photo: Some(None),
+            ..Default::default()
+        };
+        let card = |photo: &str| {
+            format!("BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Ada\r\n{photo}\r\nEND:VCARD\r\n")
+        };
+        let inline = |media_type: Option<&str>| {
+            ContactPhotoState::Present(ContactPhoto {
+                data: vec![1, 2, 3],
+                media_type: media_type.map(str::to_string),
+            })
+        };
+        // (line, inline photo, url, whether a URL clear owns the line)
+        for (line, photo, url, url_lane) in [
+            ("PHOTO;BaSe64;JPEG:AQID", inline(Some("JPEG")), None, false),
+            (
+                "PHOTO;JPEG;BASE64:AQ\r\n ID\r\n",
+                inline(Some("JPEG")),
+                None,
+                false,
+            ),
+            (
+                "PHOTO;INLINE;BASE64;JPEG:AQID",
+                inline(Some("JPEG")),
+                None,
+                false,
+            ),
+            ("PHOTO;URL;BASE64:AQID", inline(None), None, false),
+            ("PHOTO;VALUE=BINARY,URL:AQID", inline(None), None, false),
+            (
+                "PHOTO;INLINE:AQID",
+                ContactPhotoState::Unavailable,
+                None,
+                false,
+            ),
+            (
+                "PHOTO;BASE64;URL:x:p",
+                ContactPhotoState::Absent,
+                Some("x:p"),
+                true,
+            ),
+            (
+                "PHOTO;URL:p.jpg",
+                ContactPhotoState::Absent,
+                Some("p.jpg"),
+                true,
+            ),
+            (
+                "PHOTO;VALUE=URL:p.jpg",
+                ContactPhotoState::Absent,
+                Some("p.jpg"),
+                true,
+            ),
+            ("PHOTO;URL:", ContactPhotoState::Absent, None, true),
+        ] {
+            let source = card(line);
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.photo, photo, "{line}");
+            assert_eq!(contact.photo_url.as_deref(), url, "{line}");
+            let after_url = vcard_from_patch(&contact, &source, &clear_url);
+            assert_eq!(after_url.contains("PHOTO"), !url_lane, "{line}");
+            let after_inline = vcard_from_patch(&contact, &source, &clear_inline);
+            assert_eq!(after_inline.contains("PHOTO"), url_lane, "{line}");
+        }
+
+        // A malformed link under a binary marker does not hide a good one.
+        let source = card(
+            "PHOTO;VALUE=URL:https://x.test/good.png\r\nPHOTO;BASE64:https:// image unavailable",
+        );
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        assert_eq!(
+            contact.photo_url.as_deref(),
+            Some("https://x.test/good.png")
+        );
+    }
+
+    /// A note cut off after its soft break keeps neither the end of the card
+    /// nor a property written by a later edit.
+    #[test]
+    fn unfinished_soft_break_takes_neither_the_terminator_nor_an_edit() {
+        for marker in ["QUOTED-PRINTABLE", "ENCODING=QUOTED-PRINTABLE"] {
+            for end in ["END:VCARD\r\n", "\r\nend:vcard \r\n\r\n", ""] {
+                let note = format!("NOTE;{marker}:unfinished=\r\n");
+                let source = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane\r\n{note}{end}");
+                let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+                assert_eq!(current.notes.as_deref(), Some("unfinished="));
+
+                let email = ContactEmail {
+                    value: "jane@example.test".to_string(),
+                    kind: None,
+                    is_primary: false,
+                };
+                let edited = vcard_from_patch(
+                    &current,
+                    &source,
+                    &ContactPatch {
+                        emails: Some(vec![email.clone()]),
+                        ..Default::default()
+                    },
+                );
+                assert!(edited.contains(&note), "{edited}");
+                let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &edited);
+                assert_eq!(reread.notes.as_deref(), Some("unfinished="));
+                assert_eq!(reread.emails, std::slice::from_ref(&email));
+                assert!(directory_from_vcard(&edited).unwrap().is_some());
+
+                let cleared = vcard_from_patch(
+                    &reread,
+                    &edited,
+                    &ContactPatch {
+                        notes: Some(None),
+                        ..Default::default()
+                    },
+                );
+                let last = parse_contact("/ab/1.vcf".to_string(), None, None, &cleared);
+                assert_eq!(last.notes, None);
+                assert_eq!(last.emails, [email]);
+                assert_eq!(
+                    cleared.to_ascii_uppercase().matches("END:VCARD").count(),
+                    usize::from(!end.is_empty()),
+                    "{cleared}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn end_text_wrapped_inside_a_note_is_a_continuation() {
+        let note = "NOTE;QUOTED-PRINTABLE:literal =\r\nEND:VCARD\r\n";
+        let source = format!(
+            "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Jane\r\n{note}EMAIL:jane@example.test\r\nEND:VCARD\r\n"
+        );
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        assert_eq!(contact.notes.as_deref(), Some("literal END:VCARD"));
+        let cleared = vcard_from_patch(
+            &contact,
+            &source,
+            &ContactPatch {
+                notes: Some(None),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cleared, source.replace(note, ""));
+    }
+
     /// A TITLE with no ORG above it used to be dropped on read, which also
     /// meant an `organizations` patch - which strips every ORG/TITLE line and
     /// re-emits only what the model holds - deleted a title the model had
@@ -1944,7 +2190,7 @@ mod tests {
             contact.display_name.as_deref(),
             Some("Countess Ada Byron Lovelace")
         );
-        // EMAIL;WORK;PREF uses vCard 3.0 bare-param shorthand: WORK is a bare
+        // EMAIL;WORK;PREF uses vCard 2.1 bare parameters: WORK is a bare
         // TYPE value, PREF marks preference.
         assert_eq!(contact.emails[0].kind.as_deref(), Some("work"));
         assert!(contact.emails[0].is_primary);
@@ -2028,8 +2274,8 @@ mod tests {
 
     #[test]
     fn bare_params_collect_multiple_types() {
-        // vCard 3.0 shorthand allows several bare TYPE tokens on one line;
-        // each becomes a TYPE value and all of them survive.
+        // Several bare vCard 2.1 types can share a line, on a card declaring
+        // any version; each becomes a TYPE value and all of them survive.
         let contact = parse_contact(
             "/ab/1.vcf".to_string(),
             None,
@@ -2144,18 +2390,33 @@ mod tests {
             for (line, url) in [
                 ("PHOTO:ftp://example.test/a.png", "ftp://example.test/a.png"),
                 ("PHOTO:content://photos/1", "content://photos/1"),
+                // A binary marker does not make a link base64.
+                (
+                    "PHOTO;ENCODING=b:https://x.test/a.png",
+                    "https://x.test/a.png",
+                ),
+                ("PHOTO;BASE64:https://x.test/a.png", "https://x.test/a.png"),
+                (
+                    "PHOTO;VALUE=BINARY:https://x.test/a.png",
+                    "https://x.test/a.png",
+                ),
+                (
+                    "PHOTO:https://x.test/an image.png",
+                    "https://x.test/an image.png",
+                ),
             ] {
                 let contact = read(version, line);
                 assert_eq!(contact.photo_url.as_deref(), Some(url), "{version} {line}");
                 assert_eq!(contact.photo, ContactPhotoState::Absent);
             }
-            // Not URIs: a drive letter, whitespace, nothing after the colon,
-            // and a binary marker, which wins over the value's shape.
+            // Not URIs: a drive letter, whitespace, nothing after the colon.
+            // Under a binary marker an http prefix alone is not enough.
             for line in [
                 "PHOTO:C:/Photos/ada.jpg",
                 "PHOTO:http: image unavailable",
                 "PHOTO:ftp:",
-                "PHOTO;ENCODING=b:https://x.test/a.png",
+                "PHOTO;ENCODING=b:https://x.test/an image.png",
+                "PHOTO;BASE64:https://x.test/an image.png",
             ] {
                 let contact = read(version, line);
                 assert_eq!(contact.photo_url, None, "{version} {line}");

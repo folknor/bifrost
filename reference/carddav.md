@@ -273,14 +273,18 @@ Mail, filter, blob, push subscription, calendar and settings methods return
 Parsing uses caldata's `LineReader` for RFC 6350 unfolding (exactly one
 leading WSP), then `split_content_line`, which handles quoted parameter values
 with `:`, `;` and `,` and keeps every TYPE value (caldata's `get_param` keeps
-only the first). vCard 3.0 bare-parameter shorthand (`EMAIL;WORK:`) reads as a
-TYPE value. A malformed content line such as an unterminated parameter quote
-or missing value delimiter is a `VCardParseError`: on `failed_ids` in bulk lanes,
-`parse_error` on single reads. A present-but-empty value is indistinguishable
+only the first). A vCard 2.1 parameter value without its name (`EMAIL;WORK:`)
+is accepted on every version. `7BIT`, `8BIT`, `QUOTED-PRINTABLE` and `BASE64`
+read as ENCODING, `INLINE`, `URL`, `CONTENT-ID` and `CID` as VALUE, and any
+other word as TYPE. An explicit `TYPE=` is always a label. A malformed content
+line such as an unterminated parameter quote or missing value delimiter is a
+`VCardParseError`: on `failed_ids` in bulk lanes, `parse_error` on single
+reads. A present-but-empty value is indistinguishable
 from absent.
 
 For legacy imports, personal and directory text projection honors
-`ENCODING=QUOTED-PRINTABLE` (vCard 2.1 sections 2.1.3 and 2.1.5). The reader
+`ENCODING=QUOTED-PRINTABLE`, or the bare `QUOTED-PRINTABLE` (vCard 2.1
+sections 2.1.3 and 2.1.5). The reader
 joins soft-wrapped lines before decoding, and splits structured values at
 wire separators so an encoded semicolon stays inside its component. Decoded
 bytes read as UTF-8 or as Latin-1 for `CHARSET=ISO-8859-1`. Invalid hex
@@ -291,7 +295,10 @@ The writer splices: preserved lines are re-emitted byte for byte on their
 physical line groups, and only new lines are folded (the 75-octet budget
 reserves the continuation space). A quoted-printable soft continuation
 belongs to the same group, so replacing its field also removes that
-continuation. The VERSION line picks the emitted forms:
+continuation. The card's closing `END:VCARD` is never a continuation, so
+editing a note cut off after its soft break keeps the end of the card. New
+lines go in ahead of such a note, which would otherwise absorb them on the
+next read. The VERSION line picks the emitted forms:
 
 | Field | vCard 4.0 | vCard 3.0 |
 |---|---|---|
@@ -331,9 +338,11 @@ Field rules:
   and a binary marker (`ENCODING=b`/`BASE64`, `VALUE=BINARY`, in any value
   position) contradicts itself, so the value decides: one with a colon, which
   base64 cannot hold, is a URL and any other is inline; `VALUE=URI` alone
-  makes the value a URL; a binary marker alone makes it inline; otherwise `http://`, `https://`, or any value that reads as a URI
-  (a scheme of two or more characters, something after the colon, no
-  whitespace or control) is a URL, on both versions. RFC 6350 makes PHOTO
+  makes the value a URL; any value that reads as a URI (a scheme of two or
+  more characters, something after the colon, no whitespace or control) is a
+  URL on every version, even with a binary marker; any other `http://` or
+  `https://` value is a URL only without a binary marker. vCard 2.1's
+  `VALUE=URL` means the same as `VALUE=URI`. RFC 6350 makes PHOTO
   URI-valued by default, and a colon cannot occur in 3.0 base64, so a bare
   `PHOTO:ftp://...` shows as the link it is rather than a photo that failed
   to load. Schemes match ASCII case-insensitively, on the same
