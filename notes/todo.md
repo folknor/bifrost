@@ -261,13 +261,6 @@ Not defects.
 
 Narrow edge cases, audits with no known defect, and design work.
 
-- **Some tests read the host trust store.** Tests calling `Net::new` with
-  default trust (`crates/net/src/net.rs` and `proxy.rs`, the JMAP client,
-  transport and factory, `crates/google/src/transport.rs`) and every scripted
-  net (`Net::new_with_dispatch` builds its shared connector with platform
-  roots) fail on a host without a CA bundle, though none checks a real
-  certificate. Building the scripted connector without platform roots covers
-  most of them.
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
   (`crates/dav-core/src/query.rs`), which is complete against any server

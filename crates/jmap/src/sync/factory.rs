@@ -1124,8 +1124,12 @@ mod tests {
 
     #[test]
     fn factory_accepts_an_application_net() {
-        let net =
-            bifrost_net::Net::new(bifrost_net::NetConfig::default()).expect("custom Net builds");
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+
+        let net = scripted_net(
+            &ScriptedDispatch::new([]),
+            bifrost_net::NetConfig::default(),
+        );
         let witness = net.attach_account(
             bifrost_net::AccountId("factory-net-witness".to_owned()),
             bifrost_net::AccountSpec::new(None),

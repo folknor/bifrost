@@ -161,7 +161,7 @@ impl GmailApi {
             inner: Arc::new(ClientInner {
                 gmail_limit: OnceLock::new(),
                 net: Some(net),
-                parent_net: Net::shared_default(),
+                parent_net: Self::test_parent_net(),
                 api_base: api_base.into().trim_end_matches('/').to_string(),
                 people_base: PEOPLE_API_BASE.to_string(),
                 calendar_base: CALENDAR_API_BASE.to_string(),
@@ -200,7 +200,27 @@ impl GmailApi {
         api_base: impl Into<String>,
         token_source: Arc<dyn TokenSource>,
     ) -> Self {
-        Self::with_api_base_source_and_net(api_base, token_source, Net::shared_default())
+        #[cfg(not(test))]
+        let parent_net = Net::shared_default();
+        #[cfg(test)]
+        let parent_net = Self::test_parent_net();
+        Self::with_api_base_source_and_net(api_base, token_source, parent_net)
+    }
+
+    // Keep the shared parent independent of the host trust store and sockets.
+    #[cfg(test)]
+    fn test_parent_net() -> Net {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+
+        static PARENT: OnceLock<Net> = OnceLock::new();
+        PARENT
+            .get_or_init(|| {
+                scripted_net(
+                    &ScriptedDispatch::new([]),
+                    bifrost_net::NetConfig::default(),
+                )
+            })
+            .clone()
     }
 
     // The public factory can thread an application-owned Net through here.
@@ -1210,7 +1230,12 @@ mod injected_net_tests {
 
     #[test]
     fn injected_transport_survives_account_attachment() {
-        let net = Net::new(bifrost_net::NetConfig::default()).unwrap();
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+
+        let net = scripted_net(
+            &ScriptedDispatch::new([]),
+            bifrost_net::NetConfig::default(),
+        );
         let witness = net.attach_account(
             AccountId("google-net-witness".into()),
             AccountSpec::new(None),

@@ -217,7 +217,8 @@ answer), `ScriptedDispatch`, the `canned`, `canned_owned` and
 trait stays private. Scripted Nets default to direct routing so tests never
 read desktop settings or fetch a proxy script. Set an explicit proxy to
 exercise routing. Scripted accounts share the default TLS connector within
-a test process to avoid reparsing the platform store for each fixture.
+a test process. Scripted connectors skip the platform store and use only
+the roots you supply in `NetConfig::root_certs`.
 
 Account crates cannot construct a `Response`, so without this double each
 grew its own above `AccountNet` and re-derived the status contract, where a

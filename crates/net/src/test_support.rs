@@ -552,7 +552,8 @@ pub fn canned_with_headers(status: StatusCode, headers: HeaderMap, body: &'stati
 ///
 /// Everything above the wire - retry budget, `Retry-After` honor,
 /// per-host rate limiting, the redirect walk, bandwidth metering,
-/// token refresh - is the production pipeline.
+/// token refresh - is the production pipeline. The TLS connector uses
+/// only the roots supplied in the config, skipping the host store.
 ///
 /// # Panics
 /// Panics if the supplied `NetConfig` cannot build an HTTP client.

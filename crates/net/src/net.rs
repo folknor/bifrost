@@ -145,7 +145,7 @@ impl Net {
         // Scripted exchanges must never read desktop settings or fetch PAC.
         config.proxy.get_or_insert_with(Default::default);
         // Thousands of scripted accounts share the default trust settings.
-        // Read and parse the platform store once per test binary.
+        // Trust only roots supplied by the fixture, even with custom settings.
         static DEFAULT_TLS: OnceLock<crate::tls::TlsConnector> = OnceLock::new();
         let tls = if config.root_certs.is_empty()
             && !config.dangerous_accept_invalid_certs
@@ -154,11 +154,11 @@ impl Net {
             if let Some(tls) = DEFAULT_TLS.get() {
                 tls.clone()
             } else {
-                let tls = Self::build_tls(&config)?;
+                let tls = Self::tls_with_roots(&config, false)?;
                 DEFAULT_TLS.get_or_init(|| tls).clone()
             }
         } else {
-            Self::build_tls(&config)?
+            Self::tls_with_roots(&config, false)?
         };
         Self::build(config, tls, dispatch, Arc::new(BandwidthRegistry::new()))
     }
@@ -180,7 +180,17 @@ impl Net {
     }
 
     fn build_tls(config: &NetConfig) -> Result<crate::tls::TlsConnector, Error> {
+        // Unit tests also exercise the real shared clients. Downstream builds
+        // retain platform trust even when they enable test-support.
+        Self::tls_with_roots(config, !cfg!(test))
+    }
+
+    fn tls_with_roots(
+        config: &NetConfig,
+        platform_roots: bool,
+    ) -> Result<crate::tls::TlsConnector, Error> {
         let mut builder = crate::tls::TlsConnector::builder()
+            .platform_roots(platform_roots)
             .danger_accept_invalid_certs(config.dangerous_accept_invalid_certs)
             .require_extended_master_secret(config.require_extended_master_secret);
         for root in &config.root_certs {

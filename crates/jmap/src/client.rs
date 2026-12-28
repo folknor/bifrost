@@ -1798,6 +1798,7 @@ mod tests {
 #[cfg(test)]
 mod bearer_lifecycle_tests {
     use super::*;
+    use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
 
     #[tokio::test]
     async fn websocket_authentication_reads_the_http_coordinator() {
@@ -1819,7 +1820,10 @@ mod bearer_lifecycle_tests {
         let auth = Authorization::from_credentials(Credentials::Bearer(Arc::new(Source)));
         let source = auth.account_token_source();
         assert!(source.is_coordinating());
-        let net = bifrost_net::Net::new(bifrost_net::NetConfig::default()).unwrap();
+        let net = scripted_net(
+            &ScriptedDispatch::new([]),
+            bifrost_net::NetConfig::default(),
+        );
         let account = net.attach_account(
             NetAccountId("jmap-auth-test".into()),
             bifrost_net::AccountSpec::new(Some(source)),

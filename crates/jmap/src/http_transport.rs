@@ -655,7 +655,10 @@ mod tests {
 
     #[tokio::test]
     async fn basic_auth_attaches_without_a_bearer_token_source() {
-        let net = Net::new(bifrost_net::NetConfig::default()).expect("test net builds");
+        let net = scripted_net(
+            &ScriptedDispatch::new([]),
+            bifrost_net::NetConfig::default(),
+        );
         let transport = HttpTransport::new_with_net(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("user", "password")),
@@ -713,12 +716,13 @@ mod tests {
 
     #[test]
     fn independently_built_transports_share_the_process_net() {
+        // No handshake runs here. Use the shared client that skips host roots.
         let first = HttpTransport::new(
             header::HeaderMap::new(),
             Authorization::from_credentials_for_test(Credentials::basic("one", "secret")),
             AccountId("first".to_owned()),
             Duration::from_secs(30),
-            false,
+            true,
             Arc::new(HashSet::new()),
         )
         .expect("first transport builds");
@@ -727,7 +731,7 @@ mod tests {
             Authorization::from_credentials_for_test(Credentials::basic("two", "secret")),
             AccountId("second".to_owned()),
             Duration::from_secs(30),
-            false,
+            true,
             Arc::new(HashSet::new()),
         )
         .expect("second transport builds");
@@ -737,7 +741,10 @@ mod tests {
 
     #[test]
     fn injected_net_is_used_for_the_jmap_account_attachment() {
-        let net = Net::new(bifrost_net::NetConfig::default()).expect("custom Net builds");
+        let net = scripted_net(
+            &ScriptedDispatch::new([]),
+            bifrost_net::NetConfig::default(),
+        );
         let witness = net.attach_account(
             AccountId("injected-witness".to_owned()),
             AccountSpec::new(None),
