@@ -40,7 +40,8 @@ The crate's modules:
   CalDAV's `<calendar/>` does, so one named inside `<D:owner>` or an extension
   cannot mint a phantom book.
 - `vcard.rs`: vCard projection and writers; `vcard/name.rs` holds what a
-  rename does to N.
+  rename does to N, and `vcard/entries.rs` how edited EMAIL, TEL and ADR lists
+  go onto their lines.
 - `dialect.rs`: the `Dialect` binding (`CDAVCTAG1` cursor magic).
 - `capabilities.rs`: contact-only `AccountCapabilities`.
 
@@ -370,12 +371,34 @@ client.
 
 ### Field rules
 
-- **Groups**: `item1.EMAIL` and `item1.X-ABLabel` prefixes are carried onto
-  rewritten EMAIL, TEL and ADR lines, so an Apple Contacts label stays bound.
+- **EMAIL, TEL and ADR edits** follow the shared rule
+  ([types/contact.md "Editing a list"](types/contact.md#editing-a-list)), in
+  `vcard/entries.rs`. A changed list is written ahead of END in the submitted
+  order. A line whose row says the same is written byte for byte. An edited one
+  keeps its group and its parameters, with these exceptions:
+  - A new label replaces every TYPE.
+  - `VALUE` and `MEDIATYPE` go when a URI becomes plain text. A URI is written
+    without TEXT escapes.
+  - `LABEL` and `GEO` go with any change of an address, `TZ` with its locality,
+    region or country, and `CC` with its country.
+  - A line that was quoted-printable is encoded again.
+- **Groups**: `item1.EMAIL` with `item1.X-ABLabel` is how Apple's clients label
+  a value. The prefix stays on its own entry. The `X-ABLabel` line goes when
+  the user sets another label, because those clients show it in place of TYPE,
+  and `X-ABADR` goes when the country changes. Both go with the last line of
+  their group. If a relabelled entry shares its group, it leaves the group, and
+  so does an address whose new country the code doesn't fit while it still fits
+  another address there.
 - **Preference**: the lowest valid v4 ordinal within each EMAIL, TEL or ADR
-  group is the shared primary flag; ordinary labels use TYPE.
+  group is the shared primary flag; ordinary labels use TYPE. A `DERIVED` line
+  can't be changed, so an edit whose preference it contradicts is refused.
 - **ADR**: maps to `ContactAddress`; po-box and extended components lead the
-  ordered `street` vector rather than being zeroed. Separately supplied
+  ordered `street` vector. An edited address keeps each line in its component.
+  If the lines no longer follow that order they all go into the street
+  component, as on a new address. The detailed components of RFC 9554
+  (section 2.1) aren't read. A new street removes them, because a reader that
+  prefers them would not show it. A new locality removes the district and
+  subdistrict. Separately supplied
   formatted postal text has no mapping and is refused before I/O with indexed
   `FormattedUnsupported` violations. A label made only of empty TYPE values,
   or containing the reserved `PREF`, is refused with `LabelUnsupported`. Both

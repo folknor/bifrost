@@ -6,10 +6,8 @@
 
 use bifrost_types::contact::name::{NameEdit, NamePart, NamePartKind, edit};
 
-use super::{
-    ContentLine, LineWriter, VCardVersion, VCardWriteError, escape_text, raw_components,
-    writable_text,
-};
+use super::component::{self, Component};
+use super::{ContentLine, LineWriter, VCardVersion, VCardWriteError};
 
 const FAMILY: usize = 0;
 const SUFFIX: usize = 4;
@@ -26,14 +24,6 @@ const COMPONENTS: usize = KINDS.len();
 const SECONDARY_SURNAME: usize = 5;
 const GENERATION: usize = 6;
 
-#[derive(Debug, Clone, Default)]
-pub(super) struct Component {
-    text: String,
-    /// The untouched wire text, where it can be written again as it is. It
-    /// keeps a list of names a list.
-    wire: Option<String>,
-}
-
 /// The components of the one N line that replaces `lines`, or `None` when
 /// those lines stay. `current` is the name the card shows, and an empty `new`
 /// clears it.
@@ -46,7 +36,7 @@ pub(super) fn rewrite(
     let names = lines
         .iter()
         .filter(|line| !line.value.is_empty())
-        .map(|line| components(line, version))
+        .map(|line| component::components(line, version, COMPONENTS))
         .collect::<Vec<_>>();
     // SORT-AS spells the old name for sorting, on an empty N too, so a line
     // that has it never stays as it is.
@@ -82,50 +72,13 @@ pub(super) fn rewrite(
     Some(edited.unwrap_or_else(|| whole(new)))
 }
 
-/// Write the N line. Every part is either server text made writable or the
-/// display name, which FN has already accepted.
 pub(super) fn append(lines: &mut LineWriter, parts: &[Component]) -> Result<(), VCardWriteError> {
-    let texts = parts
-        .iter()
-        .map(|part| writable_text(&part.text))
-        .collect::<Vec<_>>();
-    if lines.version == VCardVersion::V21 {
-        let texts = texts.iter().map(String::as_str).collect::<Vec<_>>();
-        return lines.text("N", "display name", &texts);
-    }
-    let wire = parts
-        .iter()
-        .zip(&texts)
-        .map(|(part, text)| part.wire.clone().unwrap_or_else(|| escape_text(text)))
-        .collect::<Vec<_>>();
-    lines.line(&format!("N:{}", wire.join(";")));
-    Ok(())
+    component::append(lines, "N", "display name", parts)
 }
 
 fn whole(name: &str) -> Vec<Component> {
     let mut parts = vec![Component::default(); COMPONENTS];
     parts[FAMILY].text = name.to_string();
-    parts
-}
-
-fn components(line: &ContentLine, version: VCardVersion) -> Vec<Component> {
-    let keeps_wire = version != VCardVersion::V21 && !line.is_quoted_printable();
-    let mut parts = raw_components(&line.value)
-        .into_iter()
-        .map(|raw| {
-            // A cut-off escape at the end of a component would escape the
-            // separator written after it.
-            let backslashes = raw.len() - raw.trim_end_matches('\\').len();
-            let embeds = backslashes.is_multiple_of(2) && writable_text(raw) == raw;
-            Component {
-                text: line.text(raw),
-                wire: (keeps_wire && embeds).then(|| raw.to_string()),
-            }
-        })
-        .collect::<Vec<_>>();
-    if parts.len() < COMPONENTS {
-        parts.resize_with(COMPONENTS, Component::default);
-    }
     parts
 }
 
@@ -154,7 +107,7 @@ fn corrected(parts: &[Component], current: &str, new: &str) -> Option<Vec<Compon
         _ => return None,
     };
     let mut parts = parts.to_vec();
-    parts[index] = Component { text, wire: None };
+    parts[index] = Component::new(text);
     let refinement = match index {
         FAMILY => Some(SECONDARY_SURNAME),
         SUFFIX => Some(GENERATION),

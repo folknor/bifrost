@@ -895,6 +895,7 @@ mod tests {
         let account =
             crate::account::CardDavAccount::for_tests(client, "https://dav.example.test/book/");
         let address = ContactAddress {
+            id: None,
             kind: Some("work".into()),
             formatted: None,
             street: vec!["1 Main St".into()],
@@ -906,6 +907,7 @@ mod tests {
         };
         let contact = ContactCreate {
             emails: vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".into(),
                 kind: Some("work,PrEf".into()),
                 is_primary: false,
@@ -913,6 +915,7 @@ mod tests {
             addresses: vec![
                 address.clone(),
                 ContactAddress {
+                    id: None,
                     formatted: Some("Mailing address as printed".into()),
                     ..address
                 },

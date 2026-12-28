@@ -62,6 +62,9 @@ pub enum FieldConstraint {
     /// The item's free-text `formatted` form has no carrier on the
     /// destination.
     FormattedUnsupported,
+    /// The item holds no value, and the destination has no form for an empty
+    /// one.
+    Empty,
     /// The field cannot be written in the same request as the named field.
     /// This states an incompatibility; it does not license dropping either
     /// field to make the request pass.

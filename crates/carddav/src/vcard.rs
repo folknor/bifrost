@@ -16,7 +16,11 @@ use bifrost_types::{
 };
 use std::borrow::Cow;
 
+mod component;
+mod entries;
 mod name;
+
+use entries::{Groups, LineIds, ListEdit, Listed, Preference, edit_list, read_row};
 
 /// Projection failed because the resource body contains a malformed
 /// content line. The caller degrades a single bad `.vcf` to a per-resource
@@ -50,7 +54,7 @@ pub(crate) fn contact_from_vcard(
     etag: Option<String>,
     data: &str,
 ) -> Result<ContactCard, VCardParseError> {
-    let parsed = parse_vcard(data)?;
+    let parsed = parse_vcard_for(data, false, entries::owner(&uri))?;
     Ok(ContactCard {
         id: ContactId(uri.clone()),
         address_book_id: address_book_id.clone(),
@@ -86,7 +90,7 @@ pub(crate) fn contact_from_vcard(
 pub(crate) fn directory_from_vcard(
     data: &str,
 ) -> Result<Option<bifrost_types::DirectoryCard>, VCardParseError> {
-    let parsed = parse_vcard_for(data, true)?;
+    let parsed = parse_vcard_for(data, true, "")?;
     let primary = parsed
         .emails
         .iter()
@@ -294,20 +298,49 @@ pub(crate) fn vcard_from_patch(
         name::rewrite(&lines, current.display_name.as_deref(), new, version)
     });
 
-    // Group prefixes (`item1.EMAIL` / `item1.X-ABLabel`, the Apple Contacts
-    // shape) live on the lines a patch replaces. When EMAIL/TEL/ADR are
-    // rewritten we carry the groups off the lines being removed so an
-    // X-ABLabel does not detach from its now-rewritten property.
-    let mut email_groups = Vec::new();
-    let mut phone_groups = Vec::new();
-    let mut address_groups = Vec::new();
+    let owner = entries::owner(&current.id.0);
+    let mut companions = Groups::new(&groups);
+    let lists = [
+        edit_list(
+            &groups,
+            owner,
+            patch.emails.as_deref(),
+            version,
+            &mut companions,
+        )?,
+        edit_list(
+            &groups,
+            owner,
+            patch.phones.as_deref(),
+            version,
+            &mut companions,
+        )?,
+        edit_list(
+            &groups,
+            owner,
+            patch.addresses.as_deref(),
+            version,
+            &mut companions,
+        )?,
+    ];
+    let replaced = |index: usize| {
+        lists
+            .iter()
+            .flatten()
+            .any(|list: &ListEdit| list.replaced.contains(&index))
+    };
+    let goes = groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| replaced(index) || companions.drops(group))
+        .collect::<Vec<_>>();
 
     let mut preserved: Vec<LineGroup<'_>> = Vec::new();
     let mut insert_at = None;
     let mut agent_at = None;
     let mut agent_open = false;
     let mut saw_fn = false;
-    for group in groups {
+    for (group, goes) in groups.into_iter().zip(goes) {
         agent_open = group.depth > 0;
         // The card of an assistant belongs to someone else: a user who edits
         // the contact's phones does not expect the assistant's to go.
@@ -336,15 +369,11 @@ pub(crate) fn vcard_from_patch(
             Some("N") => structured_name.is_some(),
             _ => false,
         };
-        if replace_photo || replace_name || should_replace_property(property.as_deref(), patch) {
-            if let Some(prefix) = line_group_prefix(head) {
-                match property.as_deref() {
-                    Some("EMAIL") => carry_group(&mut email_groups, prefix),
-                    Some("TEL") => carry_group(&mut phone_groups, prefix),
-                    Some("ADR") => carry_group(&mut address_groups, prefix),
-                    _ => {}
-                }
-            }
+        if goes
+            || replace_photo
+            || replace_name
+            || should_replace_property(property.as_deref(), patch)
+        {
             continue;
         }
         preserved.push(group);
@@ -370,11 +399,13 @@ pub(crate) fn vcard_from_patch(
         let derived = current.display_name.as_deref().map(writable_text);
         append_fn(&mut replacement, derived.as_deref())?;
     }
-    append_patch_lines(
-        &mut replacement,
-        patch,
-        [&email_groups, &phone_groups, &address_groups],
-    )?;
+    let [emails, phones, addresses] =
+        lists.map(|list| list.map(|list| list.out).unwrap_or_default());
+    replacement.out.push_str(&emails);
+    replacement.out.push_str(&phones);
+    append_organization_lines(&mut replacement, patch)?;
+    replacement.out.push_str(&addresses);
+    append_scalar_lines(&mut replacement, patch)?;
 
     // Re-emit preserved lines verbatim (including their original fold
     // continuations), so a long unmodeled folded line round-trips byte for
@@ -403,41 +434,41 @@ pub(crate) fn vcard_from_patch(
 /// Refuse, before the card is fetched, every patched value the writer cannot
 /// write. `ContactPatch` promises refusal before any I/O, and the splice in
 /// `vcard_from_patch` needs the fetched card. No encoder refusal depends on
-/// the card: the version only picks a line form, a carried group only prefixes
-/// a line, and a rewritten N holds the display name checked here plus server
-/// text made writable. So the check is the writer itself, run against no card for
-/// every version, and cannot drift from what the splice would refuse.
+/// the card but one: the version only picks a line form, a kept group or
+/// parameter is the card's own, and a rewritten N or ADR holds what is checked
+/// here plus server text made writable. So the check is the writer itself, run
+/// against no card for every version, and cannot drift from what the splice
+/// would refuse. The exception is a preference that a derived line holds
+/// (`entries::edit_list`).
 pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
     for version in [VCardVersion::V21, VCardVersion::V3, VCardVersion::V4] {
         let mut lines = LineWriter::new(version);
         if let Some(display_name) = &patch.display_name {
             append_fn(&mut lines, display_name.as_deref())?;
         }
-        append_patch_lines(&mut lines, patch, [&[], &[], &[]])?;
+        append_list(&mut lines, patch.emails.as_deref())?;
+        append_list(&mut lines, patch.phones.as_deref())?;
+        append_organization_lines(&mut lines, patch)?;
+        append_list(&mut lines, patch.addresses.as_deref())?;
+        append_scalar_lines(&mut lines, patch)?;
     }
     Ok(())
 }
 
-/// The lines for every field `patch` sets but the name, which the splice
-/// writes ahead of them, in card order. `groups` are the
-/// EMAIL, TEL and ADR group prefixes carried off the replaced lines.
-fn append_patch_lines(
+fn append_organization_lines(
     lines: &mut LineWriter,
     patch: &ContactPatch,
-    [email_groups, phone_groups, address_groups]: [&[String]; 3],
 ) -> Result<(), VCardWriteError> {
-    if let Some(emails) = &patch.emails {
-        append_emails(lines, emails, email_groups)?;
-    }
-    if let Some(phones) = &patch.phones {
-        append_phones(lines, phones, phone_groups)?;
-    }
     if let Some(organizations) = &patch.organizations {
         append_organizations(lines, organizations)?;
     }
-    if let Some(addresses) = &patch.addresses {
-        append_addresses(lines, addresses, address_groups)?;
-    }
+    Ok(())
+}
+
+fn append_scalar_lines(
+    lines: &mut LineWriter,
+    patch: &ContactPatch,
+) -> Result<(), VCardWriteError> {
     if let Some(notes) = &patch.notes {
         append_notes(lines, notes.as_deref())?;
     }
@@ -641,16 +672,16 @@ fn v21_type_param(value: &str) -> String {
     param
 }
 
-fn carry_group(groups: &mut Vec<String>, prefix: &str) {
-    if !groups.iter().any(|known| known == prefix) {
-        groups.push(prefix.to_string());
+/// The lines of rows that are all new.
+fn append_list<T: Listed>(
+    lines: &mut LineWriter,
+    rows: Option<&[T]>,
+) -> Result<(), VCardWriteError> {
+    for row in rows.unwrap_or_default() {
+        let preference = Preference::primary(row.is_primary(), lines.version);
+        row.append(lines, preference)?;
     }
-}
-
-/// Pair a replacement entry with the group prefix at the same index so a
-/// rewritten EMAIL keeps the `item1.` it had, holding the X-ABLabel binding.
-fn group_for(groups: &[String], index: usize) -> Option<&str> {
-    groups.get(index).map(String::as_str)
+    Ok(())
 }
 
 fn append_contact_fields(
@@ -658,10 +689,10 @@ fn append_contact_fields(
     contact: &ContactCreate,
 ) -> Result<(), VCardWriteError> {
     append_fn(lines, contact.display_name.as_deref())?;
-    append_emails(lines, &contact.emails, &[])?;
-    append_phones(lines, &contact.phones, &[])?;
+    append_list(lines, Some(&contact.emails))?;
+    append_list(lines, Some(&contact.phones))?;
     append_organizations(lines, &contact.organizations)?;
-    append_addresses(lines, &contact.addresses, &[])?;
+    append_list(lines, Some(&contact.addresses))?;
     append_notes(lines, contact.notes.as_deref())?;
     append_photo(lines, contact.photo_url.as_deref())
 }
@@ -696,40 +727,24 @@ fn append_n(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VC
     lines.text("N", "display name", &[family, "", "", "", ""])
 }
 
-fn append_emails(
+fn append_email(
     lines: &mut LineWriter,
-    emails: &[ContactEmail],
-    groups: &[String],
+    email: &ContactEmail,
+    preference: Preference,
 ) -> Result<(), VCardWriteError> {
-    for (index, email) in emails.iter().enumerate() {
-        let prefix = group_prefix(group_for(groups, index));
-        let params = type_param(
-            "email type",
-            email.kind.as_deref(),
-            email.is_primary,
-            lines.version,
-        )?;
-        lines.text(&format!("{prefix}EMAIL{params}"), "email", &[&email.value])?;
-    }
-    Ok(())
+    let types = type_param("email type", email.kind.as_deref(), lines.version)?;
+    let head = format!("EMAIL{types}{}", preference.params());
+    lines.text(&head, "email", &[&email.value])
 }
 
-fn append_phones(
+fn append_phone(
     lines: &mut LineWriter,
-    phones: &[ContactPhone],
-    groups: &[String],
+    phone: &ContactPhone,
+    preference: Preference,
 ) -> Result<(), VCardWriteError> {
-    for (index, phone) in phones.iter().enumerate() {
-        let prefix = group_prefix(group_for(groups, index));
-        let params = type_param(
-            "phone type",
-            phone.kind.as_deref(),
-            phone.is_primary,
-            lines.version,
-        )?;
-        lines.text(&format!("{prefix}TEL{params}"), "phone", &[&phone.value])?;
-    }
-    Ok(())
+    let types = type_param("phone type", phone.kind.as_deref(), lines.version)?;
+    let head = format!("TEL{types}{}", preference.params());
+    lines.text(&head, "phone", &[&phone.value])
 }
 
 fn append_organizations(
@@ -764,49 +779,39 @@ fn append_organizations(
     Ok(())
 }
 
-fn append_addresses(
+fn append_address(
     lines: &mut LineWriter,
-    addresses: &[ContactAddress],
-    groups: &[String],
+    address: &ContactAddress,
+    preference: Preference,
 ) -> Result<(), VCardWriteError> {
-    for (index, address) in addresses.iter().enumerate() {
-        let prefix = group_prefix(group_for(groups, index));
-        let params = type_param(
-            "address type",
-            address.kind.as_deref(),
-            address.is_primary,
-            lines.version,
-        )?;
-        // The 7 ADR components are: po-box; extended; street; locality;
-        // region; postal; country. The model has no dedicated po-box/extended
-        // slots, so the ordered `street` vector carries them: any leading
-        // entries beyond the last are emitted as po-box/extended, the final
-        // street lines join with a line break into the street component. This keeps the
-        // first two components from being zeroed (the old hardcoded `;;` bug).
-        let street = address
-            .street
-            .iter()
-            .map(|line| lf_line_breaks(line))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let part = |value: &Option<String>| value.clone().unwrap_or_default();
-        let parts = [
-            ("address street", street),
-            ("address locality", part(&address.locality)),
-            ("address region", part(&address.region)),
-            ("address postal code", part(&address.postal_code)),
-            ("address country", part(&address.country)),
-        ];
-        // The line is written as one value; name the component a refusal is
-        // about.
-        for (field, value) in &parts {
-            text_value(field, value)?;
-        }
-        let mut components = vec!["", ""];
-        components.extend(parts.iter().map(|(_, value)| value.as_str()));
-        lines.text(&format!("{prefix}ADR{params}"), "address", &components)?;
+    let types = type_param("address type", address.kind.as_deref(), lines.version)?;
+    // The 7 ADR components are: po-box; extended; street; locality; region;
+    // postal; country. The model has lines of a street and does not say which
+    // is a po box, so a new address has them all in the street component. An
+    // edited one keeps each where the card had it (`entries`).
+    let street = address
+        .street
+        .iter()
+        .map(|line| lf_line_breaks(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let part = |value: &Option<String>| value.clone().unwrap_or_default();
+    let parts = [
+        ("address street", street),
+        ("address locality", part(&address.locality)),
+        ("address region", part(&address.region)),
+        ("address postal code", part(&address.postal_code)),
+        ("address country", part(&address.country)),
+    ];
+    // The line is written as one value; name the component a refusal is
+    // about.
+    for (field, value) in &parts {
+        text_value(field, value)?;
     }
-    Ok(())
+    let mut components = vec!["", ""];
+    components.extend(parts.iter().map(|(_, value)| value.as_str()));
+    let head = format!("ADR{types}{}", preference.params());
+    lines.text(&head, "address", &components)
 }
 
 fn append_notes(lines: &mut LineWriter, notes: Option<&str>) -> Result<(), VCardWriteError> {
@@ -1120,10 +1125,7 @@ fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
 
 fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool {
     match property {
-        Some("EMAIL") => patch.emails.is_some(),
-        Some("TEL") => patch.phones.is_some(),
         Some("ORG" | "TITLE") => patch.organizations.is_some(),
-        Some("ADR") => patch.addresses.is_some(),
         Some("NOTE") => patch.notes.is_some(),
         _ => false,
     }
@@ -1175,17 +1177,12 @@ fn line_group_prefix(line: &str) -> Option<&str> {
     name.rsplit_once('.').map(|(group, _)| group)
 }
 
-/// Render a carried group prefix back onto an emitted line (`item1` ->
-/// `item1.`), or empty when the line had no group.
-fn group_prefix(group: Option<&str>) -> String {
-    group.map_or_else(String::new, |group| format!("{group}."))
-}
-
-fn parse_vcard(data: &str) -> Result<ParsedVCard, VCardParseError> {
-    parse_vcard_for(data, false)
-}
-
-fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardParseError> {
+/// `owner` names the card for the ids of its entries.
+fn parse_vcard_for(
+    data: &str,
+    directory: bool,
+    owner: &str,
+) -> Result<ParsedVCard, VCardParseError> {
     let mut parsed = ParsedVCard {
         display_name: None,
         emails: Vec::new(),
@@ -1203,6 +1200,7 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
     let mut email_preferences = Vec::new();
     let mut phone_preferences = Vec::new();
     let mut address_preferences = Vec::new();
+    let [mut email_ids, mut phone_ids, mut address_ids] = [(); 3].map(|()| LineIds::new(owner));
 
     // Only quoted-printable text needs the version; most cards hold none.
     let mut is_v21 = None;
@@ -1226,21 +1224,23 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
             "N" if !raw_value.is_empty() => {
                 structured_name = Some(display_name_from_n(&split_components(&content)));
             }
-            "EMAIL" if !value.is_empty() && (!directory || !value.trim().is_empty()) => {
-                parsed.emails.push(ContactEmail {
-                    value,
-                    kind: type_from_params(&content.params),
-                    is_primary: has_type_primary(&content.params),
-                });
-                email_preferences.push(preference_ordinal(&content.params));
+            "EMAIL" => {
+                let email: Option<ContactEmail> = read_row(line, &content, &mut email_ids);
+                if let Some(mut email) =
+                    email.filter(|email| !directory || !email.value.trim().is_empty())
+                {
+                    email.is_primary = has_type_primary(&content.params);
+                    parsed.emails.push(email);
+                    email_preferences.push(preference_ordinal(&content.params));
+                }
             }
-            "TEL" if !value.is_empty() => {
-                parsed.phones.push(ContactPhone {
-                    value,
-                    kind: type_from_params(&content.params),
-                    is_primary: has_type_primary(&content.params),
-                });
-                phone_preferences.push(preference_ordinal(&content.params));
+            "TEL" => {
+                let phone: Option<ContactPhone> = read_row(line, &content, &mut phone_ids);
+                if let Some(mut phone) = phone {
+                    phone.is_primary = has_type_primary(&content.params);
+                    parsed.phones.push(phone);
+                    phone_preferences.push(preference_ordinal(&content.params));
+                }
             }
             "ORG" => {
                 current_org = None;
@@ -1251,6 +1251,7 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                 let org_group = line_group_prefix(line).map(str::to_owned);
                 current_org = Some((parsed.organizations.len(), org_group));
                 parsed.organizations.push(ContactOrganization {
+                    id: None,
                     // Preserve the ORG `;`-structure: join non-empty components
                     // with `;` so the original unit/department layering can be
                     // reconstructed on re-serialize, rather than flattening to a
@@ -1284,18 +1285,19 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
                     // Keep unmatched and additional job titles separately so
                     // editing a contact preserves each title.
                     parsed.organizations.push(ContactOrganization {
+                        id: None,
                         name: String::new(),
                         title: Some(value),
                     });
                 }
             }
-            "ADR" if !raw_value.is_empty() => {
-                parsed.addresses.push(address_from_adr(
-                    &split_components(&content),
-                    &content.params,
-                    has_type_primary(&content.params),
-                ));
-                address_preferences.push(preference_ordinal(&content.params));
+            "ADR" => {
+                let address: Option<ContactAddress> = read_row(line, &content, &mut address_ids);
+                if let Some(mut address) = address {
+                    address.is_primary = has_type_primary(&content.params);
+                    parsed.addresses.push(address);
+                    address_preferences.push(preference_ordinal(&content.params));
+                }
             }
             "NOTE" if !value.is_empty() => parsed.notes = Some(value),
             "PHOTO" => {
@@ -1339,6 +1341,8 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
 struct ContentLine {
     name: String,
     params: Vec<(String, Vec<String>)>,
+    /// Where each parameter starts in the line, after its semicolon.
+    param_starts: Vec<usize>,
     value: String,
     /// Set on a 2.1 card: 2.1 text has no backslash escapes, so a
     /// quoted-printable `=5C` is a backslash the user typed. On later versions
@@ -1354,6 +1358,20 @@ impl ContentLine {
             .iter()
             .filter(move |(name, _)| name == key)
             .flat_map(|(_, values)| values.iter().map(String::as_str))
+    }
+
+    /// The parameters as `logical`, the line this was split from, spells them.
+    fn raw_params<'a>(&'a self, logical: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let ends = self
+            .param_starts
+            .iter()
+            .skip(1)
+            .copied()
+            .chain([logical.len() - self.value.len()]);
+        self.params
+            .iter()
+            .zip(self.param_starts.iter().zip(ends))
+            .map(|((name, _), (start, end))| (name.as_str(), &logical[*start..end - 1]))
     }
 
     fn is_quoted_printable(&self) -> bool {
@@ -1449,8 +1467,10 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
     rest = remainder;
 
     let mut params: Vec<(String, Vec<String>)> = Vec::new();
+    let mut param_starts = Vec::new();
     while let Some(stripped) = rest.strip_prefix(';') {
         rest = stripped;
+        param_starts.push(line.len() - rest.len());
         // vCard 2.1 allows a value with no `key=` (`EMAIL;WORK:...`), and
         // cards declaring a later version carry it too, so it is read on
         // every version. caldata's strict parser rejects it.
@@ -1515,6 +1535,7 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
     Ok(ContentLine {
         name,
         params,
+        param_starts,
         value: value.to_string(),
         encoded_backslash_is_literal: false,
     })
@@ -1537,6 +1558,7 @@ fn address_from_adr(
         }
     }
     ContactAddress {
+        id: None,
         kind: type_from_params(params),
         formatted: None,
         street,
@@ -1802,34 +1824,28 @@ fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
 fn type_param(
     field: &'static str,
     kind: Option<&str>,
-    primary: bool,
     version: VCardVersion,
 ) -> Result<String, VCardWriteError> {
-    let mut params = Vec::new();
-    if let Some(kind) = kind.filter(|kind| !kind.is_empty()) {
-        // The model carries TYPE values as a comma-joined string (the parse
-        // path joins multi-TYPE that way); split them back into per-value TYPE
-        // parameters so every type round-trips.
-        for value in kind.split(',').filter(|value| !value.is_empty()) {
-            let encoded = param_value(field, value)?;
-            params.push(match version {
-                VCardVersion::V21 => v21_type_param(value),
-                VCardVersion::V3 | VCardVersion::V4 => format!("TYPE={encoded}"),
-            });
+    let mut params = String::new();
+    // The model carries TYPE values as a comma-joined string (the parse path
+    // joins multi-TYPE that way); split them back into per-value TYPE
+    // parameters so every type round-trips.
+    for value in kind
+        .unwrap_or_default()
+        .split(',')
+        .filter(|value| !value.is_empty())
+    {
+        let encoded = param_value(field, value)?;
+        params.push(';');
+        match version {
+            VCardVersion::V21 => params.push_str(&v21_type_param(value)),
+            VCardVersion::V3 | VCardVersion::V4 => {
+                params.push_str("TYPE=");
+                params.push_str(&encoded);
+            }
         }
     }
-    if primary {
-        // 4.0 marks preference with PREF=1; 2.1 and 3.0 with the type PREF.
-        params.push(match version {
-            VCardVersion::V4 => "PREF=1".to_string(),
-            VCardVersion::V21 | VCardVersion::V3 => "TYPE=PREF".to_string(),
-        });
-    }
-    Ok(if params.is_empty() {
-        String::new()
-    } else {
-        format!(";{}", params.join(";"))
-    })
+    Ok(params)
 }
 
 /// Collect every TYPE value across repeated `TYPE=` parameters and
@@ -2123,6 +2139,15 @@ mod tests {
         contact_from_vcard(uri, address_book_id, etag, data).expect("valid vCard projects")
     }
 
+    /// The rows as a caller builds them. A read adds ids.
+    fn bare_emails(card: &ContactCard) -> Vec<ContactEmail> {
+        let mut emails = card.emails.clone();
+        for email in &mut emails {
+            assert!(email.id.take().is_some());
+        }
+        emails
+    }
+
     #[test]
     fn contact_from_vcard_reads_common_fields() {
         let contact = parse_contact(
@@ -2355,6 +2380,7 @@ mod tests {
                 assert_eq!(current.notes.as_deref(), Some("unfinished="));
 
                 let email = ContactEmail {
+                    id: None,
                     value: "jane@example.test".to_string(),
                     kind: None,
                     is_primary: false,
@@ -2370,7 +2396,7 @@ mod tests {
                 assert!(edited.contains(&note), "{edited}");
                 let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &edited);
                 assert_eq!(reread.notes.as_deref(), Some("unfinished="));
-                assert_eq!(reread.emails, std::slice::from_ref(&email));
+                assert_eq!(bare_emails(&reread), std::slice::from_ref(&email));
                 assert!(directory_from_vcard(&edited).unwrap().is_some());
 
                 let cleared = vcard_from_patch(
@@ -2383,7 +2409,7 @@ mod tests {
                 );
                 let last = parse_contact("/ab/1.vcf".to_string(), None, None, &cleared);
                 assert_eq!(last.notes, None);
-                assert_eq!(last.emails, [email]);
+                assert_eq!(bare_emails(&last), [email]);
                 assert_eq!(
                     cleared.to_ascii_uppercase().matches("END:VCARD").count(),
                     usize::from(!end.is_empty()),
@@ -2584,6 +2610,7 @@ mod tests {
     fn vcard_from_create_writes_postal_addresses() {
         let contact = ContactCreate {
             addresses: vec![ContactAddress {
+                id: None,
                 kind: Some("home".to_string()),
                 formatted: None,
                 street: vec!["1 Example St".to_string(), "Unit 2".to_string()],
@@ -2697,7 +2724,7 @@ mod tests {
         assert_eq!(comma.phones[0].kind.as_deref(), Some("home,work"));
 
         let mut lines = LineWriter::new(VCardVersion::V4);
-        append_phones(&mut lines, &repeated.phones, &[]).expect("writable");
+        append_list(&mut lines, Some(&repeated.phones)).expect("writable");
         assert_eq!(lines.out, "TEL;TYPE=cell;TYPE=voice:+1\r\n");
     }
 
@@ -3154,6 +3181,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.emails = vec![ContactEmail {
+                id: None,
                 value: "a@example.test\u{7}".to_string(),
                 kind: None,
                 is_primary: false,
@@ -3162,6 +3190,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.emails = vec![ContactEmail {
+                id: None,
                 value: "a@example.test".to_string(),
                 kind: Some("ho\u{1}me".to_string()),
                 is_primary: false,
@@ -3170,6 +3199,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.phones = vec![ContactPhone {
+                id: None,
                 value: "+1\u{8}".to_string(),
                 kind: None,
                 is_primary: false,
@@ -3178,6 +3208,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.organizations = vec![ContactOrganization {
+                id: None,
                 name: "Ac\u{b}me".to_string(),
                 title: None,
             }]),
@@ -3185,6 +3216,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.organizations = vec![ContactOrganization {
+                id: None,
                 name: "Acme".to_string(),
                 title: Some("Boss\u{7f}".to_string()),
             }]),
@@ -3192,6 +3224,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.addresses = vec![ContactAddress {
+                id: None,
                 kind: None,
                 formatted: None,
                 street: vec!["1 Main\u{c}St".to_string()],
@@ -3205,6 +3238,7 @@ mod tests {
         );
         assert_eq!(
             named(&|c| c.addresses = vec![ContactAddress {
+                id: None,
                 kind: None,
                 formatted: None,
                 street: Vec::new(),
@@ -3264,6 +3298,7 @@ mod tests {
             notes: Some("one\r\ntwo\tthree\rfour\nfive".to_string()),
             display_name: Some("Ada".to_string()),
             emails: vec![ContactEmail {
+                id: None,
                 value: "a@example.test".to_string(),
                 kind: Some("ho\r\nme".to_string()),
                 is_primary: false,
@@ -3570,6 +3605,7 @@ mod tests {
         );
         let patch = ContactPatch {
             emails: Some(vec![ContactEmail {
+                id: None,
                 value: "new@example.test".to_string(),
                 kind: Some("home".to_string()),
                 is_primary: true,
@@ -3600,6 +3636,7 @@ mod tests {
             source,
             &ContactPatch {
                 emails: Some(vec![ContactEmail {
+                    id: current.emails[0].id.clone(),
                     value: "new@example.test".to_string(),
                     kind: Some("internet".to_string()),
                     is_primary: false,
@@ -3608,7 +3645,7 @@ mod tests {
             },
         );
 
-        assert!(updated.contains("item1.EMAIL;TYPE=internet:new@example.test"));
+        assert!(updated.contains("item1.EMAIL;TYPE=INTERNET:new@example.test"));
         assert!(updated.contains("item1.X-ABLabel:Work"));
         assert!(!updated.contains("old@example.test"));
     }
@@ -3638,6 +3675,7 @@ mod tests {
             &source,
             &ContactPatch {
                 emails: Some(vec![ContactEmail {
+                    id: None,
                     value: "new@example.test".to_string(),
                     kind: None,
                     is_primary: false,
@@ -3853,6 +3891,7 @@ mod tests {
     #[test]
     fn v21_patch_writes_v21_preference_labels_and_link() {
         let email = |value: &str, kind: &str, is_primary| ContactEmail {
+            id: None,
             value: value.to_string(),
             kind: Some(kind.to_string()),
             is_primary,
@@ -3881,7 +3920,7 @@ mod tests {
                 "a,b;".repeat(30)
             )
         );
-        assert_eq!(Some(reread.emails), patch.emails);
+        assert_eq!(Some(bare_emails(&reread)), patch.emails);
         assert_eq!(Some(reread.photo_url), patch.photo_url);
     }
 
@@ -3924,6 +3963,7 @@ mod tests {
         }
 
         let address = ContactAddress {
+            id: None,
             kind: Some("home".to_string()),
             formatted: None,
             street: vec!["1 Main; St".to_string(), "Unit 2".to_string()],
@@ -3934,6 +3974,7 @@ mod tests {
             is_primary: false,
         };
         let organizations = vec![ContactOrganization {
+            id: None,
             name: "R\u{e9}union;Lab".to_string(),
             title: Some("Chef\\n".to_string()),
         }];
@@ -3951,7 +3992,9 @@ mod tests {
                 ";;1 Main=3B St=0D=0AUnit 2;Troms=C3=B8;;9000;\r\n",
             )
         );
-        assert_eq!(reread.addresses, [address]);
+        let mut addresses = reread.addresses;
+        assert!(addresses[0].id.take().is_some());
+        assert_eq!(addresses, [address]);
         assert_eq!(reread.organizations, organizations);
     }
 
@@ -3990,6 +4033,7 @@ mod tests {
             &source,
             &ContactPatch {
                 emails: Some(vec![ContactEmail {
+                    id: current.emails[0].id.clone(),
                     value: "new@x.test".to_string(),
                     kind: None,
                     is_primary: false,
@@ -4076,6 +4120,7 @@ mod tests {
             &source,
             &ContactPatch {
                 organizations: Some(vec![ContactOrganization {
+                    id: None,
                     name: String::new(),
                     title: Some("C:\\new".to_string()),
                 }]),
@@ -4130,6 +4175,7 @@ mod tests {
 
     fn alice(value: &str) -> ContactEmail {
         ContactEmail {
+            id: None,
             value: value.to_string(),
             kind: None,
             is_primary: false,
@@ -4151,7 +4197,7 @@ mod tests {
                 "BEGIN:VCARD\r\n{agent}VERSION:2.1\r\nN:Owner;Alice\r\nEMAIL:alice@x.test\r\nEND:VCARD\r\n"
             );
             let current = assert_owner_only(&source);
-            assert_eq!(current.emails, [alice("alice@x.test")]);
+            assert_eq!(bare_emails(&current), [alice("alice@x.test")]);
             assert!(current.organizations.is_empty() && current.addresses.is_empty());
             assert_eq!((&current.notes, &current.photo_url), (&None, &None));
             let directory = directory_from_vcard(&source).unwrap().unwrap();
@@ -4292,6 +4338,9 @@ mod tests {
             written,
             format!("{head}{closed}EMAIL:new@x.test\r\n{cut}{open}")
         );
-        assert_eq!(assert_owner_only(&written).emails, [alice("new@x.test")]);
+        assert_eq!(
+            bare_emails(&assert_owner_only(&written)),
+            [alice("new@x.test")]
+        );
     }
 }

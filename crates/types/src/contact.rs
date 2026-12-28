@@ -6,7 +6,10 @@
 //! vCard resources. These types keep the shared surface small while
 //! preserving native ids, etags, and protocol provenance for round trips.
 
+pub mod entries;
 pub mod name;
+
+use entries::ContactEntryId;
 
 use crate::cursor::ProtocolKind;
 
@@ -96,6 +99,9 @@ pub struct AddressBook {
 /// A typed email address on a contact card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactEmail {
+    /// The stored entry this row was read from, `None` on a new row. See
+    /// [`entries`].
+    pub id: Option<ContactEntryId>,
     pub value: String,
     /// Provider-native label such as `home`, `work`, or `other`.
     pub kind: Option<String>,
@@ -105,6 +111,9 @@ pub struct ContactEmail {
 /// A typed phone number on a contact card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactPhone {
+    /// The stored entry this row was read from, `None` on a new row. See
+    /// [`entries`].
+    pub id: Option<ContactEntryId>,
     pub value: String,
     /// Provider-native label such as `mobile`, `home`, or `work`.
     pub kind: Option<String>,
@@ -114,6 +123,9 @@ pub struct ContactPhone {
 /// Organization data on a contact card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactOrganization {
+    /// The stored entry this row was read from, `None` on a new row. See
+    /// [`entries`].
+    pub id: Option<ContactEntryId>,
     pub name: String,
     pub title: Option<String>,
 }
@@ -121,6 +133,9 @@ pub struct ContactOrganization {
 /// Postal address on a contact card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactAddress {
+    /// The stored entry this row was read from, `None` on a new row. See
+    /// [`entries`].
+    pub id: Option<ContactEntryId>,
     /// Provider-native label such as `home`, `work`, or `other`.
     pub kind: Option<String>,
     pub formatted: Option<String>,
@@ -257,8 +272,12 @@ pub struct ContactCreate {
 /// Partial contact update payload.
 ///
 /// `None` means leave the field untouched. `Some(None)` clears a
-/// nullable scalar. Repeated fields replace the full provider-side
-/// collection when present. As on `ContactCreate`, a replacement the
+/// nullable scalar. A repeated field present is the contact's whole list of
+/// them: a row with the `id` it was read with edits that entry and keeps what
+/// the shared row does not show, a row without one is a new entry, and an
+/// entry whose row is missing is removed. Entries the contact does not own
+/// ([`ContactEntryId::is_read_only`]) stay. The rules are in [`entries`].
+/// As on `ContactCreate`, a replacement the
 /// provider cannot store in full is refused whole before any I/O, with
 /// `AccountError::field_violations` naming every part it cannot store.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -1,8 +1,15 @@
 //! Edit the same entries that the shared card showed. Keep their wire ids
 //! because other entries, including translations, can refer to them.
 
-use super::{ContactCardPatch, ContactOrganization, JmapContactCard, photo_media_object};
+use super::{
+    ContactAddress, ContactCardPatch, ContactEmail, ContactOrganization, ContactPhone,
+    JmapContactCard, Owner, STREET_COMPONENTS, Shown, address_component, address_value,
+    email_value, phone_value, photo_media_object, preferred, scalars, write_contact_kind,
+};
 use crate::core::patch::PatchPath;
+use bifrost_types::contact::entries::{
+    AddressChange, ContactEntry, pair, pair_lines, rerank, settled, unchanged,
+};
 use serde_json::{Map, Value, json};
 
 type Entries = Map<String, Value>;
@@ -15,6 +22,368 @@ fn fresh(prefix: &str, mut taken: impl FnMut(&str) -> bool) -> String {
         }
     }
     unreachable!()
+}
+
+/// A key for a new entry of a list the form edits. A row names its entry by
+/// the key, so a key that was used before must not come back for another one.
+fn unused(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
+    loop {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).expect("operating system randomness");
+        let id = format!("{prefix}{:016x}", u64::from_ne_bytes(bytes));
+        if !taken(&id) {
+            return id;
+        }
+    }
+}
+
+/// A list of entries with a rank each.
+pub(super) trait Listed: ContactEntry {
+    const LIST: &'static str;
+    const PREFIX: &'static str;
+
+    fn is_primary(&self) -> bool;
+    fn set_primary(&mut self);
+    fn value(&self) -> Value;
+    /// Change `entry`, shown as `self`, to show `new`.
+    fn edit(&self, new: &Self, entry: &mut Value);
+}
+
+impl Listed for ContactEmail {
+    const LIST: &'static str = "emails";
+    const PREFIX: &'static str = "e";
+
+    fn is_primary(&self) -> bool {
+        self.is_primary
+    }
+
+    fn set_primary(&mut self) {
+        self.is_primary = true;
+    }
+
+    fn value(&self) -> Value {
+        email_value(self)
+    }
+
+    fn edit(&self, new: &Self, entry: &mut Value) {
+        if self.value != new.value {
+            set(entry, "address", Some(json!(new.value)));
+            set(entry, "email", None);
+        }
+        if self.kind != new.kind {
+            write_contact_kind(entry, new.kind.as_deref(), false);
+        }
+    }
+}
+
+impl Listed for ContactPhone {
+    const LIST: &'static str = "phones";
+    const PREFIX: &'static str = "p";
+
+    fn is_primary(&self) -> bool {
+        self.is_primary
+    }
+
+    fn set_primary(&mut self) {
+        self.is_primary = true;
+    }
+
+    fn value(&self) -> Value {
+        phone_value(self)
+    }
+
+    fn edit(&self, new: &Self, entry: &mut Value) {
+        if self.value != new.value {
+            set(entry, "number", Some(json!(new.value)));
+            set(entry, "phone", None);
+        }
+        if self.kind != new.kind {
+            write_contact_kind(entry, new.kind.as_deref(), true);
+        }
+    }
+}
+
+impl Listed for ContactAddress {
+    const LIST: &'static str = "addresses";
+    const PREFIX: &'static str = "a";
+
+    fn is_primary(&self) -> bool {
+        self.is_primary
+    }
+
+    fn set_primary(&mut self) {
+        self.is_primary = true;
+    }
+
+    fn value(&self) -> Value {
+        address_value(self)
+    }
+
+    fn edit(&self, new: &Self, entry: &mut Value) {
+        if self.kind != new.kind {
+            let contexts = new.kind.as_ref().map(|kind| json!({ kind: true }));
+            set(entry, "contexts", contexts);
+        }
+        if self.formatted != new.formatted {
+            set(
+                entry,
+                "full",
+                new.formatted.as_ref().map(|full| json!(full)),
+            );
+        }
+        let change = AddressChange::between(self, new);
+        if change.parts() {
+            edit_components(entry, self, new);
+        }
+        // What the user was not shown goes with the part it describes.
+        for (stale, member) in [
+            (change.place, "coordinates"),
+            (
+                change.locality || change.region || change.country,
+                "timeZone",
+            ),
+            (change.country, "countryCode"),
+        ] {
+            if stale {
+                set(entry, member, None);
+            }
+        }
+    }
+}
+
+fn set(entry: &mut Value, member: &str, value: Option<Value>) {
+    if let Some(entry) = entry.as_object_mut() {
+        match value {
+            Some(value) => entry.insert(member.to_string(), value),
+            None => entry.remove(member),
+        };
+    }
+}
+
+/// Whether an address has one of the members it needs (RFC 9553 section
+/// 2.5.1).
+pub(super) fn has_place(address: &Value) -> bool {
+    [
+        "components",
+        "coordinates",
+        "countryCode",
+        "full",
+        "timeZone",
+    ]
+    .iter()
+    .any(|member| address.get(member).is_some())
+}
+
+/// Change the components of the parts that differ, each in its place and with
+/// its kind.
+fn edit_components(entry: &mut Value, old: &ContactAddress, new: &ContactAddress) {
+    let mut components = entry
+        .get("components")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    // Joined in order they spell the address. A new one has no known place.
+    let mut unplaced = false;
+    if old.street != new.street {
+        let is_street = |component: &Value| {
+            component["value"].is_string()
+                && component["kind"]
+                    .as_str()
+                    .is_some_and(|kind| STREET_COMPONENTS.contains(&kind))
+        };
+        let stored = components
+            .iter()
+            .filter(|component| is_street(component))
+            .cloned()
+            .collect::<Vec<_>>();
+        let pairs = pair_lines(&old.street, &new.street);
+        // The number of other components ahead of each: equal between two
+        // that no other component stands between.
+        let ahead = components
+            .iter()
+            .enumerate()
+            .filter(|(_, component)| is_street(component))
+            .enumerate()
+            .map(|(slot, (index, _))| index - slot)
+            .collect::<Vec<_>>();
+        let mut slots = vec![Vec::new(); stored.len()];
+        let mut lines = Vec::new();
+        // Lines that only changed places among neighbours are each where the
+        // user put them.
+        let swapped = pairs.len() == stored.len()
+            && pairs
+                .iter()
+                .zip(&ahead)
+                .all(|(pair, ahead_here)| pair.is_some_and(|index| ahead[index] == *ahead_here));
+        let in_order = !swapped && pairs.iter().flatten().is_sorted();
+        let mut slot = None;
+        for (at, (pair, line)) in pairs.into_iter().zip(&new.street).enumerate() {
+            lines.push(match pair {
+                Some(index) => with_text(stored[index].clone(), line),
+                None => address_component("name", line),
+            });
+            // A kept line stays where it stood, and a new one follows it.
+            if swapped {
+                slot = Some(at);
+            } else if let Some(index) = pair.filter(|_| in_order) {
+                slot = Some(index);
+            }
+            if let Some(slot) = slot {
+                slots[slot].append(&mut lines);
+            }
+        }
+        let first = components.iter().position(is_street);
+        let last = components.iter().rposition(is_street);
+        if !lines.is_empty() {
+            // None of the lines says where it stands but among the others.
+            unplaced = first.zip(last).map(|(first, last)| last - first + 1) != Some(stored.len());
+            if let Some(slot) = slots.first_mut() {
+                *slot = lines;
+            } else {
+                components.splice(0..0, lines);
+            }
+        }
+        let mut slots = slots.into_iter();
+        let mut edited = Vec::new();
+        for (index, component) in components.into_iter().enumerate() {
+            if first.is_some_and(|first| first <= index) && is_street(&component) {
+                edited.extend(slots.next().unwrap_or_default());
+            } else {
+                edited.push(component);
+            }
+        }
+        components = edited;
+    }
+    for ((kind, was), (_, text)) in scalars(old).into_iter().zip(scalars(new)) {
+        if was == text {
+            continue;
+        }
+        let is_kind = |component: &Value| component["kind"] == kind;
+        match text {
+            None => components.retain(|component| !is_kind(component)),
+            Some(text) => {
+                let shown = components
+                    .iter_mut()
+                    .find(|component| is_kind(component) && component["value"].is_string());
+                if let Some(component) = shown {
+                    *component = with_text(component.take(), text);
+                } else {
+                    components.push(address_component(kind, text));
+                    unplaced = true;
+                }
+            }
+        }
+    }
+    if components.is_empty() {
+        for member in ["components", "isOrdered", "defaultSeparator"] {
+            set(entry, member, None);
+        }
+        return;
+    }
+    set(entry, "components", Some(Value::Array(components)));
+    if unplaced {
+        set(entry, "isOrdered", Some(json!(false)));
+        set(entry, "defaultSeparator", None);
+    }
+}
+
+fn with_text(mut component: Value, text: &str) -> Value {
+    if component["value"] != text {
+        set(&mut component, "value", Some(json!(text)));
+        set(&mut component, "phonetic", None);
+    }
+    component
+}
+
+/// Write the submitted rows onto the stored entries. A map has no order, so
+/// one the user changed alone is not stored.
+pub(super) fn patch_list<T: Listed>(
+    out: &mut ContactCardPatch,
+    card: &JmapContactCard,
+    shown: Vec<Shown<T>>,
+    new: &[T],
+) {
+    let stored = card.property(T::LIST).and_then(Value::as_object);
+    merge_list(out, card, stored.cloned().unwrap_or_default(), shown, new);
+}
+
+/// `shown` is `None` for a card whose addresses the reader refuses. Nobody was
+/// shown any of them, so the submitted list takes the place of them all.
+pub(super) fn patch_addresses(
+    out: &mut ContactCardPatch,
+    card: &JmapContactCard,
+    shown: Option<Vec<Shown<ContactAddress>>>,
+    new: &[ContactAddress],
+) {
+    let new = new.iter().map(settled).collect::<Vec<_>>();
+    match shown {
+        Some(shown) => patch_list(out, card, shown, &new),
+        None => merge_list(out, card, Entries::new(), Vec::new(), &new),
+    }
+}
+
+fn merge_list<T: Listed>(
+    out: &mut ContactCardPatch,
+    card: &JmapContactCard,
+    mut entries: Entries,
+    shown: Vec<Shown<T>>,
+    new: &[T],
+) {
+    let (places, rows): (Vec<_>, Vec<_>) = shown
+        .into_iter()
+        .map(|shown| ((shown.key, shown.rank), shown.row))
+        .unzip();
+    let blind = card.property(T::LIST).is_some_and(Value::is_object) && entries.is_empty();
+    if !blind && unchanged(&rows, new, false) {
+        return;
+    }
+    let pairs = pair(&rows, new);
+    for (index, (key, _)) in places.iter().enumerate() {
+        if !pairs.contains(&Some(index)) {
+            entries.remove(key);
+        }
+    }
+    let mut respelled = Vec::new();
+    let mut written = Vec::new();
+    for (row, pair) in new.iter().zip(pairs) {
+        let (key, rank) = if let Some(index) = pair {
+            let (key, rank) = &places[index];
+            let before = entries[key].clone();
+            rows[index].edit(row, &mut entries[key]);
+            if T::LIST == ContactAddress::LIST {
+                if !has_place(&entries[key]) {
+                    entries.remove(key);
+                    continue;
+                }
+                if entries[key] != before {
+                    respelled.push(key.clone());
+                }
+            }
+            (key.clone(), *rank)
+        } else {
+            let value = row.value();
+            // Cleared, and gone from the card already.
+            if T::LIST == ContactAddress::LIST && !has_place(&value) {
+                continue;
+            }
+            let key = unused(T::PREFIX, |key| entries.contains_key(key));
+            entries.insert(key.clone(), value);
+            (key, None)
+        };
+        written.push((key, rank, row.is_primary()));
+    }
+    // In the reader's order, which settles a tie.
+    written.sort_by_key(|(key, _, _)| entries.keys().position(|entry| entry == key));
+    let ranks = written.iter().map(|(_, rank, _)| *rank).collect::<Vec<_>>();
+    let primary = written.iter().map(|row| row.2).collect::<Vec<_>>();
+    if preferred(ranks.iter().copied()) != primary.iter().position(|primary| *primary) {
+        for ((key, old, _), rank) in written.iter().zip(rerank(&ranks, &primary, None)) {
+            if *old != rank {
+                set(&mut entries[key], "pref", rank.map(|rank| json!(rank)));
+            }
+        }
+    }
+    write_changes(out, card, T::LIST, entries, &respelled);
 }
 
 pub(super) enum Field {
@@ -74,7 +443,7 @@ impl Field {
             }
             (None, None) => return,
         }
-        write_changes(out, card, key, entries);
+        write_changes(out, card, key, entries, &[]);
     }
 }
 
@@ -85,6 +454,7 @@ struct Row<'a> {
 }
 
 fn rows<'a>(
+    owner: Owner<'a>,
     organizations: Option<&'a Entries>,
     titles: Option<&'a Entries>,
 ) -> impl Iterator<Item = Row<'a>> {
@@ -101,6 +471,12 @@ fn rows<'a>(
                 id,
                 title_id: title.map(|(key, _)| key),
                 shown: ContactOrganization {
+                    // A row is two entries. The title can change under it.
+                    id: Some(
+                        owner
+                            .entry("organizations", id)
+                            .observing(&[title.map_or("", |(key, _)| key)]),
+                    ),
                     name,
                     title: title.map(|(_, name)| name.to_owned()),
                 },
@@ -109,52 +485,60 @@ fn rows<'a>(
 }
 
 pub(super) fn organizations(
+    owner: Owner<'_>,
     values: Option<&Entries>,
     titles: Option<&Entries>,
 ) -> Vec<ContactOrganization> {
-    rows(values, titles).map(|row| row.shown).collect()
+    rows(owner, values, titles).map(|row| row.shown).collect()
 }
+
+/// The title the user edited is no longer the one the card shows, so the edit
+/// would change one they never saw, or not show.
+#[derive(Debug)]
+pub(super) struct TitleGone;
 
 pub(super) fn patch_organizations(
     out: &mut ContactCardPatch,
+    owner: Owner<'_>,
     card: &JmapContactCard,
     new: &[ContactOrganization],
-) {
+) -> Result<(), TitleGone> {
     let stored = card.organizations();
     let titles = card.property("titles").and_then(Value::as_object);
-    let mut old: Vec<_> = rows(stored, titles).collect();
-    if old.iter().map(|row| &row.shown).eq(new) {
-        return;
+    let old: Vec<_> = rows(owner, stored, titles).collect();
+    let shown = old.iter().map(|row| row.shown.clone()).collect::<Vec<_>>();
+    if unchanged(&shown, new, false) {
+        return Ok(());
     }
-    // The form has no ids. Reserve unchanged rows before matching a title
-    // edit or a rename, so removing a row never shifts the next one's data
-    // onto it. Pair remaining replacements in display order.
-    let mut matches: Vec<_> = new.iter().map(|org| (org, None)).collect();
-    type Same = fn(&ContactOrganization, &ContactOrganization) -> bool;
-    let rules: [Same; 4] = [
-        |a, b| a == b,
-        |a, b| a.name == b.name,
-        |a, b| a.title.is_some() && a.title == b.title,
-        |_, _| true,
-    ];
-    for same in rules {
-        for (org, row) in &mut matches {
-            if row.is_none()
-                && let Some(index) = old.iter().position(|entry| same(org, &entry.shown))
-            {
-                *row = Some(old.remove(index));
-            }
-        }
-    }
+    let pairs = pair(&shown, new);
     let mut orgs = stored.cloned().unwrap_or_default();
     let mut jobs = titles.cloned().unwrap_or_default();
-    for (org, row) in matches {
-        let (id, title_id) = if let Some(row) = row {
-            orgs[row.id]["name"] = json!(org.name);
+    for (org, pair) in new.iter().zip(&pairs) {
+        let (id, title_id) = if let Some(index) = *pair {
+            let row = &old[index];
+            if row.shown.name != org.name {
+                set(&mut orgs[row.id], "name", Some(json!(org.name)));
+                // It files the organization under the old name.
+                set(&mut orgs[row.id], "sortAs", None);
+            }
+            if row.shown.title == org.title {
+                continue;
+            }
+            let observed = org
+                .id
+                .as_ref()
+                .and_then(|id| id.observed(0, &[row.title_id.unwrap_or_default()]));
+            if observed != Some(true) {
+                if org.title.is_some() {
+                    return Err(TitleGone);
+                }
+                // The title the user cleared is gone already.
+                continue;
+            }
             (row.id.to_owned(), row.title_id)
         } else {
             // An orphaned link must not attach itself to a new employer.
-            let id = fresh("o", |id| {
+            let id = unused("o", |id| {
                 orgs.contains_key(id)
                     || jobs
                         .values()
@@ -164,14 +548,12 @@ pub(super) fn patch_organizations(
             (id, None)
         };
         match (title_id, &org.title) {
-            (Some(key), Some(name)) => jobs[key]["name"] = json!(name),
+            (Some(key), Some(name)) => set(&mut jobs[key], "name", Some(json!(name))),
             (Some(key), None) => {
                 jobs.remove(key);
             }
             (None, Some(name)) => {
-                let key = fresh("t", |key| {
-                    jobs.contains_key(key) || titles.is_some_and(|map| map.contains_key(key))
-                });
+                let key = unused("t", |key| jobs.contains_key(key));
                 jobs.insert(
                     key,
                     json!({"@type":"Title","kind":"title","name":name,"organizationId":id}),
@@ -180,7 +562,8 @@ pub(super) fn patch_organizations(
             (None, None) => {}
         }
     }
-    for row in old {
+    let removed = (0..old.len()).filter(|index| !pairs.contains(&Some(*index)));
+    for row in removed.map(|index| &old[index]) {
         orgs.remove(row.id);
         if let Some(key) = row.title_id {
             jobs.remove(key);
@@ -193,11 +576,19 @@ pub(super) fn patch_organizations(
             }
         }
     }
-    write_changes(out, card, "organizations", orgs);
-    write_changes(out, card, "titles", jobs);
+    write_changes(out, card, "organizations", orgs, &[]);
+    write_changes(out, card, "titles", jobs, &[]);
+    Ok(())
 }
 
-fn write_changes(out: &mut ContactCardPatch, card: &JmapContactCard, key: &str, entries: Entries) {
+/// `respelled` are the entries whose every translation is stale.
+fn write_changes(
+    out: &mut ContactCardPatch,
+    card: &JmapContactCard,
+    key: &str,
+    entries: Entries,
+    respelled: &[String],
+) {
     let stored = card.property(key).and_then(Value::as_object);
     if stored.map_or(entries.is_empty(), |old| old == &entries) {
         return;
@@ -207,8 +598,24 @@ fn write_changes(out: &mut ContactCardPatch, card: &JmapContactCard, key: &str, 
     } else {
         Value::Object(entries)
     };
-    // A translation of an edited member is stale, and a path into a removed
-    // entry can invalidate the card. Compose with any earlier rename.
+    let old = card.property(key).unwrap_or(&Value::Null);
+    // A translation of an edited member is stale, and a path that leads
+    // nowhere invalidates them all (RFC 9553 section 1.4.3).
+    let holds = |path: &str| {
+        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+        [old, &new]
+            .into_iter()
+            .all(|value| match value.pointer(parent) {
+                Some(Value::Object(_)) => true,
+                Some(Value::Array(_)) => value.pointer(path).is_some(),
+                _ => false,
+            })
+            && old.pointer(path) == new.pointer(path)
+            && !respelled
+                .iter()
+                .any(|entry| path.split('/').nth(1) == Some(entry))
+    };
+    // Compose with any earlier rename.
     for (language, translations) in card
         .property("localizations")
         .and_then(Value::as_object)
@@ -232,8 +639,7 @@ fn write_changes(out: &mut ContactCardPatch, card: &JmapContactCard, key: &str, 
             if suffix.is_empty() {
                 return false;
             }
-            !suffix.starts_with('/')
-                || card.property(key).and_then(|old| old.pointer(suffix)) == new.pointer(suffix)
+            !suffix.starts_with('/') || holds(suffix)
         });
         if kept.len() != current.len() {
             out.set_property(
@@ -247,4 +653,329 @@ fn write_changes(out: &mut ContactCardPatch, card: &JmapContactCard, key: &str, 
         }
     }
     out.set_property(key, new);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{contact_from_jmap, jmap_patch_from_contact_patch};
+    use super::*;
+    use bifrost_types::{AccountOperation, ContactCard, ContactPatch};
+
+    fn patched(
+        read: &Value,
+        stored: &Value,
+        change: impl Fn(&mut ContactCard),
+    ) -> Result<Value, TitleGone> {
+        let card = |value: &Value| {
+            let mut properties = value.as_object().expect("card").clone();
+            properties.insert("id".to_string(), json!("c1"));
+            JmapContactCard { properties }
+        };
+        let show = |value| {
+            contact_from_jmap("a", card(value), AccountOperation::ContactGet).expect("readable")
+        };
+        let mut form = show(read);
+        change(&mut form);
+        let patch = ContactPatch {
+            emails: Some(form.emails.clone()),
+            phones: Some(form.phones.clone()),
+            organizations: Some(form.organizations.clone()),
+            addresses: Some(form.addresses.clone()),
+            ..ContactPatch::default()
+        };
+        let out = jmap_patch_from_contact_patch("a", &patch, &card(stored))?;
+        Ok(Value::Object(out.properties))
+    }
+
+    /// Edit the card as a form does and return what is written.
+    fn edit(stored: &Value, change: impl Fn(&mut ContactCard)) -> Value {
+        patched(stored, stored, change).expect("no title moved")
+    }
+
+    #[test]
+    fn an_edit_keeps_ids_ranks_and_the_labels_not_shown() {
+        let stored = json!({
+            "phones": {
+                "x": {"number": "1", "features": {"mobile": true, "text": true},
+                    "contexts": {"work": true}, "pref": 3, "vendor": 7},
+                "y": {"number": "2", "label": "Hut", "contexts": {"private": true}, "pref": 3},
+                "z": {"number": "3"},
+                "junk": {"features": {"fax": true}}
+            },
+            "localizations": {"fr": {
+                "phones/y/label": "Hutte", "phones/x/label": "Travail", "phones/z/label": "Trois"
+            }}
+        });
+        assert_eq!(edit(&stored, |_| {}), json!({}));
+        assert_eq!(edit(&stored, |card| card.phones.reverse()), json!({}));
+
+        // junk is not shown, and x, y and z follow in key order.
+        let write = |change: fn(&mut ContactCard)| edit(&stored, change);
+        let mut expected = stored["phones"].clone();
+        expected["z"]["number"] = json!("4");
+        assert_eq!(
+            write(|card| card.phones[2].value = "4".into()),
+            json!({"phones": expected})
+        );
+        for (kind, x) in [
+            (
+                Some("fax"),
+                json!({"features": {"fax": true}, "contexts": {"work": true}}),
+            ),
+            (Some("private"), json!({"contexts": {"private": true}})),
+            (Some("home"), json!({"label": "home"})),
+            (None, json!({})),
+        ] {
+            let mut expected = stored["phones"].clone();
+            expected["x"] = json!({"number": "1", "pref": 3, "vendor": 7});
+            for (member, value) in x.as_object().expect("members") {
+                expected["x"][member] = value.clone();
+            }
+            let out = edit(&stored, |card| {
+                card.phones[0].kind = kind.map(str::to_string);
+            });
+            assert_eq!(out["phones"], expected, "{kind:?}");
+        }
+        // The new primary leads, and the others stay in order.
+        let out = write(|card| {
+            card.phones[0].is_primary = false;
+            card.phones[2].is_primary = true;
+        });
+        let ranks = ["x", "y", "z"].map(|key| out["phones"][key]["pref"].clone());
+        assert_eq!(ranks, [json!(3), json!(3), json!(1)]);
+        // Nothing the user saw as not primary becomes it.
+        let out = write(|card| {
+            card.phones.remove(0);
+        });
+        assert_eq!(
+            out,
+            json!({
+                "phones": {"y": {"number": "2", "label": "Hut", "contexts": {"private": true}},
+                    "z": {"number": "3"}, "junk": {"features": {"fax": true}}},
+                "localizations/fr": {"phones/y/label": "Hutte", "phones/z/label": "Trois"}
+            })
+        );
+    }
+
+    #[test]
+    fn a_new_row_is_a_new_entry() {
+        let stored = json!({"emails": {
+            "e0": {"address": "a@x", "contexts": {"work": true}, "vendor": 1},
+            "e1": {"address": "b@x"}
+        }});
+        let out = edit(&stored, |card| {
+            card.emails[0].id = None;
+            card.emails[0].kind = None;
+        });
+        let emails = out["emails"].as_object().expect("emails");
+        assert_eq!(emails.len(), 2);
+        assert!(!emails.contains_key("e0"));
+        assert_eq!(emails["e1"], json!({"address": "b@x"}));
+        assert!(
+            emails
+                .values()
+                .any(|email| *email == json!({"@type": "EmailAddress", "address": "a@x"}))
+        );
+        // The values exchanged, the entries stay.
+        let out = edit(&stored, |card| {
+            card.emails[0].value = "b@x".into();
+            card.emails[1].value = "a@x".into();
+        });
+        assert_eq!(
+            out,
+            json!({"emails": {
+                "e0": {"address": "b@x", "contexts": {"work": true}, "vendor": 1},
+                "e1": {"address": "a@x"}
+            }})
+        );
+    }
+
+    #[test]
+    fn an_address_edit_touches_the_component_it_is_about() {
+        let part = |kind: &str, value: &str| json!({"kind": kind, "value": value, "phonetic": "p"});
+        let components = [
+            part("number", "12"),
+            part("name", "Main"),
+            part("apartment", "4"),
+            part("locality", "Oslo"),
+            part("country", "Norway"),
+        ];
+        let stored = json!({
+            "addresses": {
+                "a": {"components": components, "isOrdered": true, "defaultSeparator": ", ",
+                    "full": "12 Main 4, Oslo", "coordinates": "geo:1,2", "timeZone": "Europe/Oslo",
+                    "countryCode": "NO", "contexts": {"work": true, "billing": true}},
+                "b": {"coordinates": "geo:3,4", "pref": 2}
+            },
+            "localizations": {"fr": {"addresses/a/phoneticSystem": "x", "addresses/b/full": "y"}}
+        });
+        let kept = json!({"addresses/b/full": "y"});
+        let write = |change: fn(&mut ContactAddress)| {
+            let out = edit(&stored, |card| change(&mut card.addresses[0]));
+            assert_eq!(out["addresses"]["b"], stored["addresses"]["b"]);
+            assert_eq!(out["localizations/fr"], kept);
+            out["addresses"]["a"].clone()
+        };
+        let expect = |edit: &dyn Fn(&mut Value), gone: &[&str]| {
+            let mut address = stored["addresses"]["a"].clone();
+            edit(&mut address);
+            for member in gone {
+                set(&mut address, member, None);
+            }
+            address
+        };
+        let fresh = |kind: &str, value: &str| json!({"kind": kind, "value": value});
+        assert_eq!(
+            write(|address| address.street[0] = "14".into()),
+            expect(
+                &|address| address["components"][0] = fresh("number", "14"),
+                &["full", "coordinates"]
+            )
+        );
+        assert_eq!(
+            write(|address| address.locality = Some("Malmo".into())),
+            expect(
+                &|address| address["components"][3] = fresh("locality", "Malmo"),
+                &["full", "coordinates", "timeZone"]
+            )
+        );
+        assert_eq!(
+            write(|address| address.country = None),
+            expect(
+                &|address| {
+                    address["components"].as_array_mut().expect("array").pop();
+                },
+                &["full", "coordinates", "timeZone", "countryCode"]
+            )
+        );
+        // A line keeps its kind wherever it goes, and one added in the street
+        // is in order there.
+        assert_eq!(
+            write(|address| address.street = ["Main", "12", "4", "Rear"].map(String::from).into()),
+            expect(
+                &|address| {
+                    let [number, name, apartment, locality, country] = components.clone();
+                    let rear = address_component("name", "Rear");
+                    address["components"] =
+                        json!([name, number, apartment, rear, locality, country]);
+                },
+                &["full", "coordinates"]
+            )
+        );
+        // What stays keeps its place among the other parts.
+        let spread = json!({"addresses": {"a": {"isOrdered": true, "components":
+            [part("number", "12"), part("locality", "Oslo"), part("name", "Main")]}}});
+        let out = edit(&spread, |card| {
+            card.addresses[0].street.remove(0);
+        });
+        assert_eq!(
+            out["addresses"]["a"],
+            json!({"isOrdered": true, "components": [part("locality", "Oslo"), part("name", "Main")]})
+        );
+        let out = edit(&spread, |card| card.addresses[0].street.reverse());
+        assert_eq!(out["addresses"]["a"]["isOrdered"], json!(false));
+        let near = json!({"addresses": {"a": {"isOrdered": true, "components": [
+            part("number", "12"), part("name", "Main"), part("locality", "Oslo"),
+            part("apartment", "4")]}}});
+        let out = edit(&near, |card| card.addresses[0].street.swap(0, 1));
+        assert_eq!(
+            out["addresses"]["a"],
+            json!({"isOrdered": true, "components": [
+                part("name", "Main"), part("number", "12"), part("locality", "Oslo"),
+                part("apartment", "4")]})
+        );
+        // The place of a new part is unknown.
+        let added = write(|address| address.region = Some("Viken".into()));
+        assert_eq!(added["components"][5], address_component("region", "Viken"));
+        assert_eq!(added["isOrdered"], json!(false));
+        assert!(added.get("defaultSeparator").is_none());
+        // The label the user set is the only one it has.
+        assert_eq!(
+            edit(&stored, |card| card.addresses[0].kind =
+                Some("private".into()))["addresses"]["a"],
+            expect(
+                &|address| address["contexts"] = json!({"private": true}),
+                &[]
+            )
+        );
+    }
+
+    #[test]
+    fn an_address_cleared_of_all_it_showed_is_removed() {
+        let stored = json!({"addresses": {
+            "a": {"full": "Oslo", "contexts": {"work": true}},
+            "b": {"full": "Bergen"}
+        }});
+        let clear = |card: &mut ContactCard| card.addresses[0].formatted = None;
+        let left = json!({"addresses": {"b": {"full": "Bergen"}}});
+        assert_eq!(edit(&stored, clear), left);
+        // Made again, or against a card that lost it, it does nothing.
+        assert_eq!(patched(&stored, &left, clear).expect("patch"), json!({}));
+    }
+
+    /// An update can be made twice, when only its answer was lost.
+    #[test]
+    fn an_edit_made_again_changes_nothing() {
+        let stored = json!({
+            "emails": {"e": {"address": "a@x"}},
+            "addresses": {"a": {"full": "Main, Oslo", "components": [
+                {"kind": "name", "value": "Main"}, {"kind": "locality", "value": "Oslo"}]}},
+            "organizations": {"o": {"name": "Acme"}},
+            "titles": {"t1": {"name": "Clerk", "organizationId": "o"},
+                "t2": {"name": "Hidden", "organizationId": "o"}}
+        });
+        let change = |card: &mut ContactCard| {
+            card.emails[0].value = "b@x".into();
+            card.addresses[0].locality = Some("Bergen".into());
+            card.organizations[0].title = None;
+        };
+        let mut once = stored.clone();
+        for (key, value) in edit(&stored, change).as_object().expect("patch") {
+            once[key] = value.clone();
+        }
+        assert_eq!(once["titles"].as_object().expect("titles").len(), 1);
+        assert!(once["addresses"]["a"].get("full").is_none());
+        assert_eq!(patched(&stored, &once, change).expect("patch"), json!({}));
+    }
+
+    #[test]
+    fn a_title_another_client_replaced_is_not_overwritten() {
+        let read = json!({
+            "organizations": {"o": {"name": "Acme", "sortAs": "acme"}},
+            "titles": {"t1": {"name": "Clerk", "organizationId": "o"}}
+        });
+        let mut stored = read.clone();
+        stored["titles"] = json!({"t2": {"name": "Manager", "organizationId": "o"}});
+        assert!(
+            patched(&read, &stored, |card| {
+                card.organizations[0].title = Some("Head clerk".into());
+            })
+            .is_err()
+        );
+        assert_eq!(
+            patched(&read, &stored, |card| {
+                card.organizations[0].name = "Globex".into();
+                card.organizations[0].title = None;
+            })
+            .expect("patch"),
+            json!({"organizations": {"o": {"name": "Globex"}}})
+        );
+    }
+
+    #[test]
+    fn a_blind_list_replaces_addresses_nobody_was_shown() {
+        let stored = json!({
+            "id": "c1",
+            "addresses": {"a": {"components": [{"kind": "district", "value": "x"}]}}
+        });
+        let card = JmapContactCard {
+            properties: stored.as_object().expect("card").clone(),
+        };
+        let patch = ContactPatch {
+            addresses: Some(Vec::new()),
+            ..ContactPatch::default()
+        };
+        let out = jmap_patch_from_contact_patch("a", &patch, &card).expect("patch");
+        assert_eq!(Value::Object(out.properties), json!({"addresses": null}));
+    }
 }

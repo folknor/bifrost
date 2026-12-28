@@ -160,15 +160,31 @@ showed, so another entry can appear on the next read.
   leaves logos and sounds alone.
 - `notes` selects the first note with string text.
 - Each named organization shows the first linked title with a string name.
-  The shared form has no entry ids. The writer matches exact rows first,
-  then equal organization names, then matching titles when present. It
-  pairs remaining rows in order. Removing an organization removes its
-  displayed title and unlinks any other titles from it. Unlinked titles
-  stay on the card.
-- Translations of edited or removed values go with the old values. Other
+  Its row names the organization and that title. If another title is shown
+  by the time of the write, a new title is a `ConcurrencyConflict` and a
+  cleared one does nothing. A renamed organization loses `sortAs`. Removing
+  an organization removes its displayed title and unlinks any other titles
+  from it. Unlinked titles stay on the card.
+- Emails, phones, addresses and organizations follow the shared rule
+  ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)).
+  An entry keeps its map key and its members. A new one gets a random key,
+  because a row names its entry by account, card and key.
+- An email or phone shows its `label`, else its first feature, else its first
+  context. A new label of the same sort takes the place of all of that sort
+  and leaves the other sorts: a work mobile that becomes a fax is still at
+  work. A label of another sort, or none, replaces them all, because one the
+  user never saw could contradict it.
+- A street line keeps its component kind, and a new one has kind `name`. A
+  changed component loses its `phonetic`. When a component is added whose
+  place isn't known, `isOrdered` becomes false.
+- An address cleared of everything it showed is removed unless its
+  coordinates, country code or time zone remain. A new address without any
+  part is refused before I/O (`FieldConstraint::Empty`), since RFC 9553
+  has no such address.
+- A list sent for a card whose addresses the reader refuses replaces them all.
+- Translations of edited or removed values go with the old values, and so do
+  all those of an address changed in more than its preference. Other
   translation paths stay.
-- A changed email, phone or postal list replaces that entire list. Only
-  the fields and ranks the shared model represents survive a replacement.
 
 ### Renaming a contact
 

@@ -119,6 +119,7 @@ pub use container::{
 };
 
 // Address book and contact-card primitives.
+pub use contact::entries::ContactEntryId;
 pub use contact::{
     AddressBook, AddressBookId, ContactAddress, ContactCard, ContactCorpus, ContactCreate,
     ContactEmail, ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto,

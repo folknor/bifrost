@@ -49,6 +49,24 @@ back to the output-only `formattedType` when People returns the literal
 `custom` type with a nonempty label. Preferred values are written as
 `metadata.sourcePrimary`; readers use the merged `metadata.primary`.
 
+`updateContact` replaces a whole array, so `account/contacts/entries.rs` sends
+back each entry with the members the shared row doesn't show, such as an
+email's `displayName` or a job's department and dates. The shared rule decides
+which entry a row edits
+([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)). An
+unchanged list leaves both the body and `updatePersonFields`. In addition:
+
+- **Profile entries** (a `metadata.source` that isn't `CONTACT`) are read-only
+  and never sent, since People documents that it doesn't modify non-contact
+  data. Removing one leaves it.
+- **The contact's own preference** can be hidden behind a profile's. It stays
+  until the user picks another entry, and then only that one has it.
+- **A renamed organization** loses `phoneticName`, `symbol` and `domain`.
+- **An edited address** loses `countryCode` with its country, `poBox` with its
+  locality, and `extendedAddress` with a street that shares no word with the
+  old one. The user isn't shown the last two as parts, so they stay beside a
+  correction.
+
 People merges the names of every source into one array without a promised
 order, so `account/contacts/name.rs` picks one for reads and writes alike. A
 card shows the contact's own name (a `CONTACT` source, or no source), since a

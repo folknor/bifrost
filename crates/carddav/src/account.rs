@@ -3599,16 +3599,19 @@ mod tests {
             corpus: ContactCorpus::Main,
             display_name: Some("Ada Lovelace".to_string()),
             emails: vec![bifrost_types::ContactEmail {
+                id: None,
                 value: "ada@example.test".to_string(),
                 kind: None,
                 is_primary: true,
             }],
             phones: Vec::new(),
             organizations: vec![bifrost_types::ContactOrganization {
+                id: None,
                 name: "Analytical Engines".to_string(),
                 title: Some("Programmer".to_string()),
             }],
             addresses: vec![bifrost_types::ContactAddress {
+                id: None,
                 kind: Some("work".to_string()),
                 formatted: None,
                 street: vec!["1 Analytical Way".to_string()],

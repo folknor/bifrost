@@ -335,6 +335,7 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
             .iter()
             .filter(|entry| entry.name == "Entry" && !entry.text.trim().is_empty())
             .map(|entry| ContactPhone {
+                id: None,
                 value: entry.text.clone(),
                 kind: entry.key.clone(),
                 is_primary: false,
@@ -345,6 +346,7 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
             .or_else(|| node.value("JobTitle").map(|_| String::new()))
             .map(|name| {
                 vec![ContactOrganization {
+                    id: None,
                     name,
                     title: node.value("JobTitle"),
                 }]
@@ -354,6 +356,7 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
             .iter()
             .filter(|entry| entry.name == "Entry")
             .map(|entry| ContactAddress {
+                id: None,
                 kind: entry.key.clone(),
                 formatted: None,
                 street: entry
@@ -395,6 +398,7 @@ fn contact_emails(entries: &[Node]) -> Vec<ContactEmail> {
                 return None;
             }
             Some(ContactEmail {
+                id: None,
                 value: value.to_string(),
                 kind: entry.key.clone(),
                 is_primary: false,

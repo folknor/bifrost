@@ -100,7 +100,7 @@ pub(crate) struct Name {
     pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EmailAddress {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,9 +112,13 @@ pub(crate) struct EmailAddress {
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,
+    /// What the shared contact does not show, kept because an update replaces
+    /// the whole array.
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PhoneNumber {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -126,9 +130,13 @@ pub(crate) struct PhoneNumber {
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,
+    /// What the shared contact does not show, kept because an update replaces
+    /// the whole array.
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PeopleAddress {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -150,29 +158,40 @@ pub(crate) struct PeopleAddress {
     pub(crate) formatted_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<FieldMetadata>,
+    /// What the shared contact does not show, kept because an update replaces
+    /// the whole array.
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FieldMetadata {
     #[serde(default, skip_serializing)]
     pub(crate) primary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) source_primary: Option<bool>,
+    /// The contact or the profile the entry comes from. Read only.
+    #[serde(default, skip_serializing)]
+    pub(crate) source: Option<Value>,
 }
 
 impl FieldMetadata {
     // A contact write sets the preference on its source. People computes the
     // merged primary field across all sources when it returns the person.
     pub(crate) fn for_preference(primary: bool) -> Option<Self> {
-        primary.then_some(Self {
-            primary: None,
+        primary.then(|| Self {
             source_primary: Some(true),
+            ..Self::default()
         })
+    }
+
+    pub(crate) fn source_member(&self, member: &str) -> Option<&str> {
+        self.source.as_ref()?.get(member)?.as_str()
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Organization {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -181,6 +200,12 @@ pub(crate) struct Organization {
     pub(crate) title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) department: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metadata: Option<FieldMetadata>,
+    /// What the shared contact does not show, kept because an update replaces
+    /// the whole array.
+    #[serde(flatten)]
+    pub(crate) extra: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

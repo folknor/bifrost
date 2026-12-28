@@ -26,7 +26,7 @@ Each page owns its contracts; the others link to it:
   draft edits.
 - [calendar.md](types/calendar.md): event times, the range window and row
   guard, recurrence rules, edits and occurrence keys, and calendar rights.
-- [contact.md](types/contact.md): what a new display name does to a contact's
+- [contact.md](types/contact.md): what an edit does to a contact's lists, and a new display name to its
   structured name.
 
 ## File map
@@ -64,6 +64,7 @@ filter.rs           server-filter model
 settings.rs         identities, vacation, quota
 contact.rs          contacts and address books
 contact/name.rs     the display name rule every contact provider shares
+contact/entries.rs  which stored entry a submitted contact row edits
 directory.rs        directory search and groups
 calendar.rs         calendars and events
 cloud.rs            hosted attachment vocabulary

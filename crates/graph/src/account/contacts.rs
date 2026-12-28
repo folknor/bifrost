@@ -1830,6 +1830,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
         .into_iter()
         .filter(|value| !value.is_empty())
         .map(|value| ContactPhone {
+            id: None,
             value,
             kind: Some("business".to_string()),
             is_primary: false,
@@ -1842,6 +1843,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
             .into_iter()
             .filter(|value| !value.is_empty())
             .map(|value| ContactPhone {
+                id: None,
                 value,
                 kind: Some("home".to_string()),
                 is_primary: false,
@@ -1849,6 +1851,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
     );
     if let Some(mobile) = contact.mobile_phone.filter(|value| !value.is_empty()) {
         phones.push(ContactPhone {
+            id: None,
             value: mobile,
             kind: Some("mobile".to_string()),
             // Graph has no primary flag on any phone, so none is claimed:
@@ -1884,6 +1887,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
             .into_iter()
             .filter_map(|email| {
                 Some(ContactEmail {
+                    id: None,
                     value: email.address?,
                     // ACCEPTED CONFLATION. `ContactEmail.kind` is a type
                     // label ("work", "home"); Graph's `emailAddress.name`
@@ -1909,6 +1913,7 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
         organizations: match (contact.company_name, contact.job_title) {
             (None, None) => Vec::new(),
             (name, title) => vec![ContactOrganization {
+                id: None,
                 name: name.unwrap_or_default(),
                 title,
             }],
@@ -2262,6 +2267,7 @@ fn graph_addresses(contact: &GraphContact) -> Vec<ContactAddress> {
     .filter_map(|(kind, address)| {
         let address = address?;
         Some(ContactAddress {
+            id: None,
             kind: Some(kind.to_string()),
             formatted: None,
             street: address
@@ -2947,6 +2953,7 @@ mod tests {
 
     fn phone(value: &str, kind: Option<&str>, is_primary: bool) -> ContactPhone {
         ContactPhone {
+            id: None,
             value: value.into(),
             kind: kind.map(str::to_string),
             is_primary,
@@ -2955,6 +2962,7 @@ mod tests {
 
     fn address(kind: Option<&str>, formatted: Option<&str>) -> ContactAddress {
         ContactAddress {
+            id: None,
             kind: kind.map(str::to_string),
             formatted: formatted.map(str::to_string),
             street: vec!["1 Example St".into()],
@@ -2968,6 +2976,7 @@ mod tests {
 
     fn org(name: &str) -> ContactOrganization {
         ContactOrganization {
+            id: None,
             name: name.into(),
             title: None,
         }
@@ -2983,6 +2992,7 @@ mod tests {
             account,
             ContactCreate {
                 emails: vec![ContactEmail {
+                    id: None,
                     value: "ada@example.test".into(),
                     kind: None,
                     is_primary: true,
@@ -4383,17 +4393,20 @@ mod tests {
         let payload = graph_contact_from_create(&ContactCreate {
             display_name: Some("Ada".to_string()),
             emails: vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".to_string(),
                 kind: Some("work".to_string()),
                 is_primary: false,
             }],
             phones: vec![
                 ContactPhone {
+                    id: None,
                     value: "+456".to_string(),
                     kind: Some("mobile".to_string()),
                     is_primary: false,
                 },
                 ContactPhone {
+                    id: None,
                     value: "+123".to_string(),
                     kind: Some("home".to_string()),
                     is_primary: false,
@@ -4401,6 +4414,7 @@ mod tests {
             ],
             notes: Some("notes".to_string()),
             addresses: vec![ContactAddress {
+                id: None,
                 kind: Some("work".to_string()),
                 formatted: None,
                 street: vec!["1 Analytical Way".to_string()],
@@ -4472,11 +4486,13 @@ mod tests {
     fn graph_contact_patch_replaces_collections_and_clears_empty_buckets() {
         let body = graph_contact_from_patch(&ContactPatch {
             emails: Some(vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".to_string(),
                 kind: Some("work".to_string()),
                 is_primary: false,
             }]),
             phones: Some(vec![ContactPhone {
+                id: None,
                 value: "+123".to_string(),
                 kind: Some("home".to_string()),
                 is_primary: false,

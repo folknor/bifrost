@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AddressBook, AddressBookId, ContactCard,
-    ContactCorpus, ContactCreate, ContactEmail, ContactId, ContactOrganization, ContactPatch,
-    ContactPhone, ContactProvenance, ContactSearchRequest, ContactUpdated, DirectoryCard, Page,
-    ProtocolKind,
+    ContactCorpus, ContactCreate, ContactId, ContactPatch, ContactProvenance, ContactSearchRequest,
+    ContactUpdated, DirectoryCard, Page, ProtocolKind,
 };
 use serde_json::Value;
 
+mod entries;
 mod name;
 
 use crate::client::GmailClient;
@@ -329,12 +329,11 @@ pub(crate) fn update(
             ));
         }
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
-        let names_written = apply_patch_to_person(&mut person, &patch);
-        update_fields = update_fields_for_patch(&patch, names_written);
+        update_fields = apply_patch_to_person(&mut person, &patch);
         let fields_updated = !update_fields.is_empty();
-        // The name sent back unchanged can be the whole patch. The read then
+        // Fields sent back unchanged can be the whole patch. The read then
         // answers the caller's version, and nothing asks for a writable
-        // contact: a photo beside it is saved as it is without the name.
+        // contact: a photo beside them is saved as it is without them.
         if !fields_updated
             && let Some(expected) = &expected
             && require_person_etag(&person)? != *expected
@@ -1063,58 +1062,15 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
         version,
         provenance: ContactProvenance {
             provider: ProtocolKind::Gmail,
-            native,
+            native: native.clone(),
             address_book_native: Some(book_id.to_string()),
         },
         corpus,
         display_name,
-        emails: person
-            .email_addresses
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|email| {
-                Some(ContactEmail {
-                    value: email.value?,
-                    kind: people_kind(email.kind, email.formatted_type),
-                    is_primary: email
-                        .metadata
-                        .and_then(|meta| meta.primary)
-                        .unwrap_or(false),
-                })
-            })
-            .collect(),
-        phones: person
-            .phone_numbers
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|phone| {
-                Some(ContactPhone {
-                    value: phone.value?,
-                    kind: people_kind(phone.kind, phone.formatted_type),
-                    is_primary: phone
-                        .metadata
-                        .and_then(|meta| meta.primary)
-                        .unwrap_or(false),
-                })
-            })
-            .collect(),
-        organizations: person
-            .organizations
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|org| {
-                Some(ContactOrganization {
-                    name: org.name?,
-                    title: org.title,
-                })
-            })
-            .collect(),
-        addresses: person
-            .addresses
-            .unwrap_or_default()
-            .into_iter()
-            .map(address_from_people)
-            .collect(),
+        emails: entries::shown(&native, person.email_addresses.as_deref()),
+        phones: entries::shown(&native, person.phone_numbers.as_deref()),
+        organizations: entries::shown(&native, person.organizations.as_deref()),
+        addresses: entries::shown(&native, person.addresses.as_deref()),
         notes: person
             .biographies
             .unwrap_or_default()
@@ -1168,24 +1124,10 @@ fn person_from_create(contact: &ContactCreate) -> Person {
             .as_deref()
             .and_then(name::whole)
             .map(|name| vec![name]),
-        email_addresses: non_empty(contact.emails.iter().map(|email| EmailAddress {
-            value: Some(email.value.clone()),
-            kind: email.kind.clone(),
-            formatted_type: None,
-            metadata: FieldMetadata::for_preference(email.is_primary),
-        })),
-        phone_numbers: non_empty(contact.phones.iter().map(|phone| PhoneNumber {
-            value: Some(phone.value.clone()),
-            kind: phone.kind.clone(),
-            formatted_type: None,
-            metadata: FieldMetadata::for_preference(phone.is_primary),
-        })),
-        organizations: non_empty(contact.organizations.iter().map(|org| Organization {
-            name: Some(org.name.clone()),
-            title: org.title.clone(),
-            department: None,
-        })),
-        addresses: non_empty(contact.addresses.iter().map(address_to_people)),
+        email_addresses: entries::created(&contact.emails),
+        phone_numbers: entries::created(&contact.phones),
+        organizations: entries::created(&contact.organizations),
+        addresses: entries::created(&contact.addresses),
         photos: None,
         biographies: contact.notes.as_ref().map(|notes| {
             vec![Biography {
@@ -1202,10 +1144,12 @@ fn person_from_create(contact: &ContactCreate) -> Person {
     }
 }
 
-/// Whether the patch changes the name, and so whether `names` is written.
-/// Every other body goes without the names read: they can be several, and
-/// People takes one.
-fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> bool {
+/// Apply the patch and answer the fields it changes, as `updatePersonFields`
+/// names them. A form sends every field back, and one written without a change
+/// costs the contact what the shared form does not show.
+/// Every body of an unchanged name goes without the names read: they can be
+/// several, and People takes one.
+fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
     let mut names_written = false;
     let names = person.names.take();
     if let Some(display_name) = &patch.display_name {
@@ -1216,32 +1160,15 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> bool {
             name::NamePatch::Set(name) => (Some(vec![*name]), true),
         };
     }
-    if let Some(emails) = &patch.emails {
-        person.email_addresses = non_empty(emails.iter().map(|email| EmailAddress {
-            value: Some(email.value.clone()),
-            kind: email.kind.clone(),
-            formatted_type: None,
-            metadata: FieldMetadata::for_preference(email.is_primary),
-        }));
-    }
-    if let Some(phones) = &patch.phones {
-        person.phone_numbers = non_empty(phones.iter().map(|phone| PhoneNumber {
-            value: Some(phone.value.clone()),
-            kind: phone.kind.clone(),
-            formatted_type: None,
-            metadata: FieldMetadata::for_preference(phone.is_primary),
-        }));
-    }
-    if let Some(organizations) = &patch.organizations {
-        person.organizations = non_empty(organizations.iter().map(|org| Organization {
-            name: Some(org.name.clone()),
-            title: org.title.clone(),
-            department: None,
-        }));
-    }
-    if let Some(addresses) = &patch.addresses {
-        person.addresses = non_empty(addresses.iter().map(address_to_people));
-    }
+    let owner = person.resource_name.clone().unwrap_or_default();
+    let emails = entries::patch(&owner, &mut person.email_addresses, patch.emails.as_deref());
+    let phones = entries::patch(&owner, &mut person.phone_numbers, patch.phones.as_deref());
+    let organizations = entries::patch(
+        &owner,
+        &mut person.organizations,
+        patch.organizations.as_deref(),
+    );
+    let addresses = entries::patch(&owner, &mut person.addresses, patch.addresses.as_deref());
     if let Some(notes) = &patch.notes {
         person.biographies = notes.as_ref().map(|notes| {
             vec![Biography {
@@ -1249,7 +1176,31 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> bool {
             }]
         });
     }
-    names_written
+    // What is not written stays out of the body: it holds a linked profile's
+    // entries as well.
+    if !emails {
+        person.email_addresses = None;
+    }
+    if !phones {
+        person.phone_numbers = None;
+    }
+    if !organizations {
+        person.organizations = None;
+    }
+    if !addresses {
+        person.addresses = None;
+    }
+    if patch.notes.is_none() {
+        person.biographies = None;
+    }
+    field_mask([
+        names_written,
+        emails,
+        phones,
+        organizations,
+        addresses,
+        patch.notes.is_some(),
+    ])
 }
 
 // Person and Source expose distinct ETags. A unique CONTACT source token is
@@ -1322,32 +1273,38 @@ fn require_merged_person_etag(person: &Person) -> Result<(), AccountError> {
     })
 }
 
+/// The fields a patch asks for, before the read tells which of them change.
+fn update_fields_for_patch(patch: &ContactPatch, names: bool) -> String {
+    field_mask([
+        names,
+        patch.emails.is_some(),
+        patch.phones.is_some(),
+        patch.organizations.is_some(),
+        patch.addresses.is_some(),
+        patch.notes.is_some(),
+    ])
+}
+
 // COUPLING: every field named here must also be carried by the `Person` DTO,
 // because `update` re-serializes the fetched `Person` as the PATCH body and
 // relies on this mask to fence off the unmodeled People fields the DTO
 // dropped. Naming a field here that the body does not carry would clear it
-// server-side.
-fn update_fields_for_patch(patch: &ContactPatch, names: bool) -> String {
-    let mut fields = Vec::new();
-    if names {
-        fields.push("names");
-    }
-    if patch.emails.is_some() {
-        fields.push("emailAddresses");
-    }
-    if patch.phones.is_some() {
-        fields.push("phoneNumbers");
-    }
-    if patch.organizations.is_some() {
-        fields.push("organizations");
-    }
-    if patch.addresses.is_some() {
-        fields.push("addresses");
-    }
-    if patch.notes.is_some() {
-        fields.push("biographies");
-    }
-    fields.join(",")
+// server-side. People replaces a named array whole, so the DTO of its entries
+// has to carry every member as well (`extra`).
+fn field_mask(written: [bool; 6]) -> String {
+    [
+        "names",
+        "emailAddresses",
+        "phoneNumbers",
+        "organizations",
+        "addresses",
+        "biographies",
+    ]
+    .into_iter()
+    .zip(written)
+    .filter_map(|(field, written)| written.then_some(field))
+    .collect::<Vec<_>>()
+    .join(",")
 }
 
 // Preserve stored labels verbatim and accept responses that expose a custom
@@ -1356,39 +1313,6 @@ fn people_kind(kind: Option<String>, formatted_type: Option<String>) -> Option<S
     match (kind.as_deref(), formatted_type) {
         (Some("custom"), Some(label)) if !label.is_empty() => Some(label),
         _ => kind,
-    }
-}
-
-fn address_from_people(address: PeopleAddress) -> bifrost_types::ContactAddress {
-    bifrost_types::ContactAddress {
-        kind: people_kind(address.kind, address.formatted_type),
-        formatted: address.formatted_value,
-        street: address
-            .street_address
-            .map(|street| street.lines().map(ToString::to_string).collect())
-            .unwrap_or_default(),
-        locality: address.city,
-        region: address.region,
-        postal_code: address.postal_code,
-        country: address.country,
-        is_primary: address
-            .metadata
-            .and_then(|meta| meta.primary)
-            .unwrap_or(false),
-    }
-}
-
-fn address_to_people(address: &bifrost_types::ContactAddress) -> PeopleAddress {
-    PeopleAddress {
-        formatted_value: address.formatted.clone(),
-        street_address: (!address.street.is_empty()).then(|| address.street.join("\n")),
-        city: address.locality.clone(),
-        region: address.region.clone(),
-        postal_code: address.postal_code.clone(),
-        country: address.country.clone(),
-        kind: address.kind.clone(),
-        formatted_type: None,
-        metadata: FieldMetadata::for_preference(address.is_primary),
     }
 }
 
@@ -1439,7 +1363,7 @@ fn local_error_with_field(
 mod tests {
     use bifrost_net::test_support::{Canned, ScriptedDispatch};
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource};
-    use bifrost_types::{AccessErrorKind, AccountErrorKind};
+    use bifrost_types::{AccessErrorKind, AccountErrorKind, ContactEmail, ContactPhone};
     use bytes::Bytes;
     use http::StatusCode;
 
@@ -1996,13 +1920,16 @@ mod tests {
                     metadata: Some(FieldMetadata {
                         primary: Some(true),
                         source_primary: None,
+                        ..FieldMetadata::default()
                     }),
+                    ..EmailAddress::default()
                 },
                 EmailAddress {
                     value: Some("lab@example.test".to_string()),
                     kind: Some("custom".to_string()),
                     formatted_type: Some("lab".to_string()),
                     metadata: None,
+                    ..EmailAddress::default()
                 },
             ]),
             phone_numbers: Some(vec![PhoneNumber {
@@ -2010,11 +1937,13 @@ mod tests {
                 kind: Some("mobile".to_string()),
                 formatted_type: Some("Mobile".to_string()),
                 metadata: None,
+                ..PhoneNumber::default()
             }]),
             organizations: Some(vec![Organization {
                 name: Some("Analytical Engines".to_string()),
                 title: Some("Programmer".to_string()),
                 department: None,
+                ..Organization::default()
             }]),
             addresses: Some(vec![PeopleAddress {
                 formatted_value: Some("1 Example St, London".to_string()),
@@ -2028,7 +1957,9 @@ mod tests {
                 metadata: Some(FieldMetadata {
                     primary: Some(true),
                     source_primary: None,
+                    ..FieldMetadata::default()
                 }),
+                ..PeopleAddress::default()
             }]),
             photos: Some(vec![Photo {
                 url: Some("https://example.test/a.jpg".to_string()),
@@ -2073,11 +2004,13 @@ mod tests {
         let payload = person_from_create(&ContactCreate {
             display_name: Some("Ada".to_string()),
             emails: vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".to_string(),
                 kind: Some("home".to_string()),
                 is_primary: true,
             }],
             addresses: vec![bifrost_types::ContactAddress {
+                id: None,
                 kind: Some("work".to_string()),
                 formatted: None,
                 street: vec!["1 Analytical Way".to_string()],
@@ -2112,16 +2045,19 @@ mod tests {
     fn contact_writes_serialize_source_primary_for_each_preferred_field() {
         let contact = ContactCreate {
             emails: vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".into(),
                 kind: None,
                 is_primary: true,
             }],
             phones: vec![ContactPhone {
+                id: None,
                 value: "+123".into(),
                 kind: None,
                 is_primary: true,
             }],
             addresses: vec![bifrost_types::ContactAddress {
+                id: None,
                 kind: None,
                 formatted: None,
                 street: vec!["1 Analytical Way".into()],
@@ -2160,16 +2096,19 @@ mod tests {
     fn contact_writes_serialize_custom_labels_as_type() {
         let contact = ContactCreate {
             emails: vec![ContactEmail {
+                id: None,
                 value: "ada@example.test".into(),
                 kind: Some("Research Lab".into()),
                 is_primary: false,
             }],
             phones: vec![ContactPhone {
+                id: None,
                 value: "+123".into(),
                 kind: Some("Radio".into()),
                 is_primary: false,
             }],
             addresses: vec![bifrost_types::ContactAddress {
+                id: None,
                 kind: Some("Field Office".into()),
                 formatted: None,
                 street: vec!["1 Analytical Way".into()],
@@ -2295,6 +2234,40 @@ mod tests {
     }
 
     #[test]
+    fn only_the_lists_that_change_are_written() {
+        let mut person: Person = serde_json::from_value(serde_json::json!({
+            "resourceName": "people/c1",
+            "emailAddresses": [{"value": "a@x", "displayName": "Accounts"}],
+            "phoneNumbers": [{"value": "1", "canonicalForm": "+1"}],
+            "organizations": [{"name": "Acme", "department": "Payroll"}],
+            "addresses": [{"formattedValue": "Oslo", "poBox": "1"}]
+        }))
+        .expect("person");
+        let mut card = contact_from_person(person.clone(), ContactCorpus::Main);
+        let patch = |card: &ContactCard| ContactPatch {
+            emails: Some(card.emails.clone()),
+            phones: Some(card.phones.clone()),
+            organizations: Some(card.organizations.clone()),
+            addresses: Some(card.addresses.clone()),
+            ..ContactPatch::default()
+        };
+        assert_eq!(
+            apply_patch_to_person(&mut person.clone(), &patch(&card)),
+            ""
+        );
+        card.phones[0].value = "2".to_string();
+        assert_eq!(
+            apply_patch_to_person(&mut person, &patch(&card)),
+            "phoneNumbers"
+        );
+        let body = serde_json::to_value(&person).expect("body");
+        assert_eq!(
+            body,
+            serde_json::json!({"resourceName": "people/c1", "phoneNumbers": [{"value": "2"}]})
+        );
+    }
+
+    #[test]
     fn a_blank_name_creates_a_contact_without_one() {
         for blank in ["", " "] {
             let payload = person_from_create(&ContactCreate {
@@ -2397,6 +2370,7 @@ mod tests {
             metadata: primary.map(|primary| FieldMetadata {
                 primary: Some(primary),
                 source_primary: None,
+                ..FieldMetadata::default()
             }),
         }
     }
@@ -3056,12 +3030,14 @@ mod tests {
                     kind: None,
                     formatted_type: None,
                     metadata: None,
+                    ..EmailAddress::default()
                 },
                 EmailAddress {
                     value: Some("ada.alt@example.com".to_string()),
                     kind: None,
                     formatted_type: None,
                     metadata: None,
+                    ..EmailAddress::default()
                 },
             ]),
             phone_numbers: Some(vec![PhoneNumber {
@@ -3069,11 +3045,13 @@ mod tests {
                 kind: None,
                 formatted_type: None,
                 metadata: None,
+                ..PhoneNumber::default()
             }]),
             organizations: Some(vec![Organization {
                 name: Some("Analytical Engines".to_string()),
                 title: Some("Programmer".to_string()),
                 department: Some("Research".to_string()),
+                ..Organization::default()
             }]),
             ..Person::default()
         };

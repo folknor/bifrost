@@ -157,6 +157,26 @@ runtime. Internal work stays in the git history.
 - A name of only spaces counts as no name.
 - `bifrost_types::contact::name` is the rule itself, for your own provider.
 
+### bifrost-types and every contact provider
+
+- `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
+  gain `id`. To edit a contact, keep the `id` of each row you read, and use
+  `None` for a row you add. A row without one is a new entry, so a cached
+  contact needs its ids stored (`ContactEntryId::as_str`) or a fresh read
+  before you edit a list.
+- Editing a contact's emails, phones, addresses or Google organizations keeps
+  what the shared contact doesn't show: other labels and ranks, address parts,
+  a Google department or job dates, and labels set in Apple's clients, which
+  could also move to another entry. Unchanged lists are left alone.
+- Changing part of an address drops a `formatted` text sent back unchanged,
+  which described the old one.
+- `ContactEntryId::is_read_only` marks a row from a linked Google profile or a
+  derived vCard line. Removing it has no effect, so lock it in your form.
+  Google profile entries are no longer copied into the contact.
+- A JMAP address with no part at all is refused with the new
+  `FieldConstraint::Empty`.
+- `bifrost_types::contact::entries` holds the rules, for your own provider.
+
 ### bifrost-google
 
 - A contact shows the name you saved for it, not one from the person's Google

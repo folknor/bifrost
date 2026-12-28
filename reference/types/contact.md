@@ -1,8 +1,9 @@
 # Contacts
 
-This page covers how a display name edit treats a structured name. The
-contact types are in `crates/types/src/contact.rs`, and the rule is in
-`contact/name.rs`.
+This page covers how an edit treats what a contact stores beyond the shared
+fields: the parts of its name, and the entries of its lists. The contact types
+are in `crates/types/src/contact.rs`, and the rules are in `contact/name.rs`
+and `contact/entries.rs`.
 
 ## Renaming a contact
 
@@ -48,3 +49,59 @@ A provider that states the order and separators of a name passes them as
 separators instead of between words, so "Jean-Pierre" and a name written without
 spaces divide where the server says. If more than one part could have changed,
 the name is written undivided. Text of an unknown kind is never edited.
+
+## Editing a list
+
+An email, phone, address or organization row shows less than the server holds:
+one label where there can be several, and nothing of a client's own label, a
+department or a country code. An Outlook user who corrects a number expects the
+rest of it to stay. One who deletes a number and adds another expects nothing
+of the old one on the new. Both send the same visible rows, so a read gives
+each row an `id`.
+
+| Row in the patch | Meaning |
+|---|---|
+| `id` as read | Edit that entry and keep what the row doesn't show |
+| `id: None` | A new entry |
+| Missing | The entry is removed |
+
+To edit a contact, change the rows a read returned and send the whole list
+back. Rows built without ids are all new, so the entries they replace lose
+their hidden details. `ContactCreate` ignores ids.
+
+JMAP, Google and the CardDAV email, phone and address lists use the ids. Graph
+rows and CardDAV organizations have none. The shared rules, for every provider
+that has them:
+
+- **An unchanged list writes nothing.** JMAP and Google keep no order, so the
+  order alone is no change there. Equal rows whose ids changed places are an
+  edit. A list without a single id that equals the one shown is unchanged too,
+  so a caller that drops the ids doesn't lose details by echoing a form.
+- **An id that names nothing** belongs to an entry whose text changed since the
+  read, by another client or by this update made before. The row takes the
+  entry that shows the same value, if exactly one does and no id claims it.
+  Otherwise it is a new entry. It is never matched by label or position.
+  `expected_version` is what detects a stale edit.
+- **Two rows with one id**: the one that still shows the entry edits it, and
+  the other is new.
+- **Entries the reader skips**, such as an email without an address, stay.
+- **Read-only entries** (`ContactEntryId::is_read_only`) are shown but not the
+  contact's to change: one from a linked Google profile, or a vCard line marked
+  `DERIVED`. A list without one leaves it, and a changed one is stored as an
+  entry of the contact beside it. A form can lock the row.
+
+What an edit does to the details of its entry:
+
+- **Preference.** Ranks the user wasn't shown stay while they read as the
+  submitted flags. A new primary gets rank 1 and the others follow in their
+  order. Without a primary there are no ranks, because any rank reads as one.
+- **Address parts.** What describes a changed part goes with it: coordinates
+  with any part, the time zone with the locality, region or country, and the
+  country code with the country.
+- **Formatted address.** A `formatted` text sent back as read beside changed
+  parts is the rendering of the old ones, so it is dropped. The id carries what
+  the read showed, so the answer is the same when the update is repeated.
+- **Street lines** keep the kind of part they were (`pair_lines`). This is best
+  effort, because the shared street is plain lines. Lines match in order, then
+  in any order, and one line in the place of one other is a correction of it.
+  Any other line has no known kind.
