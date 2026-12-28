@@ -485,6 +485,7 @@ pub(super) async fn trash_container_id(
     account: &GraphAccount,
     owner: Option<&str>,
     scope: ErrorScope,
+    operation: AccountOperation,
 ) -> Result<ContainerId, AccountError> {
     if let Some(native) = account.mailboxes.cached_trash(owner).await {
         return Ok(ContainerId(crate::account::foreign::qualify_with_owner(
@@ -494,7 +495,7 @@ pub(super) async fn trash_container_id(
     let client = account.mailboxes.client_for_owner(owner).map_err(|error| {
         into_account_error(
             error,
-            GraphErrorContext::graph(AccountOperation::BulkMove).with_scope(scope.clone()),
+            GraphErrorContext::graph(operation).with_scope(scope.clone()),
         )
     })?;
     let path = format!(
@@ -507,7 +508,7 @@ pub(super) async fn trash_container_id(
         .map_err(|error| {
             into_account_error(
                 error,
-                GraphErrorContext::graph(AccountOperation::BulkMove).with_scope(scope.clone()),
+                GraphErrorContext::graph(operation).with_scope(scope.clone()),
             )
         })?;
     let native = folder
@@ -516,7 +517,7 @@ pub(super) async fn trash_container_id(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| {
             pim_protocol_error(
-                AccountOperation::BulkMove,
+                operation,
                 Some(scope),
                 // The lookup was answered; the moves it precedes were never sent.
                 super::common::write_unsent(),

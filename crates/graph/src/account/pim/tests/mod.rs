@@ -6,6 +6,7 @@ mod drafts;
 mod hydrate;
 mod messages;
 mod replay;
+mod scheduled;
 mod search;
 mod send;
 mod threads;

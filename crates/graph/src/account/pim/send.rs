@@ -1,5 +1,6 @@
-//! Send and scheduled send: the submit doors, send-as stamping, and
-//! the deferred-send-time property with its opaque handle codec.
+//! The submit doors, send-as stamping, and the deferred-send-time property
+//! with its opaque handle codec. The doors over a send already queued are in
+//! `scheduled`.
 
 use crate::account::GraphAccount;
 use crate::account::GraphClient;
@@ -33,7 +34,7 @@ pub(crate) async fn send_message(
         // Graph has no documented hard cap on deferred-send time;
         // rely on server rejection for an unreasonable window. Only
         // the past-instant rule is enforced client-side.
-        bifrost_types::validate_scheduled(at, None)?;
+        validate_send_time(at, AccountOperation::Send)?;
     }
     let scheduled = request.scheduled;
     // Resolve the API-path client up front: a personal send uses the
@@ -107,8 +108,9 @@ pub(crate) async fn send_message(
     // those ops route to the same `/users/{id}` client the draft was
     // created on (a bare draft id would 404 against `/me`).
     if scheduled.is_some() {
-        // The empty 202 acknowledges /send. It supplies neither a queued
-        // item id nor evidence that the draft id can still address the item.
+        // Exchange holds the message under the id it was submitted with until
+        // it goes out. The empty 202 does not say so; the doors that take the
+        // handle read the queue state before they act on it.
         return Ok(SubmissionRef::Scheduled(ScheduledSendHandle(
             encode_scheduled_send_handle(owner, &draft.0),
         )));
@@ -176,21 +178,6 @@ pub(super) fn decode_scheduled_send_handle(handle: &str) -> (Option<&str>, &str)
     crate::account::foreign::GraphId::parse_owned(handle).owner_native()
 }
 
-/// Resolve the `GraphClient` a scheduled-send handle was created on: the
-/// shared-mailbox client when the handle carries an owning mailbox, else
-/// the primary client.
-pub(super) fn client_for_scheduled_send_handle<'a>(
-    account: &'a GraphAccount,
-    mailbox: Option<&str>,
-) -> Result<&'a GraphClient, AccountError> {
-    // Share routing with every other persisted owner-qualified identity. Keep
-    // the send door's caller-facing refusal for an unconfigured send-as owner.
-    account
-        .mailboxes
-        .client_for_owner(mailbox)
-        .map_err(|_| send_as_unknown_mailbox(&PrincipalId(mailbox.unwrap_or_default().to_string())))
-}
-
 /// Stamp Graph's `from` / `sender` fields from a `SendAs` directive.
 /// `from` is the author header; `sender` is the on-behalf-of
 /// discriminator. The two arms differ deliberately on `from`:
@@ -233,12 +220,10 @@ pub(super) fn apply_send_as(message: &mut Value, send_as: &SendAs, user_email: O
     }
 }
 
-/// A `send_as` request targeting a mailbox not registered on this
-/// account (`shared_clients` is seeded at construction, and the account
-/// advertises `pim_methods.send_as` only when it is non-empty). The
-/// provider supports send-as; this specific mailbox is just not
-/// configured, so it is a caller error (`Request(Malformed)`), not
-/// `Unsupported`.
+/// A `send_as` request this account cannot route. Where shared mailboxes are
+/// configured (`available`), the provider supports send-as and this specific
+/// mailbox is just not one of them, so it is a caller error
+/// (`Request(Malformed)`), not `Unsupported`.
 ///
 /// `InvalidArgument` rather than the plain `Malformed` detail, and with
 /// the same `send_as.mailbox` field pointer JMAP uses on this rejection:
@@ -246,13 +231,7 @@ pub(super) fn apply_send_as(message: &mut Value, send_as: &SendAs, user_email: O
 /// get this answer from, and a UI that highlights the offending input
 /// should not have to know which one it is talking to.
 #[must_use]
-pub(super) fn send_as_unknown_mailbox(mailbox: &PrincipalId) -> AccountError {
-    // This helper also validates persisted scheduled-send handles, where an
-    // unknown owner remains a bad handle even after the last share is removed.
-    send_as_rejection(true, mailbox)
-}
-
-fn send_as_rejection(available: bool, mailbox: &PrincipalId) -> AccountError {
+pub(super) fn send_as_rejection(available: bool, mailbox: &PrincipalId) -> AccountError {
     bifrost_types::compose::classify_send_as_rejection(
         available,
         bifrost_types::Protocol::Graph,
@@ -269,15 +248,30 @@ fn send_as_rejection(available: bool, mailbox: &PrincipalId) -> AccountError {
     .expect("valid Graph send-as rejection")
 }
 
+/// `bifrost_types::validate_scheduled`, reported under the calling door. Graph
+/// documents no upper bound on a deferred time.
+pub(super) fn validate_send_time(
+    at: std::time::SystemTime,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    bifrost_types::validate_scheduled(at, None).map_err(|error| {
+        error
+            .into_builder()
+            .operation(operation)
+            .context(GraphErrorContext::graph(operation).identity())
+            .try_build()
+            .expect("valid scheduled send refusal")
+    })
+}
+
 /// MAPI proptag form for `PidTagDeferredSendTime` (`PT_SYSTIME 0x3FEF`),
 /// the single-valued extended property Graph reads to defer a send.
 pub(super) const DEFERRED_SEND_TIME_PROPERTY_ID: &str = "SystemTime 0x3FEF";
 
 /// PATCH a draft's `PidTagDeferredSendTime` extended property with a body
-/// from `deferred_send_time_body`. Used both by the scheduled send path and
-/// by `reschedule_send` to write the message property. The body is
-/// built by the caller before any server write, so an unrepresentable
-/// instant fails first.
+/// from `deferred_send_time_body`, before it is submitted. The body is built
+/// by the caller before any server write, so an unrepresentable instant fails
+/// first. Exchange refuses this PATCH on a message it already holds.
 pub(super) async fn stamp_deferred_send_time(
     account: &GraphAccount,
     owner: Option<&str>,
@@ -285,7 +279,7 @@ pub(super) async fn stamp_deferred_send_time(
     body: &Value,
     operation: AccountOperation,
 ) -> Result<(), AccountError> {
-    let client = client_for_scheduled_send_handle(account, owner)?;
+    let client = draft_client(account, owner, operation)?;
     let path = format!(
         "{}/messages/{}",
         client.api_path_prefix(),
@@ -319,62 +313,11 @@ pub(super) fn deferred_send_time_body(
     }))
 }
 
-pub(crate) async fn cancel_scheduled_send(
-    account: GraphAccount,
-    handle: ScheduledSendHandle,
-) -> Result<bifrost_types::CancelSendReceipt, AccountError> {
-    // The handle routes DELETE through the owning mailbox. The response
-    // acknowledges message deletion. Graph documents no queue-abort
-    // precondition or result for this DELETE, and a preceding GET could
-    // race delivery. MS-OXOMSG defines RopAbortSubmit for queued messages.
-    let (mailbox, draft_id) = decode_scheduled_send_handle(&handle.0);
-    let client = client_for_scheduled_send_handle(&account, mailbox)?;
-    let path = format!(
-        "{}/messages/{}",
-        client.api_path_prefix(),
-        bifrost_net::url::encode_path_component(draft_id)
-    );
-    client
-        .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
-        .await
-        .map_err(|e| {
-            into_account_error(
-                e,
-                GraphErrorContext::graph(AccountOperation::CancelScheduledSend),
-            )
-        })?;
-    evict_draft_etag(&account, mailbox, &DraftHandle(draft_id.to_string())).await;
-    Ok(bifrost_types::CancelSendReceipt::WithdrawalUnconfirmed)
-}
-
-pub(crate) async fn reschedule_send(
-    account: GraphAccount,
-    handle: ScheduledSendHandle,
-    scheduled: std::time::SystemTime,
-) -> Result<ScheduledSendHandle, AccountError> {
-    bifrost_types::validate_scheduled(scheduled, None)?;
-    // Route the property write through the draft's owning mailbox. Graph
-    // acknowledges a message update. Outlook users need separate evidence
-    // that Exchange applied the new time to the pending submission.
-    let (mailbox, draft_id) = decode_scheduled_send_handle(&handle.0);
-    let draft = DraftHandle(draft_id.to_string());
-    let body = deferred_send_time_body(scheduled, AccountOperation::RescheduleSend)?;
-    stamp_deferred_send_time(
-        &account,
-        mailbox,
-        &draft,
-        &body,
-        AccountOperation::RescheduleSend,
-    )
-    .await?;
-    Ok(handle)
-}
-
 const SEND_DRAFT_HANDLE_PREFIX: &str = "send-draft:";
-const SEND_DRAFT_PROPERTY_ID: &str =
+pub(super) const SEND_DRAFT_PROPERTY_ID: &str =
     "String {d284110e-3aad-4110-a8c2-7d6bfe324147} Name BifrostSendDraft";
 
-fn new_send_draft_token() -> Result<String, AccountError> {
+pub(super) fn new_send_draft_token() -> Result<String, AccountError> {
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| {
         into_account_error(
@@ -397,7 +340,9 @@ fn lookup_targets(handle: &DraftHandle) -> StepTargets {
 }
 
 pub(super) async fn resolve_send_draft(
+    account: &GraphAccount,
     client: &GraphClient,
+    owner: Option<&str>,
     native: DraftHandle,
 ) -> Result<DraftHandle, AccountError> {
     let Some(token) = native.0.strip_prefix(SEND_DRAFT_HANDLE_PREFIX) else {
@@ -438,6 +383,15 @@ pub(super) async fn resolve_send_draft(
         && message["isDraft"].as_bool() == Some(true)
         && let Some(id) = created_draft_id(message)
     {
+        // Exchange keeps a queued message a draft, and a withdrawn one keeps
+        // its token in Deleted Items. Neither is the draft to send again.
+        let queue = super::scheduled::SendQueue::open(account, owner, operation)?;
+        let state = queue.state(id).await?;
+        if state.submitted || queue.discarded(&state).await? {
+            return Err(refuse(
+                "Graph draft lookup found a message already queued or discarded",
+            ));
+        }
         return Ok(DraftHandle(id.to_owned()));
     }
     Err(refuse(
@@ -445,7 +399,7 @@ pub(super) async fn resolve_send_draft(
     ))
 }
 
-fn created_draft_id(created: &Value) -> Option<&str> {
+pub(super) fn created_draft_id(created: &Value) -> Option<&str> {
     created
         .get("id")
         .and_then(Value::as_str)
@@ -488,12 +442,11 @@ fn send_created_draft(
 /// so the subject target a consumer reads is exactly what it passes back to
 /// `draft_send`. A retry of a failed send re-sends that draft instead of
 /// calling `send_message` again, so failures leave one draft, not one per
-/// attempt. How to resume follows the failed leg: after a failed `/send`
-/// (primary `Submitted`) any requested stamp is already committed, so the
-/// retry passes no new schedule and issues only `/send` - re-stamping would
-/// be a reschedule of a submission that may have been queued; after a failed
-/// stamp (primary `Updated`, `/send` never attempted) it passes the time
-/// again. Either way the leaf recovery still decides whether to retry at all.
+/// attempt. The leaf recovery decides whether to retry at all, and an
+/// uncertain `/send` must be observed first. A retry of a scheduled send
+/// passes the time again, whichever leg failed: `draft_send` returns a
+/// schedule handle only when it is given a time. A time that has passed
+/// meanwhile is refused, and the user decides what to do with the draft.
 ///
 /// `created` marks the draft as created in this call (`send_message`);
 /// `draft_send` created nothing, so a definite failure with nothing committed

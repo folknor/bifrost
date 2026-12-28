@@ -414,7 +414,7 @@ async fn every_false_pim_flag_refuses_without_touching_the_wire() {
     );
     // `scheduled_send` gates only `SendRequest::scheduled`, a request-field
     // rejection this file does not model. Cancel and reschedule map to no
-    // flag; Graph implements both against its deferred Outbox message and
+    // flag; Graph implements both against the message Exchange holds and
     // reports `scheduled_send` true, so these two rows assert nothing here
     // and keep the mirror's shape in step with the other providers.
     refuses!(

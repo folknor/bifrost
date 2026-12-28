@@ -200,16 +200,26 @@ async fn trash_lookup_is_cached_per_mailbox() {
 
     for round in 0..2 {
         assert_eq!(
-            trash_container_id(&account, None, ErrorScope::Account)
-                .await
-                .expect("primary Trash resolves"),
+            trash_container_id(
+                &account,
+                None,
+                ErrorScope::Account,
+                bifrost_types::AccountOperation::BulkMove
+            )
+            .await
+            .expect("primary Trash resolves"),
             ContainerId("PrimaryTrash".to_string()),
             "round {round}"
         );
         assert_eq!(
-            trash_container_id(&account, Some(mailbox), ErrorScope::Account)
-                .await
-                .expect("shared Trash resolves"),
+            trash_container_id(
+                &account,
+                Some(mailbox),
+                ErrorScope::Account,
+                bifrost_types::AccountOperation::BulkMove
+            )
+            .await
+            .expect("shared Trash resolves"),
             ContainerId(format!("{mailbox}\u{1f}SharedTrash")),
             "round {round}"
         );
@@ -249,35 +259,60 @@ async fn a_failed_trash_lookup_neither_answers_nor_caches() {
     ]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
 
-    let transient = trash_container_id(&account, None, ErrorScope::Account)
-        .await
-        .expect_err("a transient lookup failure propagates");
+    let transient = trash_container_id(
+        &account,
+        None,
+        ErrorScope::Account,
+        bifrost_types::AccountOperation::BulkMove,
+    )
+    .await
+    .expect_err("a transient lookup failure propagates");
     assert!(transient.recovery().is_retryable());
-    let no_id = trash_container_id(&account, None, ErrorScope::Account)
-        .await
-        .expect_err("a 200 without an id is a contract violation");
+    let no_id = trash_container_id(
+        &account,
+        None,
+        ErrorScope::Account,
+        bifrost_types::AccountOperation::BulkMove,
+    )
+    .await
+    .expect_err("a 200 without an id is a contract violation");
     assert!(matches!(
         no_id.kind(),
         AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
     ));
     assert_eq!(no_id.scope(), Some(&ErrorScope::Account));
 
-    let empty_id = trash_container_id(&account, None, ErrorScope::Account)
-        .await
-        .expect_err("a 200 with an empty id is a contract violation");
+    let empty_id = trash_container_id(
+        &account,
+        None,
+        ErrorScope::Account,
+        bifrost_types::AccountOperation::BulkMove,
+    )
+    .await
+    .expect_err("a 200 with an empty id is a contract violation");
     assert!(matches!(
         empty_id.kind(),
         AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation)
     ));
     assert_eq!(empty_id.scope(), Some(&ErrorScope::Account));
 
-    let resolved = trash_container_id(&account, None, ErrorScope::Account)
-        .await
-        .expect("the lookup resolves once Graph answers");
+    let resolved = trash_container_id(
+        &account,
+        None,
+        ErrorScope::Account,
+        bifrost_types::AccountOperation::BulkMove,
+    )
+    .await
+    .expect("the lookup resolves once Graph answers");
     assert_eq!(resolved, ContainerId("PrimaryTrash".to_string()));
-    let cached = trash_container_id(&account, None, ErrorScope::Account)
-        .await
-        .expect("the resolved id is cached");
+    let cached = trash_container_id(
+        &account,
+        None,
+        ErrorScope::Account,
+        bifrost_types::AccountOperation::BulkMove,
+    )
+    .await
+    .expect("the resolved id is cached");
     assert_eq!(cached, resolved);
     // Only the fourth response entered the cache.
     assert_eq!(client.take_rest_requests().len(), 4);

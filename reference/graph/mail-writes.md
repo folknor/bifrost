@@ -19,6 +19,7 @@ are in [net/request.md "Replay safety"](../net/request.md#replay-safety). Graph'
 | Unabsorbed DELETEs, calendar updates | `Never` |
 | Moves and permanent deletion (POST) | `Never`, uncertain outcomes reconciled |
 | Absolute by-id renames, filter updates, deferred-send timestamps | `Idempotent` |
+| Server-side message copy | `Never` |
 | EWS Subscribe, every EWS write | `Never` |
 
 A batch write leg is `Never` even when its value is absolute: a repeated
@@ -82,7 +83,7 @@ observes a version, a write consumes or replaces it.
 | PIM 404 or 412 | evicts |
 | Direct draft update, discard, send; MIME-import send | evicts after HTTP success |
 | Deferred-send stamp | evicts right after the PATCH, even if the send later fails |
-| Scheduled-send cancellation | evicts |
+| Scheduled-send cancellation and reschedule | evicts the deleted message |
 | Refused direct write | keeps the previous observation |
 
 Failed, missing, malformed and validator-less answers leave no stale entry:
@@ -424,19 +425,86 @@ governs that split.
 Scheduled send PATCHes `PidTagDeferredSendTime` (`SystemTime 0x3FEF`, UTC)
 onto the draft between create and send; the time is validated before the
 draft is created. `send_message` or `draft_send` with a time returns
-`SubmissionRef::Scheduled` carrying the pre-send draft id, owner-qualified
-through the scheduled-send codec; the empty 202 leaves that id's later
-addressability unconfirmed. Rescheduling uses the same stamp and returns the
-original handle on PATCH success; Graph documents neither a queue-state
-precondition nor a queue receipt for this PATCH
-([message update](https://learn.microsoft.com/en-us/graph/api/message-update),
-[message send](https://learn.microsoft.com/en-us/graph/api/message-send)),
-so the new time is not confirmed at queue level. Cancellation DELETEs the
-message in the owning mailbox and returns `WithdrawalUnconfirmed`: Graph's
-[DELETE](https://learn.microsoft.com/en-us/graph/api/message-delete)
-documents no equivalent of Exchange's
-[queued-submission abort](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxomsg/03afebc1-ae0c-4975-b293-6d0e54ca0e5d),
-and a preceding read would race delivery.
+`SubmissionRef::Scheduled` carrying the submitted draft's id, owner-qualified
+through the scheduled-send codec.
+
+Exchange Online then holds the message as a mailbox item:
+
+- It stays in the folder it was submitted from, still `isDraft`, under the
+  same default id, with `mfSubmitted` (0x4) set in `PidTagMessageFlags`
+  (`Integer 0x0E07`). That flag is the queue evidence.
+  [MS-OXCMSG](https://learn.microsoft.com/en-us/openspecs/exchange_server_protocols/ms-oxcmsg/a0c52fe2-3014-43a7-942d-f43f6f91c366)
+  defines it as set by submission and always read-only for the client.
+- It refuses PATCH and move. Deleting it stops the send.
+- On delivery it moves to Sent Items under a new id. A DELETE by the handle
+  therefore cannot reach the Sent copy, and this crate must never request
+  immutable ids for these items.
+
+Only the flag's meaning is documented by Microsoft. The rest is behaviour
+that several independent clients reported from live Exchange Online mailboxes
+([hold, delete and id change](https://github.com/UseJunior/email-agent-mcp/issues/61),
+[PATCH and move refusal](https://github.com/otterware-app/otter-mail/pull/166),
+[flag values](https://github.com/jonspinks/mailroom/pull/109)); this project
+has not run it live.
+
+`pim/scheduled.rs` owns the doors over a held send. Each first reads the
+message's flags, draft state, folder and timing properties. A message that is
+absent, not submitted, no longer a draft or in Deleted Items is
+`NotFound(Message)` with nothing written, so a handle can never delete a
+draft the user still has. A cancel near the due time checks Deleted Items
+only when it already knows that folder. `NotFound` does not say whether the
+message was delivered or withdrawn. Unreadable flags are a protocol error.
+
+A deletion counts as a withdrawal only when it was acknowledged more than two
+minutes before the due time (`RELEASE_MARGIN`, a conservative policy). The
+time is judged on Exchange's clock as well as the local one: the PATCH that
+prepares the copy answers with `lastModifiedDateTime`, and the time elapsed
+since that PATCH was dispatched is added to it.
+
+`cancel_scheduled_send` returns the message to Drafts, as Outlook does:
+
+1. It copies the message to Drafts on the server, checks that the copy is not
+   queued, and moves the copy's deferred time (and
+   `PidTagDeferredDeliveryTime` when present) to the past, so the draft goes
+   out at once when the user sends it. The send-lookup token is replaced.
+2. It DELETEs the held message, which leaves it recoverable in Deleted Items.
+
+Stopping the send comes first. Within two minutes of the due time, or with no
+readable due time, the DELETE goes out with no copy. A failed copy is
+reported as the `DraftRestoration` and does not stop the DELETE. A message
+with relative deferral properties (`PidTagDeferredSendNumber`,
+`PidTagDeferredSendUnits`) is not copied, since its copy would defer again.
+The receipt is `Withdrawn` when the deletion counts as a withdrawal, else
+`WithdrawalUnconfirmed`; both report the draft.
+
+`reschedule_send` replaces the send, since the held message refuses the new
+time. It prepares the same copy with the new time, DELETEs the held message,
+submits the copy and returns the copy's handle. It refuses, removes its copy
+and leaves the original scheduled when the original is due within two
+minutes, the new time has passed on Exchange's clock, Exchange returned no
+clock, or the message has relative deferral properties.
+
+| DELETE of the held message | Cancel | Reschedule |
+|---|---|---|
+| Acknowledged in time | `Withdrawn` | the copy is submitted |
+| Acknowledged too late to tell | `WithdrawalUnconfirmed` | error with an uncertain `Cancelled` primary; the copy stays in Drafts, not submitted |
+| Refused or 404 | error; the copy is removed | the same |
+| Uncertain | error with an uncertain `Cancelled` primary; the copy stays in Drafts | the same |
+
+A replacement is submitted only after a counted withdrawal, because a
+duplicate that reached customers cannot be taken back. A copy request whose
+answer was lost is recorded as an uncertain `Copied` leg. Of two callers acting
+on one held message, the first DELETE ends its id and the second gets the
+404. A refused submission of the copy records the committed `Cancelled` step
+and names the copy as the subject to retry. The copy is visible in Drafts for
+a few requests, as every structured send's draft is.
+
+`scheduled_sends_list` walks the drafts of the primary and each configured
+shared mailbox, in every folder, and lists the submitted ones outside Deleted
+Items with their due time (`None` when none is readable). A draft without
+readable flags fails its mailbox. A failed mailbox is a `skipped_scopes` entry
+(`Account` for the primary, `Owner` for a shared one), and the call fails
+only when no mailbox could be read.
 
 An immediate `send_message`, `send_raw_message` or `draft_send` returns
 `SubmissionRef::Correlation` of the pre-send draft id: sending moves the
@@ -469,11 +537,11 @@ A refused send keeps its own recovery and names the created draft as subject
 by its retry handle (native id, or owner-qualified for a send-as draft). The
 draft is kept, not compensated: a user whose send failed expects the message
 still there, once. Retry is `draft_send(handle, ...)`, never `send_message`,
-so one draft remains however many attempts fail. After a failed `/send` the
-stamp is committed, so the retry passes `scheduled = None`; re-stamping would
-PATCH a submission that may be queued. After a failed stamp it passes the
-time again. The leg says how to resume, never whether; the leaf recovery
-still governs resumption. Uncertain sends require observation with
+so one draft remains however many attempts fail. A retry of a scheduled send
+passes the time again, whichever leg failed, because `draft_send` returns a
+schedule handle only when given a time. A time that has passed meanwhile is
+refused, leaving the draft for the user to decide on. The leaf recovery
+governs whether to retry at all. Uncertain sends require observation with
 `CheckTarget`. See [Partial commitment](../error-model.md#partial-commitment)
 for the evidence required to recover an uncertain submission.
 
@@ -481,8 +549,8 @@ Structured sends put a random token in a single-value extended property on
 the create. When the create's answer has no usable id, the primary subject is
 an opaque lookup handle scoped to the owning mailbox: `draft_send` queries
 for the token and submits only when exactly one usable draft comes back with
-no further page; a miss can be retried with the same handle, and a lookup
-never creates a draft. `draft_send` failures mirror `send_message`'s without
+no further page, and that draft is neither queued nor in Deleted Items; a
+miss can be retried with the same handle, and a lookup never creates a draft. `draft_send` failures mirror `send_message`'s without
 the create.
 
 `send_raw_message` imports the MIME as base64

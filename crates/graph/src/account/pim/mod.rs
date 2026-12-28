@@ -10,6 +10,7 @@ mod drafts;
 mod hydrate;
 mod identities;
 mod messages;
+mod scheduled;
 mod search;
 mod send;
 mod threads;
@@ -27,6 +28,7 @@ pub(crate) use messages::{
     add_to_container, message_batch_url, set_category, set_extended_property, set_importance,
     set_is_read,
 };
+pub(crate) use scheduled::{cancel_scheduled_send, reschedule_send, scheduled_sends_list};
 pub(crate) use search::{search, search_messages};
-pub(crate) use send::{cancel_scheduled_send, reschedule_send, send_message, send_raw_message};
+pub(crate) use send::{send_message, send_raw_message};
 pub(crate) use threads::{delete_thread, move_thread, thread_hydrate};

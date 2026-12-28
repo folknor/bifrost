@@ -84,7 +84,13 @@ pub(crate) async fn delete_thread(
         AccountOperation::BulkMove,
     )
     .await?;
-    let trash = trash_container_id(&account, owner.as_deref(), scope.clone()).await?;
+    let trash = trash_container_id(
+        &account,
+        owner.as_deref(),
+        scope.clone(),
+        AccountOperation::BulkMove,
+    )
+    .await?;
     let already_in_trash = current
         .as_ref()
         .is_some_and(|id| container_is_trash(id, &trash, owner.as_deref()));

@@ -66,8 +66,8 @@ The Account layer lives under `crates/graph/src/account/`:
 - `mutate.rs`: bulk flag, move and destroy over `$batch`, and
   `plan_message_write`.
 - `pim/`: mail PIM primitives by topic: `messages.rs`, `send.rs`,
-  `drafts.rs`, `search.rs`, `containers.rs`, `identities.rs`, `threads.rs`,
-  `hydrate.rs`, `common.rs`, and `tests/` grouped by production owner.
+  `scheduled.rs`, `drafts.rs`, `search.rs`, `containers.rs`,
+  `identities.rs`, `threads.rs`, `hydrate.rs`, `common.rs`, and `tests/` grouped by production owner.
 - `filters.rs`: Inbox `messageRules` (see
   [mail-writes.md "Inbox rules"](mail-writes.md#inbox-rules)).
 - `blob.rs`, `cloud.rs`: attachment bytes and OneDrive hosting.

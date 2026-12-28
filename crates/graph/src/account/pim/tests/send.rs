@@ -1,9 +1,9 @@
 use crate::account::pim::common::graph_iso8601_utc;
 use crate::account::pim::drafts::{draft_discard, draft_send};
 use crate::account::pim::send::{
-    DEFERRED_SEND_TIME_PROPERTY_ID, apply_send_as, cancel_scheduled_send,
-    decode_scheduled_send_handle, deferred_send_time_body, encode_scheduled_send_handle,
-    send_as_unknown_mailbox, send_message, send_raw_message, stamp_deferred_send_time,
+    DEFERRED_SEND_TIME_PROPERTY_ID, apply_send_as, decode_scheduled_send_handle,
+    deferred_send_time_body, encode_scheduled_send_handle, send_as_rejection, send_message,
+    send_raw_message, stamp_deferred_send_time,
 };
 use crate::account::{GraphAccount, PushMode};
 use crate::client::{GraphClient, ScriptedRestResponse};
@@ -236,7 +236,7 @@ fn apply_send_as_as_overrides_explicit_from() {
 
 #[test]
 fn send_as_unknown_mailbox_is_malformed() {
-    let err = send_as_unknown_mailbox(&PrincipalId("nobody@contoso.com".to_string()));
+    let err = send_as_rejection(true, &PrincipalId("nobody@contoso.com".to_string()));
     assert!(matches!(
         err.kind(),
         bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
@@ -370,7 +370,7 @@ fn send_as_overrides_any_consumer_supplied_author() {
 #[tokio::test]
 async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
     for owner in [None, Some("shared@contoso.com")] {
-        for operation in [AccountOperation::Send, AccountOperation::RescheduleSend] {
+        for operation in [AccountOperation::Send, AccountOperation::DraftSend] {
             for succeeds in [true, false] {
                 let client = GraphClient::new("token");
                 let status = if succeeds {
@@ -433,61 +433,6 @@ async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
                 );
                 assert_eq!(requests[0].body.as_ref().unwrap(), &body);
             }
-        }
-    }
-}
-
-#[tokio::test]
-async fn cancelling_scheduled_send_evicts_only_the_owning_mailbox_after_success() {
-    for owner in [None, Some("shared@contoso.com")] {
-        for succeeds in [true, false] {
-            let client = GraphClient::new("token");
-            let status = if succeeds {
-                http::StatusCode::NO_CONTENT
-            } else {
-                http::StatusCode::FORBIDDEN
-            };
-            client.script_rest([ScriptedRestResponse::empty(status)]);
-            let account = GraphAccount::new_for_tests_with_shared(
-                client.clone(),
-                PushMode::GraphSubscriptions,
-                &["shared@contoso.com".into()],
-            );
-            let key = crate::account::foreign::qualify_with_owner(owner, "draft");
-            let sibling = crate::account::foreign::qualify_with_owner(
-                if owner.is_some() {
-                    None
-                } else {
-                    Some("shared@contoso.com")
-                },
-                "draft",
-            );
-            {
-                let mut cache = account.etag_index.lock();
-                cache.insert(key.clone(), GraphETag::from_change_key("before"));
-                cache.insert(sibling.clone(), GraphETag::from_change_key("sibling"));
-            }
-            let result = cancel_scheduled_send(
-                account.clone(),
-                bifrost_types::ScheduledSendHandle(encode_scheduled_send_handle(owner, "draft")),
-            )
-            .await;
-            assert_eq!(result.is_ok(), succeeds);
-            if succeeds {
-                assert_eq!(
-                    result.unwrap(),
-                    bifrost_types::CancelSendReceipt::WithdrawalUnconfirmed
-                );
-            }
-            let mut cache = account.etag_index.lock();
-            assert_eq!(
-                cache.get(&key).as_deref(),
-                if succeeds { None } else { Some("W/\"before\"") },
-            );
-            assert_eq!(cache.get(&sibling).as_deref(), Some("W/\"sibling\""));
-            let requests = client.take_rest_requests();
-            assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].method, "DELETE");
         }
     }
 }
@@ -746,6 +691,16 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
                 StatusCode::OK,
                 json!({"value": [{"id": "draft", "isDraft": true}]}),
             ),
+            ScriptedRestResponse::json(
+                StatusCode::OK,
+                json!({
+                    "id": "draft",
+                    "isDraft": true,
+                    "parentFolderId": "drafts-id",
+                    "singleValueExtendedProperties": [{"id": "Integer 0xe07", "value": "9"}],
+                }),
+            ),
+            ScriptedRestResponse::json(StatusCode::OK, json!({"id": "trash-id"})),
             ScriptedRestResponse::empty(StatusCode::ACCEPTED),
         ]);
         let mailbox = "shared@contoso.com";
@@ -792,7 +747,7 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
             .client_for_owner(Some(mailbox))
             .unwrap()
             .api_path_prefix();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 7);
         assert_eq!(requests[0].method, "POST");
         assert!(requests[0].url.ends_with(&format!("{prefix}/messages")));
         let body = requests[0].body.as_ref().unwrap();
@@ -811,12 +766,49 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
                 .1;
             assert!(filter.contains(&format!("ep/id eq '{marker_id}' and ep/value eq '{token}'")));
         }
-        assert_eq!(requests[4].method, "POST");
+        assert_eq!(requests[6].method, "POST");
         assert!(
-            requests[4]
+            requests[6]
                 .url
                 .ends_with(&format!("{prefix}/messages/draft/send"))
         );
+    }
+}
+
+/// Exchange keeps a queued message a draft, and a withdrawn one keeps its
+/// token in Deleted Items. Resuming by the token must submit neither.
+#[tokio::test]
+async fn a_draft_lookup_never_submits_a_queued_or_discarded_message() {
+    for (flags, folder, reads) in [("1037", "drafts-id", 2), ("1033", "trash-id", 3)] {
+        let client = GraphClient::new("token");
+        client.script_rest([
+            ScriptedRestResponse::json(
+                http::StatusCode::OK,
+                json!({"value": [{"id": "draft", "isDraft": true}]}),
+            ),
+            ScriptedRestResponse::json(
+                http::StatusCode::OK,
+                json!({
+                    "id": "draft",
+                    "isDraft": true,
+                    "parentFolderId": folder,
+                    "singleValueExtendedProperties": [{"id": "Integer 0xe07", "value": flags}],
+                }),
+            ),
+            ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"})),
+        ]);
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 16]);
+        draft_send(
+            account,
+            bifrost_types::DraftHandle(format!("send-draft:{token}")),
+            None,
+        )
+        .await
+        .expect_err("refused");
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), reads);
+        assert!(requests.iter().all(|request| request.method == "GET"));
     }
 }
 

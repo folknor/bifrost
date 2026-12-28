@@ -164,14 +164,14 @@ pub(crate) async fn draft_send(
 ) -> Result<bifrost_types::SubmissionRef, AccountError> {
     let operation = AccountOperation::DraftSend;
     if let Some(at) = scheduled {
-        bifrost_types::validate_scheduled(at, None)?;
+        super::send::validate_send_time(at, operation)?;
     }
     let deferred = scheduled
         .map(|at| super::send::deferred_send_time_body(at, operation))
         .transpose()?;
     let (owner, native) = split_draft_handle(&draft);
     let client = draft_client(&account, owner, operation)?;
-    let native = super::send::resolve_send_draft(client, native).await?;
+    let native = super::send::resolve_send_draft(&account, client, owner, native).await?;
     let draft = DraftHandle(super::send::encode_scheduled_send_handle(owner, &native.0));
     if let Some(body) = &deferred {
         super::send::stamp_deferred_send_time(&account, owner, &native, body, operation)

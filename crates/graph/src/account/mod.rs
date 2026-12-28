@@ -1257,6 +1257,13 @@ impl Account for GraphAccount {
         Box::pin(async move { pim::reschedule_send(account, handle, scheduled).await })
     }
 
+    fn scheduled_sends_list(
+        &self,
+    ) -> AccountFuture<Result<Page<bifrost_types::ScheduledSend>, AccountError>> {
+        let account = self.clone();
+        Box::pin(async move { pim::scheduled_sends_list(account).await })
+    }
+
     fn search(
         &self,
         request: SearchRequest,
