@@ -1236,6 +1236,20 @@ pub(crate) async fn search(
     })
 }
 
+/// The directory projection. Everything after `mail` is outside the basic
+/// profile `User.ReadBasic.All` can read. That is deliberate: under basic
+/// consent Graph is reported to answer such a projection with the restricted
+/// properties null or omitted, and the row still becomes a card.
+///
+/// The query predicates in `directory_search_path` get no such tolerance:
+/// filtering on a property the token cannot read can make Graph refuse the
+/// whole query with 403, so they name basic-profile properties only.
+///
+/// A 403 is not retried with a narrower projection. The denial names no
+/// property, no refusal caused by this projection has been observed, and a
+/// directory that is refused outright (a guest, no consent) would pay a second
+/// request on every search. The same token, query and headers answering 403 to
+/// this projection and 200 to `displayName,mail` would justify that retry.
 const DIRECTORY_SELECT: &str =
     "displayName,mail,otherMails,proxyAddresses,businessPhones,companyName,jobTitle,department";
 
@@ -1243,10 +1257,11 @@ const DIRECTORY_SELECT: &str =
 ///
 /// An empty `query` enumerates the directory; a non-empty `query` pushes
 /// a provider-side advanced `$search` with eventual consistency; only an
-/// initial unsupported-query rejection retries with a startswith filter. A 403 from a tenant that has not granted directory read
+/// initial unsupported-query rejection retries with a startswith filter. A
+/// 403 from a tenant that has not granted directory read
 /// (`User.ReadBasic.All` / `User.Read.All`) maps through `into_error` to
-/// a real `NoPermission` `AccountError` - unlike Google, an unauthorized
-/// directory is an error here, not an empty result.
+/// a real `NoPermission` `AccountError`: an unauthorized directory is an
+/// error, not an empty result.
 pub(crate) async fn directory_search(
     account: GraphAccount,
     query: String,
@@ -4715,11 +4730,149 @@ mod tests {
         let path = directory_search_path("O'Hara", 50, DirectoryMode::Filter);
         assert!(path.starts_with(&format!("/users?$select={DIRECTORY_SELECT}&$top=50")));
         // The single quote is doubled, and the whole filter is URL-encoded.
+        // Compared whole: a predicate on a property outside the basic profile
+        // can cost a basic-consent tenant the entire query.
         let filter = "startswith(displayName,'O''Hara') or startswith(mail,'O''Hara')";
-        assert!(path.contains(&format!(
-            "&$filter={}",
+        assert_eq!(
+            path.split_once("&$filter=").unwrap().1,
             bifrost_net::url::encode_query_value(filter)
-        )));
+        );
+    }
+
+    /// Basic directory consent: Graph returns the properties the token cannot
+    /// read as null or leaves them out. Both rows stay usable recipients.
+    #[tokio::test]
+    async fn directory_rows_without_restricted_properties_stay_cards() {
+        let (account, client) = directory_account(
+            false,
+            [crate::client::ScriptedRestResponse::json(
+                http::StatusCode::OK,
+                json!({"value": [
+                    {
+                        "displayName": "Ada",
+                        "mail": "ada@example.test",
+                        "otherMails": null,
+                        "proxyAddresses": null,
+                        "businessPhones": null,
+                        "companyName": null,
+                        "jobTitle": null,
+                        "department": null
+                    },
+                    {"displayName": "Grace", "mail": "grace@example.test"}
+                ]}),
+            )],
+        );
+        let page = directory_search(account, "a".into(), None, None)
+            .await
+            .expect("trimmed rows are not an error");
+        let people: Vec<_> = page
+            .items
+            .iter()
+            .map(|card| (card.display_name.as_deref(), card.email.as_str()))
+            .collect();
+        assert_eq!(
+            people,
+            [
+                (Some("Ada"), "ada@example.test"),
+                (Some("Grace"), "grace@example.test")
+            ]
+        );
+        for card in &page.items {
+            assert!(card.additional_emails.is_empty());
+            assert!(card.phones.is_empty());
+            assert_eq!(card.company, None);
+            assert_eq!(card.title, None);
+            assert_eq!(card.department, None);
+        }
+        assert_eq!(client.rest_requests().len(), 1);
+    }
+
+    fn directory_denial() -> crate::client::ScriptedRestResponse {
+        crate::client::ScriptedRestResponse::json(
+            http::StatusCode::FORBIDDEN,
+            json!({"error": {
+                "code": "Authorization_RequestDenied",
+                "message": "Insufficient privileges to complete the operation."
+            }}),
+        )
+    }
+
+    /// A refused directory is reported at once: no narrower projection is
+    /// tried, on the first request or behind the unsupported-query fallback.
+    #[tokio::test]
+    async fn a_directory_denial_is_no_permission_without_a_narrower_retry() {
+        for (query, responses) in [
+            ("", vec![directory_denial()]),
+            ("ada", vec![directory_denial()]),
+            (
+                "ada",
+                vec![
+                    directory_rejection("Request_UnsupportedQuery"),
+                    directory_denial(),
+                ],
+            ),
+        ] {
+            let expected = responses.len();
+            let (account, client) = directory_account(false, responses);
+            let error = directory_search(account, query.into(), None, None)
+                .await
+                .expect_err("a refused directory is an error");
+            assert!(
+                matches!(
+                    error.kind(),
+                    bifrost_types::AccountErrorKind::Authorization(
+                        bifrost_types::AccessErrorKind::PermissionDenied
+                    )
+                ),
+                "{:?}",
+                error.kind()
+            );
+            assert!(matches!(
+                error.recovery(),
+                bifrost_types::RecoveryClass::NoPermission { .. }
+            ));
+            let requests = client.rest_requests();
+            assert_eq!(requests.len(), expected);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.url.as_str().contains(DIRECTORY_SELECT))
+            );
+            if expected == 2 {
+                assert!(requests[1].url.as_str().contains("$filter="));
+            }
+        }
+    }
+
+    /// The same denial code with a claims challenge asks for a new sign-in,
+    /// which a retry would bury.
+    #[tokio::test]
+    async fn a_directory_claims_challenge_keeps_its_reauthorization() {
+        let (account, client) = directory_account(
+            false,
+            [directory_denial().with_header(
+                "www-authenticate",
+                r#"Bearer error="insufficient_claims", claims="eyJhY2Nlc3NfdG9rZW4iOnt9fQ==""#,
+            )],
+        );
+        let error = directory_search(account, "ada".into(), None, None)
+            .await
+            .expect_err("a claims challenge is an error");
+        assert!(matches!(
+            error.recovery(),
+            bifrost_types::RecoveryClass::AuthLost
+        ));
+        assert!(
+            matches!(
+                error.suggested_remediation(),
+                Some(bifrost_types::RemediationAction::Reauthorize {
+                    challenge: Some(challenge),
+                }) if challenge.claims() == Ok(r#"{"access_token":{}}"#)
+            ),
+            "{:?}",
+            error.suggested_remediation()
+        );
+        assert_eq!(client.rest_requests().len(), 1);
     }
 
     #[test]

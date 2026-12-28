@@ -149,12 +149,29 @@ mode, page URL and consumed row count explicitly; the mode is never inferred,
 and an older cursor without one keeps filter behaviour. A resumed cursor
 continues within an over-delivered page rather than dropping matches.
 
-A tenant lacking `User.ReadBasic.All` or `User.Read.All` answers 403, which
-is `NoPermission`: an unauthorized directory is an error, not an empty
-result. `otherMails`, `proxyAddresses`, `businessPhones`, `companyName`,
-`jobTitle` and `department` are outside the `User.ReadBasic.All` property
-set, so a tenant consented only to that may refuse the whole query with 403
-(`Authorization_RequestDenied`); this is unverified against a live tenant.
+The least privileged delegated permission for listing users is
+`User.ReadBasic.All`, and guests cannot list them at all. An unauthorized
+directory is an error, not an empty result: a 403
+`Authorization_RequestDenied` without a claims challenge is `NoPermission`,
+and other 403s keep their own classification ([errors.md](errors.md)).
+
+Both query predicates use only properties in the
+[basic profile](https://learn.microsoft.com/en-us/graph/permissions-reference#userreadbasicall)
+that permission covers, since filtering on a property the token cannot read
+can make Graph refuse the whole query with 403. The projection goes beyond
+the basic profile: restricted properties can arrive null or omitted, and a
+row with `mail` still becomes a card. That is reported under basic consent
+for [`proxyAddresses`](https://github.com/microsoftgraph/msgraph-sdk-dotnet/issues/471)
+and [`department`](https://github.com/microsoftgraph/msgraph-sdk-dotnet/issues/434),
+and Graph's own
+[default projection](https://learn.microsoft.com/en-us/graph/api/user-list)
+includes the restricted `businessPhones` and `jobTitle`. `otherMails`, and
+this whole projection under `$search`, are unverified under basic consent.
+
+A 403 is not retried with a narrower projection: the denial names no
+property, and a directory refused outright would pay a second request on
+every search. The same token, query and headers answering 403 to this
+projection and 200 to `displayName,mail` would justify such a retry.
 
 ### Additional addresses
 
