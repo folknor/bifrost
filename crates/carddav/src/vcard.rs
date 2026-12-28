@@ -243,19 +243,17 @@ pub(crate) fn vcard_from_create(
     contact: &ContactCreate,
     uid: &str,
 ) -> Result<String, VCardWriteError> {
-    let version = VCardVersion::V4;
-    let mut lines = vec![
-        "BEGIN:VCARD".to_string(),
-        "VERSION:4.0".to_string(),
-        format!("UID:{}", text_value("uid", uid)?),
-    ];
+    let mut lines = LineWriter::new(VCardVersion::V4);
+    lines.line("BEGIN:VCARD");
+    lines.line("VERSION:4.0");
+    lines.text("UID", "uid", &[uid])?;
     // N is mandatory in vCard 3.0 and expected by several servers even on a
     // 4.0 card; synthesize a minimal structured name from the display name so
     // a created card is not rejected for the missing property.
     append_n(&mut lines, contact.display_name.as_deref())?;
-    append_contact_fields(&mut lines, contact, version)?;
-    lines.push("END:VCARD".to_string());
-    Ok(fold_vcard_lines(lines))
+    append_contact_fields(&mut lines, contact)?;
+    lines.line("END:VCARD");
+    Ok(lines.out)
 }
 
 /// Apply `patch` to the source card, rewriting only the patched properties.
@@ -269,8 +267,8 @@ pub(crate) fn vcard_from_patch(
     source: &str,
     patch: &ContactPatch,
 ) -> Result<String, VCardWriteError> {
-    // Detect the card's declared version so freshly emitted lines (TYPE/PREF
-    // form, PHOTO form) match the version the preserved VERSION line keeps.
+    // Freshly emitted lines are written in the dialect the preserved VERSION
+    // line keeps declaring.
     let version = detect_version(source);
 
     // Group prefixes (`item1.EMAIL` / `item1.X-ABLabel`, the Apple Contacts
@@ -310,9 +308,9 @@ pub(crate) fn vcard_from_patch(
         preserved.push(group);
     }
 
-    let mut replacement = Vec::new();
-    if patch.display_name.is_none() && !saw_fn {
-        // vCard requires FN, so one is synthesized from the name the server's
+    let mut replacement = LineWriter::new(version);
+    if patch.display_name.is_none() && !saw_fn && version != VCardVersion::V21 {
+        // vCard 3.0 and 4.0 require FN (2.1 does not), so one is synthesized from the name the server's
         // card projects (its N). That name is the server's data, not the
         // caller's, so a control character in it must not fail the caller's
         // edit: the derived FN drops exactly the controls TEXT cannot carry,
@@ -327,13 +325,13 @@ pub(crate) fn vcard_from_patch(
     append_patch_lines(
         &mut replacement,
         patch,
-        version,
         [&email_groups, &phone_groups, &address_groups],
     )?;
 
     // Re-emit preserved lines verbatim (including their original fold
-    // continuations) and fold only the freshly emitted replacement lines, so a
-    // long unmodeled folded line round-trips byte for byte.
+    // continuations), so a long unmodeled folded line round-trips byte for
+    // byte.
+    let replacement = replacement.out;
     let mut out = String::new();
     let mut at = insert_at.unwrap_or(preserved.len());
     // A preserved note that ends in an unfinished soft break would absorb the
@@ -344,12 +342,12 @@ pub(crate) fn vcard_from_patch(
     }
     for (index, group) in preserved.iter().enumerate() {
         if index == at {
-            out.push_str(&fold_vcard_lines(std::mem::take(&mut replacement)));
+            out.push_str(&replacement);
         }
         group.push_verbatim(&mut out);
     }
-    if at >= preserved.len() && !replacement.is_empty() {
-        out.push_str(&fold_vcard_lines(replacement));
+    if at >= preserved.len() {
+        out.push_str(&replacement);
     }
     Ok(out)
 }
@@ -359,10 +357,10 @@ pub(crate) fn vcard_from_patch(
 /// `vcard_from_patch` needs the fetched card. No encoder refusal depends on
 /// the card: the version only picks a line form and a carried group only
 /// prefixes a line. So the check is the writer itself, run against no card for
-/// both versions, and cannot drift from what the splice would refuse.
+/// every version, and cannot drift from what the splice would refuse.
 pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
-    for version in [VCardVersion::V3, VCardVersion::V4] {
-        append_patch_lines(&mut Vec::new(), patch, version, [&[], &[], &[]])?;
+    for version in [VCardVersion::V21, VCardVersion::V3, VCardVersion::V4] {
+        append_patch_lines(&mut LineWriter::new(version), patch, [&[], &[], &[]])?;
     }
     Ok(())
 }
@@ -370,25 +368,24 @@ pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
 /// The lines for every field `patch` sets, in card order. `groups` are the
 /// EMAIL, TEL and ADR group prefixes carried off the replaced lines.
 fn append_patch_lines(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     patch: &ContactPatch,
-    version: VCardVersion,
     [email_groups, phone_groups, address_groups]: [&[String]; 3],
 ) -> Result<(), VCardWriteError> {
     if let Some(display_name) = &patch.display_name {
         append_fn(lines, display_name.as_deref())?;
     }
     if let Some(emails) = &patch.emails {
-        append_emails(lines, emails, version, email_groups)?;
+        append_emails(lines, emails, email_groups)?;
     }
     if let Some(phones) = &patch.phones {
-        append_phones(lines, phones, version, phone_groups)?;
+        append_phones(lines, phones, phone_groups)?;
     }
     if let Some(organizations) = &patch.organizations {
         append_organizations(lines, organizations)?;
     }
     if let Some(addresses) = &patch.addresses {
-        append_addresses(lines, addresses, version, address_groups)?;
+        append_addresses(lines, addresses, address_groups)?;
     }
     if let Some(notes) = &patch.notes {
         append_notes(lines, notes.as_deref())?;
@@ -397,15 +394,16 @@ fn append_patch_lines(
         append_photo(lines, photo_url.as_deref())?;
     }
     if let Some(photo) = &patch.photo {
-        append_inline_photo(lines, photo.as_ref(), version)?;
+        append_inline_photo(lines, photo.as_ref())?;
     }
     Ok(())
 }
 
-/// vCard version the card declares, controlling the TYPE/PREF and inline PHOTO
-/// syntax of any line bifrost emits.
+/// vCard version the card declares. It picks the dialect of every line bifrost
+/// emits; the reader accepts most forms on any version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VCardVersion {
+    V21,
     V3,
     V4,
 }
@@ -415,16 +413,181 @@ fn detect_version(source: &str) -> VCardVersion {
         let head = group.logical.as_ref();
         if property_name(head).as_deref() == Some("VERSION") {
             let value = head.split_once(':').map(|(_, value)| value).unwrap_or("");
-            if value.trim().starts_with("3.") {
-                return VCardVersion::V3;
-            }
-            if value.trim().starts_with("4.") {
-                return VCardVersion::V4;
+            for (major, version) in [
+                ("2.", VCardVersion::V21),
+                ("3.", VCardVersion::V3),
+                ("4.", VCardVersion::V4),
+            ] {
+                if value.trim().starts_with(major) {
+                    return version;
+                }
             }
         }
     }
     // No VERSION line: default to 4.0, matching the create path.
     VCardVersion::V4
+}
+
+/// The physical-line budget, line break excluded.
+const LINE_OCTETS: usize = 75;
+
+/// Emits finished physical lines in one version's dialect.
+///
+/// vCard 3.0 and 4.0 escape TEXT with backslashes and fold anywhere. vCard 2.1
+/// has neither: a backslash is an ordinary character, unfolding keeps the
+/// leading whitespace (so a fold inside a word would put a space in it), the
+/// default charset is ASCII, and a line break or a separator inside a value
+/// needs quoted-printable. A user whose old card is edited here expects the
+/// new values to look right in the client that wrote the card, so a 2.1 card
+/// gets 2.1 lines.
+struct LineWriter {
+    version: VCardVersion,
+    out: String,
+}
+
+impl LineWriter {
+    fn new(version: VCardVersion) -> Self {
+        Self {
+            version,
+            out: String::new(),
+        }
+    }
+
+    /// A line that needs no value encoding. A 2.1 line is left whole however
+    /// long it is, since a fold would change it.
+    fn line(&mut self, line: &str) {
+        if self.version == VCardVersion::V21 {
+            self.out.push_str(line);
+            self.out.push_str("\r\n");
+        } else {
+            self.out.push_str(&fold_vcard_lines(vec![line.to_string()]));
+        }
+    }
+
+    /// A TEXT property. More than one component makes it a structured value,
+    /// joined by bare semicolons. Every version refuses the same characters,
+    /// so a refusal never depends on the card.
+    fn text(
+        &mut self,
+        head: &str,
+        field: &'static str,
+        components: &[&str],
+    ) -> Result<(), VCardWriteError> {
+        let escaped = components
+            .iter()
+            .map(|value| text_value(field, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        if self.version != VCardVersion::V21 {
+            self.line(&format!("{head}:{}", escaped.join(";")));
+            return Ok(());
+        }
+        let line = format!("{head}:{}", components.join(";"));
+        let plain = line.len() <= LINE_OCTETS
+            && components.iter().all(|value| {
+                value
+                    .bytes()
+                    .all(|byte| matches!(byte, b' '..=b'~') && byte != b'\\')
+                    && !value.starts_with(' ')
+                    && !value.ends_with(' ')
+                    && (components.len() == 1 || !value.contains(';'))
+            });
+        if plain {
+            self.line(&line);
+        } else {
+            self.quoted_printable(head, components);
+        }
+        Ok(())
+    }
+
+    /// A 2.1 TEXT property as quoted-printable, wrapped with soft breaks. The
+    /// property head is never broken, even when it alone exceeds the budget.
+    /// No `:` or leading space reaches a wrapped line, so none of them can be
+    /// taken for a property or an ordinary fold.
+    fn quoted_printable(&mut self, head: &str, components: &[&str]) {
+        let start = self.out.len();
+        self.out.push_str(head);
+        if !components.iter().all(|value| value.is_ascii()) {
+            self.out.push_str(";CHARSET=UTF-8");
+        }
+        self.out.push_str(";ENCODING=QUOTED-PRINTABLE:");
+        let mut width = self.out.len() - start;
+        let mut unit = String::new();
+        for (index, component) in components.iter().enumerate() {
+            if index > 0 {
+                self.quoted_printable_unit(";", &mut width);
+            }
+            let component = lf_line_breaks(component);
+            for (at, ch) in component.char_indices() {
+                unit.clear();
+                let edge =
+                    at == 0 || at + ch.len_utf8() == component.len() || width + 1 >= LINE_OCTETS;
+                match ch {
+                    '\n' => unit.push_str("=0D=0A"),
+                    ' ' if !edge => unit.push(' '),
+                    '!'..='~' if !matches!(ch, '=' | '\\' | ';' | ':') => unit.push(ch),
+                    _ => {
+                        for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                            unit.push('=');
+                            push_hex(&mut unit, byte);
+                        }
+                    }
+                }
+                self.quoted_printable_unit(&unit, &mut width);
+            }
+        }
+        self.out.push_str("\r\n");
+    }
+
+    /// Append one unbreakable unit, keeping room for the soft break's `=`.
+    fn quoted_printable_unit(&mut self, unit: &str, width: &mut usize) {
+        if *width + unit.len() >= LINE_OCTETS {
+            self.out.push_str("=\r\n");
+            *width = 0;
+        }
+        self.out.push_str(unit);
+        *width += unit.len();
+    }
+
+    /// A 2.1 inline photo: the head whole, then the payload on indented lines
+    /// closed by the blank line 2.1 ends a base64 value with.
+    fn base64_photo(&mut self, type_param: &str, data: &str) {
+        self.out.push_str("PHOTO;ENCODING=BASE64");
+        self.out.push_str(type_param);
+        self.out.push(':');
+        let mut rest = data;
+        while !rest.is_empty() {
+            let (chunk, tail) = rest.split_at(rest.len().min(LINE_OCTETS - 1));
+            self.out.push_str("\r\n ");
+            self.out.push_str(chunk);
+            rest = tail;
+        }
+        self.out.push_str("\r\n\r\n");
+    }
+}
+
+/// CRLF and a lone CR are each one line break, which the contact model
+/// spells LF.
+fn lf_line_breaks(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Carries a label or photo media type that a 2.1 parameter cannot hold,
+/// percent-encoded. 2.1 has no quoted parameter value, so a reader would end
+/// `TYPE="desk:west"` at the colon and show the rest as part of the address.
+/// Other clients skip the unknown parameter and still read the value; ours
+/// reads it back as a TYPE.
+const EXTENDED_TYPE_PARAM: &str = "X-BIFROST-TYPE";
+
+fn v21_type_param(value: &str) -> String {
+    let literal = |byte: u8| byte.is_ascii_alphanumeric() || b"-_+".contains(&byte);
+    // An unlisted word (`mobile`, `PNG`) stays a plain TYPE: deployed 2.1
+    // clients write and read such words.
+    if value.bytes().all(literal) {
+        return format!("TYPE={value}");
+    }
+    let mut param = format!("{EXTENDED_TYPE_PARAM}=");
+    percent_encode_into(&mut param, value, literal);
+    param
 }
 
 fn carry_group(groups: &mut Vec<String>, prefix: &str) {
@@ -440,40 +603,33 @@ fn group_for(groups: &[String], index: usize) -> Option<&str> {
 }
 
 fn append_contact_fields(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     contact: &ContactCreate,
-    version: VCardVersion,
 ) -> Result<(), VCardWriteError> {
     append_fn(lines, contact.display_name.as_deref())?;
-    append_emails(lines, &contact.emails, version, &[])?;
-    append_phones(lines, &contact.phones, version, &[])?;
+    append_emails(lines, &contact.emails, &[])?;
+    append_phones(lines, &contact.phones, &[])?;
     append_organizations(lines, &contact.organizations)?;
-    append_addresses(lines, &contact.addresses, version, &[])?;
+    append_addresses(lines, &contact.addresses, &[])?;
     append_notes(lines, contact.notes.as_deref())?;
     append_photo(lines, contact.photo_url.as_deref())
 }
 
-fn append_fn(lines: &mut Vec<String>, display_name: Option<&str>) -> Result<(), VCardWriteError> {
-    lines.push(format!(
-        "FN:{}",
-        text_value("display name", display_name.unwrap_or(""))?
-    ));
-    Ok(())
+fn append_fn(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VCardWriteError> {
+    lines.text("FN", "display name", &[display_name.unwrap_or("")])
 }
 
-fn append_n(lines: &mut Vec<String>, display_name: Option<&str>) -> Result<(), VCardWriteError> {
+fn append_n(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VCardWriteError> {
     // Place the whole display name in the family-name slot; the remaining four
     // structured components stay empty. This is a deliberately minimal but
     // RFC-valid N so 3.0-strict servers accept the card.
-    let family = text_value("display name", display_name.unwrap_or(""))?;
-    lines.push(format!("N:{family};;;;"));
-    Ok(())
+    let family = display_name.unwrap_or("");
+    lines.text("N", "display name", &[family, "", "", "", ""])
 }
 
 fn append_emails(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     emails: &[ContactEmail],
-    version: VCardVersion,
     groups: &[String],
 ) -> Result<(), VCardWriteError> {
     for (index, email) in emails.iter().enumerate() {
@@ -482,20 +638,16 @@ fn append_emails(
             "email type",
             email.kind.as_deref(),
             email.is_primary,
-            version,
+            lines.version,
         )?;
-        lines.push(format!(
-            "{prefix}EMAIL{params}:{}",
-            text_value("email", &email.value)?
-        ));
+        lines.text(&format!("{prefix}EMAIL{params}"), "email", &[&email.value])?;
     }
     Ok(())
 }
 
 fn append_phones(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     phones: &[ContactPhone],
-    version: VCardVersion,
     groups: &[String],
 ) -> Result<(), VCardWriteError> {
     for (index, phone) in phones.iter().enumerate() {
@@ -504,18 +656,15 @@ fn append_phones(
             "phone type",
             phone.kind.as_deref(),
             phone.is_primary,
-            version,
+            lines.version,
         )?;
-        lines.push(format!(
-            "{prefix}TEL{params}:{}",
-            text_value("phone", &phone.value)?
-        ));
+        lines.text(&format!("{prefix}TEL{params}"), "phone", &[&phone.value])?;
     }
     Ok(())
 }
 
 fn append_organizations(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     organizations: &[ContactOrganization],
 ) -> Result<(), VCardWriteError> {
     let mut follows_titleless_org = false;
@@ -524,40 +673,31 @@ fn append_organizations(
         // single name, but encoding it as components rather than escaping the
         // separators preserves any `;`-bearing org name a caller round-trips
         // from a parse (where components are rejoined with `;`).
-        let value = organization
-            .name
-            .split(';')
-            .map(|part| text_value("organization name", part))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(";");
+        let components = organization.name.split(';').collect::<Vec<_>>();
         // A title-only organization (the shape a standalone TITLE line parses
         // into) emits no ORG line: a bare `ORG:` would invent an empty
         // organization the card never had.
-        if !value.is_empty() {
-            lines.push(format!("ORG:{value}"));
+        if !organization.name.is_empty() {
+            lines.text("ORG", "organization name", &components)?;
             follows_titleless_org = organization.title.is_none();
         }
         if let Some(title) = organization.title.as_deref() {
             // A group distinguishes a standalone TITLE from the first title
             // of the preceding organization when that organization has none.
-            let prefix = if value.is_empty() && follows_titleless_org {
-                "standalone."
+            let head = if organization.name.is_empty() && follows_titleless_org {
+                "standalone.TITLE"
             } else {
-                ""
+                "TITLE"
             };
-            lines.push(format!(
-                "{prefix}TITLE:{}",
-                text_value("organization title", title)?
-            ));
+            lines.text(head, "organization title", &[title])?;
         }
     }
     Ok(())
 }
 
 fn append_addresses(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     addresses: &[ContactAddress],
-    version: VCardVersion,
     groups: &[String],
 ) -> Result<(), VCardWriteError> {
     for (index, address) in addresses.iter().enumerate() {
@@ -566,52 +706,48 @@ fn append_addresses(
             "address type",
             address.kind.as_deref(),
             address.is_primary,
-            version,
+            lines.version,
         )?;
         // The 7 ADR components are: po-box; extended; street; locality;
         // region; postal; country. The model has no dedicated po-box/extended
         // slots, so the ordered `street` vector carries them: any leading
         // entries beyond the last are emitted as po-box/extended, the final
-        // street lines join with `\n` into the street component. This keeps the
+        // street lines join with a line break into the street component. This keeps the
         // first two components from being zeroed (the old hardcoded `;;` bug).
         let street = address
             .street
             .iter()
-            .map(|value| text_value("address street", value))
-            .collect::<Result<Vec<_>, _>>()?
-            .join("\\n");
-        lines.push(format!(
-            "{prefix}ADR{params}:;;{};{};{};{};{}",
-            street,
-            text_value(
-                "address locality",
-                address.locality.as_deref().unwrap_or_default()
-            )?,
-            text_value(
-                "address region",
-                address.region.as_deref().unwrap_or_default()
-            )?,
-            text_value(
-                "address postal code",
-                address.postal_code.as_deref().unwrap_or_default()
-            )?,
-            text_value(
-                "address country",
-                address.country.as_deref().unwrap_or_default()
-            )?
-        ));
+            .map(|line| lf_line_breaks(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let part = |value: &Option<String>| value.clone().unwrap_or_default();
+        let parts = [
+            ("address street", street),
+            ("address locality", part(&address.locality)),
+            ("address region", part(&address.region)),
+            ("address postal code", part(&address.postal_code)),
+            ("address country", part(&address.country)),
+        ];
+        // The line is written as one value; name the component a refusal is
+        // about.
+        for (field, value) in &parts {
+            text_value(field, value)?;
+        }
+        let mut components = vec!["", ""];
+        components.extend(parts.iter().map(|(_, value)| value.as_str()));
+        lines.text(&format!("{prefix}ADR{params}"), "address", &components)?;
     }
     Ok(())
 }
 
-fn append_notes(lines: &mut Vec<String>, notes: Option<&str>) -> Result<(), VCardWriteError> {
+fn append_notes(lines: &mut LineWriter, notes: Option<&str>) -> Result<(), VCardWriteError> {
     if let Some(notes) = notes {
-        lines.push(format!("NOTE:{}", text_value("notes", notes)?));
+        lines.text("NOTE", "notes", &[notes])?;
     }
     Ok(())
 }
 
-fn append_photo(lines: &mut Vec<String>, photo_url: Option<&str>) -> Result<(), VCardWriteError> {
+fn append_photo(lines: &mut LineWriter, photo_url: Option<&str>) -> Result<(), VCardWriteError> {
     if let Some(photo_url) = photo_url {
         // A data: URI is inline bytes to every reader, this crate's included,
         // so written here it would land in the inline lane: it could
@@ -642,8 +778,12 @@ fn append_photo(lines: &mut Vec<String>, photo_url: Option<&str>) -> Result<(), 
                 reason: BACKSLASH_PHOTO_URL,
             });
         }
-        lines.push(format!(
-            "PHOTO;VALUE=URI:{}",
+        let marker = match lines.version {
+            VCardVersion::V21 => "URL",
+            VCardVersion::V3 | VCardVersion::V4 => "URI",
+        };
+        lines.line(&format!(
+            "PHOTO;VALUE={marker}:{}",
             uri_value("photo url", photo_url)?
         ));
     }
@@ -651,9 +791,8 @@ fn append_photo(lines: &mut Vec<String>, photo_url: Option<&str>) -> Result<(), 
 }
 
 fn append_inline_photo(
-    lines: &mut Vec<String>,
+    lines: &mut LineWriter,
     photo: Option<&ContactPhoto>,
-    version: VCardVersion,
 ) -> Result<(), VCardWriteError> {
     let Some(photo) = photo else {
         return Ok(());
@@ -662,10 +801,44 @@ fn append_inline_photo(
         .media_type
         .as_deref()
         .filter(|value| !value.is_empty());
+    let media_type = media;
     let media = media.map(photo_media).transpose()?;
+    if photo.data.is_empty() {
+        // The binary forms read an empty payload as no usable picture, so the
+        // replacement would be acknowledged and then show as unreadable.
+        return Err(VCardWriteError {
+            field: "photo",
+            reason: EMPTY_PHOTO,
+        });
+    }
     let data = base64::engine::general_purpose::STANDARD.encode(&photo.data);
+    let version = lines.version;
     match (version, media) {
-        // A parameterised type goes out as a data: URI on both versions: a
+        // 2.1 carries the bytes as BASE64 whatever their media type, so a
+        // client that knows no data: URI still shows the picture.
+        (VCardVersion::V21, media) => {
+            let type_param = match (&media, media_type) {
+                (Some(PhotoMedia::Hint(hint)), _) => v21_type_param(&hint.to_uppercase()),
+                (
+                    Some(PhotoMedia::Full {
+                        top,
+                        subtype,
+                        params,
+                    }),
+                    _,
+                ) if params.is_empty()
+                    && top.eq_ignore_ascii_case("image")
+                    && v21_type_param(subtype).starts_with("TYPE=") =>
+                {
+                    v21_type_param(&subtype.to_uppercase())
+                }
+                (Some(PhotoMedia::Full { .. }), Some(media_type)) => v21_type_param(media_type),
+                _ => String::new(),
+            };
+            let separator = if type_param.is_empty() { "" } else { ";" };
+            lines.base64_photo(&format!("{separator}{type_param}"), &data);
+        }
+        // A parameterised type goes out as a data: URI on 3.0 and 4.0: a
         // 3.0 TYPE hint has no room for parameters, and the data: form
         // carries them percent-encoded, which the reader undoes.
         (
@@ -677,17 +850,19 @@ fn append_inline_photo(
             }),
         ) if !params.is_empty() => {
             let meta = data_uri_meta(top, subtype, &params);
-            lines.push(match version {
-                VCardVersion::V3 => format!("PHOTO;VALUE=URI:data:{meta};base64,{data}"),
-                VCardVersion::V4 => format!("PHOTO:data:{meta};base64,{data}"),
-            });
+            let head = if version == VCardVersion::V3 {
+                "PHOTO;VALUE=URI"
+            } else {
+                "PHOTO"
+            };
+            lines.line(&format!("{head}:data:{meta};base64,{data}"));
         }
         // 3.0 binary form: ENCODING=b with a bare image-format TYPE hint. It
         // carries an image hint (`PNG`) or a plain `image/<subtype>`, which
         // the contract treats as the same value.
-        (VCardVersion::V3, None) => lines.push(format!("PHOTO;ENCODING=b:{data}")),
+        (VCardVersion::V3, None) => lines.line(&format!("PHOTO;ENCODING=b:{data}")),
         (VCardVersion::V3, Some(PhotoMedia::Hint(hint))) => {
-            lines.push(format!(
+            lines.line(&format!(
                 "PHOTO;ENCODING=b;TYPE={}:{data}",
                 hint.to_uppercase()
             ));
@@ -695,7 +870,7 @@ fn append_inline_photo(
         (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype, .. }))
             if top.eq_ignore_ascii_case("image") =>
         {
-            lines.push(format!(
+            lines.line(&format!(
                 "PHOTO;ENCODING=b;TYPE={}:{data}",
                 subtype.to_uppercase()
             ));
@@ -707,7 +882,7 @@ fn append_inline_photo(
         // themselves serve on 3.0 cards. A user who re-saves a photo expects
         // the server to keep what it gave us, not a relabeled file.
         (VCardVersion::V3, Some(PhotoMedia::Full { top, subtype, .. })) => {
-            lines.push(format!(
+            lines.line(&format!(
                 "PHOTO;VALUE=URI:data:{top}/{subtype};base64,{data}"
             ));
         }
@@ -719,7 +894,7 @@ fn append_inline_photo(
                 Some(PhotoMedia::Hint(hint)) => format!("image/{}", hint.to_ascii_lowercase()),
                 Some(PhotoMedia::Full { top, subtype, .. }) => format!("{top}/{subtype}"),
             };
-            lines.push(format!("PHOTO:data:{media_type};base64,{data}"));
+            lines.line(&format!("PHOTO:data:{media_type};base64,{data}"));
         }
     }
     Ok(())
@@ -741,6 +916,8 @@ enum PhotoMedia<'a> {
 const UNREPRESENTABLE_MEDIA_TYPE: &str = "is not a type/subtype or image hint of URI-safe token characters with well-formed ASCII parameters";
 
 const DATA_URI_PHOTO_URL: &str = "is a data: URI; inline photo bytes are written through photo";
+
+const EMPTY_PHOTO: &str = "has no bytes; a photo is cleared with None";
 
 const EMPTY_PHOTO_URL: &str = "is empty; a photo url is cleared with None";
 
@@ -814,24 +991,28 @@ fn data_uri_meta(top: &str, subtype: &str, params: &[(String, String)]) -> Strin
     let mut meta = format!("{top}/{subtype}");
     for (name, value) in params {
         meta.push(';');
-        percent_encode_into(&mut meta, name);
+        percent_encode_into(&mut meta, name, is_data_uri_literal);
         meta.push('=');
-        percent_encode_into(&mut meta, value);
+        percent_encode_into(&mut meta, value, is_data_uri_literal);
     }
     meta
 }
 
-fn percent_encode_into(out: &mut String, value: &str) {
+fn percent_encode_into(out: &mut String, value: &str, literal: impl Fn(u8) -> bool) {
     for byte in value.bytes() {
-        if is_data_uri_literal(byte) {
+        if literal(byte) {
             out.push(char::from(byte));
         } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
             out.push('%');
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            push_hex(out, byte);
         }
     }
+}
+
+fn push_hex(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push(char::from(HEX[usize::from(byte >> 4)]));
+    out.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
 /// Undo RFC 3986 percent-encoding; `None` on a malformed escape.
@@ -841,7 +1022,11 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            // `from_str_radix` alone would take a sign as a digit (`%+A`).
+            let hex = bytes
+                .get(index + 1..index + 3)
+                .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))?;
+            let hex = std::str::from_utf8(hex).ok()?;
             out.push(u8::from_str_radix(hex, 16).ok()?);
             index += 3;
         } else {
@@ -963,13 +1148,17 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
         .into_iter()
         .flatten()
         .map(|group| Ok(group.logical));
+    // Only quoted-printable text needs the version; most cards hold none.
+    let mut is_v21 = None;
     for line in ordinary.chain(legacy) {
         let line = line?;
         let line = line.as_ref();
         if line.is_empty() {
             continue;
         }
-        let content = split_content_line(line).map_err(VCardParseError)?;
+        let mut content = split_content_line(line).map_err(VCardParseError)?;
+        content.encoded_backslash_is_literal = content.is_quoted_printable()
+            && *is_v21.get_or_insert_with(|| detect_version(data) == VCardVersion::V21);
         let name = content.name.as_str();
         let raw_value = content.value.as_str();
         let value = content.text(raw_value);
@@ -1092,6 +1281,12 @@ struct ContentLine {
     name: String,
     params: Vec<(String, Vec<String>)>,
     value: String,
+    /// Set on a 2.1 card: 2.1 text has no backslash escapes, so a
+    /// quoted-printable `=5C` is a backslash the user typed. On later versions
+    /// the producer may have escaped the text before encoding it. A backslash
+    /// that is not encoded still reads as an escape on every version, since
+    /// importers write `\n` and `\,` on 2.1 cards too.
+    encoded_backslash_is_literal: bool,
 }
 
 impl ContentLine {
@@ -1109,15 +1304,28 @@ impl ContentLine {
 
     fn text(&self, value: &str) -> String {
         if self.is_quoted_printable() {
-            let bytes = decode_quoted_printable(value);
+            let literal = self.encoded_backslash_is_literal;
+            let bytes = if literal {
+                decode_quoted_printable(&unescape_text(value))
+            } else {
+                decode_quoted_printable(value)
+            };
+            // Quoted-printable text spells a line break =0D=0A.
+            let finish = |decoded: &str| {
+                if literal {
+                    lf_line_breaks(decoded)
+                } else {
+                    lf_line_breaks(&unescape_text(decoded))
+                }
+            };
             let charset = self.param("CHARSET").next().unwrap_or_default();
             if charset.eq_ignore_ascii_case("iso-8859-1") {
-                return unescape_text(&bytes.into_iter().map(char::from).collect::<String>());
+                return finish(&bytes.into_iter().map(char::from).collect::<String>());
             }
             // Keep the field readable if the declared charset is unusable.
             // Importers also emit UTF-8 without declaring a charset.
             if let Ok(decoded) = std::str::from_utf8(&bytes) {
-                return unescape_text(decoded);
+                return finish(decoded);
             }
         }
         unescape_text(value)
@@ -1229,6 +1437,16 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
                 break;
             }
         }
+        if key == EXTENDED_TYPE_PARAM {
+            let decoded = values
+                .iter()
+                .map(|value| String::from_utf8(percent_decode(value)?).ok())
+                .collect::<Option<Vec<_>>>();
+            if let Some(decoded) = decoded {
+                params.push(("TYPE".to_string(), decoded));
+                continue;
+            }
+        }
         params.push((key, values));
     }
 
@@ -1239,6 +1457,7 @@ fn split_content_line(line: &str) -> Result<ContentLine, String> {
         name,
         params,
         value: value.to_string(),
+        encoded_backslash_is_literal: false,
     })
 }
 
@@ -1384,16 +1603,18 @@ fn type_param(
         // path joins multi-TYPE that way); split them back into per-value TYPE
         // parameters so every type round-trips.
         for value in kind.split(',').filter(|value| !value.is_empty()) {
-            params.push(format!("TYPE={}", param_value(field, value)?));
+            let encoded = param_value(field, value)?;
+            params.push(match version {
+                VCardVersion::V21 => v21_type_param(value),
+                VCardVersion::V3 | VCardVersion::V4 => format!("TYPE={encoded}"),
+            });
         }
     }
     if primary {
-        // 4.0 marks preference with PREF=1; 3.0 uses a bare TYPE=PREF. Emitting
-        // the 4.0 form into a 3.0 card (the old unconditional `PREF=1`) is
-        // version-incorrect, so pick the form the card's version expects.
+        // 4.0 marks preference with PREF=1; 2.1 and 3.0 with the type PREF.
         params.push(match version {
             VCardVersion::V4 => "PREF=1".to_string(),
-            VCardVersion::V3 => "TYPE=PREF".to_string(),
+            VCardVersion::V21 | VCardVersion::V3 => "TYPE=PREF".to_string(),
         });
     }
     Ok(if params.is_empty() {
@@ -1738,7 +1959,7 @@ mod tests {
         assert_eq!(contact.emails[0].kind.as_deref(), Some("work"));
         assert_eq!(contact.addresses[0].street, ["Rue; d'\u{e9}t\u{e9}"]);
         assert_eq!(contact.addresses[0].locality.as_deref(), Some("Paris"));
-        assert_eq!(contact.notes.as_deref(), Some("First\r\n  Second==ZZ"));
+        assert_eq!(contact.notes.as_deref(), Some("First\n  Second==ZZ"));
 
         let directory = directory_from_vcard(source).unwrap().unwrap();
         assert_eq!(directory.display_name, contact.display_name);
@@ -2213,9 +2434,9 @@ mod tests {
         );
         assert_eq!(contact.organizations[0].name, "Acme;R&D;Lab");
 
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V4);
         append_organizations(&mut lines, &contact.organizations).expect("writable");
-        assert_eq!(lines[0], "ORG:Acme;R&D;Lab");
+        assert_eq!(lines.out, "ORG:Acme;R&D;Lab\r\n");
     }
 
     #[test]
@@ -2267,9 +2488,9 @@ mod tests {
         );
         assert_eq!(comma.phones[0].kind.as_deref(), Some("home,work"));
 
-        let mut lines = Vec::new();
-        append_phones(&mut lines, &repeated.phones, VCardVersion::V4, &[]).expect("writable");
-        assert_eq!(lines[0], "TEL;TYPE=cell;TYPE=voice:+1");
+        let mut lines = LineWriter::new(VCardVersion::V4);
+        append_phones(&mut lines, &repeated.phones, &[]).expect("writable");
+        assert_eq!(lines.out, "TEL;TYPE=cell;TYPE=voice:+1\r\n");
     }
 
     #[test]
@@ -2351,6 +2572,10 @@ mod tests {
         assert_eq!(
             detect_version("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:A\r\nEND:VCARD\r\n"),
             VCardVersion::V4
+        );
+        assert_eq!(
+            detect_version("BEGIN:VCARD\r\nVERSION:2.1\r\nN:A\r\nEND:VCARD\r\n"),
+            VCardVersion::V21
         );
         // No VERSION line: default to 4.0, matching the create path.
         assert_eq!(
@@ -2485,19 +2710,19 @@ mod tests {
     #[test]
     fn photo_uri_is_written_unescaped_and_refuses_line_breaks() {
         let url = "https://x.test/p;v=1,2?a=b,c";
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V4);
         append_photo(&mut lines, Some(url)).expect("writable");
-        assert_eq!(lines, vec![format!("PHOTO;VALUE=URI:{url}")]);
+        assert_eq!(lines.out, format!("PHOTO;VALUE=URI:{url}\r\n"));
 
-        let card = format!("BEGIN:VCARD\r\nFN:Ada\r\n{}\r\nEND:VCARD\r\n", lines[0]);
+        let card = format!("BEGIN:VCARD\r\nFN:Ada\r\n{}END:VCARD\r\n", lines.out);
         let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &card);
         assert_eq!(contact.photo_url.as_deref(), Some(url));
 
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V4);
         let error = append_photo(&mut lines, Some("https://x.test/a\r\nX-EVIL:1"))
             .expect_err("a line break in a URI is refused");
         assert_eq!(error.field, "photo url");
-        assert!(lines.is_empty());
+        assert!(lines.out.is_empty());
     }
 
     /// The photo_url write domain is what rereads unchanged: an empty link
@@ -2505,7 +2730,8 @@ mod tests {
     #[test]
     fn photo_url_refuses_what_would_not_read_back() {
         for url in ["", "https://x.test/a\\nb.png", "https://x.test/a\\b"] {
-            let error = append_photo(&mut Vec::new(), Some(url)).expect_err(url);
+            let error =
+                append_photo(&mut LineWriter::new(VCardVersion::V4), Some(url)).expect_err(url);
             assert_eq!(error.field, "photo url", "{url}");
         }
     }
@@ -2685,17 +2911,16 @@ mod tests {
     fn vcard_from_create_v4_emits_data_uri_photo() {
         // A 4.0 card must use the data: URI inline PHOTO form, not the 3.0
         // ENCODING=b form.
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V4);
         append_inline_photo(
             &mut lines,
             Some(&ContactPhoto {
                 data: vec![1, 2, 3, 4],
                 media_type: Some("PNG".to_string()),
             }),
-            VCardVersion::V4,
         )
         .expect("writable");
-        assert_eq!(lines[0], "PHOTO:data:image/png;base64,AQIDBA==");
+        assert_eq!(lines.out, "PHOTO:data:image/png;base64,AQIDBA==\r\n");
     }
 
     fn refused_create(contact: &ContactCreate) -> VCardWriteError {
@@ -2800,18 +3025,17 @@ mod tests {
 
         // The 4.0 data URI carries the media type unescaped: even a line
         // break is refused rather than injecting a content line.
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V4);
         let error = append_inline_photo(
             &mut lines,
             Some(&ContactPhoto {
                 data: vec![1],
                 media_type: Some("image/png\r\nX-EVIL:1".to_string()),
             }),
-            VCardVersion::V4,
         )
         .expect_err("a line break in the media type is refused");
         assert_eq!(error.field, "photo media type");
-        assert!(lines.is_empty());
+        assert!(lines.out.is_empty());
 
         // Patch path: same emitters, same refusal.
         let source = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nEND:VCARD\r\n";
@@ -2918,10 +3142,10 @@ mod tests {
     }
 
     /// Media types a data: URI or a TYPE hint cannot carry unchanged are
-    /// refused before any PUT, on both versions.
+    /// refused before any PUT, on every version.
     #[test]
     fn unrepresentable_photo_media_types_are_refused() {
-        for version in [VCardVersion::V3, VCardVersion::V4] {
+        for version in [VCardVersion::V21, VCardVersion::V3, VCardVersion::V4] {
             for media_type in [
                 "PNG;profile=x",
                 "image/png;profile",
@@ -2938,28 +3162,26 @@ mod tests {
                 "image/svg xml",
             ] {
                 let error = append_inline_photo(
-                    &mut Vec::new(),
+                    &mut LineWriter::new(version),
                     Some(&ContactPhoto {
                         data: vec![1],
                         media_type: Some(media_type.to_string()),
                     }),
-                    version,
                 )
                 .expect_err(media_type);
                 assert_eq!(error.field, "photo media type", "{media_type}");
             }
         }
-        let mut lines = Vec::new();
+        let mut lines = LineWriter::new(VCardVersion::V3);
         append_inline_photo(
             &mut lines,
             Some(&ContactPhoto {
                 data: vec![1],
                 media_type: Some("image/svg+xml".to_string()),
             }),
-            VCardVersion::V3,
         )
         .expect("plain image type");
-        assert_eq!(lines[0], "PHOTO;ENCODING=b;TYPE=SVG+XML:AQ==");
+        assert_eq!(lines.out, "PHOTO;ENCODING=b;TYPE=SVG+XML:AQ==\r\n");
     }
 
     /// An independently authored data: URI with an uppercase scheme and
@@ -3123,7 +3345,8 @@ mod tests {
         assert!(!url_cleared.contains("HTTPS:"), "{url_cleared}");
 
         for url in ["DATA:image/png;base64,AQ==", "data:image/png;base64,AQ=="] {
-            let error = append_photo(&mut Vec::new(), Some(url)).expect_err(url);
+            let error =
+                append_photo(&mut LineWriter::new(VCardVersion::V4), Some(url)).expect_err(url);
             assert_eq!(error.field, "photo url");
         }
     }
@@ -3396,5 +3619,284 @@ mod tests {
 
         assert!(updated.contains("PHOTO;ENCODING=b;TYPE=PNG:AQIDBA=="));
         assert!(!updated.contains("PHOTO;ENCODING=b;TYPE=JPEG:abcd"));
+    }
+
+    const V21_HEAD: &str = "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Doe;Jane\r\n";
+
+    /// Patch a 2.1 card and return the new lines alone. Everything the patch
+    /// does not name, the missing FN included, must be left as it was.
+    fn v21_patch(patch: &ContactPatch) -> (String, ContactCard) {
+        let tail = "X-KEEP:a\\nb\r\nEND:VCARD\r\n";
+        let source = format!("{V21_HEAD}{tail}");
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        check_patch(patch).expect("writable before the card is known");
+        let written = vcard_from_patch(&current, &source, patch);
+        let new = written
+            .strip_prefix(V21_HEAD)
+            .and_then(|rest| rest.strip_prefix("X-KEEP:a\\nb\r\n"))
+            .and_then(|rest| rest.strip_suffix("END:VCARD\r\n"))
+            .expect("untouched lines are kept")
+            .to_string();
+        let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+        assert_eq!(reread.display_name.as_deref(), Some("Jane Doe"));
+        (new, reread)
+    }
+
+    #[test]
+    fn v21_patch_writes_v21_preference_labels_and_link() {
+        let email = |value: &str, kind: &str, is_primary| ContactEmail {
+            value: value.to_string(),
+            kind: Some(kind.to_string()),
+            is_primary,
+        };
+        let patch = ContactPatch {
+            emails: Some(vec![
+                email("a@x.test", "work,mobile", true),
+                email("b@x.test", "desk:w.;\"^", false),
+                email("c@x.test", "b\u{fc}ro 1", false),
+                email("d@x.test", " pref", false),
+            ]),
+            photo_url: Some(Some(format!("https://x.test/{}", "a,b;".repeat(30)))),
+            ..ContactPatch::default()
+        };
+        let (new, reread) = v21_patch(&patch);
+        assert_eq!(
+            new,
+            format!(
+                concat!(
+                    "EMAIL;TYPE=work;TYPE=mobile;TYPE=PREF:a@x.test\r\n",
+                    "EMAIL;X-BIFROST-TYPE=desk%3Aw%2E%3B%22%5E:b@x.test\r\n",
+                    "EMAIL;X-BIFROST-TYPE=b%C3%BCro%201:c@x.test\r\n",
+                    "EMAIL;X-BIFROST-TYPE=%20pref:d@x.test\r\n",
+                    "PHOTO;VALUE=URL:https://x.test/{}\r\n",
+                ),
+                "a,b;".repeat(30)
+            )
+        );
+        assert_eq!(Some(reread.emails), patch.emails);
+        assert_eq!(Some(reread.photo_url), patch.photo_url);
+    }
+
+    /// The extension reads as a label on any version; a malformed value is an
+    /// unknown parameter.
+    #[test]
+    fn extended_type_reads_as_a_label_unless_malformed() {
+        for (value, kind) in [
+            ("desk%3Awest", "desk:west,home"),
+            ("home%+Aoffice", "home"),
+            ("home%2", "home"),
+            ("%FF", "home"),
+        ] {
+            let source = format!("{V21_HEAD}TEL;X-BIFROST-TYPE={value};HOME:1\r\nEND:VCARD\r\n");
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.phones[0].kind.as_deref(), Some(kind), "{value}");
+        }
+    }
+
+    #[test]
+    fn v21_patch_writes_plain_or_quoted_printable_text() {
+        for (note, line) in [
+            ("a, b; c=d", "NOTE:a, b; c=d\r\n"),
+            (
+                "C:\\new\nx",
+                "NOTE;ENCODING=QUOTED-PRINTABLE:C=3A=5Cnew=0D=0Ax\r\n",
+            ),
+            (" x ", "NOTE;ENCODING=QUOTED-PRINTABLE:=20x=20\r\n"),
+            (
+                "J\u{f6}rg D",
+                "NOTE;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg D\r\n",
+            ),
+        ] {
+            let (new, reread) = v21_patch(&ContactPatch {
+                notes: Some(Some(note.to_string())),
+                ..ContactPatch::default()
+            });
+            assert_eq!(new, line);
+            assert_eq!(reread.notes.as_deref(), Some(note));
+        }
+
+        let address = ContactAddress {
+            kind: Some("home".to_string()),
+            formatted: None,
+            street: vec!["1 Main; St".to_string(), "Unit 2".to_string()],
+            locality: Some("Troms\u{f8}".to_string()),
+            region: None,
+            postal_code: Some("9000".to_string()),
+            country: None,
+            is_primary: false,
+        };
+        let organizations = vec![ContactOrganization {
+            name: "R\u{e9}union;Lab".to_string(),
+            title: Some("Chef\\n".to_string()),
+        }];
+        let (new, reread) = v21_patch(&ContactPatch {
+            addresses: Some(vec![address.clone()]),
+            organizations: Some(organizations.clone()),
+            ..ContactPatch::default()
+        });
+        assert_eq!(
+            new.replace("=\r\n", ""),
+            concat!(
+                "ORG;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:R=C3=A9union;Lab\r\n",
+                "TITLE;ENCODING=QUOTED-PRINTABLE:Chef=5Cn\r\n",
+                "ADR;TYPE=home;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:",
+                ";;1 Main=3B St=0D=0AUnit 2;Troms=C3=B8;;9000;\r\n",
+            )
+        );
+        assert_eq!(reread.addresses, [address]);
+        assert_eq!(reread.organizations, organizations);
+    }
+
+    /// Every wrap position reads back whole, no line exceeds the budget, and
+    /// no continuation looks like a fold or a property.
+    #[test]
+    fn v21_quoted_printable_wraps_without_changing_the_value() {
+        for pad in 0..80 {
+            let note = format!(
+                "{} END:VCARD  tail=\u{e9}\u{1f600} {}",
+                "x".repeat(pad),
+                "TEL:1 = ".repeat(20)
+            );
+            let (new, reread) = v21_patch(&ContactPatch {
+                notes: Some(Some(note.clone())),
+                ..ContactPatch::default()
+            });
+            assert_eq!(reread.notes.as_deref(), Some(note.as_str()));
+            assert!(reread.phones.is_empty());
+            for (index, line) in new.lines().enumerate() {
+                assert!(line.len() <= LINE_OCTETS, "{line}");
+                assert!(index == 0 || !line.starts_with(' ') && !line.contains(':'));
+            }
+        }
+    }
+
+    /// A head longer than the line budget comes from the card's own group. It
+    /// is written whole and the value wraps after it.
+    #[test]
+    fn v21_long_head_is_not_broken() {
+        let group = "g".repeat(90);
+        let source = format!("{V21_HEAD}{group}.EMAIL:old@x.test\r\nEND:VCARD\r\n");
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        let written = vcard_from_patch(
+            &current,
+            &source,
+            &ContactPatch {
+                emails: Some(vec![ContactEmail {
+                    value: "new@x.test".to_string(),
+                    kind: None,
+                    is_primary: false,
+                }]),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(
+            written.contains(&format!(
+                "{group}.EMAIL;ENCODING=QUOTED-PRINTABLE:=\r\nnew@x.test\r\n"
+            )),
+            "{written}"
+        );
+        let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+        assert_eq!(reread.emails[0].value, "new@x.test");
+    }
+
+    #[test]
+    fn v21_patch_writes_every_inline_photo_as_base64() {
+        for (media_type, param, read_back) in [
+            (None, "", None),
+            (Some("png"), ";TYPE=PNG", Some("PNG")),
+            (Some("image/jpeg"), ";TYPE=JPEG", Some("JPEG")),
+            (
+                Some("application/octet-stream"),
+                ";X-BIFROST-TYPE=application%2Foctet-stream",
+                Some("application/octet-stream"),
+            ),
+            (
+                Some("image/vnd.x"),
+                ";X-BIFROST-TYPE=image%2Fvnd%2Ex",
+                Some("image/vnd.x"),
+            ),
+            (
+                Some("image/png;name=\"a: long; name that is well past the line budget.png\""),
+                ";X-BIFROST-TYPE=image%2Fpng%3Bname%3D%22a%3A%20long%3B%20name%20that%20is%20well%20past%20the%20line%20budget%2Epng%22",
+                Some("image/png;name=\"a: long; name that is well past the line budget.png\""),
+            ),
+        ] {
+            let (new, reread) = v21_patch(&ContactPatch {
+                photo: Some(Some(ContactPhoto {
+                    data: vec![0; 58],
+                    media_type: media_type.map(str::to_string),
+                })),
+                notes: Some(Some("after".to_string())),
+                ..ContactPatch::default()
+            });
+            assert_eq!(
+                new,
+                format!(
+                    "NOTE:after\r\nPHOTO;ENCODING=BASE64{param}:\r\n {}\r\n {}==\r\n\r\n",
+                    "A".repeat(74),
+                    "A".repeat(4)
+                )
+            );
+            let photo = reread.photo.photo().expect("inline photo");
+            assert_eq!(photo.data, vec![0; 58]);
+            assert_eq!(photo.media_type.as_deref(), read_back);
+        }
+    }
+
+    /// An empty picture would be stored and then read as unreadable.
+    #[test]
+    fn empty_inline_photo_is_refused() {
+        let error = check_patch(&ContactPatch {
+            photo: Some(Some(ContactPhoto {
+                data: Vec::new(),
+                media_type: Some("image/png".to_string()),
+            })),
+            ..ContactPatch::default()
+        })
+        .expect_err("no bytes");
+        assert_eq!(error.field, "photo");
+    }
+
+    /// Editing one property never changes how an untouched one reads: the
+    /// decoding order follows the card's version, not what the card contains.
+    #[test]
+    fn v21_edit_does_not_change_how_another_property_reads() {
+        let source = format!("{V21_HEAD}NOTE;QUOTED-PRINTABLE:a\\=6Eb\r\nEND:VCARD\r\n");
+        let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+        let written = vcard_from_patch(
+            &current,
+            &source,
+            &ContactPatch {
+                organizations: Some(vec![ContactOrganization {
+                    name: String::new(),
+                    title: Some("C:\\new".to_string()),
+                }]),
+                ..ContactPatch::default()
+            },
+        );
+        assert!(written.contains("=5C"), "{written}");
+        let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &written);
+        assert_eq!(reread.notes, current.notes);
+    }
+
+    /// `=5C` is a typed backslash on 2.1 and may be an escape on later
+    /// versions. Encoded line breaks read as LF, inside a street too.
+    #[test]
+    fn quoted_printable_backslashes_follow_the_card_version() {
+        for (version, title) in [("2.1", "a\\nb"), ("3.0", "a\nb"), ("4.0", "a\nb")] {
+            let source = format!(
+                concat!(
+                    "BEGIN:VCARD\r\nVERSION:{}\r\nFN:Ada\r\n",
+                    "TITLE;QUOTED-PRINTABLE:a=5Cnb\r\n",
+                    "NOTE;QUOTED-PRINTABLE:a\\nb\r\n",
+                    "ADR;QUOTED-PRINTABLE:;;1 Main=0D=0AUnit 2;;;;\r\nEND:VCARD\r\n",
+                ),
+                version
+            );
+            let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
+            assert_eq!(contact.organizations[0].title.as_deref(), Some(title));
+            assert_eq!(contact.notes.as_deref(), Some("a\nb"));
+            assert_eq!(contact.addresses[0].street, ["1 Main", "Unit 2"]);
+        }
     }
 }

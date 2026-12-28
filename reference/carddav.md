@@ -287,25 +287,61 @@ For legacy imports, personal and directory text projection honors
 sections 2.1.3 and 2.1.5). The reader
 joins soft-wrapped lines before decoding, and splits structured values at
 wire separators so an encoded semicolon stays inside its component. Decoded
-bytes read as UTF-8 or as Latin-1 for `CHARSET=ISO-8859-1`. Invalid hex
-escapes stay literal, and a value whose decoded bytes cannot be read keeps
+bytes read as UTF-8 or as Latin-1 for `CHARSET=ISO-8859-1`, and encoded line
+breaks read as LF. On a 2.1 card an encoded backslash (`=5C`) is a literal
+backslash, since 2.1 escapes nothing in text but the semicolon of a structured
+value; on later versions it may start an escape the producer wrote before
+encoding. An unencoded backslash reads as an escape on every version, because
+importers write such escapes on 2.1 cards too. Invalid hex escapes stay literal, and a value whose decoded bytes cannot be read keeps
 its wire text so the rest of the imported contact stays available.
 
 The writer splices: preserved lines are re-emitted byte for byte on their
-physical line groups, and only new lines are folded (the 75-octet budget
-reserves the continuation space). A quoted-printable soft continuation
+physical line groups, and only new lines are encoded and wrapped, by
+`LineWriter`. On 3.0 and 4.0 they are folded (the 75-octet budget reserves the
+continuation space). A quoted-printable soft continuation
 belongs to the same group, so replacing its field also removes that
 continuation. The card's closing `END:VCARD` is never a continuation, so
 editing a note cut off after its soft break keeps the end of the card. New
 lines go in ahead of such a note, which would otherwise absorb them on the
-next read. The VERSION line picks the emitted forms:
+next read. The VERSION line picks the emitted forms, and a card with no
+VERSION line is written as 4.0:
 
-| Field | vCard 4.0 | vCard 3.0 |
-|---|---|---|
-| Preferred | `PREF=1` | `TYPE=PREF` |
-| Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image or parameterised type |
+| Field | vCard 4.0 | vCard 3.0 | vCard 2.1 |
+|---|---|---|---|
+| Preferred | `PREF=1` | `TYPE=PREF` | `TYPE=PREF` |
+| Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image or parameterised type | `PHOTO;ENCODING=BASE64` whatever the media type, which goes in `TYPE=` or `X-BIFROST-TYPE=` |
+| Photo link | `PHOTO;VALUE=URI:` | `PHOTO;VALUE=URI:` | `PHOTO;VALUE=URL:` |
+| Text | backslash escapes, folded | backslash escapes, folded | plain, or quoted-printable |
 
-Field rules:
+### Writing a vCard 2.1 card
+
+A user whose old card is edited expects the new values to look right in the
+client that wrote it, so the new lines follow 2.1 and the card is not
+upgraded: an upgrade would have to translate properties the user never
+touched. The forms follow the 2.1 specification, except that a label or photo
+format it does not list is still written; they are unverified against another
+client.
+
+- **Text** is plain when it is printable ASCII, fits the line, has no
+  backslash or edge space, and no structured component holds a semicolon.
+  Anything else is `ENCODING=QUOTED-PRINTABLE`, with `CHARSET=UTF-8` when it is
+  not ASCII, line breaks as `=0D=0A`, and each component encoded between bare
+  semicolons.
+- **Wrapping** never uses an ordinary fold in text, a link or a property head,
+  because 2.1 unfolding keeps the leading space. Quoted-printable text wraps
+  with soft breaks after the head; a base64 payload goes on indented lines
+  closed by a blank line; a link or a long head stays on one line.
+- **Labels** of ASCII letters, digits, `-`, `_` and `+` go out as `TYPE=`,
+  listed by 2.1 or not. 2.1 has no quoted parameter value, so any other label,
+  and a photo media type that is neither a bare hint nor a plain
+  `image/<subtype>` of those characters, goes out percent-encoded in
+  `X-BIFROST-TYPE=`. The reader takes that parameter as a TYPE on every
+  version and ignores a malformed one. Other clients see the value without the
+  label.
+- **FN** is not synthesized for a 2.1 card that has none, since 2.1 does not
+  require it.
+
+### Field rules
 
 - **Groups**: `item1.EMAIL` and `item1.X-ABLabel` prefixes are carried onto
   rewritten EMAIL, TEL and ADR lines, so an Apple Contacts label stays bound.
@@ -354,7 +390,8 @@ Field rules:
   away even when the client cannot read it. A URL patch preserves it. An empty
   `VALUE=URI` line is in the URL lane but reads as nothing: it neither hides
   an earlier URL nor makes the inline photo `Unavailable`, and a URL clear
-  removes it. An empty inline payload does not replace an earlier photo. A
+  removes it. An empty binary payload does not replace an earlier photo, and a
+  `photo` patch with no bytes is refused (`Some(None)` is the clear). A
   `photo_url` is written only if it rereads unchanged: a `data:` URI is
   refused, since it would land in the inline lane, and so are an empty value
   (it reads as no photo; `Some(None)` is the clear) and any backslash (not a
@@ -374,8 +411,8 @@ Field rules:
   because a reader expands a bare hint to `image/<hint>` and
   `application/octet-stream` would come back relabeled; a user re-saving a
   photo expects the server to keep the type it served. A type with parameters
-  goes out as a `data:` URI on both versions, each parameter name and decoded
-  value percent-encoded on its own. Refused on both versions: an essence
+  goes out as a `data:` URI on 3.0 and 4.0, each parameter name and decoded
+  value percent-encoded on its own. Refused on every version: an essence
   character outside the RFC 6838 restricted-name set that is literal in a URI
   (`#`, `%`), parameters on a bare hint, parameters strict RFC 2045 rejects
   (non-ASCII, a trailing `;`, no `=`, a duplicate), RFC 2231 `*` names, and
@@ -390,7 +427,8 @@ Field rules:
 Value encoding follows the shared content-line rules
 ([dav-core/multistatus.md](dav-core/multistatus.md#content-lines)): TEXT (FN,
 N, UID, EMAIL, TEL, ORG, TITLE, ADR components, NOTE) through `text_value`,
-TYPE parameters through `param_value`. URI values have no escape form: the
+TYPE parameters through `param_value`. 2.1 refuses the same characters and
+encodes as above. URI values have no escape form: the
 PHOTO URI goes out verbatim through `uri_value` (a comma or semicolon stays
 bare, as RFC 6350 requires) and refuses every ASCII control, line breaks
 included; the inline photo media type is validated as above instead. The
@@ -398,9 +436,9 @@ reader still unescapes a PHOTO URI, which is lossless because a valid URI has a 
 `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError` naming
 the field, which `write_error` maps to a local `Request(Malformed)`. An
 update refuses before its GET: `check_patch` runs the same patch writers
-against no card, for both versions, since no encoder refusal depends on the
-card's version or group prefixes. The FN the writer synthesizes for a card
-that has none comes from the server's N, not from the caller, so it drops the
+against no card, for every version, since no encoder refusal depends on the
+card's version or group prefixes. The FN the writer synthesizes for a 3.0 or
+4.0 card that has none comes from the server's N, not from the caller, so it drops the
 controls TEXT cannot carry instead of failing the edit; the N line is kept
 verbatim. A move whose patch changes no content renders no body at all.
 
