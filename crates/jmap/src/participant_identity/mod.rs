@@ -44,6 +44,12 @@ pub(crate) struct ParticipantIdentity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) calendar_address: Option<String>,
 
+    /// The method map older servers answer instead of `calendarAddress`.
+    /// Untyped, so a malformed one costs its own identity, not the answer.
+    #[serde(rename = "sendTo")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) send_to: Option<serde_json::Value>,
+
     #[serde(rename = "isDefault")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) is_default: Option<bool>,

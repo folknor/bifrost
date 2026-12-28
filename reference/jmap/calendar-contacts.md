@@ -94,8 +94,7 @@ the id from both `list` and `notFound` is retryable
 `Protocol(PartialResponse)`; unrelated objects cannot satisfy the read.
 `contacts::get_cards` reconciles page reads the same way, routing both classes
 into `Page::failed_ids` so the consumer keeps the row instead of reading
-absence as deletion. `contact_update` treats an unanswered pre-read id the
-same way.
+absence as deletion. Contact update and delete make no read first.
 
 Create payloads stamp `@type: Card` and the `@type` on nested RFC objects
 (Name, EmailAddress, Phone, Organization, Title, Address, AddressComponent,
@@ -158,7 +157,13 @@ vanished card surfaces through `notUpdated` as `NotFound(Contact)`.
 ## Calendar reads
 
 A raw single-event read (including the update, delete and RSVP pre-reads)
-correlates the requested id like a contact read, with `NotFound(Event)`.
+correlates the requested id like a contact read, with `NotFound(Event)`. Its
+failures say nothing was written, whatever write it serves: a dropped read or
+an unanswered id is a retry, so an Outlook user who loses network is not asked
+to check whether an answer or deletion happened. The other reads a write makes
+first (recurrence spelling, [participant spelling](#participant-spelling),
+`ParticipantIdentity/get`) follow the same rule, and only the write itself can
+need reconciling.
 
 ### Range queries
 
@@ -641,9 +646,6 @@ an unlisted event-specific alias, keeps the copy silent. Copying someone
 else's invitation with an existing answer could otherwise send them an RSVP
 (draft-26 section 5.9.2.3).
 
-When this read or the [recurrence spelling](#recurrence) read is dropped, the
-create is retryable: nothing was written, so there is no meeting to reconcile.
-
 For ordinary event and series updates, a non-draft origin requests
 scheduling for changes to the meeting, including the first guest added and
 the last guest removed. The server determines recipients from the old and
@@ -678,33 +680,38 @@ matching uses RSVP's address comparison. Several attendee entries for the
 organizer are refused, since they can supply conflicting participation
 details.
 
-Attendee reads take the scheduling identity from
-`calendarAddress`, which JSCalendar makes the identity while `email` is only
-contact information: a single-mailbox `mailto:` projects
+Attendee reads take the scheduling identity from `calendarAddress`, or from
+[`sendTo`](#participant-spelling) without one. JSCalendar makes that address
+the identity while `email` is only contact information: a single-mailbox
+`mailto:` projects
 `CalendarAddress::Email`, any other well-formed URI projects
 `CalendarAddress::Uri` even when the participant also has an `email`, so an
 invitation copied from the projection keeps reaching the calendar user the
-server schedules. An unusable `calendarAddress` projects nothing rather than
-falling back to `email`. Only a participant with no `calendarAddress`
-projects its nonempty `email`. A URI participant whose roles or participation
-status the shared model cannot carry stays outside the projection (kept by
-attendee edits) instead of failing the read, as it did before URI identities
-were modelled; a mailbox participant with them is still `Unsupported`. A
+server schedules. An unusable scheduling address projects nothing rather than
+falling back to `email`. Only a participant with no scheduling address
+projects its nonempty `email`. A URI or `sendTo` participant whose roles or
+participation status the shared model cannot carry stays outside the projection
+(kept by attendee edits) instead of failing the read; another mailbox
+participant with them is `Unsupported`. A
 non-string `calendarAddress` is unusable, not absent: that participant is
 never matched by its `email`.
 
 Organizer reads use a usable `organizerCalendarAddress` and take a display
 name from a participant matching that identity, when available. This shows
 the organizer who receives scheduling replies even when another participant
-owns the event. Without a usable event-level address, legacy events use an
-enabled `owner` with a usable participant address.
+owns the event. `replyTo` serves in its absence. Without a usable
+`organizerCalendarAddress` or any `replyTo`, legacy events use an enabled
+`owner` with a usable participant address. A `replyTo` that names no usable
+address leaves the organizer unknown, since an owner in its place would invent
+where replies go.
 
 A series attendee patch reads the stored map before replacing `participants`.
-It matches by scheduling identity: a stored `calendarAddress` equivalent under
+It matches by scheduling identity: a stored scheduling address equivalent under
 RSVP's comparison (or carrying the same `mailto:` mailbox), and the stored
-`email` only for a participant with no `calendarAddress`. Ambiguous matches
-are refused. A match keeps its participant id, `calendarAddress`, `email`
-and fields outside the shared model, so editing the list does not break later
+`email` only for a participant with no scheduling address. Ambiguous matches
+are refused, and so is a match outside the projection: the edit would report
+success and leave that guest hidden. A match keeps its participant id,
+scheduling address, `email` and fields outside the shared model, so editing the list does not break later
 replies. Omitted projected attendees, URI attendees included, are removed;
 the organizer and participants with no projected address stay, and each new
 attendee gets an unused key.
@@ -737,10 +744,38 @@ Ownership and attendance are independent. An explicit attendance role
 takes precedence over the legacy `Chair` fallback for an owner, and a role
 edit preserves `owner` on that row.
 
+### Participant spelling
+
+Draft-26 states addresses as `organizerCalendarAddress` and `calendarAddress`.
+RFC 8984 servers, Cyrus 3.8 and 3.12 among them, state them as method maps,
+`replyTo` and `sendTo`. Cyrus requires a `sendTo` on every participant it
+stores and refuses the draft-26 organizer property. These rules come from
+Cyrus source and are unverified against a live server.
+
+- **Reading a method map.** The address is `imip`, else `other`, else the only
+  method. Several unfamiliar methods, or an invalid value under the chosen
+  one, are an unusable address. An empty map is none.
+- **Choosing the spelling.** A write that authors a participant address or the
+  `required` role follows what the event stores: its participants first (an
+  occurrence's own, then the series'), then its organizer property. When
+  nothing stored shows a spelling, or one of these levels shows both, the
+  client asks as for the [recurrence spelling](#recurrence), by
+  `organizerCalendarAddress` and then `replyTo`. When the server refuses both,
+  the write is `Unsupported(OperationUnavailable)`: an Outlook user expects to
+  be told, not left with a meeting nobody was invited to. Other edits ask
+  nothing.
+- **Writing RFC 8984.** An authored address becomes `{"imip": uri}` for a
+  `mailto:` and `{"other": uri}` otherwise, and an authored `required` role
+  becomes `attendee`, the RFC 8984 word. Stored method maps and role words stay
+  as the server wrote them, also on a participant the edit changes.
+
+Whether Cyrus delivers an invitation when the first guest of a meeting is added
+to a single occurrence is unverified.
+
 ## RSVP
 
 RSVP patches the matching participant's `participationStatus` by escaped
-path. The participant is the one whose `calendarAddress` equals one of the
+path. The participant is the one whose scheduling address equals one of the
 account's `ParticipantIdentity` addresses, compared with RFC 3986 section
 6.2.2 normalization as draft-26 asks. Comparison folds scheme and authority
 host case, normalizes percent escapes and removes path dot segments. For
@@ -752,6 +787,13 @@ answers for the calendar owner, as an Outlook delegate answers on a manager's
 calendar. No match, several, or no identity is `Unsupported` before the
 write; the sole attendee may be someone else, so that row alone never
 authorizes a change.
+
+A [`sendTo`](#participant-spelling) address counts only on an account the
+session marks `isPersonal`, on the identity and on the participant. The Cyrus
+versions that use it answer `ParticipantIdentity/get` with the signed-in
+user's addresses for every account, so a delegate on a manager's calendar would
+answer as themselves. There RSVP is `Unsupported`, and a create naming an
+organizer sends no invitations.
 
 Every RSVP write is guarded by the state of the read its participant was
 chosen from, so a concurrent edit cannot redirect the answer, and a differing

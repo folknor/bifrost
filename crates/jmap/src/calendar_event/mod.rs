@@ -201,6 +201,7 @@ crate::define_open_property_enum! {
         Categories => "categories",
         ProdId => "prodId",
         ReplyTo => "replyTo",
+        OrganizerCalendarAddress => "organizerCalendarAddress",
         Participants => "participants",
         UseDefaultAlerts => "useDefaultAlerts",
         Alerts => "alerts",

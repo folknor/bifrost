@@ -276,6 +276,20 @@ pub(crate) fn create(
                         .any(|identity| same_calendar_address(identity, address))
                 }
             };
+        if let Some(serde_json::Value::Object(participants)) =
+            payload.properties.get_mut("participants")
+            && settle_participant_spelling(
+                &calendars,
+                &[],
+                participants,
+                None,
+                AccountOperation::EventCreate,
+            )
+            .await?
+                == ParticipantSpelling::SendTo
+        {
+            respell_organizer_as_legacy(&mut payload.properties);
+        }
         settle_rule_spelling(
             &calendars,
             &mut payload.properties,
@@ -403,6 +417,18 @@ pub(crate) fn update(
                 .is_none()
         {
             settle_rule_spelling(&calendars, &mut jmap_patch.properties, operation).await?;
+        }
+        if let Some(serde_json::Value::Object(participants)) =
+            jmap_patch.properties.get_mut("participants")
+        {
+            settle_participant_spelling(
+                &calendars,
+                &[&current],
+                participants,
+                current.participants(),
+                operation,
+            )
+            .await?;
         }
         let mut set = CalendarEventSet::new()
             .if_in_state(read_state)
@@ -542,7 +568,7 @@ async fn read_event_for_write(
     {
         return Err(super::error::concurrency_conflict(
             operation,
-            "the event changed since the caller's version; read it again before editing".into(),
+            "the event changed since the caller's version; read it again before changing it".into(),
         ));
     }
     Ok((event, read_state))
@@ -728,8 +754,23 @@ async fn update_occurrence(
         .is_some_and(|map| !map.is_empty())
         && meeting_changed(&occurrence.effective, &edits);
     if let Some(attendees) = attendees {
-        let changes = occurrence_participant_edits(&master, &occurrence.effective, &attendees)
-            .map_err(refuse)?;
+        let effective = &occurrence.effective;
+        let mut participants =
+            occurrence_participants(&master, effective, &attendees).map_err(refuse)?;
+        // Before the diff, which splits rows into pointers. A received
+        // invitation refuses the edit below and asks the server nothing.
+        if master.is_origin() {
+            settle_participant_spelling(
+                calendars,
+                &[effective, &master],
+                &mut participants,
+                effective.participants(),
+                operation,
+            )
+            .await?;
+        }
+        let changes =
+            occurrence_participant_edits(effective.participants(), participants).map_err(refuse)?;
         notify |= !changes.is_empty();
         edits.extend(changes);
     }
@@ -813,10 +854,14 @@ async fn rsvp_occurrence(
     let occurrence = stored_occurrence(&master, key, operation)?
         .ok_or_else(|| occurrence_absent(calendars, consumer, operation))?;
     let addresses = participant_identity_addresses(calendars, operation).await?;
-    let edits =
-        jmap_rsvp_patch_from_participants(occurrence.effective.participants(), &addresses, status)
-            .map_err(|message| unsupported(operation, message))?
-            .properties;
+    let edits = jmap_rsvp_patch_from_participants(
+        occurrence.effective.participants(),
+        &addresses,
+        own_account(calendars),
+        status,
+    )
+    .map_err(|message| unsupported(operation, message))?
+    .properties;
     let entry = compose_override(occurrence.entry, &edits).map_err(refuse)?;
     let reply = !master.is_origin() && status != RsvpStatus::NeedsAction;
     write_occurrence_entry(
@@ -880,38 +925,26 @@ pub(crate) fn rsvp_if_version(
             return rsvp_occurrence(&calendars, native, key, &event.0, status, expected_version)
                 .await;
         }
-        let expected = super::mutation::caller_state(
+        let (current, read_state) = read_event_for_write(
+            &calendars,
+            &event.0,
+            &event.0,
             expected_version.as_ref(),
             operation,
-            calendars.id().as_str(),
-        )?
-        .map(str::to_owned);
+        )
+        .await?;
         let id = CalendarEventId::new(event.0);
-        let (current, version) =
-            get_raw_event(&calendars, id.clone(), id.as_str(), operation).await?;
-        let read_state = version.expected_jmap_state(calendars.id().as_str(), operation)?;
-        if read_state.is_empty() {
-            return Err(super::error::contract_violation(
-                operation,
-                None,
-                "CalendarEvent/get answered without a usable state",
-            ));
-        }
-        if let Some(expected) = expected.as_deref()
-            && expected != read_state
-        {
-            return Err(super::error::concurrency_conflict(
-                operation,
-                "the event changed since the caller's version; read it again before answering"
-                    .into(),
-            ));
-        }
         let addresses = participant_identity_addresses(&calendars, operation).await?;
-        let patch = jmap_rsvp_patch_from_participants(current.participants(), &addresses, status)
-            .map_err(|message| unsupported(operation, message))?;
+        let patch = jmap_rsvp_patch_from_participants(
+            current.participants(),
+            &addresses,
+            own_account(&calendars),
+            status,
+        )
+        .map_err(|message| unsupported(operation, message))?;
         let reply = !current.is_origin() && status != RsvpStatus::NeedsAction;
         let mut set = CalendarEventSet::new()
-            .if_in_state(read_state.to_owned())
+            .if_in_state(read_state)
             .send_scheduling_messages(reply);
         set.update_item(id.clone(), patch);
         let mut response = calendars.call(set).await.map_err(to_acct_err(operation))?;
@@ -959,6 +992,51 @@ async fn settle_rule_spelling(
     ))
 }
 
+/// Put the addresses and roles an edit authored under the names this server
+/// knows, and say which those are. Does nothing when `participants` authors
+/// neither beside `stored`.
+///
+/// RFC 8984 servers (Cyrus before its draft-26 objects) require `sendTo` on
+/// every participant and refuse `organizerCalendarAddress`, so a meeting
+/// spelled for draft-26 cannot be saved there at all. Rows the server stored
+/// (`evidence`, most specific first) settle it, since a server that ignores
+/// unknown names in `/get` would accept the question either way. Otherwise the
+/// server is asked as in [`settle_rule_spelling`], by the event-level property;
+/// the two questions stay apart because a server can mix the spellings. When
+/// both are refused the write is too: the user is told, rather than left with
+/// a meeting nobody was invited to.
+async fn settle_participant_spelling(
+    calendars: &CalendarRoute,
+    evidence: &[&JmapCalendarEvent],
+    participants: &mut serde_json::Map<String, serde_json::Value>,
+    stored: Option<&serde_json::Map<String, serde_json::Value>>,
+    operation: AccountOperation,
+) -> Result<ParticipantSpelling, AccountError> {
+    use crate::calendar_event::Property;
+    if !authors_participant_spelling(participants, stored) {
+        return Ok(ParticipantSpelling::CalendarAddress);
+    }
+    let spelling = if let Some(spelling) = stored_participant_spelling(evidence) {
+        spelling
+    } else if knows_event_property(calendars, Property::OrganizerCalendarAddress, operation).await?
+    {
+        ParticipantSpelling::CalendarAddress
+    } else if knows_event_property(calendars, Property::ReplyTo, operation).await? {
+        ParticipantSpelling::SendTo
+    } else {
+        return Err(super::error::unsupported_error(
+            operation,
+            None,
+            bifrost_types::UnsupportedReason::OperationUnavailable,
+            "this JMAP server accepts neither organizerCalendarAddress nor replyTo, so the attendees cannot be saved",
+        ));
+    };
+    if spelling == ParticipantSpelling::SendTo {
+        respell_participants_as_legacy(participants, stored);
+    }
+    Ok(spelling)
+}
+
 async fn knows_event_property(
     calendars: &CalendarRoute,
     property: crate::calendar_event::Property,
@@ -984,18 +1062,36 @@ async fn knows_event_property(
 fn pre_write_read_error(
     operation: AccountOperation,
 ) -> impl FnOnce(crate::Error) -> AccountError + Send + 'static {
-    move |error| {
-        to_acct_err(operation)(error)
-            .into_builder()
-            .idempotency_override(true)
-            .try_build()
-            .expect("valid calendar pre-write read error")
-    }
+    move |error| nothing_written(to_acct_err(operation)(error))
+}
+
+fn nothing_written(error: AccountError) -> AccountError {
+    error
+        .into_builder()
+        .idempotency_override(true)
+        .try_build()
+        .expect("valid calendar pre-write read error")
+}
+
+/// Whether this is the signed-in user's own account. A session may name a
+/// shared account as the calendar primary, so the route alone does not say.
+fn own_account(calendars: &CalendarRoute) -> bool {
+    !calendars.is_shared()
+        && calendars
+            .client()
+            .session()
+            .account(calendars.id_str())
+            .is_some_and(crate::core::session::Account::is_personal)
 }
 
 /// The scheduling addresses a calendar account answers as: its
 /// `ParticipantIdentity` objects (draft-26 s3). Every caller reads them before
 /// its write.
+///
+/// An identity stating only the older `sendTo` counts on the user's own
+/// account alone. The Cyrus versions that spell it so answer with the
+/// signed-in user's addresses whatever account is asked, and a delegate
+/// answering on a manager's calendar must never answer as themselves there.
 async fn participant_identity_addresses(
     calendars: &CalendarRoute,
     operation: AccountOperation,
@@ -1004,10 +1100,18 @@ async fn participant_identity_addresses(
         .call(crate::participant_identity::ParticipantIdentityGet::new())
         .await
         .map_err(pre_write_read_error(operation))?;
+    let own_account = own_account(calendars);
     Ok(response
         .into_list()
         .iter()
-        .filter_map(|identity| identity.calendar_address())
+        .filter_map(|identity| match identity.calendar_address() {
+            Some(address) => Some(address),
+            None if own_account => match method_address(identity.send_to()) {
+                StoredAddress::At(address) => Some(address),
+                StoredAddress::Unusable | StoredAddress::Absent => None,
+            },
+            None => None,
+        })
         .filter(|address| !address.is_empty())
         .map(str::to_owned)
         .collect())
@@ -1291,6 +1395,9 @@ fn in_view(event: &JmapCalendarEvent, in_calendar: Option<&str>) -> Membership {
 
 /// `consumer_native` is the native id the caller asked about, which names the
 /// error scope: the wire `id` itself, or a patched occurrence of it.
+///
+/// Every write reads through here before it writes, so a dropped call and an
+/// unanswered id are both retries under the write's operation.
 async fn get_raw_event(
     calendars: &CalendarRoute,
     id: CalendarEventId,
@@ -1300,7 +1407,7 @@ async fn get_raw_event(
     let response = calendars
         .call(CalendarEventGet::new().ids([id.clone()]))
         .await
-        .map_err(to_acct_err(operation))?;
+        .map_err(pre_write_read_error(operation))?;
     let version = bifrost_types::ServerVersion::jmap_state(
         calendars.id().as_str(),
         bifrost_types::ObjectType::CalendarEvent,
@@ -1321,6 +1428,7 @@ async fn get_raw_event(
         },
     )
     .map(|event| (event, version))
+    .map_err(nothing_written)
 }
 
 /// The calendar page walk's parameters for the shared anchored, state-pinned

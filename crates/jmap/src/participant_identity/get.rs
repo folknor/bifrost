@@ -19,6 +19,10 @@ impl ParticipantIdentity {
         self.calendar_address.as_deref()
     }
 
+    pub(crate) fn send_to(&self) -> Option<&serde_json::Value> {
+        self.send_to.as_ref()
+    }
+
     pub(crate) fn is_default(&self) -> Option<bool> {
         self.is_default
     }

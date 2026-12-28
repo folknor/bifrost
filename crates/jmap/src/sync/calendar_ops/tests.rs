@@ -3509,6 +3509,8 @@ async fn meeting_scheduling_create_invites_guests_only_for_this_accounts_organiz
         assert_eq!(
             transport.calls().len(),
             1 + usize::from(guest && organizer.is_some())
+                + usize::from(guest || organizer.is_some()),
+            "an identity read, and the participant spelling asked"
         );
     }
 }
@@ -4542,6 +4544,7 @@ fn calendar_wire_attendee_patch_preserves_scheduling_identity_and_provider_field
     let rsvp = jmap_rsvp_patch_from_participants(
         Some(participants),
         &["mailto:scheduler@example.test".into()],
+        true,
         RsvpStatus::Declined,
     )
     .expect("stored scheduling address still resolves");
@@ -5320,6 +5323,7 @@ fn scheduling_regression_create_merges_equivalent_uri_organizer() {
     let reply = jmap_rsvp_patch_from_participants(
         Some(participants),
         &["https://cal.example.test/users/a/../%61da".into()],
+        true,
         RsvpStatus::Declined,
     )
     .expect("one scheduling identity for the organizer");
@@ -5377,9 +5381,13 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     }))
     .expect("participants");
     let identities = ["mailto:Boss@example.test".to_string()];
-    let patch =
-        jmap_rsvp_patch_from_participants(Some(&participants), &identities, RsvpStatus::Accepted)
-            .expect("the owner's participant");
+    let patch = jmap_rsvp_patch_from_participants(
+        Some(&participants),
+        &identities,
+        true,
+        RsvpStatus::Accepted,
+    )
+    .expect("the owner's participant");
     assert_eq!(
         patch
             .properties
@@ -5400,6 +5408,7 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
     let error = jmap_rsvp_patch_from_participants(
         Some(&participants),
         &["mailto:boss@example.test".to_string()],
+        true,
         RsvpStatus::Accepted,
     )
     .expect_err("no participant is that identity");
@@ -5410,7 +5419,9 @@ fn a_delegate_rsvp_answers_for_the_identity_matched_by_calendar_address() {
         "p1": {"email": "x@example.test", "calendarAddress": "mailto:x@example.test"}
     }))
     .expect("participants");
-    assert!(jmap_rsvp_patch_from_participants(Some(&sole), &[], RsvpStatus::Accepted).is_err());
+    assert!(
+        jmap_rsvp_patch_from_participants(Some(&sole), &[], true, RsvpStatus::Accepted).is_err()
+    );
 }
 
 #[test]
@@ -6393,6 +6404,11 @@ fn dialect_server(
                 "accountId": account, "oldState": "s1", "newState": "s2",
                 "created": {"c0": {"id": "n1"}}, "updated": {"e1": null}
             }),
+            // Only the older spelling, as Cyrus 3.12 answers.
+            "ParticipantIdentity/get" => json!({
+                "accountId": account, "state": "i1", "notFound": [],
+                "list": [{"id": "pi1", "name": "", "sendTo": {"imip": "mailto:me@example.test"}}]
+            }),
             other => panic!("unexpected method {other}"),
         };
         crate::test_wire::ok_json(&json!({
@@ -6696,4 +6712,472 @@ async fn a_conflicting_stored_rule_does_not_block_a_title_edit() {
     let (probes, sets) = dialect_calls(&script);
     assert_eq!(probes, Vec::<String>::new());
     assert_eq!(sets[0]["update"]["e1"], json!({"title": "Retitled"}));
+}
+
+/// BITES the pre-write read mapping for every write to a stored event: a
+/// dropped read, or one that leaves the id unanswered, wrote nothing and is a
+/// retry. A dropped answer to the write itself stays uncertain.
+#[tokio::test]
+async fn only_a_dropped_event_write_needs_reconciling() {
+    const KEY: &str = "2026-06-08T09:00:00";
+    for occurrence in [false, true] {
+        for door in ["update", "delete", "rsvp"] {
+            for fault in ["read", "unanswered", "write"] {
+                let script = crate::test_wire::api_server(move |request| {
+                    let call = &request["methodCalls"][0];
+                    let answer = match (call[0].as_str().expect("method"), fault) {
+                        ("CalendarEvent/get", "read") | ("CalendarEvent/set", _) => {
+                            return crate::test_wire::lost("dropped");
+                        }
+                        ("CalendarEvent/get", "unanswered") => json!([]),
+                        ("CalendarEvent/get", _) => json!([{
+                            "id": "e1", "calendarIds": {"cal": true}, "isOrigin": door != "rsvp",
+                            "start": "2026-06-01T09:00:00", "duration": "PT1H",
+                            "participants": {"p1": {"calendarAddress": "mailto:me@example.test"}},
+                            "recurrenceOverrides": {KEY: {"title": "Moved"}}
+                        }]),
+                        _ => json!([{"id": "pi1", "calendarAddress": "mailto:me@example.test"}]),
+                    };
+                    crate::test_wire::ok_json(&json!({
+                        "sessionState": "session-1",
+                        "methodResponses": [[call[0], {
+                            "accountId": "primary", "state": "s1", "list": answer, "notFound": []
+                        }, call[2]]]
+                    }))
+                });
+                let route = dialect_route(&script, "primary");
+                let id = EventId(if occurrence {
+                    format!("e1#{KEY}")
+                } else {
+                    "e1".into()
+                });
+                let result = match door {
+                    "update" => {
+                        let patch = EventPatch {
+                            title: Some(Some("Renamed".into())),
+                            ..EventPatch::default()
+                        };
+                        update(route, id, patch).await
+                    }
+                    "delete" => delete(route, id).await,
+                    _ => rsvp(route, id, RsvpStatus::Accepted).await,
+                };
+                let error = result.expect_err("the exchange failed");
+                let context = format!("{door} {fault} occurrence={occurrence}: {error:?}");
+                let sent = dialect_calls(&script).1.len();
+                assert_eq!(sent, usize::from(fault == "write"), "{context}");
+                match error.recovery() {
+                    bifrost_types::RecoveryClass::Retry(advice) => {
+                        assert_ne!(fault, "write", "{context}");
+                        assert_eq!(
+                            advice.disposition,
+                            bifrost_types::RetryDisposition::SameRequest,
+                            "{context}"
+                        );
+                    }
+                    bifrost_types::RecoveryClass::Reconcile(_) => {
+                        assert_eq!(fault, "write", "{context}");
+                    }
+                    other => panic!("{other:?} {context}"),
+                }
+            }
+        }
+    }
+}
+
+/// A meeting as Cyrus 3.12 hydrates it: addresses in method maps alone,
+/// `email` only where the invitation carried one.
+fn legacy_meeting(origin: bool) -> Value {
+    json!({
+        "isOrigin": origin,
+        "replyTo": {"imip": "mailto:boss@example.test"},
+        "participants": {
+            "org": {"sendTo": {"imip": "mailto:boss@example.test"}, "name": "Boss",
+                    "roles": {"owner": true, "attendee": true}},
+            "me": {"sendTo": {"web": "https://example.test/rsvp", "imip": "mailto:me@example.test"},
+                   "name": "Me", "roles": {"attendee": true, "required": true},
+                   "participationStatus": "needs-action"},
+            "odd": {"sendTo": {"imip": "mailto:odd@example.test"}, "roles": {"x-vip": true}}
+        }
+    })
+}
+
+fn guest_named(address: &str) -> EventAttendee {
+    EventAttendee {
+        address: CalendarAddress::Email(address.into()),
+        ..meeting_guest()
+    }
+}
+
+/// BITES the create's participant spelling. A server knowing only `replyTo`
+/// is written method maps and the `attendee` role, a draft-26 one its own
+/// names, and one knowing neither is written nothing.
+#[tokio::test]
+async fn a_meeting_is_created_in_the_spelling_the_server_knows() {
+    let (draft, legacy) = ("organizerCalendarAddress", "replyTo");
+    for (known, probed) in [
+        (&["organizerCalendarAddress"][..], vec![draft]),
+        (&["replyTo"], vec![draft, legacy]),
+        (&[], vec![draft, legacy]),
+    ] {
+        let script = dialect_server(known, json!({}));
+        let mut event = create_with("2026-06-02T09:00:00Z", "2026-06-02T10:00:00Z");
+        event.organizer = Some(EventOrganizer {
+            address: CalendarAddress::Email("me@example.test".into()),
+            name: None,
+        });
+        event.attendees = vec![
+            meeting_guest(),
+            EventAttendee {
+                address: CalendarAddress::Uri("urn:uuid:room".into()),
+                role: AttendeeRole::Optional,
+                ..meeting_guest()
+            },
+        ];
+        let result = create(dialect_route(&script, "primary"), event).await;
+        let (probes, sets) = dialect_calls(&script);
+        assert_eq!(probes, probed);
+        if known.is_empty() {
+            assert_eq!(
+                result.expect_err("no spelling").unsupported_reason(),
+                Some(bifrost_types::UnsupportedReason::OperationUnavailable)
+            );
+            assert_eq!(sets, Vec::<Value>::new());
+            continue;
+        }
+        assert!(result.expect("created").id().is_some());
+        assert_eq!(sets[0]["sendSchedulingMessages"], true);
+        let payload = &sets[0]["create"]["c0"];
+        let people = &payload["participants"];
+        if known == [legacy] {
+            let methods = |address: &str| json!({"imip": address});
+            assert!(payload.get(draft).is_none());
+            assert_eq!(payload[legacy], methods("mailto:me@example.test"));
+            assert_eq!(people["owner"]["sendTo"], methods("mailto:me@example.test"));
+            assert_eq!(people["p0"]["sendTo"], methods("mailto:guest@example.test"));
+            assert_eq!(people["p0"]["roles"], json!({"attendee": true}));
+            assert_eq!(people["p1"]["sendTo"], json!({"other": "urn:uuid:room"}));
+            assert_eq!(people["p1"]["roles"], json!({"optional": true}));
+        } else {
+            assert!(payload.get(legacy).is_none());
+            assert_eq!(payload[draft], "mailto:me@example.test");
+            assert_eq!(people["p0"]["roles"], json!({"required": true}));
+        }
+        for row in people.as_object().expect("participants").values() {
+            assert_eq!(row.get("sendTo").is_some(), known == [legacy]);
+            assert_eq!(row.get("calendarAddress").is_some(), known == [draft]);
+        }
+    }
+}
+
+/// BITES the read of method maps: the guests and the organizer of an RFC 8984
+/// meeting show, and a guest the shared model cannot carry stays aside.
+#[tokio::test]
+async fn a_legacy_meeting_shows_its_guests_and_organizer() {
+    let script = dialect_server(&["replyTo"], legacy_meeting(false));
+    let event = get(dialect_route(&script, "primary"), EventId("e1".into()))
+        .await
+        .expect("read");
+    let organizer = event.organizer.expect("organizer");
+    assert_eq!(organizer.address.email(), Some("boss@example.test"));
+    assert_eq!(organizer.name.as_deref(), Some("Boss"));
+    let mut guests = event
+        .attendees
+        .iter()
+        .map(|guest| guest.address.email().expect("mailbox"))
+        .collect::<Vec<_>>();
+    guests.sort_unstable();
+    assert_eq!(guests, ["boss@example.test", "me@example.test"]);
+}
+
+#[test]
+fn a_method_map_names_one_address_or_none() {
+    for (methods, expected) in [
+        (json!(null), StoredAddress::Absent),
+        (json!({}), StoredAddress::Absent),
+        (
+            json!({"other": "b:1", "imip": "a:1"}),
+            StoredAddress::At("a:1"),
+        ),
+        (
+            json!({"other": "b:1", "web": "c:1"}),
+            StoredAddress::At("b:1"),
+        ),
+        (json!({"web": "c:1"}), StoredAddress::At("c:1")),
+        (json!({"web": "c:1", "x": "d:1"}), StoredAddress::Unusable),
+        (json!({"imip": 7, "other": "b:1"}), StoredAddress::Unusable),
+        (
+            json!({"imip": null, "other": "b:1"}),
+            StoredAddress::Unusable,
+        ),
+        // No scheme: invisible to a read, so never answered for either.
+        (json!({"imip": "me@example.test"}), StoredAddress::Unusable),
+        (json!("mailto:a@example.test"), StoredAddress::Unusable),
+    ] {
+        assert_eq!(method_address(Some(&methods)), expected, "{methods}");
+    }
+    // An unusable address never falls back to the contact mailbox, a usable
+    // one ignores a malformed contact, and an unusable reply address does not
+    // promote the owner.
+    let event = event_from_jmap(
+        stored_event(json!({
+            "id": "e1",
+            "replyTo": {"web": "https://example.test/a", "x": "urn:x"},
+            "participants": {
+                "a": {"sendTo": {"imip": 7}, "email": "a@example.test", "roles": {"attendee": true}},
+                "b": {"sendTo": {"imip": "mailto:b@example.test"}, "email": 7,
+                      "roles": {"owner": true}}
+            }
+        })),
+        AccountOperation::EventGet,
+    )
+    .expect("projects");
+    assert_eq!(event.organizer, None);
+    assert_eq!(event.attendees.len(), 1);
+    assert_eq!(event.attendees[0].address.email(), Some("b@example.test"));
+}
+
+/// BITES the update's spelling: stored rows settle it without a question,
+/// what the edit authored is translated, and what the server stored stays as
+/// it wrote it, on renamed rows too.
+#[tokio::test]
+async fn an_attendee_edit_follows_the_stored_participants() {
+    const KEY: &str = "2026-06-08T09:00:00";
+    for occurrence in [false, true] {
+        let mut stored = legacy_meeting(true);
+        if occurrence {
+            stored["recurrenceOverrides"] = json!({KEY: {"title": "Moved"}});
+        }
+        let script = dialect_server(&["organizerCalendarAddress"], stored.clone());
+        let id = EventId(if occurrence {
+            format!("e1#{KEY}")
+        } else {
+            "e1".into()
+        });
+        let mut list = get(dialect_route(&script, "primary"), id.clone())
+            .await
+            .expect("read")
+            .attendees;
+        for guest in &mut list {
+            if guest.address.email() == Some("me@example.test") {
+                guest.name = Some("Renamed".into());
+            } else {
+                guest.role = AttendeeRole::Optional;
+            }
+        }
+        list.push(guest_named("new@example.test"));
+        let patch = EventPatch {
+            attendees: Some(list),
+            ..EventPatch::default()
+        };
+        update(dialect_route(&script, "primary"), id, patch)
+            .await
+            .expect("updated");
+        let (probes, sets) = dialect_calls(&script);
+        assert_eq!(probes, Vec::<String>::new());
+        let written = &sets[0]["update"]["e1"];
+        let added = if occurrence {
+            let entry = &written[format!("recurrenceOverrides/{KEY}")];
+            assert_eq!(
+                entry
+                    .as_object()
+                    .expect("override")
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>(),
+                [
+                    "title",
+                    "participants/me/name",
+                    "participants/org/roles",
+                    "participants/p0"
+                ]
+                .into()
+            );
+            &entry["participants/p0"]
+        } else {
+            let people = &written["participants"];
+            let mut me = stored["participants"]["me"].clone();
+            me["name"] = json!("Renamed");
+            assert_eq!(people["me"], me);
+            assert_eq!(people["odd"], stored["participants"]["odd"]);
+            assert_eq!(
+                people["org"]["sendTo"],
+                stored["participants"]["org"]["sendTo"]
+            );
+            &people["p0"]
+        };
+        assert_eq!(added["sendTo"], json!({"imip": "mailto:new@example.test"}));
+        assert_eq!(added["roles"], json!({"attendee": true}));
+        assert!(added.get("calendarAddress").is_none());
+    }
+}
+
+/// With no stored address to follow, an authored guest or role asks the
+/// server; an edit that authors neither does not.
+#[tokio::test]
+async fn an_attendee_edit_without_stored_addresses_asks_the_server() {
+    let stored = json!({"participants": {
+        "p1": {"email": "guest@example.test", "roles": {"optional": true}}
+    }});
+    let both = vec!["organizerCalendarAddress", "replyTo"];
+    let optional = EventAttendee {
+        role: AttendeeRole::Optional,
+        name: Some("Renamed".into()),
+        ..meeting_guest()
+    };
+    for (list, probed, role) in [
+        (vec![meeting_guest()], both.clone(), "attendee"),
+        (
+            vec![optional.clone(), guest_named("new@example.test")],
+            both,
+            "optional",
+        ),
+        (vec![optional], vec![], "optional"),
+    ] {
+        let script = dialect_server(&["replyTo"], stored.clone());
+        let patch = EventPatch {
+            attendees: Some(list),
+            ..EventPatch::default()
+        };
+        update(
+            dialect_route(&script, "primary"),
+            EventId("e1".into()),
+            patch,
+        )
+        .await
+        .expect("updated");
+        let (probes, sets) = dialect_calls(&script);
+        assert_eq!(probes, probed);
+        let people = &sets[0]["update"]["e1"]["participants"];
+        assert_eq!(people["p1"]["roles"], json!({role: true}));
+        assert!(people["p1"].get("sendTo").is_none());
+        for row in people.as_object().expect("participants").values() {
+            assert!(row.get("calendarAddress").is_none());
+        }
+    }
+}
+
+#[test]
+fn contradictory_stored_spellings_settle_nothing() {
+    let draft =
+        stored_event(json!({"participants": {"a": {"calendarAddress": "mailto:a@x.test"}}}));
+    let legacy = stored_event(json!({
+        "organizerCalendarAddress": "mailto:a@x.test",
+        "participants": {"a": {"sendTo": {"imip": "mailto:a@x.test"}}}
+    }));
+    let mixed = stored_event(json!({
+        "organizerCalendarAddress": "mailto:a@x.test",
+        "participants": {"a": {"calendarAddress": "mailto:a@x.test"}, "b": {"sendTo": {"web": "u:1"}}}
+    }));
+    let organized = stored_event(json!({"replyTo": {"imip": "mailto:a@x.test"}}));
+    for (events, expected) in [
+        (vec![&draft], Some(ParticipantSpelling::CalendarAddress)),
+        (vec![&legacy], Some(ParticipantSpelling::SendTo)),
+        (vec![&mixed, &draft], None),
+        (vec![&organized], Some(ParticipantSpelling::SendTo)),
+        (
+            vec![&organized, &draft],
+            Some(ParticipantSpelling::CalendarAddress),
+        ),
+        (vec![], None),
+    ] {
+        assert_eq!(stored_participant_spelling(&events), expected);
+    }
+}
+
+/// An attendee already on the event under details no read shows cannot be
+/// added over them, and a legacy room gains an address beside a stored null
+/// without that null reading as an edit.
+#[test]
+fn hidden_and_addressless_rows_are_not_rewritten_blindly() {
+    let stored = legacy_meeting(true)["participants"]
+        .as_object()
+        .expect("participants")
+        .clone();
+    assert!(reconcile_participants(Some(&stored), &[guest_named("odd@example.test")]).is_err());
+
+    let stored: Map<String, Value> = serde_json::from_value(json!({
+        "room": {"email": "room@example.test", "calendarAddress": null, "roles": {"resource": true}}
+    }))
+    .expect("participants");
+    let mut list = attendees(Some(&stored)).expect("projects");
+    list[0].name = Some("Room 1".into());
+    let mut edited = reconcile_participants(Some(&stored), &list).expect("renamed");
+    assert!(authors_participant_spelling(&edited, Some(&stored)));
+    // A draft-26 occurrence keeps the rename without an address no override
+    // can carry.
+    let edits = occurrence_participant_edits(Some(&stored), edited.clone()).expect("diff");
+    assert_eq!(edits["participants/room/name"], "Room 1");
+    compose_override(&Map::new(), &edits).expect("writable on an occurrence");
+    respell_participants_as_legacy(&mut edited, Some(&stored));
+    assert_eq!(
+        edited["room"],
+        json!({
+            "email": "room@example.test", "calendarAddress": null, "name": "Room 1",
+            "kind": "resource", "roles": {"attendee": true},
+            "sendTo": {"imip": "mailto:room@example.test"}
+        })
+    );
+}
+
+/// BITES the RSVP over method maps, and its limit: the servers that spell
+/// identities so answer with the signed-in user's own on any account, so on
+/// somebody else's calendar neither side may be matched by `sendTo`.
+#[tokio::test]
+async fn a_legacy_rsvp_answers_only_on_the_users_own_account() {
+    for id in ["e1", "e1#2026-06-08T09:00:00"] {
+        for own in [true, false] {
+            let mut stored = legacy_meeting(false);
+            stored["recurrenceOverrides"] = json!({"2026-06-08T09:00:00": {"title": "Moved"}});
+            let script = dialect_server(&["replyTo"], stored);
+            let route = dialect_route(&script, "primary");
+            let route = if own {
+                route
+            } else {
+                CalendarRoute::shared((*route).clone())
+            };
+            let result = rsvp(route, EventId(id.into()), RsvpStatus::Accepted).await;
+            let sets = dialect_calls(&script).1;
+            if own {
+                result.expect("answered");
+                assert_eq!(sets[0]["sendSchedulingMessages"], true);
+                let update = &sets[0]["update"]["e1"];
+                let edits = if id.contains('#') {
+                    &update["recurrenceOverrides/2026-06-08T09:00:00"]
+                } else {
+                    update
+                };
+                assert_eq!(edits["participants/me/participationStatus"], "accepted");
+            } else {
+                let error = result.expect_err("not the owner's identity");
+                assert_eq!(
+                    error.kind(),
+                    &AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
+                );
+                assert_eq!(sets, Vec::<Value>::new());
+            }
+        }
+    }
+    let me = ["mailto:me@example.test".to_owned()];
+    let meeting = legacy_meeting(false);
+    let people = meeting["participants"].as_object();
+    for own in [true, false] {
+        let answer = jmap_rsvp_patch_from_participants(people, &me, own, RsvpStatus::Accepted);
+        assert_eq!(answer.is_ok(), own, "a draft identity over a legacy row");
+    }
+    // The other methods of a row are not who it schedules.
+    let web = ["https://example.test/rsvp".to_owned()];
+    assert!(jmap_rsvp_patch_from_participants(people, &web, true, RsvpStatus::Accepted).is_err());
+
+    // A shared account named as the session's calendar primary is still not
+    // the user's own.
+    let script = dialect_server(&["replyTo"], legacy_meeting(false));
+    let mut session = serde_json::to_value(calendar_session()).expect("session");
+    session["accounts"]["primary"]["isPersonal"] = json!(false);
+    let client = crate::test_wire::client_json(&script, session);
+    let route = CalendarRoute::primary(JmapProtoAccount::new(client, "primary"));
+    rsvp(route, EventId("e1".into()), RsvpStatus::Accepted)
+        .await
+        .expect_err("somebody else's calendar");
+    assert_eq!(dialect_calls(&script).1, Vec::<Value>::new());
 }

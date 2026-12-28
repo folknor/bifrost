@@ -718,12 +718,7 @@ fn master_from_jmap(
         availability: availability(event.free_busy_status()),
         visibility: visibility(event.privacy()),
         self_response: RsvpStatus::Unknown,
-        organizer: organizer(
-            event
-                .property("organizerCalendarAddress")
-                .and_then(Value::as_str),
-            event.participants(),
-        ),
+        organizer: event_organizer(&event),
         attendees,
         reminders,
         recurrence: EventRecurrence {
@@ -1410,16 +1405,22 @@ fn validate_partial_recurrence<'a>(
     Ok(rule)
 }
 
-/// Diff the reconciled occurrence against its effective participants. Only
-/// additions and removals replace a participant. In particular, renaming a
-/// guest must leave their answer following later RSVPs to the series.
-pub(super) fn occurrence_participant_edits(
+/// The participants an attendee edit leaves on one occurrence.
+pub(super) fn occurrence_participants(
     master: &JmapCalendarEvent,
     effective: &JmapCalendarEvent,
     attendees: &[EventAttendee],
 ) -> Result<Map<String, Value>, &'static str> {
-    let stored = effective.participants();
-    let participants = reconcile_with_reserved_ids(stored, attendees, master.participants())?;
+    reconcile_with_reserved_ids(effective.participants(), attendees, master.participants())
+}
+
+/// Diff the reconciled occurrence against its effective participants. Only
+/// additions and removals replace a participant. In particular, renaming a
+/// guest must leave their answer following later RSVPs to the series.
+pub(super) fn occurrence_participant_edits(
+    stored: Option<&Map<String, Value>>,
+    participants: Map<String, Value>,
+) -> Result<Map<String, Value>, &'static str> {
     let mut edits = Map::new();
     let Some(stored) = stored else {
         // A pointer cannot create its missing parent. There are no
@@ -1464,6 +1465,11 @@ pub(super) fn occurrence_participant_edits(
             }
         }
         for (field, value) in after {
+            // An override cannot carry this address, and the server holds an
+            // explicit null for it: the rest of the edit still goes through.
+            if field == "calendarAddress" && before.get(&field).is_some_and(Value::is_null) {
+                continue;
+            }
             if before.get(&field) != Some(&value) {
                 edits.insert(property(&field), value);
             }
@@ -1503,6 +1509,14 @@ fn reconcile_with_reserved_ids(
             if matches.next().is_some() || participants.contains_key(key) {
                 return Err("JMAP attendee edit matches an ambiguous stored participant");
             }
+            // The row is on the event with a role or answer no read shows.
+            // Editing it as this attendee would report success and leave the
+            // guest hidden, so the user is told instead.
+            if !matches!(projected_attendee(stored_entry), Ok(Some(_))) {
+                return Err(
+                    "this attendee is already on the JMAP event with details that cannot be shown or edited",
+                );
+            }
             // Outlook users expect to edit invitees without inventing a role
             // for a retained participant whose stored role projects as unknown.
             let role_changed = attendee_role(stored_entry.get("roles")) != Ok(attendee.role);
@@ -1533,7 +1547,9 @@ fn reconcile_with_reserved_ids(
                 && (kind_changed || role_changed || &entry != stored_entry);
             if kind_changed || migrate {
                 write_attendee_kind(&mut entry, attendee.kind);
-                if entry.contains_key("kind") && !entry.contains_key("calendarAddress") {
+                if entry.contains_key("kind")
+                    && matches!(stored_address(&entry), StoredAddress::Absent)
+                {
                     entry.insert("calendarAddress".into(), json!(calendar_address));
                 }
             }
@@ -1609,9 +1625,10 @@ fn is_owner(entry: &Map<String, Value>) -> bool {
 pub(super) fn jmap_rsvp_patch_from_participants(
     participants: Option<&Map<String, Value>>,
     addresses: &[String],
+    own_account: bool,
     status: RsvpStatus,
 ) -> Result<CalendarEventPatch, &'static str> {
-    let participant_id = rsvp_participant_id(participants, addresses)?;
+    let participant_id = rsvp_participant_id(participants, addresses, own_account)?;
     let mut patch = CalendarEventPatch::default();
     patch.set_property(
         format!(
@@ -1623,9 +1640,13 @@ pub(super) fn jmap_rsvp_patch_from_participants(
     Ok(patch)
 }
 
+/// On an account that is not the user's own, a participant spelled with
+/// `sendTo` is never answered for: see
+/// `calendar_ops::participant_identity_addresses`.
 fn rsvp_participant_id<'a>(
     participants: Option<&'a Map<String, Value>>,
     addresses: &[String],
+    own_account: bool,
 ) -> Result<&'a str, &'static str> {
     if addresses.is_empty() {
         return Err("JMAP calendar account lists no participant identity to answer as");
@@ -1636,7 +1657,15 @@ fn rsvp_participant_id<'a>(
     let matches = participants
         .iter()
         .filter_map(|(id, value)| {
-            let address = value.as_object()?.get("calendarAddress")?.as_str()?;
+            let entry = value.as_object()?;
+            let address = if own_account {
+                match stored_address(entry) {
+                    StoredAddress::At(address) => address,
+                    StoredAddress::Unusable | StoredAddress::Absent => return None,
+                }
+            } else {
+                entry.get("calendarAddress")?.as_str()?
+            };
             addresses
                 .iter()
                 .any(|identity| same_calendar_address(identity, address))
@@ -2727,11 +2756,52 @@ fn mailto_email(address: &str) -> Option<std::borrow::Cow<'_, str>> {
     Some(email)
 }
 
-/// The scheduling identity of a stored participant. JSCalendar makes
-/// `calendarAddress` the identity and `email` contact information, and the
+/// Where a stored participant, organizer or identity is scheduled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredAddress<'a> {
+    At(&'a str),
+    /// One is stated but cannot be used or chosen. Never replaced by the
+    /// contact `email`, which would send the meeting somewhere else.
+    Unusable,
+    Absent,
+}
+
+/// The one address in an RFC 8984 `sendTo` or `replyTo` method map: `imip`,
+/// then `other`, then a sole other method, the choice Cyrus makes for its
+/// ATTENDEE and ORGANIZER. The method is chosen by its presence and only then
+/// checked, so a malformed `imip` never hands the meeting to another method.
+/// Several unfamiliar methods name no one address.
+pub(super) fn method_address(methods: Option<&Value>) -> StoredAddress<'_> {
+    let methods = match methods {
+        None | Some(Value::Null) => return StoredAddress::Absent,
+        Some(Value::Object(methods)) if methods.is_empty() => return StoredAddress::Absent,
+        Some(Value::Object(methods)) => methods,
+        Some(_) => return StoredAddress::Unusable,
+    };
+    methods
+        .get("imip")
+        .or_else(|| methods.get("other"))
+        .or_else(|| methods.values().next().filter(|_| methods.len() == 1))
+        .and_then(Value::as_str)
+        .filter(|address| scheduling_address(address).is_some())
+        .map_or(StoredAddress::Unusable, StoredAddress::At)
+}
+
+/// Draft-26 states a participant's scheduling address as `calendarAddress`,
+/// RFC 8984 as `sendTo`.
+fn stored_address(entry: &Map<String, Value>) -> StoredAddress<'_> {
+    match entry.get("calendarAddress") {
+        None | Some(Value::Null) => method_address(entry.get("sendTo")),
+        Some(Value::String(address)) => StoredAddress::At(address),
+        Some(_) => StoredAddress::Unusable,
+    }
+}
+
+/// The scheduling identity of a stored participant. JSCalendar makes the
+/// scheduling address the identity and `email` contact information, and the
 /// two may differ: an Outlook user expects invitations to keep reaching the
 /// address the server schedules, never a contact mailbox beside it. So a
-/// present `calendarAddress` decides: a single-mailbox `mailto:` is
+/// present scheduling address decides: a single-mailbox `mailto:` is
 /// [`CalendarAddress::Email`], another valid URI is [`CalendarAddress::Uri`],
 /// and an unusable one projects nothing (the participant stays in the stored
 /// map, untouched by attendee edits) rather than falling back to `email`.
@@ -2740,16 +2810,147 @@ fn mailto_email(address: &str) -> Option<std::borrow::Cow<'_, str>> {
 fn participant_address(
     entry: &Map<String, Value>,
 ) -> Result<Option<CalendarAddress>, &'static str> {
-    let email = match entry.get("email") {
-        Some(Value::String(email)) if !email.is_empty() => Some(email),
-        None | Some(Value::Null | Value::String(_)) => None,
-        Some(_) => return Err("JMAP participant email is not a string"),
+    match stored_address(entry) {
+        StoredAddress::At(address) => Ok(scheduling_address(address)),
+        StoredAddress::Unusable => Ok(None),
+        StoredAddress::Absent => match entry.get("email") {
+            Some(Value::String(email)) if !email.is_empty() => {
+                Ok(Some(CalendarAddress::Email(email.clone())))
+            }
+            None | Some(Value::Null | Value::String(_)) => Ok(None),
+            Some(_) => Err("JMAP participant email is not a string"),
+        },
+    }
+}
+
+/// Which properties a server keeps scheduling addresses in. The encoders
+/// write the draft ones and `calendar_ops::settle_participant_spelling`
+/// translates what an edit authored, as for [`RuleSpelling`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParticipantSpelling {
+    /// Draft-26: `organizerCalendarAddress`, `calendarAddress`, `required`.
+    CalendarAddress,
+    /// RFC 8984: `replyTo`, `sendTo`, `attendee`.
+    SendTo,
+}
+
+/// The spelling stored rows show, most specific event first. Participants
+/// speak before organizers, because a server's participant rows are what a
+/// new one must match. `None` when nothing shows it, and also when one level
+/// shows both: a weaker level must not decide what a stronger one contradicts.
+pub(super) fn stored_participant_spelling(
+    events: &[&JmapCalendarEvent],
+) -> Option<ParticipantSpelling> {
+    let stated = |value: Option<&Value>| {
+        value.is_some_and(|value| {
+            !value.is_null() && value.as_object().is_none_or(|map| !map.is_empty())
+        })
     };
-    Ok(match entry.get("calendarAddress") {
-        None | Some(Value::Null) => email.map(|email| CalendarAddress::Email(email.clone())),
-        Some(Value::String(address)) => scheduling_address(address),
-        Some(_) => None,
+    let participants = events.iter().map(|event| {
+        let rows = || {
+            event
+                .participants()
+                .into_iter()
+                .flat_map(Map::values)
+                .filter_map(Value::as_object)
+        };
+        (
+            rows().any(|row| stated(row.get("calendarAddress"))),
+            rows().any(|row| stated(row.get("sendTo"))),
+        )
+    });
+    let organizers = events.iter().map(|event| {
+        (
+            stated(event.property("organizerCalendarAddress")),
+            stated(event.property("replyTo")),
+        )
+    });
+    match participants
+        .chain(organizers)
+        .find(|shown| *shown != (false, false))?
+    {
+        (true, false) => Some(ParticipantSpelling::CalendarAddress),
+        (false, true) => Some(ParticipantSpelling::SendTo),
+        _ => None,
+    }
+}
+
+/// The address an edit wrote on `row`, not one the stored row already held.
+fn authored_address<'a>(
+    row: &'a Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+) -> Option<&'a str> {
+    let written = row.get("calendarAddress")?;
+    (stored.and_then(|stored| stored.get("calendarAddress")) != Some(written))
+        .then(|| written.as_str())
+        .flatten()
+}
+
+fn authored_required(row: &Map<String, Value>, stored: Option<&Map<String, Value>>) -> bool {
+    let required = |row: &Map<String, Value>| {
+        row.get("roles")
+            .and_then(Value::as_object)
+            .is_some_and(|roles| role_enabled(roles, "required"))
+    };
+    required(row) && !stored.is_some_and(required)
+}
+
+/// Whether an edit wrote anything the two spellings disagree on.
+pub(super) fn authors_participant_spelling(
+    participants: &Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+) -> bool {
+    participants.iter().any(|(id, row)| {
+        let stored = stored.and_then(|stored| stored.get(id)?.as_object());
+        row.as_object().is_some_and(|row| {
+            authored_address(row, stored).is_some() || authored_required(row, stored)
+        })
     })
+}
+
+fn legacy_methods(address: &str) -> Value {
+    let mailto = address
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("mailto"));
+    json!({ if mailto { "imip" } else { "other" }: address })
+}
+
+/// Put what an edit authored under the RFC 8984 names. Judged field by field
+/// against the stored row: a stored method map or role word stays as the
+/// server wrote it, even on a row the edit renames.
+pub(super) fn respell_participants_as_legacy(
+    participants: &mut Map<String, Value>,
+    stored: Option<&Map<String, Value>>,
+) {
+    for (id, row) in participants {
+        let stored = stored.and_then(|stored| stored.get(id)?.as_object());
+        let Some(row) = row.as_object_mut() else {
+            continue;
+        };
+        if let Some(methods) = authored_address(row, stored).map(legacy_methods) {
+            // A stored null stays, so an occurrence diff sees no edit of it.
+            match stored.and_then(|stored| stored.get("calendarAddress")) {
+                Some(kept) => row.insert("calendarAddress".into(), kept.clone()),
+                None => row.remove("calendarAddress"),
+            };
+            row.insert("sendTo".into(), methods);
+        }
+        if authored_required(row, stored)
+            && let Some(roles) = row.get_mut("roles").and_then(Value::as_object_mut)
+        {
+            roles.remove("required");
+            roles.insert("attendee".into(), Value::Bool(true));
+        }
+    }
+}
+
+/// The organizer half of [`respell_participants_as_legacy`], on a create.
+pub(super) fn respell_organizer_as_legacy(properties: &mut Map<String, Value>) {
+    if let Some(address) = properties.remove("organizerCalendarAddress")
+        && let Some(address) = address.as_str()
+    {
+        properties.insert("replyTo".into(), legacy_methods(address));
+    }
 }
 
 /// A `mailto:` with header fields projects as its one mailbox, so a copy
@@ -2793,17 +2994,17 @@ pub(super) fn same_attendee_echo(a: &EventAttendee, b: &EventAttendee) -> bool {
 }
 
 /// Whether a stored participant is the calendar user `address` names: by its
-/// `calendarAddress` when it has one, by its `email` only when it has none.
+/// scheduling address when it has one, by its `email` only when it has none.
 fn participant_is(entry: &Map<String, Value>, address: &CalendarAddress, target: &str) -> bool {
-    match entry.get("calendarAddress") {
-        Some(Value::String(stored)) => {
+    match stored_address(entry) {
+        StoredAddress::At(stored) => {
             same_calendar_address(target, stored)
                 || matches!(
                     (address, mailto_email(stored)),
                     (CalendarAddress::Email(email), Some(mailbox)) if *email == mailbox
                 )
         }
-        None | Some(Value::Null) => match address {
+        StoredAddress::Absent => match address {
             CalendarAddress::Email(email) => entry
                 .get("email")
                 .and_then(Value::as_str)
@@ -2812,7 +3013,7 @@ fn participant_is(entry: &Map<String, Value>, address: &CalendarAddress, target:
         },
         // A malformed scheduling address is not absent: the participant is
         // hidden from the projection and never matched by its contact email.
-        Some(_) => false,
+        StoredAddress::Unusable => false,
     }
 }
 
@@ -2823,7 +3024,8 @@ fn participant_is(entry: &Map<String, Value>, address: &CalendarAddress, target:
 /// carry fails the read, as it always has. A URI participant with them is
 /// left out instead: such participants were outside the projection before
 /// URI identities were modelled, and an Outlook user expects the rest of the
-/// meeting to stay readable rather than lose it to one exotic invitee.
+/// meeting to stay readable rather than lose it to one exotic invitee. The
+/// same holds for a participant spelled with `sendTo`.
 fn projected_attendee(object: &Map<String, Value>) -> Result<Option<EventAttendee>, &'static str> {
     let Some(address) = participant_address(object)? else {
         return Ok(None);
@@ -2834,6 +3036,9 @@ fn projected_attendee(object: &Map<String, Value>) -> Result<Option<EventAttende
     let (role, status) = match (fields, &address) {
         (Ok(fields), _) => fields,
         (Err(_), CalendarAddress::Uri(_)) => return Ok(None),
+        (Err(_), _) if method_address(object.get("sendTo")) != StoredAddress::Absent => {
+            return Ok(None);
+        }
         (Err(message), _) => return Err(message),
     };
     Ok(Some(EventAttendee {
@@ -2906,6 +3111,24 @@ pub(super) fn attendee_role(value: Option<&Value>) -> Result<AttendeeRole, &'sta
 
 pub(super) fn role_enabled(roles: &Map<String, Value>, role: &str) -> bool {
     roles.get(role).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The organizer by whichever event-level address the server states. A
+/// `replyTo` that names no one usable address leaves the organizer unknown:
+/// an owner's own address in its place would invent where replies go, and a
+/// copy of the meeting would write it.
+fn event_organizer(event: &JmapCalendarEvent) -> Option<EventOrganizer> {
+    let stated = event
+        .property("organizerCalendarAddress")
+        .filter(|value| !value.is_null());
+    if let Some(address) = stated {
+        return organizer(address.as_str(), event.participants());
+    }
+    match method_address(event.property("replyTo")) {
+        StoredAddress::Absent => organizer(None, event.participants()),
+        StoredAddress::At(uri) => organizer(Some(uri), event.participants()),
+        StoredAddress::Unusable => None,
+    }
 }
 
 pub(super) fn organizer(
