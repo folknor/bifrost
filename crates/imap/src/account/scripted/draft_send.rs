@@ -182,6 +182,60 @@ async fn draft_send_stamps_one_message_id_on_the_wire_the_sent_copy_and_the_rece
     );
 }
 
+/// The flags a draft is stored with, as the FETCH answers them: a stale row,
+/// another message's, then the draft's current ones.
+const DRAFT_FLAG_ROWS: &str = "* 1 FETCH (UID 1 FLAGS (\\Draft Stale))\r\n\
+    * 2 FETCH (UID 4 FLAGS (Foreign))\r\n";
+const DRAFT_FLAGS: &str = "* 1 FETCH (UID 1 FLAGS (\\Draft \\Deleted \\Seen \\Flagged \
+    $Important ProjectBlue projectblue $Bifrost-Held))\r\n";
+
+/// The Sent copy takes the flags the draft has when it is read, not those
+/// about the draft itself nor a bifrost marker.
+#[tokio::test]
+async fn draft_send_files_the_sent_copy_with_the_drafts_flags() {
+    let sent = draft_send_through(DraftScript {
+        greeting_caps: "IMAP4rev1 LITERAL+ UIDPLUS",
+        save_to_sent: Some(true),
+        sent_append: Some("OK filed"),
+        sent_flags: "\\Seen \\Flagged $Important ProjectBlue",
+        fetch_extra: DRAFT_FLAG_ROWS,
+        fetch_after: DRAFT_FLAGS,
+        ..DraftScript::plain(SENT_DRAFT.to_owned())
+    })
+    .await;
+    let receipt = sent.outcome.expect("the message was sent");
+    assert!(matches!(
+        receipt.sent_copy,
+        bifrost_types::SentCopy::Filed { id: None }
+    ));
+    assert!(receipt.draft_discard.is_none());
+}
+
+/// A server that refuses the draft's flags in Sent still gets the copy, the
+/// same bytes with `\Seen` alone, and that APPEND names it on the receipt.
+#[tokio::test]
+async fn draft_send_files_the_sent_copy_without_flags_the_server_refuses() {
+    for refusal in ["NO [LIMIT] too many flags", "BAD unknown flag"] {
+        let sent = draft_send_through(DraftScript {
+            greeting_caps: "IMAP4rev1 LITERAL+ UIDPLUS",
+            save_to_sent: Some(true),
+            sent_append: Some("OK [APPENDUID 7 3] filed"),
+            sent_flags: "\\Seen \\Flagged $Important ProjectBlue",
+            sent_refusal: Some(refusal),
+            fetch_after: DRAFT_FLAGS,
+            ..DraftScript::plain(SENT_DRAFT.to_owned())
+        })
+        .await;
+        let receipt = sent.outcome.expect("the message was sent");
+        assert_eq!(sent.appended.unwrap(), SENT_DRAFT.as_bytes());
+        assert!(matches!(
+            receipt.sent_copy,
+            bifrost_types::SentCopy::Filed { id: Some(_) }
+        ));
+        assert!(receipt.draft_discard.is_none());
+    }
+}
+
 /// Without UIDPLUS, `draft_send` still discards: `UID SEARCH DELETED` finds
 /// only the draft just marked, so the plain EXPUNGE runs and the receipt is
 /// clean.

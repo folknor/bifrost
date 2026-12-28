@@ -24,6 +24,74 @@ fn send_as_rejected_unsupported() {
     assert!(send_as_guard(&SendRequest::default()).is_none());
 }
 
+/// A keyword the encoder would refuse must not cost the Sent copy; the rest
+/// keep their spelling, a literal `$seen` keyword included.
+#[test]
+fn inherited_flags_leave_out_what_cannot_be_written() {
+    let observed = [
+        "\\Recent",
+        "\\*",
+        "bad(one",
+        "$seen",
+        "\\Answered",
+        "\\answered",
+    ];
+    let inherited = inherited_flags(observed.map(Flag::from).to_vec());
+    let spelled: Vec<&str> = inherited.iter().map(Flag::as_imap_str).collect();
+    assert_eq!(spelled, ["$seen", "\\Answered"]);
+}
+
+#[test]
+fn only_a_tagged_refusal_flags_may_have_caused_allows_a_second_append() {
+    use crate::Error;
+    use crate::types::ResponseCode as Code;
+    let refused = |code| flags_may_be_refused(&Error::no_with_code("no".into(), code));
+    assert!(refused(None));
+    for code in [
+        Code::Alert,
+        Code::Cannot,
+        Code::ClientBug,
+        Code::Limit,
+        Code::NoPerm,
+        Code::PermanentFlags(Vec::new()),
+        Code::ServerBug,
+        Code::Other {
+            name: "X".into(),
+            value: None,
+        },
+    ] {
+        assert!(refused(Some(code.clone())), "{code:?}");
+    }
+    for code in [
+        Code::OverQuota,
+        Code::TooBig,
+        Code::TryCreate,
+        Code::NonExistent,
+        Code::Unavailable,
+        Code::Parse,
+    ] {
+        assert!(!refused(Some(code.clone())), "{code:?}");
+    }
+    let refusal = Error::no_with_code("no".into(), None);
+    assert!(!flags_may_be_refused(&refusal.for_unsent_operation()));
+    assert!(!flags_may_be_refused(&Error::timeout_inflight()));
+    assert!(!flags_may_be_refused(&Error::bye_with_code(
+        "bye".into(),
+        None
+    )));
+}
+
+#[tokio::test(start_paused = true)]
+async fn append_budget_is_shortened_by_the_deadline_and_none_once_spent() {
+    use std::time::Duration;
+    let command = Duration::from_secs(60);
+    let now = tokio::time::Instant::now();
+    assert_eq!(append_budget(command, None), Some(command));
+    let left = Duration::from_secs(3);
+    assert_eq!(append_budget(command, Some(now + left)), Some(left));
+    assert_eq!(append_budget(command, Some(now)), None);
+}
+
 #[test]
 fn scheduled_send_restamp_preserves_unsupported_kind() {
     // The smtp boundary already produces `Unsupported(Send)` for an

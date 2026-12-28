@@ -159,7 +159,22 @@ The Sent-leg detail is a `Warning`, not an `AccountError`, since an error
 stamped `Send` on a success would advise re-sending. The SMTP body strips
 `Bcc` but the Sent copy keeps it: `send_message` uses the assembler's
 `sent_copy` variant (only when the request has a Bcc), and `draft_send`
-APPENDs the saved draft's octets.
+APPENDs the [finalized draft](#draft-send).
+
+Every Sent copy is filed `\Seen`. `draft_send` adds the flags and keywords the
+draft had when it was fetched, since the draft is then deleted and an Outlook
+user expects a flag, importance or category set on a draft to be on the sent
+message (`inherited_flags`). `\Draft`, `\Deleted`, `$bifrost-` markers and
+keywords that are not IMAP atoms are left out.
+
+A Sent copy is not lost over its flags. When the server refuses the APPEND
+with a tagged NO or BAD that flags may have caused (`flags_may_be_refused`),
+`draft_send` files the copy once more with `\Seen` alone, on the same
+connection and within the same Sent-filing budget. The refusal is logged and
+that second APPEND decides the receipt. A code naming another cause, such as
+OVERQUOTA, and any failure that is not a tagged refusal are not retried. A
+server may also accept the APPEND and drop flags the user has no right to set
+(RFC 4314); the receipt does not show that.
 
 ## Raw sends
 
@@ -272,9 +287,10 @@ the shared removal path ([mail.md](mail.md#removal-and-the-plain-expunge-fallbac
 
 ### Draft send
 
-`draft_send` is fetch, send and discard. A one-shot raw `BODY[]` fetch,
-bounded by `DRAFT_FETCH_BUDGET` (64 MiB) through `FetchLimit`, recovers the
-verbatim octets; split responses for the UID are folded and a whole-message
+`draft_send` is fetch, send and discard. A one-shot raw `BODY[]` and FLAGS
+fetch, bounded by `DRAFT_FETCH_BUDGET` (64 MiB) through `FetchLimit`, recovers
+the verbatim octets and the flags for the Sent copy (a reply without FLAGS
+counts as none); split responses for the UID are folded and a whole-message
 body is required, never a partial chunk. The headers build the envelope, and
 `Bcc` is folded into RCPT and stripped from the body.
 

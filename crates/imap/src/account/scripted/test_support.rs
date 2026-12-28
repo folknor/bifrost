@@ -112,6 +112,7 @@ pub(super) async fn sent_append_receipt(reply: Option<&'static str>) -> bifrost_
         crate::account::compose::append_to_sent_or_fallback(
             &account,
             bytes::Bytes::from_static(b"HELLO"),
+            Vec::new(),
             true,
             bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
             None,
@@ -224,8 +225,10 @@ pub(super) async fn draft_send_scripted_saving(
 /// the SMTP peer expects `mail_from`, one accepted RCPT per `rcpts` entry and
 /// `wire` byte for byte, and the discard runs as `store_reply` and `tail`
 /// say. With `sent_append` set the account resolves a Sent folder and the
-/// IMAP peer reads the LITERAL+ Sent APPEND before the discard, answering it
-/// with that reply; otherwise no Sent folder resolves.
+/// IMAP peer reads the LITERAL+ Sent APPEND, with exactly `sent_flags`, before
+/// the discard, answering it with that reply; otherwise no Sent folder
+/// resolves. A refusal in `sent_refusal` answers a first APPEND carrying
+/// `sent_flags`, and `sent_append` then a second one that must be `\Seen` alone.
 pub(super) struct DraftScript {
     pub(super) greeting_caps: &'static str,
     pub(super) store_reply: &'static str,
@@ -238,9 +241,13 @@ pub(super) struct DraftScript {
     pub(super) mail_from: &'static str,
     pub(super) rcpts: &'static [&'static str],
     pub(super) sent_append: Option<&'static str>,
+    pub(super) sent_flags: &'static str,
+    pub(super) sent_refusal: Option<&'static str>,
     pub(super) mint: fn(&[&bifrost_types::Address]) -> String,
     /// Untagged lines the draft FETCH answer carries before the draft's own.
     pub(super) fetch_extra: &'static str,
+    /// Untagged lines it carries after the draft's own.
+    pub(super) fetch_after: &'static str,
 }
 
 impl DraftScript {
@@ -260,8 +267,11 @@ impl DraftScript {
             mail_from: "user@example.com",
             rcpts: &["to@example.com"],
             sent_append: None,
+            sent_flags: "\\Seen",
+            sent_refusal: None,
             mint: |_| panic!("a draft carrying a Message-ID needs none minted"),
             fetch_extra: "",
+            fetch_after: "",
         }
     }
 }
@@ -421,11 +431,13 @@ where
 }
 
 /// Answer `draft_send`'s preflight: EXAMINE Drafts, then the draft FETCH
-/// serving `saved`, with `fetch_extra` untagged lines before it.
+/// serving `saved`, with `fetch_extra` untagged lines before it and
+/// `fetch_after` after it.
 pub(super) async fn serve_draft_preflight(
     server: &mut tokio::io::DuplexStream,
     saved: &str,
     fetch_extra: &str,
+    fetch_after: &str,
 ) {
     let line = read_line(server).await;
     assert!(line.contains("EXAMINE"), "expected EXAMINE, got {line}");
@@ -435,12 +447,33 @@ pub(super) async fn serve_draft_preflight(
     respond(
         server,
         &format!(
-            "{fetch_extra}* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{} OK fetched\r\n",
+            "{fetch_extra}* 1 FETCH (UID 1 BODY[] {{{}}}\r\n{saved})\r\n{fetch_after}{} OK fetched\r\n",
             saved.len(),
             tag_of(&line)
         ),
     )
     .await;
+}
+
+/// Read one LITERAL+ APPEND to Sent whose flag list is exactly `flags`,
+/// returning its tag and its literal.
+pub(super) async fn read_sent_append(
+    server: &mut tokio::io::DuplexStream,
+    flags: &str,
+) -> (String, Vec<u8>) {
+    let header = read_line(server).await;
+    assert!(
+        header.contains(&format!(" APPEND \"Sent\" ({flags}) {{")),
+        "expected an APPEND to Sent with ({flags}), got {header}"
+    );
+    let size = header
+        .rsplit_once('{')
+        .and_then(|(_, rest)| rest.split_once("+}"))
+        .map(|(size, _)| size.parse::<usize>().unwrap())
+        .expect("a LITERAL+ APPEND literal");
+    let body = crate::connection::test_support::read_exact(server, size).await;
+    assert_eq!(read_line(server).await, "\r\n");
+    (tag_of(&header).to_owned(), body)
 }
 
 pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
@@ -458,8 +491,11 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         mail_from,
         rcpts,
         sent_append,
+        sent_flags,
+        sent_refusal,
         mint,
         fetch_extra,
+        fetch_after,
     } = script;
     let transcripts: Arc<std::sync::Mutex<Vec<Transcript>>> = Arc::default();
     let dialed = Arc::clone(&transcripts);
@@ -494,23 +530,18 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         bifrost_types::Account::scope_wakes(&account).expect("IMAP always offers scope wakes");
     let script = tokio::spawn(async move {
         let selected = draft_selected;
-        serve_draft_preflight(&mut server, &saved, fetch_extra).await;
+        serve_draft_preflight(&mut server, &saved, fetch_extra, fetch_after).await;
         let appended = match sent_append {
             None => None,
             Some(reply) => {
-                let header = read_line(&mut server).await;
-                assert!(
-                    header.contains(" APPEND \"Sent\" (\\Seen) {"),
-                    "expected a Seen APPEND to Sent, got {header}"
-                );
-                let size = header
-                    .rsplit_once('{')
-                    .and_then(|(_, rest)| rest.split_once("+}"))
-                    .map(|(size, _)| size.parse::<usize>().unwrap())
-                    .expect("a LITERAL+ APPEND literal");
-                let body = crate::connection::test_support::read_exact(&mut server, size).await;
-                assert_eq!(read_line(&mut server).await, "\r\n");
-                respond(&mut server, &format!("{} {reply}\r\n", tag_of(&header))).await;
+                let mut flags = sent_flags;
+                if let Some(refusal) = sent_refusal {
+                    let (tag, _) = read_sent_append(&mut server, flags).await;
+                    respond(&mut server, &format!("{tag} {refusal}\r\n")).await;
+                    flags = "\\Seen";
+                }
+                let (tag, body) = read_sent_append(&mut server, flags).await;
+                respond(&mut server, &format!("{tag} {reply}\r\n")).await;
                 Some(body)
             }
         };

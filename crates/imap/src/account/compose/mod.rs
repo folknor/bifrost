@@ -213,6 +213,7 @@ where
         Ok(append_to_sent_or_fallback(
             &account,
             sent_body.into(),
+            Vec::new(),
             save,
             correlation(Some(&rendered.message_id)),
             submission.sent_filing_deadline(),
@@ -264,6 +265,7 @@ pub(crate) fn send_raw_message(
         Ok(append_to_sent_or_fallback(
             &account,
             raw,
+            Vec::new(),
             save,
             correlation(parsed.message_id.as_deref()),
             submission.sent_filing_deadline(),
@@ -348,7 +350,7 @@ pub(super) fn draft_send_with_clock(
             require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
             fetch_full_message(&account, &decoded).await
         };
-        let raw = match deadline {
+        let (raw, draft_flags) = match deadline {
             None => preflight.await?,
             Some(deadline) => tokio::time::timeout_at(deadline, preflight)
                 .await
@@ -386,7 +388,7 @@ pub(super) fn draft_send_with_clock(
         let not_accepted = restamp_recipients(not_accepted, AccountOperation::DraftSend);
 
         // Sent; discard the draft from Drafts and optionally append to
-        // Sent. The Sent copy is the saved draft `raw`, which retains the
+        // Sent. The Sent copy is the finalized `raw`, which retains the
         // `Bcc:` header (the sender's record of who was blind copied) -
         // only `parsed.body` (the transmitted bytes) strips it.
         let save = save_to_sent.unwrap_or_else(|| submission.save_to_sent_default());
@@ -396,6 +398,7 @@ pub(super) fn draft_send_with_clock(
         let receipt = append_to_sent_or_fallback(
             &account,
             raw,
+            inherited_flags(draft_flags),
             save,
             correlation(parsed.message_id.as_deref()),
             cleanup_deadline,
@@ -465,12 +468,16 @@ pub(super) fn draft_send_with_clock(
 /// `Uncertain` (the copy may be filed; appending again may duplicate it),
 /// otherwise `NotFiled`.
 ///
+/// The copy is filed `\Seen` plus `inherited`, the [`inherited_flags`] of a
+/// draft it replaces. A new message has none.
+///
 /// Takes the message by value: `append_message` carries that allocation to the
 /// socket as it is, where `append(&[u8])` would copy the whole message once
 /// more just to cross the driver channel.
 pub(super) async fn append_to_sent_or_fallback(
     account: &ImapAccount,
     raw: bytes::Bytes,
+    inherited: Vec<Flag>,
     save: bool,
     correlation: CorrelationToken,
     deadline: Option<tokio::time::Instant>,
@@ -547,23 +554,21 @@ pub(super) async fn append_to_sent_or_fallback(
             );
         }
     };
-    // The APPEND keeps its own command timeout, shortened to what the
-    // deadline leaves; its error evidence then decides `Uncertain` against
-    // `NotFiled` as for any APPEND failure. A spent deadline sends nothing.
-    let append_timeout = match deadline {
-        None => account.command_timeout(),
-        Some(deadline) => match deadline.checked_duration_since(tokio::time::Instant::now()) {
-            Some(left) if !left.is_zero() => left.min(account.command_timeout()),
-            _ => return expired(),
-        },
+    // Its error evidence decides `Uncertain` against `NotFiled` as for any
+    // APPEND failure.
+    let Some(appended) = append_sent_copy(
+        conn.connection(),
+        &sent,
+        raw,
+        inherited,
+        account.command_timeout(),
+        deadline,
+    )
+    .await
+    else {
+        return expired();
     };
-    let mut message = crate::types::AppendMessage::new(raw);
-    message.flags = vec![Flag::Seen];
-    match conn
-        .connection()
-        .append_message(&sent, message, append_timeout)
-        .await
-    {
+    match appended {
         // RFC 4315 forbids APPENDUID for a UIDNOTSTICKY mailbox, so one
         // arriving while Sent was last selected not sticky cannot name the
         // copy for any later selection: filed, without an id, as for a
@@ -608,6 +613,119 @@ pub(super) async fn append_to_sent_or_fallback(
     }
 }
 
+/// The draft's flags its Sent copy is filed with: those the user or a client
+/// set, since the draft is deleted after the send and an Outlook user expects
+/// a flag, importance or category set on a draft to be on the sent message.
+///
+/// Left out are flags about the draft itself (`\Draft`, and `\Deleted`, which
+/// would get the copy expunged), `\Seen` (every Sent copy has it), what no
+/// client may write, and keywords the encoder would refuse, which would cost
+/// the copy. A `$bifrost-` keyword states a fact about the message it is on
+/// (bifrost's JMAP doors write them, and one mailbox can be reached over both
+/// protocols), so it never travels to another.
+fn inherited_flags(draft: Vec<Flag>) -> Vec<Flag> {
+    const RESERVED: &str = "$bifrost-";
+    let mut inherited: Vec<Flag> = Vec::new();
+    for flag in draft {
+        let reserved = flag
+            .as_imap_str()
+            .get(..RESERVED.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(RESERVED));
+        let writable = matches!(
+            crate::types::flag::StoreFlag::from_observed(&flag),
+            Ok(Some(_))
+        );
+        if writable
+            && !reserved
+            && !matches!(flag, Flag::Draft | Flag::Deleted | Flag::Seen)
+            && !inherited.contains(&flag)
+        {
+            inherited.push(flag);
+        }
+    }
+    inherited
+}
+
+/// What is left for one APPEND: the command timeout, shortened to the
+/// deadline. `None` when the deadline is spent and nothing may be sent.
+fn append_budget(
+    command_timeout: std::time::Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<std::time::Duration> {
+    let Some(deadline) = deadline else {
+        return Some(command_timeout);
+    };
+    deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|left| !left.is_zero())
+        .map(|left| left.min(command_timeout))
+}
+
+/// Whether the server refused an APPEND in a way its flags may have caused.
+/// Only a tagged NO or BAD of the APPEND itself counts: it proves nothing was
+/// stored, so another APPEND cannot duplicate the copy. A code naming another
+/// cause (quota, size, a missing folder, an outage) would only be repeated,
+/// after a second upload that uses up the draft discard's share of the
+/// deadline.
+fn flags_may_be_refused(error: &crate::Error) -> bool {
+    use crate::error::ServerStatus;
+    use crate::types::ResponseCode;
+    let crate::Error::ServerStatus(ServerStatus::No { code, .. } | ServerStatus::Bad { code, .. }) =
+        error
+    else {
+        return false;
+    };
+    matches!(
+        code,
+        None | Some(
+            ResponseCode::Alert
+                | ResponseCode::Cannot
+                | ResponseCode::ClientBug
+                | ResponseCode::Limit
+                | ResponseCode::NoPerm
+                | ResponseCode::PermanentFlags(_)
+                | ResponseCode::ServerBug
+                | ResponseCode::Other { .. }
+        )
+    )
+}
+
+/// APPEND the Sent copy `\Seen` with the `inherited` flags, and once more
+/// with `\Seen` alone when the server refused it and the flags may be why:
+/// the user misses a flag less than the whole copy. The second attempt drops
+/// every inherited flag, since the refusal does not say which one it was
+/// about. `None` when the deadline was spent before anything was sent; one
+/// spent after the refusal leaves the refusal as the answer.
+async fn append_sent_copy(
+    connection: &crate::ImapConnection,
+    sent: &crate::types::MailboxName,
+    raw: bytes::Bytes,
+    inherited: Vec<Flag>,
+    command_timeout: std::time::Duration,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<Result<Option<crate::types::AppendUid>, crate::Error>> {
+    let budget = append_budget(command_timeout, deadline)?;
+    let retry = (!inherited.is_empty()).then(|| raw.clone());
+    let mut message = crate::types::AppendMessage::new(raw);
+    message.flags = vec![Flag::Seen];
+    message.flags.extend(inherited);
+    let refusal = match connection.append_message(sent, message, budget).await {
+        Err(error) if flags_may_be_refused(&error) => error,
+        answered => return Some(answered),
+    };
+    let (Some(raw), Some(budget)) = (retry, append_budget(command_timeout, deadline)) else {
+        return Some(Err(refusal));
+    };
+    tracing::warn!(
+        target: "bifrost_imap::send",
+        error = %refusal,
+        "the Sent-folder APPEND was refused; filing the copy without the draft's flags"
+    );
+    let mut message = crate::types::AppendMessage::new(raw);
+    message.flags = vec![Flag::Seen];
+    Some(connection.append_message(sent, message, budget).await)
+}
+
 /// The advisory detail of a Sent copy this call could not confirm. A
 /// `Warning`, not an `AccountError`: an error stamped `Send` on a success
 /// value would carry recovery advice for re-sending, and there is no public
@@ -622,11 +740,13 @@ fn sent_copy_warning(err: &dyn std::fmt::Display, what: &str) -> bifrost_types::
 
 /// One-shot raw `BODY[]` full-message fetch. Hydration returns a parsed
 /// projection, not verbatim octets, so `draft_send` needs this dedicated
-/// fetch to recover the exact RFC 5322 bytes of a saved draft.
+/// fetch to recover the exact RFC 5322 bytes of a saved draft. The draft's
+/// flags come with them, for the Sent copy. A reply without FLAGS reads as
+/// none: a send does not fail over flags.
 async fn fetch_full_message(
     account: &ImapAccount,
     decoded: &DecodedObjectId,
-) -> Result<bytes::Bytes, AccountError> {
+) -> Result<(bytes::Bytes, Vec<Flag>), AccountError> {
     let walk = account.begin_walk(&decoded.folder);
     // An interrupted read leaves the outbox free to retry the same send:
     // SMTP submission starts only after this preflight succeeds.
@@ -683,13 +803,14 @@ async fn fetch_full_message(
             held
         })
         .ok_or_else(|| super::error::draft_not_found(&decoded.id))?;
-    super::hydration::decode_body(&mut fetch).ok_or_else(|| {
+    let body = super::hydration::decode_body(&mut fetch).ok_or_else(|| {
         err(crate::Error::Provider(
             crate::error::ProviderFailure::Missing(
                 "draft message body not returned by FETCH".into(),
             ),
         ))
-    })
+    })?;
+    Ok((body, fetch.flags.unwrap_or_default()))
 }
 
 /// Stamp each not-accepted recipient's error with the send call's operation.

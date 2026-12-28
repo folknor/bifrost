@@ -270,6 +270,7 @@ async fn sent_append_within(
     crate::account::compose::append_to_sent_or_fallback(
         account,
         bytes::Bytes::from_static(b"HELLO"),
+        Vec::new(),
         true,
         bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
         Some(tokio::time::Instant::now() + budget),
@@ -300,6 +301,113 @@ async fn sent_filing_deadline_expiring_mid_append_is_uncertain() {
         receipt.sent_copy
     );
     drop(script.await.unwrap());
+}
+
+/// File "HELLO" to Sent with an inherited `\Flagged`, under a filing deadline
+/// of 3 s, against `peer`.
+async fn flagged_append<F>(
+    caps: &str,
+    peer: impl FnOnce(tokio::io::DuplexStream) -> F,
+) -> (bifrost_types::SendReceipt, Duration, String)
+where
+    F: std::future::Future<Output = tokio::io::DuplexStream> + Send + 'static,
+{
+    let (conn, server) = driver_pair(&preauth_greeting(caps)).await;
+    let account = scripted_sync_account(conn, 1, false, None, sent_registry());
+    let script = tokio::spawn(peer(server));
+    let started = tokio::time::Instant::now();
+    let receipt = crate::account::compose::append_to_sent_or_fallback(
+        &account,
+        bytes::Bytes::from_static(b"HELLO"),
+        vec![crate::types::Flag::Flagged],
+        true,
+        bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
+        Some(started + Duration::from_secs(3)),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let unread = written_since(&mut script.await.unwrap());
+    (receipt, elapsed, unread)
+}
+
+/// The APPEND without the draft's flags runs under what the first left of
+/// the filing deadline, and one cut short after it went out is uncertain
+/// although the first was refused.
+#[tokio::test(start_paused = true)]
+async fn stalled_second_sent_append_is_uncertain_at_the_original_deadline() {
+    let (receipt, elapsed, _) =
+        flagged_append("IMAP4rev1 LITERAL+ UIDPLUS", |mut server| async move {
+            let (tag, _) = read_sent_append(&mut server, "\\Seen \\Flagged").await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            respond(&mut server, &format!("{tag} NO [CANNOT] flags\r\n")).await;
+            read_sent_append(&mut server, "\\Seen").await;
+            server
+        })
+        .await;
+    assert_eq!(elapsed, Duration::from_secs(3));
+    assert!(
+        matches!(receipt.sent_copy, bifrost_types::SentCopy::Uncertain { .. }),
+        "{:?}",
+        receipt.sent_copy
+    );
+}
+
+/// A refusal naming a cause flags cannot have, and an APPENDLIMIT lookup
+/// refused before any APPEND, are not tried again.
+#[tokio::test(start_paused = true)]
+async fn sent_append_refused_for_another_cause_is_not_repeated() {
+    let quota = flagged_append("IMAP4rev1 LITERAL+ UIDPLUS", |mut server| async move {
+        let (tag, _) = read_sent_append(&mut server, "\\Seen \\Flagged").await;
+        respond(&mut server, &format!("{tag} NO [OVERQUOTA] full\r\n")).await;
+        server
+    })
+    .await;
+    let limit = flagged_append("IMAP4rev1 LITERAL+ APPENDLIMIT", |mut server| async move {
+        let status = read_line(&mut server).await;
+        assert!(status.contains("STATUS"), "{status}");
+        respond(&mut server, &format!("{} NO refused\r\n", tag_of(&status))).await;
+        server
+    })
+    .await;
+    for (receipt, _, unread) in [quota, limit] {
+        assert!(!unread.contains("APPEND"), "{unread}");
+        assert!(
+            matches!(
+                receipt.sent_copy,
+                bifrost_types::SentCopy::NotFiled {
+                    reason: bifrost_types::SentCopyNotFiled::AppendFailed,
+                    detail: Some(_),
+                }
+            ),
+            "{:?}",
+            receipt.sent_copy
+        );
+    }
+}
+
+/// A copy with no inherited flags was already asked for with the least a
+/// Sent copy has, so an uncoded refusal is final.
+#[tokio::test]
+async fn sent_append_without_inherited_flags_is_tried_once() {
+    let sent = send_through_peers(
+        SendCall::Message(Box::new(text_request("a@example.com"))),
+        &[("a@example.com", "250 recipient\r\n")],
+        true,
+        SentPeer::Reply("NO refused"),
+    )
+    .await;
+    let receipt = sent.outcome.expect("the message was sent");
+    assert!(
+        matches!(
+            receipt.sent_copy,
+            bifrost_types::SentCopy::NotFiled {
+                reason: bifrost_types::SentCopyNotFiled::AppendFailed,
+                ..
+            }
+        ),
+        "{:?}",
+        receipt.sent_copy
+    );
 }
 
 /// The filing deadline runs out while every connection is busy: no APPEND
@@ -399,7 +507,7 @@ async fn draft_discard_waiting_on_checkout_past_the_filing_deadline_rides_the_re
         |cfg| cfg.with_sent_filing_deadline(Duration::from_secs(3)),
         true,
         |mut server| async move {
-            serve_draft_preflight(&mut server, SAVED_DRAFT, "").await;
+            serve_draft_preflight(&mut server, SAVED_DRAFT, "", "").await;
             server
         },
     )
@@ -425,7 +533,7 @@ async fn draft_discard_cut_short_in_the_guarded_search_never_expunges() {
         |cfg| cfg.with_sent_filing_deadline(Duration::from_secs(3)),
         false,
         |mut server| async move {
-            serve_draft_preflight(&mut server, SAVED_DRAFT, "").await;
+            serve_draft_preflight(&mut server, SAVED_DRAFT, "", "").await;
             let line = read_line(&mut server).await;
             assert!(line.contains("SELECT"), "expected SELECT, got {line}");
             respond(&mut server, &draft_selected(tag_of(&line))).await;
@@ -464,6 +572,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
     let missing = crate::account::compose::append_to_sent_or_fallback(
         &account,
         raw.clone(),
+        Vec::new(),
         true,
         bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
         None,
@@ -479,6 +588,7 @@ async fn sent_copy_without_a_sent_folder_or_request_writes_nothing() {
     let declined = crate::account::compose::append_to_sent_or_fallback(
         &account,
         raw,
+        Vec::new(),
         false,
         bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
         None,
@@ -832,6 +942,7 @@ async fn sent_filing_reconciles_the_stale_role_before_appending() {
         crate::account::compose::append_to_sent_or_fallback(
             &account,
             bytes::Bytes::from_static(b"HELLO"),
+            Vec::new(),
             true,
             bifrost_types::CorrelationToken("imapmsgid1:m1@example.com".into()),
             None,
