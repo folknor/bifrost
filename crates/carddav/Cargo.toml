@@ -24,7 +24,6 @@ bifrost-mime = { workspace = true }
 bifrost-net = { workspace = true }
 bifrost-types = { workspace = true }
 bytes = { workspace = true }
-caldata = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 quick-xml = "0.43.0"

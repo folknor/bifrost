@@ -39,7 +39,8 @@ The crate's modules:
   shared types. An `<addressbook/>` counts only inside `<resourcetype>`, as
   CalDAV's `<calendar/>` does, so one named inside `<D:owner>` or an extension
   cannot mint a phantom book.
-- `vcard.rs`: vCard projection and writers.
+- `vcard.rs`: vCard projection and writers; `vcard/name.rs` holds what a
+  rename does to N.
 - `dialect.rs`: the `Dialect` binding (`CDAVCTAG1` cursor magic).
 - `capabilities.rs`: contact-only `AccountCapabilities`.
 
@@ -270,10 +271,10 @@ Mail, filter, blob, push subscription, calendar and settings methods return
 
 ## vCard projection
 
-Parsing uses caldata's `LineReader` for RFC 6350 unfolding (exactly one
-leading WSP), then `split_content_line`, which handles quoted parameter values
-with `:`, `;` and `,` and keeps every TYPE value (caldata's `get_param` keeps
-only the first). A vCard 2.1 parameter value without its name (`EMAIL;WORK:`)
+Reader and writer share `logical_line_groups` for RFC 6350 unfolding (exactly
+one leading WSP), so an edit removes exactly the lines a read took a value
+from. `split_content_line` then handles quoted parameter values with `:`, `;`
+and `,` and keeps every TYPE value. A vCard 2.1 parameter value without its name (`EMAIL;WORK:`)
 is accepted on every version. `7BIT`, `8BIT`, `QUOTED-PRINTABLE` and `BASE64`
 read as ENCODING, `INLINE`, `URL`, `CONTENT-ID` and `CID` as VALUE, and any
 other word as TYPE. An explicit `TYPE=` is always a label. A malformed content
@@ -312,6 +313,32 @@ VERSION line is written as 4.0:
 | Inline photo | `PHOTO:data:<type>;base64,...` | `PHOTO;ENCODING=b;TYPE=...`, or `PHOTO;VALUE=URI:data:...` for a non-image or parameterised type | `PHOTO;ENCODING=BASE64` whatever the media type, which goes in `TYPE=` or `X-BIFROST-TYPE=` |
 | Photo link | `PHOTO;VALUE=URI:` | `PHOTO;VALUE=URI:` | `PHOTO;VALUE=URL:` |
 | Text | backslash escapes, folded | backslash escapes, folded | plain, or quoted-printable |
+
+### The card of an assistant
+
+vCard 2.1 writes an assistant as `AGENT:` followed by a whole card, on the same
+line or the next. Those lines belong to somebody else: a user does not expect
+the assistant's phone in the contact, nor to lose it by editing the contact's
+own. So the reader and VERSION detection skip them, an unreadable one does not
+hide the contact, and the writer keeps them line for line. The shared model has
+no place for an assistant, so they are not shown at all.
+
+- **What opens one**: the value `BEGIN:VCARD`, or an empty AGENT, which claims
+  the next `BEGIN:VCARD` line. Lines between the two are the contact's and are
+  tolerated, so that no edit can change who owns the lines after them. A
+  `BEGIN:VCARD` without an AGENT opens nothing. A 3.0 agent is one escaped
+  line, however it is folded, and opens nothing either.
+- **Soft breaks**: a cut-off quoted-printable value never takes in the line
+  that opens an assistant's card. Inside one, `END:VCARD` after a soft break is
+  wrapped text while the lines after it can still end every open card, and the
+  end of the card otherwise. Two cards still read wrong, because their lines
+  allow either reading. Wrapped text that is exactly the opening of an
+  assistant's card is taken for one, since the other choice would hand an
+  assistant's data to the contact. A cut-off value inside the assistant's card
+  loses the end of that card when a later value holds `END:VCARD` as wrapped
+  text.
+- **An assistant's card that never ends** takes in every line after it. New
+  lines go ahead of its AGENT when the contact has no END of its own.
 
 ### Writing a vCard 2.1 card
 
@@ -361,7 +388,33 @@ client.
   adding a group when one follows a named organization with no title. ORG's `;` structure
   is preserved, but `ContactOrganization.name` joins components, so the writer
   cannot tell a literal semicolon from a separator.
-- **N**: the create path emits a minimal `N` (mandatory in 3.0).
+- **N**: the create path writes the whole display name as the family part
+  (N is mandatory in 3.0). A display name can be a company, a department or a
+  person in any name order, so it is never split into guessed parts.
+- **Renaming**: a `display_name` patch rewrites FN and keeps N in step, so a
+  client that shows or sorts by N does not keep the old name. The first of
+  these that fits applies:
+  1. A name of `None`, or empty or only spaces, clears every part.
+  2. The name the card already shows is no rename: every name line stays,
+     translations included.
+  3. An N that already spells the new name ("Ada Lovelace" or
+     "Lovelace, Ada") stays.
+  4. An empty or missing N stays when the card had a display name, because
+     company cards leave it empty on purpose.
+  5. A change inside one part, by the same number of words with the same
+     commas around them, changes that part alone, and a change of spacing
+     changes none. A part that holds a comma itself is not edited this way. The old display name must show the whole given and family name and
+     fit the parts in exactly one way; removing words must leave the part or be
+     a middle name, title or suffix. Parts the display name did not show stay,
+     since replacing one word is usually a correction.
+  6. Any other name goes whole into the family part, as on create.
+
+  A rewritten N replaces every N line and has no parameters. The old name's
+  sort keys go on every rename: SORT-STRING, and SORT-AS, which makes an N that
+  would stay be written again with the same parts. Kept parts retain their wire text on 3.0 and
+  4.0, so a list of names stays a list; where that text cannot be written
+  again, and on 2.1, they are re-encoded without the controls TEXT cannot
+  carry.
 - **PHOTO**: both inline forms are read; the last decodable value wins and
   malformed ones are ignored. A `photo` patch replaces or clears the inline
   form, a `photo_url` patch the URI form; untouched PHOTO lines keep their
@@ -437,10 +490,10 @@ reader still unescapes a PHOTO URI, which is lossless because a valid URI has a 
 the field, which `write_error` maps to a local `Request(Malformed)`. An
 update refuses before its GET: `check_patch` runs the same patch writers
 against no card, for every version, since no encoder refusal depends on the
-card's version or group prefixes. The FN the writer synthesizes for a 3.0 or
+card's version, group prefixes or N. The FN the writer synthesizes for a 3.0 or
 4.0 card that has none comes from the server's N, not from the caller, so it drops the
 controls TEXT cannot carry instead of failing the edit; the N line is kept
-verbatim. A move whose patch changes no content renders no body at all.
+verbatim there. A move whose patch changes no content renders no body at all.
 
 ## Address book sync
 

@@ -1,8 +1,7 @@
 pub(crate) use bifrost_dav_core::content_line::WriteError as VCardWriteError;
-#[cfg(test)]
-use bifrost_dav_core::content_line::escape_text;
 use bifrost_dav_core::content_line::{
-    fold_lines as fold_vcard_lines, param_value, text_value, unescape_param, unescape_text,
+    escape_text, fold_lines as fold_vcard_lines, param_value, text_value, unescape_param,
+    unescape_text,
 };
 
 #[cfg(test)]
@@ -15,8 +14,9 @@ use bifrost_types::{
     ContactId, ContactOrganization, ContactPatch, ContactPhone, ContactPhoto, ContactPhotoState,
     ContactProvenance, FieldConstraint, FieldViolation, PayloadField, ProtocolKind,
 };
-use caldata::LineReader;
 use std::borrow::Cow;
+
+mod name;
 
 /// Projection failed because the resource body contains a malformed
 /// content line. The caller degrades a single bad `.vcf` to a per-resource
@@ -270,6 +270,29 @@ pub(crate) fn vcard_from_patch(
     // Freshly emitted lines are written in the dialect the preserved VERSION
     // line keeps declaring.
     let version = detect_version(source);
+    let groups = logical_line_groups(source).collect::<Vec<_>>();
+
+    // A patch that repeats the name the card shows renames nothing. Consumers
+    // send whole contacts back, and a user who edited a phone number expects
+    // the name, its parts and its translations to stay.
+    let rename = patch
+        .display_name
+        .as_ref()
+        .map(|name| written_name(name.as_deref()))
+        .filter(|name| name.is_empty() || current.display_name.as_deref() != Some(*name));
+    let structured_name = rename.and_then(|new| {
+        let lines = groups
+            .iter()
+            .filter(|group| !group.nested && property_is(&group.logical, "N"))
+            .filter_map(|group| split_content_line(&group.logical).ok())
+            .map(|mut line| {
+                line.encoded_backslash_is_literal =
+                    line.is_quoted_printable() && version == VCardVersion::V21;
+                line
+            })
+            .collect::<Vec<_>>();
+        name::rewrite(&lines, current.display_name.as_deref(), new, version)
+    });
 
     // Group prefixes (`item1.EMAIL` / `item1.X-ABLabel`, the Apple Contacts
     // shape) live on the lines a patch replaces. When EMAIL/TEL/ADR are
@@ -281,8 +304,20 @@ pub(crate) fn vcard_from_patch(
 
     let mut preserved: Vec<LineGroup<'_>> = Vec::new();
     let mut insert_at = None;
+    let mut agent_at = None;
+    let mut agent_open = false;
     let mut saw_fn = false;
-    for group in logical_line_groups(source) {
+    for group in groups {
+        agent_open = group.depth > 0;
+        // The card of an assistant belongs to someone else: a user who edits
+        // the contact's phones does not expect the assistant's to go.
+        if group.nested {
+            preserved.push(group);
+            continue;
+        }
+        if group.anchors_agent {
+            agent_at = Some(preserved.len());
+        }
         let head = group.logical.as_ref();
         let property = property_name(head);
         if property.as_deref() == Some("END") {
@@ -294,7 +329,14 @@ pub(crate) fn vcard_from_patch(
         let replace_photo = (patch.photo_url.is_some() || patch.photo.is_some())
             && property.as_deref() == Some("PHOTO")
             && should_replace_photo(&group, patch);
-        if replace_photo || should_replace_property(property.as_deref(), patch) {
+        let replace_name = match property.as_deref() {
+            // SORT-STRING spells the old name for sorting. Without it a client
+            // sorts by N.
+            Some("FN" | "SORT-STRING") => rename.is_some(),
+            Some("N") => structured_name.is_some(),
+            _ => false,
+        };
+        if replace_photo || replace_name || should_replace_property(property.as_deref(), patch) {
             if let Some(prefix) = line_group_prefix(head) {
                 match property.as_deref() {
                     Some("EMAIL") => carry_group(&mut email_groups, prefix),
@@ -307,19 +349,25 @@ pub(crate) fn vcard_from_patch(
         }
         preserved.push(group);
     }
+    // An assistant's card that never ends takes in every line after it, so
+    // with no END of its own the contact's new lines go ahead of it.
+    if insert_at.is_none() && agent_open {
+        insert_at = agent_at;
+    }
 
     let mut replacement = LineWriter::new(version);
-    if patch.display_name.is_none() && !saw_fn && version != VCardVersion::V21 {
+    if let Some(new) = rename {
+        append_fn(&mut replacement, Some(new))?;
+        if let Some(parts) = &structured_name {
+            name::append(&mut replacement, parts)?;
+        }
+    } else if !saw_fn && version != VCardVersion::V21 {
         // vCard 3.0 and 4.0 require FN (2.1 does not), so one is synthesized from the name the server's
         // card projects (its N). That name is the server's data, not the
         // caller's, so a control character in it must not fail the caller's
         // edit: the derived FN drops exactly the controls TEXT cannot carry,
         // and the N line itself is preserved verbatim.
-        let derived = current.display_name.as_deref().map(|name| {
-            name.chars()
-                .filter(|ch| !ch.is_ascii_control() || matches!(ch, '\t' | '\r' | '\n'))
-                .collect::<String>()
-        });
+        let derived = current.display_name.as_deref().map(writable_text);
         append_fn(&mut replacement, derived.as_deref())?;
     }
     append_patch_lines(
@@ -355,26 +403,29 @@ pub(crate) fn vcard_from_patch(
 /// Refuse, before the card is fetched, every patched value the writer cannot
 /// write. `ContactPatch` promises refusal before any I/O, and the splice in
 /// `vcard_from_patch` needs the fetched card. No encoder refusal depends on
-/// the card: the version only picks a line form and a carried group only
-/// prefixes a line. So the check is the writer itself, run against no card for
+/// the card: the version only picks a line form, a carried group only prefixes
+/// a line, and a rewritten N holds the display name checked here plus server
+/// text made writable. So the check is the writer itself, run against no card for
 /// every version, and cannot drift from what the splice would refuse.
 pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
     for version in [VCardVersion::V21, VCardVersion::V3, VCardVersion::V4] {
-        append_patch_lines(&mut LineWriter::new(version), patch, [&[], &[], &[]])?;
+        let mut lines = LineWriter::new(version);
+        if let Some(display_name) = &patch.display_name {
+            append_fn(&mut lines, display_name.as_deref())?;
+        }
+        append_patch_lines(&mut lines, patch, [&[], &[], &[]])?;
     }
     Ok(())
 }
 
-/// The lines for every field `patch` sets, in card order. `groups` are the
+/// The lines for every field `patch` sets but the name, which the splice
+/// writes ahead of them, in card order. `groups` are the
 /// EMAIL, TEL and ADR group prefixes carried off the replaced lines.
 fn append_patch_lines(
     lines: &mut LineWriter,
     patch: &ContactPatch,
     [email_groups, phone_groups, address_groups]: [&[String]; 3],
 ) -> Result<(), VCardWriteError> {
-    if let Some(display_name) = &patch.display_name {
-        append_fn(lines, display_name.as_deref())?;
-    }
     if let Some(emails) = &patch.emails {
         append_emails(lines, emails, email_groups)?;
     }
@@ -409,7 +460,7 @@ enum VCardVersion {
 }
 
 fn detect_version(source: &str) -> VCardVersion {
-    for group in logical_line_groups(source) {
+    for group in logical_line_groups(source).filter(|group| !group.nested) {
         let head = group.logical.as_ref();
         if property_name(head).as_deref() == Some("VERSION") {
             let value = head.split_once(':').map(|(_, value)| value).unwrap_or("");
@@ -616,14 +667,32 @@ fn append_contact_fields(
 }
 
 fn append_fn(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VCardWriteError> {
-    lines.text("FN", "display name", &[display_name.unwrap_or("")])
+    lines.text("FN", "display name", &[written_name(display_name)])
+}
+
+/// The display name as it is written. A name of spaces shows as nothing, so it
+/// is no name.
+fn written_name(display_name: Option<&str>) -> &str {
+    display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_default()
+}
+
+/// Server text without the controls TEXT cannot carry, so that re-encoding it
+/// cannot fail the caller's edit.
+fn writable_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_ascii_control() || matches!(ch, '\t' | '\r' | '\n'))
+        .collect()
 }
 
 fn append_n(lines: &mut LineWriter, display_name: Option<&str>) -> Result<(), VCardWriteError> {
     // Place the whole display name in the family-name slot; the remaining four
     // structured components stay empty. This is a deliberately minimal but
-    // RFC-valid N so 3.0-strict servers accept the card.
-    let family = display_name.unwrap_or("");
+    // RFC-valid N so 3.0-strict servers accept the card. A display name can be
+    // a company, a department or a person in any name order, so it is not split
+    // into guessed parts.
+    let family = written_name(display_name);
     lines.text("N", "display name", &[family, "", "", "", ""])
 }
 
@@ -1051,7 +1120,6 @@ fn strip_scheme<'a>(value: &'a str, scheme: &str) -> Option<&'a str> {
 
 fn should_replace_property(property: Option<&str>, patch: &ContactPatch) -> bool {
     match property {
-        Some("FN") => patch.display_name.is_some(),
         Some("EMAIL") => patch.emails.is_some(),
         Some("TEL") => patch.phones.is_some(),
         Some("ORG" | "TITLE") => patch.organizations.is_some(),
@@ -1079,17 +1147,21 @@ fn should_replace_photo(group: &LineGroup<'_>, patch: &ContactPatch) -> bool {
 /// Property name of a content line, group prefix stripped and uppercased.
 /// `item1.X-ABLabel;...:value` -> `X-ABLABEL`.
 fn property_name(line: &str) -> Option<String> {
+    let name = bare_property_name(line);
+    (!name.is_empty()).then(|| name.to_ascii_uppercase())
+}
+
+fn property_is(line: &str, name: &str) -> bool {
+    bare_property_name(line).eq_ignore_ascii_case(name)
+}
+
+fn bare_property_name(line: &str) -> &str {
     let (name_and_params, _) = line.split_once(':').unwrap_or((line, ""));
     let name = name_and_params
         .split_once(';')
         .map(|(name, _)| name)
         .unwrap_or(name_and_params);
-    let name = name.rsplit_once('.').map(|(_, name)| name).unwrap_or(name);
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_ascii_uppercase())
-    }
+    name.rsplit_once('.').map(|(_, name)| name).unwrap_or(name)
 }
 
 /// Group prefix of a content line, without the trailing dot, when present.
@@ -1132,28 +1204,15 @@ fn parse_vcard_for(data: &str, directory: bool) -> Result<ParsedVCard, VCardPars
     let mut phone_preferences = Vec::new();
     let mut address_preferences = Vec::new();
 
-    // Use the same soft-break grouping as the patch writer when a physical
-    // line can end in a soft break. The usual path keeps caldata unfolding.
-    let might_have_soft_break = data.contains("=\r\n") || data.contains("=\n");
-    let ordinary = (!might_have_soft_break)
-        .then(|| LineReader::from_slice(data.as_bytes()))
-        .into_iter()
-        .flatten()
-        .map(|line| {
-            line.map(|line| line.inner)
-                .map_err(|error| VCardParseError(error.to_string()))
-        });
-    let legacy = might_have_soft_break
-        .then(|| logical_line_groups(data))
-        .into_iter()
-        .flatten()
-        .map(|group| Ok(group.logical));
     // Only quoted-printable text needs the version; most cards hold none.
     let mut is_v21 = None;
-    for line in ordinary.chain(legacy) {
-        let line = line?;
-        let line = line.as_ref();
-        if line.is_empty() {
+    // The grouping the patch writer uses, so an edit removes exactly the lines
+    // a read took the value from. An assistant's card inside this one is not
+    // the contact's data, and an unreadable line in it does not hide the
+    // contact.
+    for group in logical_line_groups(data) {
+        let line = group.logical.as_ref();
+        if group.nested || line.is_empty() {
             continue;
         }
         let mut content = split_content_line(line).map_err(VCardParseError)?;
@@ -1507,19 +1566,26 @@ fn display_name_from_n(parts: &[String]) -> String {
 }
 
 fn split_components(content: &ContentLine) -> Vec<String> {
+    raw_components(&content.value)
+        .into_iter()
+        .map(|raw| content.text(raw))
+        .collect()
+}
+
+/// Only wire separators divide components. A decoded =3B stays in the
+/// component so an imported street or company name keeps its punctuation.
+fn raw_components(value: &str) -> Vec<&str> {
     let mut components = Vec::new();
     let mut start = 0;
     let mut escaped = false;
-    // Only wire separators divide components. A decoded =3B stays in the
-    // component so an imported street or company name keeps its punctuation.
-    for (index, ch) in content.value.char_indices() {
+    for (index, ch) in value.char_indices() {
         if ch == ';' && !escaped {
-            components.push(content.text(&content.value[start..index]));
+            components.push(&value[start..index]);
             start = index + 1;
         }
         escaped = ch == '\\' && !escaped;
     }
-    components.push(content.text(&content.value[start..]));
+    components.push(&value[start..]);
     components
 }
 
@@ -1530,6 +1596,12 @@ struct LineGroup<'a> {
     /// Quoted-printable text whose last soft break has no continuation. A line
     /// written after this group would be read as that continuation.
     dangling: bool,
+    /// The line is inside the card of an AGENT, not the contact's own.
+    nested: bool,
+    /// This AGENT line opens such a card, here or at the next BEGIN:VCARD.
+    anchors_agent: bool,
+    /// How many AGENT cards are open after this group.
+    depth: usize,
 }
 
 impl LineGroup<'_> {
@@ -1541,29 +1613,162 @@ impl LineGroup<'_> {
     }
 }
 
+/// What a physical line means to the bounds of a card.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    Begin,
+    End,
+    /// An AGENT with no value: the assistant's card starts on a later line.
+    AgentAnchor,
+    /// `AGENT:BEGIN:VCARD`.
+    AgentBegin,
+    Other,
+}
+
+/// `rest` is the lines after this one.
+fn frame(line: &str, rest: &[&str]) -> Frame {
+    let is_begin = |text: &str| text.trim_end().eq_ignore_ascii_case("BEGIN:VCARD");
+    if is_begin(line) {
+        return Frame::Begin;
+    }
+    if line.trim_end().eq_ignore_ascii_case("END:VCARD") {
+        return Frame::End;
+    }
+    if !property_is(line, "AGENT") {
+        return Frame::Other;
+    }
+    // The value goes on in a fold, as a 3.0 agent does: it is one escaped
+    // line, wherever it is folded.
+    let folded = rest
+        .iter()
+        .find(|next| !next.trim().is_empty())
+        .is_some_and(|next| next.starts_with([' ', '\t']));
+    match split_content_line(line) {
+        Ok(agent) if !folded && is_begin(agent.value.trim_start()) => Frame::AgentBegin,
+        Ok(agent) if !folded && agent.value.trim().is_empty() => Frame::AgentAnchor,
+        _ => Frame::Other,
+    }
+}
+
+/// The physical lines of a body, and which of them open and close the cards of
+/// assistants.
+///
+/// vCard 2.1 writes an assistant as `AGENT:` followed by a whole card on the
+/// lines after it. (3.0 escapes that card into one line, and 4.0 has none.) An
+/// empty AGENT claims the next BEGIN:VCARD even when other lines stand between
+/// them, which no version allows. It is tolerated so that who owns a line
+/// depends only on lines an edit never removes: were the two required to be
+/// adjacent, clearing the property between them would hand the lines after
+/// them to the assistant. A BEGIN:VCARD no AGENT claims opens nothing.
+struct Framing<'a> {
+    lines: Vec<&'a str>,
+    frames: Vec<Frame>,
+    /// The line opens an assistant's card.
+    opens: Vec<bool>,
+    /// The empty AGENT line whose card a later line opens.
+    anchors: Vec<bool>,
+    /// After each line, how many more cards end than are opened.
+    closings_after: Vec<isize>,
+    last_text: Option<usize>,
+}
+
+impl<'a> Framing<'a> {
+    fn new(source: &'a str) -> Self {
+        let lines = source.lines().collect::<Vec<_>>();
+        let frames = lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| frame(line, &lines[index + 1..]))
+            .collect::<Vec<_>>();
+        let mut opens = vec![false; lines.len()];
+        let mut anchors = vec![false; lines.len()];
+        let mut pending = None;
+        for (index, frame) in frames.iter().enumerate() {
+            match frame {
+                Frame::AgentAnchor => pending = Some(index),
+                Frame::Begin => {
+                    if let Some(anchor) = pending.take() {
+                        anchors[anchor] = true;
+                        opens[index] = true;
+                    }
+                }
+                Frame::AgentBegin => {
+                    anchors[index] = true;
+                    opens[index] = true;
+                    pending = None;
+                }
+                // An END:VCARD can be wrapped text, which an edit can remove,
+                // so it does not end the claim.
+                Frame::End | Frame::Other => {}
+            }
+        }
+        let mut closings_after = vec![0; lines.len()];
+        let mut closings = 0;
+        for index in (0..lines.len()).rev() {
+            closings_after[index] = closings;
+            closings += isize::from(frames[index] == Frame::End) - isize::from(opens[index]);
+        }
+        let last_text = lines.iter().rposition(|line| !line.trim().is_empty());
+        Self {
+            lines,
+            frames,
+            opens,
+            anchors,
+            closings_after,
+            last_text,
+        }
+    }
+
+    /// Whether the line keeps its meaning after an unfinished soft break,
+    /// inside `depth` assistants' cards. A value cut off after its soft break
+    /// must not take the start of an assistant's card or the end of a card
+    /// with it. Either can also be wrapped text. The start never is: read as
+    /// text, it would hand the assistant's data to the contact. END:VCARD can
+    /// be. In the contact's own card
+    /// it is, unless nothing follows it. In an assistant's card it is while
+    /// the lines after it can still end every open card, which holds for any
+    /// well-formed one; a cut-off value there can still lose the end of the
+    /// card when a later value holds the same wrapped text.
+    fn is_structural(&self, index: usize, depth: usize) -> bool {
+        if self.opens[index] || self.anchors[index] {
+            return true;
+        }
+        self.frames[index] == Frame::End
+            && if depth == 0 {
+                self.last_text == Some(index)
+            } else {
+                self.closings_after[index] <= depth.cast_signed()
+            }
+    }
+}
+
 /// Unfold exactly one leading space or tab on an ordinary fold. A quoted-
-/// printable soft break ends in '=' and may continue without indentation. The
-/// card's closing END:VCARD is never a continuation: a note cut off after its
-/// soft break must not take the end of the card with it when it is edited. The
-/// same text earlier in the card can be wrapped note content and is joined.
+/// printable soft break ends in '=' and may continue without indentation,
+/// except into a line that bounds a card (`Framing::is_structural`).
 fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
     let is_quoted_printable =
         |line: &str| split_content_line(line).is_ok_and(|line| line.is_quoted_printable());
-    let mut lines = source.lines().peekable();
+    let framing = Framing::new(source);
+    let mut index = 0;
+    let mut depth = 0_usize;
     std::iter::from_fn(move || {
-        let head = lines.next()?;
+        let head_index = index;
+        let head = *framing.lines.get(head_index)?;
+        index += 1;
+        let nested = depth > 0;
+        if framing.opens[head_index] {
+            depth += 1;
+        } else if framing.frames[head_index] == Frame::End {
+            depth = depth.saturating_sub(1);
+        }
         let mut logical = Cow::Borrowed(head);
         let mut physical = vec![head];
         let mut quoted_printable = None;
-        while let Some(&next) = lines.peek() {
-            let closes_card = || {
-                next.trim_end().eq_ignore_ascii_case("END:VCARD")
-                    && lines.clone().skip(1).all(|line| line.trim().is_empty())
-            };
+        while let Some(&next) = framing.lines.get(index) {
             let soft_break = !next.is_empty()
                 && logical.ends_with('=')
                 && *quoted_printable.get_or_insert_with(|| is_quoted_printable(&logical))
-                && !closes_card();
+                && !framing.is_structural(index, depth);
             if soft_break {
                 logical.to_mut().pop();
                 logical.to_mut().push_str(next);
@@ -1579,7 +1784,7 @@ fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
                 break;
             }
             physical.push(next);
-            lines.next();
+            index += 1;
         }
         let dangling = logical.ends_with('=')
             && quoted_printable.unwrap_or_else(|| is_quoted_printable(&logical));
@@ -1587,6 +1792,9 @@ fn logical_line_groups(source: &str) -> impl Iterator<Item = LineGroup<'_>> {
             logical,
             physical,
             dangling,
+            nested,
+            anchors_agent: framing.anchors[head_index],
+            depth,
         })
     })
 }
@@ -3898,5 +4106,192 @@ mod tests {
             assert_eq!(contact.notes.as_deref(), Some("a\nb"));
             assert_eq!(contact.addresses[0].street, ["1 Main", "Unit 2"]);
         }
+    }
+
+    /// The contact's own fields, and nothing of the assistant's.
+    fn assert_owner_only(source: &str) -> ContactCard {
+        let contact = parse_contact("/ab/1.vcf".to_string(), None, None, source);
+        assert_eq!(contact.display_name.as_deref(), Some("Alice Owner"));
+        assert!(
+            contact.emails.iter().all(|e| !e.value.contains("bob"))
+                && contact.phones.iter().all(|p| p.value != "999"),
+            "{source}"
+        );
+        contact
+    }
+
+    const ASSISTANT: &str = concat!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nN:Assistant;Bob\r\nFN:Bob Assistant\r\n",
+        "item1.EMAIL;PREF:bob@x.test\r\nitem1.X-ABLabel:Desk\r\nTEL:999\r\n",
+        "ORG:Bob Ltd\r\nTITLE:Aide\r\nADR:;;Bob St;;;;\r\nNOTE:bob\r\n",
+        "PHOTO;VALUE=URL:https://x.test/bob.png\r\nSORT-STRING:Bob\r\nBROKEN\r\n",
+        "AGENT:\r\nBEGIN:VCARD\r\nTEL:999\r\nEND:VCARD\r\nTEL:999\r\nEND:VCARD\r\n",
+    );
+
+    fn alice(value: &str) -> ContactEmail {
+        ContactEmail {
+            value: value.to_string(),
+            kind: None,
+            is_primary: false,
+        }
+    }
+
+    /// The assistant's card is neither read as the contact nor touched by a
+    /// patch of every field, in both 2.1 spellings.
+    #[test]
+    fn agent_card_is_not_the_contacts() {
+        for opener in [
+            "AGENT:\r\n",
+            "agent: \r\n\r\n",
+            "a.AGENT;X=\":\":",
+            "AGENT:",
+        ] {
+            let agent = format!("{opener}{ASSISTANT}");
+            let source = format!(
+                "BEGIN:VCARD\r\n{agent}VERSION:2.1\r\nN:Owner;Alice\r\nEMAIL:alice@x.test\r\nEND:VCARD\r\n"
+            );
+            let current = assert_owner_only(&source);
+            assert_eq!(current.emails, [alice("alice@x.test")]);
+            assert!(current.organizations.is_empty() && current.addresses.is_empty());
+            assert_eq!((&current.notes, &current.photo_url), (&None, &None));
+            let directory = directory_from_vcard(&source).unwrap().unwrap();
+            assert_eq!(directory.email, "alice@x.test");
+
+            let written = vcard_from_patch(
+                &current,
+                &source,
+                &ContactPatch {
+                    display_name: Some(Some("Alicia Owner".to_string())),
+                    emails: Some(vec![alice("new@x.test")]),
+                    phones: Some(Vec::new()),
+                    organizations: Some(Vec::new()),
+                    addresses: Some(Vec::new()),
+                    notes: Some(None),
+                    photo_url: Some(None),
+                    photo: Some(None),
+                    ..ContactPatch::default()
+                },
+            );
+            assert_eq!(
+                written,
+                format!(
+                    "BEGIN:VCARD\r\n{agent}VERSION:2.1\r\nFN:Alicia Owner\r\nN:Owner;Alicia;;;\r\nEMAIL:new@x.test\r\nEND:VCARD\r\n"
+                )
+            );
+        }
+        let only = format!("BEGIN:VCARD\r\nFN:Alice Owner\r\nAGENT:\r\n{ASSISTANT}END:VCARD\r\n");
+        assert_eq!(directory_from_vcard(&only).unwrap(), None);
+    }
+
+    /// Only an AGENT opens a card: a repeated BEGIN hides nothing, and a 3.0
+    /// agent is one line.
+    #[test]
+    fn begin_without_an_agent_opens_nothing() {
+        for extra in [
+            "BEGIN:VCARD\r\n",
+            "AGENT:BEGIN:VCARD\\nFN:Bob\\nEND:VCARD\\n\r\n",
+            "AGENT:BEGIN:VCARD\r\n \\nFN:Bob\\nEND:VCARD\\n\r\n",
+            "AGENT:BEGIN:VCARD\r\n\r\n\t\\nFN:Bob\\nEND:VCARD\\n\r\n",
+            "AGENT;VALUE=uri:CID:bob@x.test\r\nBEGIN:VCARD\r\n",
+            "AGENT:\r\n https://x.test/bob\r\nBEGIN:VCARD\r\n",
+        ] {
+            let source = format!(
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alice Owner\r\n{extra}EMAIL:alice@x.test\r\nEND:VCARD\r\n"
+            );
+            assert_eq!(assert_owner_only(&source).emails.len(), 1, "{extra}");
+        }
+    }
+
+    /// Soft breaks next to the bounds of an assistant's card: wrapped text
+    /// that looks like a bound stays text, and a cut-off value takes no bound.
+    #[test]
+    fn soft_breaks_keep_the_bounds_of_an_agent_card() {
+        let own = "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Owner;Alice\r\n";
+        let bob = "BEGIN:VCARD\r\nN:Assistant;Bob\r\n";
+        let literal = "NOTE;QUOTED-PRINTABLE:literal =\r\n";
+        let cut = "NOTE;QUOTED-PRINTABLE:cut=\r\n";
+        for (body, emails, note) in [
+            // Wrapped text in the assistant's note and in the contact's.
+            (
+                format!(
+                    "AGENT:\r\n{bob}{literal}END:VCARD\r\nEMAIL:bob@x.test\r\nEND:VCARD\r\n{literal}BEGIN:VCARD\r\n"
+                ),
+                0,
+                Some("literal BEGIN:VCARD"),
+            ),
+            (
+                format!("AGENT:\r\n{bob}{cut}END:VCARD\r\nEMAIL:alice@x.test\r\n"),
+                1,
+                None,
+            ),
+            (
+                format!("{cut}AGENT:\r\n{bob}EMAIL:bob@x.test\r\nEND:VCARD\r\n"),
+                0,
+                Some("cut="),
+            ),
+            (
+                format!("{cut}AGENT:{bob}EMAIL:bob@x.test\r\nEND:VCARD\r\n"),
+                0,
+                Some("cut="),
+            ),
+            (
+                format!("AGENT:\r\n{cut}{bob}EMAIL:bob@x.test\r\nEND:VCARD\r\n"),
+                0,
+                Some("cut="),
+            ),
+            // The property between the two lines goes, and nothing changes
+            // hands.
+            (
+                format!("AGENT:\r\n{literal}END:VCARD\r\n{bob}EMAIL:bob@x.test\r\nEND:VCARD\r\n"),
+                0,
+                Some("literal END:VCARD"),
+            ),
+            (
+                format!("AGENT:\r\nNOTE:x\r\n{bob}EMAIL:bob@x.test\r\nEND:VCARD\r\n"),
+                0,
+                Some("x"),
+            ),
+        ] {
+            let source = format!("{own}{body}END:VCARD\r\n");
+            let contact = assert_owner_only(&source);
+            assert_eq!(contact.emails.len(), emails, "{source}");
+            assert_eq!(contact.notes.as_deref(), note, "{source}");
+            let cleared = vcard_from_patch(
+                &contact,
+                &source,
+                &ContactPatch {
+                    notes: Some(None),
+                    ..ContactPatch::default()
+                },
+            );
+            let reread = assert_owner_only(&cleared);
+            assert_eq!(reread.emails, contact.emails, "{cleared}");
+            assert_eq!(reread.notes, None, "{cleared}");
+        }
+    }
+
+    /// With no END left for the contact, new lines go ahead of the assistant
+    /// that is still open, not of an earlier one, and ahead of a cut-off note.
+    #[test]
+    fn edit_goes_ahead_of_an_agent_card_that_never_ends() {
+        let head = "BEGIN:VCARD\r\nVERSION:2.1\r\nN:Owner;Alice\r\n";
+        let closed = "AGENT:\r\nBEGIN:VCARD\r\nTEL:999\r\nEND:VCARD\r\n";
+        let cut = "NOTE;QUOTED-PRINTABLE:cut=\r\n";
+        let open = "AGENT:\r\nBEGIN:VCARD\r\nTEL:999\r\nAGENT:BEGIN:VCARD\r\nEND:VCARD\r\n";
+        let source = format!("{head}EMAIL:old@x.test\r\n{closed}{cut}{open}");
+        let current = assert_owner_only(&source);
+        let written = vcard_from_patch(
+            &current,
+            &source,
+            &ContactPatch {
+                emails: Some(vec![alice("new@x.test")]),
+                ..ContactPatch::default()
+            },
+        );
+        assert_eq!(
+            written,
+            format!("{head}{closed}EMAIL:new@x.test\r\n{cut}{open}")
+        );
+        assert_eq!(assert_owner_only(&written).emails, [alice("new@x.test")]);
     }
 }
