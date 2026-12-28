@@ -219,6 +219,10 @@ impl SeriesClock {
     /// clock); `resolve` is the provider's lookup for that name. A zoneless
     /// explicit instant is on its own numeric offset's clock. Anything else
     /// (floating, a zoneless date, an unusable value) is floating.
+    ///
+    /// This is the clock the value itself names. A JMAP update whose zoneless
+    /// instant equals the stored start keeps the stored zone, and its keys are
+    /// on that zone's clock instead.
     pub fn of_start(start: &EventTime, resolve: impl FnOnce(&str) -> Option<TimeZone>) -> Self {
         if let Some(name) = start.timezone().filter(|name| !name.is_empty()) {
             let zone = resolve(name);

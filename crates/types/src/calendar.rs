@@ -953,6 +953,10 @@ pub struct EventPatch {
     pub title: Option<Option<String>>,
     pub description: Option<Option<String>>,
     pub location: Option<Option<String>>,
+    /// Leave the times out when the user did not touch them. Name the zone to
+    /// change it: on JMAP an explicit instant with no zone, equal to the
+    /// stored start, keeps the event's zone, and a rule and dates sent with it
+    /// are read on that zone's clock.
     pub start: Option<EventTime>,
     /// A length ([`EventEnd::After`]) may be sent with no `start`: the event
     /// is resized from its stored start. One equal to the stored length is no

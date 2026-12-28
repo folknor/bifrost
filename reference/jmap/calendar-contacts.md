@@ -303,8 +303,11 @@ the exact instant the duration reaches, so Oslo `02:45` plus `PT30M` reads as
 JSCalendar derives the end from `start` + `duration`, so a time patch that
 states its end as a bound must have both `start` and `end`; a one-bound patch
 is `Unsupported` rather than dropping the change or keeping a stale duration.
-A stated length needs no start (see [Stated lengths](#stated-lengths)). Time patches emit the
-matching `showWithoutTime`, so a date cannot leave a timed event at midnight.
+A stated length needs no start (see [Stated lengths](#stated-lengths)). Time
+patches that change the mode emit the matching `showWithoutTime`, so a date
+cannot leave a timed event at midnight. An equal one is never written, asked
+for or not: it would pin the mode on an occurrence, or refuse a personal edit
+of a received invitation.
 
 | Input | Outcome |
 |---|---|
@@ -320,7 +323,8 @@ The `start` writer `jmap_time_from_shared` has no raw fallback, so no caller
 can put unparsed text on the wire, and it writes `start` and `timeZone`
 together. An offset date-time is written as its instant's wall clock in the
 zone sent beside it, so the server resolves the instant the caller gave; with
-no zone annotation it uses `Etc/UTC`, or the fixed zone below; an unknown zone
+no zone annotation it uses `Etc/UTC`, or the fixed zone below, unless it is the
+[stored start](#unchanged-times); an unknown zone
 name keeps the value's own wall clock. A start that names a zone is on that
 zone's clock however its instant is spelled (`10:00+01:00` annotated
 `Etc/UTC` is the write `09:00+00:00` annotated `Etc/UTC` makes).
@@ -341,14 +345,10 @@ no zone read in the start's zone).
   explicit start naming no zone, a known zone against an unknown one) is
   refused naming `end`, since its duration would be invented.
 
-`event_duration` has no fallback duration, so nothing writes `PT0S` for a time
-it could not read. A generated start zone supplies no clock for an unanchored
-end. An update whose `start` and `end` say the same thing as the stored
-event's projection (same mode, wall clocks, zones and resolved instants, read
-by the pre-read whose state pins the write) writes no time field:
-re-deriving would re-encode a stored `PT24H` as `P1D` and move later
-occurrences across DST. A genuine edit of the two bounds takes the
-most-whole-days inverse, since two bounds don't say whether nominal days or
+The duration writer has no fallback, so nothing writes `PT0S` for a time it
+could not read. A generated start zone, or a stored one the caller left out,
+supplies no clock for an unanchored end. A genuine edit of the two bounds takes
+the most-whole-days inverse, since two bounds don't say whether nominal days or
 exact hours were meant.
 
 `update` reads the current event (`CalendarEvent/get`, before hydration, so
@@ -359,6 +359,37 @@ resulting mode unless `EventPatch::is_all_day` requests a conversion; a
 metadata or recurrence-only patch keeps the stored mode. Changing mode on a
 series or an edited occurrence needs both a start and a nonblank end, because
 an Outlook user expects the selected dates or times to define the new span.
+
+### Unchanged times
+
+An update writes no `start` or `timeZone` for a start that says what the stored
+one says, and no `duration` for an end that then does too. Writing them again
+would turn a stored `P1D` into exact seconds, or `PT24H` into `P1D`, and move
+later occurrences across DST. An update with nothing else in it sends no `/set`
+after the read. The stored times come from the read whose state pins the write.
+
+A supplied start is the stored one when the all-day mode is kept and:
+
+| Supplied start | Unchanged when |
+|---|---|
+| instant naming the stored zone | it is the stored instant, in any offset |
+| instant naming no zone | it is the stored instant. The stored zone stays, since an Outlook user renaming a meeting does not move it to UTC |
+| instant naming the stored zone, unknown to the tz database | its own wall clock is the stored one |
+| wall clock | wall clock, zone and any attached instant are the stored ones |
+| all-day date | the date is the stored one and it names the stored zone or none. A date-time on an all-day event is always written |
+
+Name `Etc/UTC` to move an event to UTC. A wall clock without a zone makes a
+zoned event floating, and an instant over a floating event pins it.
+
+Beside such a start, a supplied end is the stored one when it is the same
+instant, in any zone, since JSCalendar stores a length and no end zone. In a
+zone the tz database lacks, two instants must show both the stored wall clocks
+and the stored civil length. All-day ends compare dates.
+
+The zone that stays is also the clock of a rule and dates sent in the same
+patch, which is the clock a read gives them on. This differs from
+[Recurrence date keys](../types/calendar.md#recurrence-date-keys), where a
+zoneless instant names its own offset's clock.
 
 ### Stated lengths
 
@@ -388,12 +419,10 @@ copied series. If UTC equivalence cannot be proven and the offset has no
 supported fixed zone, fractional offsets included, the write is
 `Unsupported`. A supplied UTC cutoff is rendered on the selected clock.
 
-An offset echo of the same wall time and instant keeps a stored fixed zone
-when the recurrence is kept, cleared or replaced. A UTC series keeps its clock
-when the default offset encoding gives the stored pair, and a recurrence
-restated with that start uses the stored UTC clock for its rule and keys.
-RDATE or EXDATE keys sent with a zoneless start whose offset is not UTC are
-rekeyed onto the written clock.
+An offset start at the stored instant keeps the stored zone instead, as
+[Unchanged times](#unchanged-times) states. RDATE or EXDATE keys sent with a
+start that moves, whose offset is not UTC and which names no zone, are rekeyed
+onto the written clock.
 
 ### Moving a series
 
@@ -596,7 +625,7 @@ ignored stored pointers and refuses edits at ignored pointers.
   object. It refuses before I/O a recurrence change, and after the read a
   calendar move, a visibility change (RFC 8984 has the server ignore
   `privacy` in an override). It drops echoes of the calendar, visibility,
-  location and unrequested `showWithoutTime`. An edit with nothing left
+  location and [times](#unchanged-times). An edit with nothing left
   writes nothing. For [scheduling](#event-updates), the writer compares
   meeting fields with the effective occurrence before composing the
   override. Guests need the new time or place even when the list stays

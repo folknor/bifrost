@@ -810,7 +810,8 @@ pub(super) fn resolve_bound(time: EventTime) -> EventTime {
 /// clock and zone, and the same instant once each is resolved. A caller that
 /// rebuilt a read's bounds from their wall clock and zone matches the read; a
 /// rebuilt second-pass end does not (it resolves to the first pass), and that
-/// is a real edit.
+/// is a real edit. Explicit instants are judged by `keeps_start` and
+/// `keeps_end`.
 fn same_time(left: &EventTime, right: &EventTime) -> bool {
     let left = resolve_bound(left.clone());
     let right = resolve_bound(right.clone());
@@ -818,6 +819,86 @@ fn same_time(left: &EventTime, right: &EventTime) -> bool {
         && left.local_datetime() == right.local_datetime()
         && left.timezone() == right.timezone()
         && left.resolved_instant() == right.resolved_instant()
+}
+
+fn zone_name(time: &EventTime) -> Option<&str> {
+    time.timezone().filter(|name| !name.is_empty())
+}
+
+/// Whether a supplied start leaves the stored one where it is, `stored` being
+/// the projection in the mode the write keeps.
+///
+/// An explicit instant is the same moment in any spelling. One that names no
+/// zone says nothing about the event's zone, so the stored zone stays: an
+/// Outlook user renaming a meeting expects it to keep its hour after a
+/// daylight-saving change, and a caller moving the event to UTC names
+/// `Etc/UTC`. Another named zone is an edit. An instant over a zone the tz
+/// database lacks is compared by the wall clock the writer would keep. A bare
+/// date has no clock, so a dropped zone does not change it. A date-time on an
+/// all-day event states a clock time the read does not show, and is written.
+///
+/// A wall clock is compared as written. Without a zone it asks for a floating
+/// event, and over a start stored inside a gap the time after the gap is
+/// another clock time for the later occurrences.
+fn keeps_start(start: &EventTime, stored: &EventTime) -> bool {
+    let named = zone_name(start);
+    let same_zone = named.is_some() && named == zone_name(stored);
+    if stored.is_all_day() {
+        return start.is_all_day()
+            && (named.is_none() || same_zone)
+            && start.local_datetime() == stored.local_datetime();
+    }
+    let Some(at) = start.instant() else {
+        return same_time(start, stored);
+    };
+    match stored.resolved_instant() {
+        Some(stored) => stored == at && (named.is_none() || same_zone),
+        None => same_zone && start.local_datetime() == stored.local_datetime(),
+    }
+}
+
+/// Whether a supplied end leaves the stored length alone, beside a `start`
+/// that `keeps_start` accepted. `start` is the caller's spelling, whose zone
+/// an end without one is read in.
+///
+/// JSCalendar stores a length and no end zone, so the same instant in any zone
+/// is the same end. In a zone the tz database lacks, two explicit instants
+/// must show both the stored wall clocks and the stored civil length: either
+/// alone can match a meeting made longer across a transition.
+fn keeps_end(
+    start: &EventTime,
+    end: &EventTime,
+    stored_start: &EventTime,
+    stored_end: &EventTime,
+) -> bool {
+    if stored_end.is_all_day() {
+        return end.instant().is_none()
+            && end.converted(true).local_datetime() == stored_end.local_datetime();
+    }
+    let end = if end.instant().is_none() && zone_name(end).is_none() {
+        end.clone()
+            .with_timezone(zone_name(start).map(str::to_owned))
+    } else {
+        end.clone()
+    };
+    let end = resolve_bound(end);
+    match (end.resolved_instant(), stored_end.resolved_instant()) {
+        (Some(end), Some(stored)) => end == stored,
+        (Some(_), None) => {
+            let elapsed = start
+                .instant()
+                .zip(end.instant())
+                .map(|(start, end)| end.duration_since(start));
+            let civil = stored_start
+                .local_datetime()
+                .zip(stored_end.local_datetime())
+                .map(|(start, end)| end.duration_since(start));
+            end.local_datetime() == stored_end.local_datetime()
+                && elapsed.is_some()
+                && elapsed == civil
+        }
+        _ => same_time(&end, stored_end),
+    }
 }
 
 /// Whether a resolved zoned bound names an instant its own wall clock, written
@@ -906,9 +987,10 @@ pub(super) struct EventContext<'a> {
     pub(super) start: Option<EventTime>,
     pub(super) is_all_day: bool,
     /// The stored event's projected start, end and all-day mode, when the
-    /// update read it. A patch whose time fields equal these is an echo of
-    /// the read, and leaves the stored `start`, `timeZone` and `duration`
-    /// alone rather than re-deriving a duration from the two bounds.
+    /// update read it. A patch whose times say the same as these leaves the
+    /// stored `start`, `timeZone` and `duration` alone (`keeps_start`,
+    /// `keeps_end`).
+    /// The start stands without an end when the stored duration is unreadable.
     pub(super) stored_times: Option<(EventTime, Option<EventTime>, bool)>,
 }
 
@@ -948,16 +1030,17 @@ pub(super) fn event_context_from_patch<'a>(
     });
     let stored_times = current.and_then(|event| {
         let stored_all_day = event.show_without_time().unwrap_or(false);
-        let (start, end) = projected_times(
-            event.start().unwrap_or_default(),
-            event.duration().unwrap_or("PT0S"),
-            stored_all_day,
-            event
-                .time_zone()
-                .as_value()
-                .map(ToString::to_string)
-                .as_deref(),
-        )?;
+        let zone = event.time_zone().as_value().map(ToString::to_string);
+        let project = |duration| {
+            projected_times(
+                event.start().unwrap_or_default(),
+                duration,
+                stored_all_day,
+                zone.as_deref(),
+            )
+        };
+        let (start, _) = project("PT0S")?;
+        let end = project(event.duration().unwrap_or("PT0S")).and_then(|(_, end)| end);
         Some((start, end, stored_all_day))
     });
     EventContext {
@@ -1016,7 +1099,7 @@ pub(super) fn jmap_patch_from_event_patch(
     //
     // An empty or unparseable `start` is refused (see `validate_start`), and a
     // non-empty `end` that cannot be parsed, or precedes the start, is refused
-    // by `event_duration`. An empty `end`
+    // by `duration_on_written_clock`. An empty `end`
     // is the projection's "the provider did not say" echoed back by a
     // read-modify-write, and on a patch it honestly means "no duration
     // change": JSCalendar stores the end as `duration`, and a patch that omits
@@ -1043,11 +1126,12 @@ pub(super) fn jmap_patch_from_event_patch(
             "JMAP event mode changes must set both start and end",
         ));
     }
-    // A read-modify-write that sends the read's own bounds back changes no
-    // time field. Re-deriving the duration from them would re-encode it: a
-    // stored `PT24H` comes back `P1D`, and later occurrences of the series
-    // shift an hour across a DST change. The update's pre-read supplies the
-    // stored projection and pins the /set to that read's state.
+    // A caller that sends the read's times back changes no time field,
+    // however it spells them. Re-deriving the duration would re-encode it: a
+    // stored `PT24H` comes back `P1D`, or a `P1D` exact seconds, and later
+    // occurrences of the series shift an hour across a DST change. The
+    // update's pre-read supplies the stored projection and pins the /set to
+    // that read's state.
     let recurrence = patch.recurrence_write();
     let parsed = parsed_rule(recurrence, operation)?;
     let rule = patch.rule_edit().or(parsed.as_ref());
@@ -1061,48 +1145,43 @@ pub(super) fn jmap_patch_from_event_patch(
         .stored_times
         .as_ref()
         .and_then(|(start, _, mode)| (*mode == context.is_all_day).then_some(start));
-    let fixed_echo = patch
+    let kept_start = patch
         .start
         .as_ref()
         .zip(stored_start)
-        .is_some_and(|(start, stored)| fixed_start_echo(start, stored));
-    let utc_echo = patch
-        .start
-        .as_ref()
-        .zip(context.current)
-        .is_some_and(|(start, event)| keeps_utc_start(start, event, context.is_all_day));
-    let written_start = match &patch.start {
-        Some(_) if fixed_echo => stored_start.cloned(),
-        Some(start) if utc_echo => Some(start.clone().with_timezone(Some("Etc/UTC".into()))),
-        Some(start) => Some(start_on_written_clock(
+        .filter(|(start, stored)| keeps_start(start, stored))
+        .map(|(_, stored)| stored);
+    // The clock the write is on. A kept start is on the stored clock for the
+    // supplied rule and keys too: they come from a read, which gives them on
+    // that clock, and a caller changing the clock names the new zone.
+    let written_start = match (&patch.start, kept_start) {
+        (Some(_), Some(stored)) => Some(stored.clone()),
+        (Some(start), None) => Some(start_on_written_clock(
             start,
             rule,
             context.current.filter(|_| !patch.changes_recurrence()),
             operation,
         )?),
-        None => context.start.clone(),
+        (None, _) => context.start.clone(),
     };
-    let echoed = match (&patch.start, end, &context.stored_times) {
-        (Some(start), Some(end), Some((stored_start, Some(stored_end), stored_all_day))) => {
-            (fixed_echo || same_time(start, stored_start))
-                && same_time(end, stored_end)
-                && context.is_all_day == *stored_all_day
-        }
-        _ => false,
-    };
-    match (&patch.start, end) {
-        _ if echoed => {}
-        (start, None) if let Some(length) = length => {
-            let start_echoed = start
+    let kept_end = patch
+        .start
+        .as_ref()
+        .zip(end)
+        .zip(kept_start)
+        .zip(
+            context
+                .stored_times
                 .as_ref()
-                .zip(stored_start)
-                .is_some_and(|(start, stored)| fixed_echo || same_time(start, stored));
-            if start.is_some() && !start_echoed {
-                let written = written_start.as_ref().expect("patch supplies a start");
-                let (start, zone) = jmap_time_from_shared(written, context.is_all_day, operation)?;
-                out.start(start);
-                out.time_zone(zone);
-            }
+                .and_then(|(_, end, _)| end.as_ref()),
+        )
+        .is_some_and(|(((start, end), stored_start), stored_end)| {
+            keeps_end(start, end, stored_start, stored_end)
+        });
+    let moves_start = patch.start.is_some() && kept_start.is_none();
+    match (&patch.start, end) {
+        _ if kept_end => {}
+        (_, None) if let Some(length) = length => {
             // The stored length sent back is no change, whatever its
             // spelling: restating it would pin an occurrence that inherits it
             // and tell guests of a reschedule. A length the new mode does not
@@ -1118,7 +1197,7 @@ pub(super) fn jmap_patch_from_event_patch(
                     context.is_all_day,
                     operation,
                 )?);
-            } else if start.is_some() && !start_echoed {
+            } else if moves_start {
                 // The kept length must still be reachable from the new start.
                 let stored = context
                     .current
@@ -1133,24 +1212,18 @@ pub(super) fn jmap_patch_from_event_patch(
             }
         }
         (Some(start), Some(end)) => {
-            let all_day = context.is_all_day;
+            // The end is read beside the start as the caller spelled it. The
+            // zone of a kept start is no clock for an end that names none.
             let written = written_start.as_ref().expect("patch supplies a start");
-            let value = duration_on_written_clock(start, written, end, all_day, operation)?;
-            if !fixed_echo {
-                let (start, zone) = jmap_time_from_shared(written, all_day, operation)?;
-                out.start(start);
-                out.time_zone(zone);
-            }
-            out.duration(value);
+            out.duration(duration_on_written_clock(
+                start,
+                written,
+                end,
+                context.is_all_day,
+                operation,
+            )?);
         }
-        (Some(_), None) if end_is_blank => {
-            if !fixed_echo {
-                let written = written_start.as_ref().expect("patch supplies a start");
-                let (start, zone) = jmap_time_from_shared(written, context.is_all_day, operation)?;
-                out.start(start);
-                out.time_zone(zone);
-            }
-        }
+        (Some(_), None) if end_is_blank => {}
         (Some(_), None) | (None, Some(_)) => {
             return Err(unsupported(
                 operation,
@@ -1159,7 +1232,17 @@ pub(super) fn jmap_patch_from_event_patch(
         }
         (None, None) => {}
     }
-    if patch.is_all_day.is_some() || patch.start.is_some() || end.is_some() {
+    if moves_start {
+        let written = written_start.as_ref().expect("patch supplies a start");
+        let (start, zone) = jmap_time_from_shared(written, context.is_all_day, operation)?;
+        out.start(start);
+        out.time_zone(zone);
+    }
+    // Written only where it changes: an equal flag would pin the mode on an
+    // occurrence that follows its series, and turn a change to one's own
+    // availability into a refused edit of a received invitation.
+    let states_mode = patch.is_all_day.is_some() || patch.start.is_some() || end.is_some();
+    if mode_changes || (context.current.is_none() && states_mode) {
         out.show_without_time(context.is_all_day);
     }
     if let Some(status) = patch.status {
@@ -1201,11 +1284,7 @@ pub(super) fn jmap_patch_from_event_patch(
     if let Some(recurrence) = recurrence {
         let rule = encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)?;
         write_rule_patch(&mut out, spelling, rule);
-        let key_start = if utc_echo {
-            written_start.as_ref()
-        } else {
-            context.start.as_ref()
-        };
+        let key_start = kept_start.or(context.start.as_ref());
         let overrides =
             overrides_on_written_clock(recurrence, key_start, written_start.as_ref(), operation)?;
         if overrides.is_empty() {
@@ -2127,40 +2206,6 @@ fn start_on_written_clock(
         .and_then(bifrost_types::calendar::recurrence_dates::fixed_offset_iana_name)
         .ok_or_else(|| unsupported(operation, RULE_OFF_CLOCK))?;
     Ok(start.clone().with_timezone(Some(name)))
-}
-
-/// An offset spelling that lands on the stored UTC pair keeps that series
-/// clock. An Outlook user editing exclusions expects a Sunday rule to stay
-/// on Sunday even when the supplied start spells the same instant as Monday.
-fn keeps_utc_start(start: &EventTime, event: &JmapCalendarEvent, is_all_day: bool) -> bool {
-    start_clock_moves(start)
-        && is_all_day == event.show_without_time().unwrap_or(false)
-        && event.property("timeZone").and_then(Value::as_str) == Some("Etc/UTC")
-        && event
-            .start()
-            .and_then(|start| start.parse::<LocalDateTime>().ok())
-            .map(|start| start.civil())
-            == start.instant().map(|at| Offset::UTC.to_datetime(at))
-}
-
-/// A fixed-zone series saved with the same offset, wall clock and instant
-/// keeps its stored clock even when the caller clears or replaces its rule.
-fn fixed_start_echo(start: &EventTime, stored: &EventTime) -> bool {
-    if start.timezone().is_some()
-        || start.is_all_day()
-        || stored.is_all_day()
-        || wire_time_zone(start) == stored.timezone()
-    {
-        return false;
-    }
-    let Some(at) = start.instant() else {
-        return false;
-    };
-    known_zone(stored.timezone()).is_some_and(|zone| {
-        (zone.to_fixed_offset().is_ok() || zone.following(Timestamp::MIN).next().is_none())
-            && stored.local_datetime() == start.local_datetime()
-            && stored.resolved_instant() == Some(at)
-    })
 }
 
 fn encode_shared_rule(
@@ -3930,7 +3975,7 @@ fn resolve_wall(datetime: civil::DateTime, zone: Option<&TimeZone>) -> Option<Ti
 /// event crossing a DST change an hour off.
 ///
 /// The days count from the WRITTEN start wall clock, as `local_end_at` and
-/// the inverse in `event_duration` do too: RFC 8984 adds them to the
+/// the inverse in `duration_on_written_clock` do too: RFC 8984 adds them to the
 /// LocalDateTime's date before resolving it in the zone. That deliberately
 /// differs from bifrost-types `zoned_end`, which counts from the RESOLVED
 /// start under RFC 5545 for iCalendar. The two part only for a start written

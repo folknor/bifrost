@@ -380,6 +380,10 @@ bare date for an all-day occurrence. The series clock
 start's own numeric offset for a zoneless explicit instant, else floating. A
 key's spelling is `EventTime`'s (`2026-06-03`, `2026-06-03T09:00:00`).
 
+A JMAP update is the exception: a zoneless instant equal to the stored start
+keeps the series' zone, and keys sent beside it are on that zone's clock (see
+[jmap/calendar-contacts.md "Unchanged times"](../jmap/calendar-contacts.md#unchanged-times)).
+
 A wall clock follows the series as RRULE expansion does, where an instant
 would stop matching once the series moved zone; JSCalendar keys its
 overrides the same way. On an occurrence row `recurrence_id` is on its
@@ -439,7 +443,8 @@ zoneless offset time it means, so a copy built from the read-back fields
 keeps its times and weekdays. A tz-database name the resource redefines
 with one constant offset the tz database does not keep from the bound
 onward (a single-offset `Europe/Oslo` block) reads back the same way. An
-offset echo of the same wall time and instant keeps a stored fixed zone.
+offset echo of the same wall time and instant keeps a stored fixed zone, and
+JMAP keeps any stored zone under an unchanged zoneless instant.
 The provider references describe the rules for moving a start while keeping
 stored recurrence.
 

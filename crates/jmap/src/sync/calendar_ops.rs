@@ -407,6 +407,11 @@ pub(crate) fn update(
                 "this JMAP series holds edited occurrences that changing its start, time zone, all-day mode, recurrence, locations or attendees would undo",
             ));
         }
+        // Times sent back unchanged can be the whole patch. The read has
+        // already checked the event and the caller's version.
+        if jmap_patch.properties.is_empty() {
+            return Ok(());
+        }
         // The state stays the one the edit was decided on: the settling read
         // returns no event to decide it again from.
         // Only an authored rule looks at the stored spelling: a row holding
@@ -736,15 +741,6 @@ async fn update_occurrence(
     let attendees = patch.attendees.take();
     let context = event_context_from_patch(&patch, Some(&occurrence.effective));
     let mut edits = jmap_patch_from_event_patch(&patch, &context, operation)?.properties;
-    // The encoder writes the all-day flag beside any time bounds, even an
-    // echo of them. Unrequested and equal, it would only pin the flag on this
-    // occurrence and stop it following the series.
-    let all_day = occurrence.effective.show_without_time().unwrap_or(false);
-    if patch.is_all_day.is_none()
-        && edits.get("showWithoutTime") == Some(&serde_json::Value::Bool(all_day))
-    {
-        edits.remove("showWithoutTime");
-    }
     // Guests need a new time even if the guest list stays the same.
     // Compare top-level edits against this occurrence before folding in
     // participant paths (already a diff) or the stored override.

@@ -377,6 +377,7 @@ async fn caller_event_state_is_enforced_without_replacing_it() {
             EventId("one".into()),
             EventPatch {
                 expected_version: expected.clone(),
+                availability: Some(bifrost_types::EventAvailability::Free),
                 ..Default::default()
             },
         )
@@ -459,6 +460,7 @@ async fn an_omitted_event_set_answer_is_a_partial_response() {
             EventId("two".into()),
             EventPatch {
                 expected_version: expected.clone(),
+                availability: Some(bifrost_types::EventAvailability::Free),
                 ..Default::default()
             },
         )
@@ -1478,8 +1480,8 @@ fn zoneless_series_uses_fixed_zone_only_when_utc_changes_its_rule() {
         })),
     )
     .expect("UTC echo stays on Sunday when the recurrence is restated");
-    assert_eq!(utc_echo.properties["start"], "2026-05-31T23:30:00");
-    assert_eq!(utc_echo.properties["timeZone"], "Etc/UTC");
+    assert!(!utc_echo.properties.contains_key("start"));
+    assert!(!utc_echo.properties.contains_key("timeZone"));
     assert_eq!(
         utc_echo.properties["recurrenceRules"][0]["byDay"][0]["day"],
         "su"
@@ -2862,7 +2864,10 @@ fn typed_time_patches_own_the_wire_mode_without_a_sibling_flag() {
             let built =
                 jmap_patch_from_event_patch(&patch, &context, AccountOperation::EventUpdate)
                     .expect("patch");
-            assert_eq!(built.properties["showWithoutTime"], json!(all_day));
+            assert_eq!(
+                built.properties.get("showWithoutTime"),
+                (all_day != stored_mode).then_some(&json!(all_day))
+            );
             assert_eq!(built.properties["start"].as_str(), Some(wire_start));
             assert_eq!(built.properties["duration"].as_str(), Some(duration));
         }
@@ -5749,6 +5754,272 @@ fn a_fall_back_end_survives_a_read_modify_write() {
         "2026-10-25T01:15:00Z".parse().unwrap(),
     );
     assert!(jmap_time_from_shared(&second_pass, false, op).is_err());
+}
+
+/// Times sent back in another spelling are the stored times: nothing is
+/// written, so a nominal day is not turned into 24 hours and the series keeps
+/// its zone. What says something else is still an edit.
+#[test]
+fn respelled_times_are_the_stored_times() {
+    let op = AccountOperation::EventUpdate;
+    let stored = |start: &str, zone: Option<&str>, duration: &str, all_day: bool| {
+        stored_event(json!({
+            "id": "e1", "start": start, "timeZone": zone,
+            "duration": duration, "showWithoutTime": all_day,
+        }))
+    };
+    let at =
+        |value: &str, zone: Option<&str>| EventTime::from_observed(value, zone.map(str::to_string));
+    let encode = |event: &JmapCalendarEvent, start: EventTime, end: EventTime| {
+        let patch = EventPatch {
+            is_all_day: Some(event.show_without_time() == Some(true)),
+            start: Some(start),
+            end: Some(end.into()),
+            ..EventPatch::default()
+        };
+        jmap_patch_from_event_patch(&patch, &event_context_from_patch(&patch, Some(event)), op)
+            .map(|patch| Value::Object(patch.properties))
+    };
+    let oslo = Some("Europe/Oslo");
+    let utc = Some("Etc/UTC");
+    let custom = Some("Custom/Zone");
+
+    // 09:00 to 09:00 across the spring change: a day of 23 hours.
+    let day = stored("2026-03-28T09:00:00", oslo, "P1D", false);
+    let (z_start, z_end) = ("2026-03-28T08:00:00Z", "2026-03-29T07:00:00Z");
+    for (start, end) in [
+        (at(z_start, oslo), at(z_end, oslo)),
+        (at(z_start, None), at(z_end, None)),
+        (
+            at("2026-03-28T09:00:00+01:00", oslo),
+            at("2026-03-29T09:00:00+02:00", oslo),
+        ),
+        (at("2026-03-28T09:00:00", oslo), at(z_end, utc)),
+        (at(z_start, oslo), at("2026-03-29T09:00:00", None)),
+        (at(z_start, None), at("2026-03-29T09:00:00", oslo)),
+    ] {
+        let label = format!("{start:?} {end:?}");
+        assert_eq!(
+            encode(&day, start, end).expect("echo"),
+            json!({}),
+            "{label}"
+        );
+    }
+    // A respelled start keeps its place while the end changes.
+    assert_eq!(
+        encode(&day, at(z_start, None), at("2026-03-29T08:00:00Z", None)).expect("resize"),
+        json!({"duration": "PT86400S"})
+    );
+    // The stored zone is no clock for an end beside a start that names none.
+    assert!(encode(&day, at(z_start, None), at("2026-03-29T09:00:00", None)).is_err());
+    // A named zone is a zone change, a wall clock without one is floating, and
+    // an hour later is a move.
+    let moved = encode(&day, at(z_start, utc), at(z_end, utc)).expect("zone change");
+    assert_eq!(moved["start"], "2026-03-28T08:00:00");
+    assert_eq!(moved["timeZone"], "Etc/UTC");
+    let floating = encode(
+        &day,
+        at("2026-03-28T09:00:00", None),
+        at("2026-03-29T09:00:00", None),
+    )
+    .expect("made floating");
+    assert_eq!(floating["timeZone"], Value::Null);
+    let later = encode(&day, at("2026-03-28T09:00:00Z", None), at(z_end, None)).expect("move");
+    assert_eq!(later["timeZone"], "Etc/UTC");
+
+    // A start stored inside the spring gap keeps its label under an instant,
+    // while a stated 03:30 is another clock time for later occurrences.
+    let gap = stored("2026-03-29T02:30:00", oslo, "P1D", false);
+    let end = "2026-03-30T00:30:00Z";
+    assert_eq!(
+        encode(&gap, at("2026-03-29T01:30:00Z", oslo), at(end, oslo)).expect("gap echo"),
+        json!({})
+    );
+    assert_eq!(
+        encode(&gap, at("2026-03-29T03:30:00", oslo), at(end, oslo)).expect("gap edit")["start"],
+        "2026-03-29T03:30:00"
+    );
+
+    // No instant exists in a zone nobody here knows, so both the wall clocks
+    // and the length must be the stored ones.
+    let unknown = stored("2026-03-28T09:00:00", custom, "P1D", false);
+    let encode_unknown = |start: &str, end: &str| {
+        encode(&unknown, at(start, custom), at(end, custom)).expect("encodes")
+    };
+    assert_eq!(
+        encode_unknown("2026-03-28T09:00:00Z", "2026-03-29T09:00:00Z"),
+        json!({})
+    );
+    assert_eq!(
+        encode_unknown("2026-03-28T09:00:00+01:00", "2026-03-29T10:00:00+02:00"),
+        json!({"duration": "PT86400S"})
+    );
+    assert_eq!(
+        encode_unknown("2026-03-28T09:00:00+01:00", "2026-03-29T09:00:00+02:00"),
+        json!({"duration": "PT82800S"})
+    );
+    assert_eq!(
+        encode(
+            &unknown,
+            at("2026-03-28T09:00:00Z", custom),
+            at("2026-03-29T09:00:00Z", None)
+        )
+        .expect("end without its zone"),
+        json!({})
+    );
+    let moved = encode_unknown("2026-03-28T10:00:00+01:00", "2026-03-29T10:00:00+01:00");
+    assert_eq!(moved["start"], "2026-03-28T10:00:00");
+
+    // A date has no clock: the zone can go missing, an instant is refused.
+    let dates = stored("2026-06-02T00:00:00", oslo, "PT24H", true);
+    assert_eq!(
+        encode(&dates, at("2026-06-02", None), at("2026-06-03", None)).expect("dates"),
+        json!({})
+    );
+    assert!(
+        encode(
+            &dates,
+            at("2026-06-02", None),
+            at("2026-06-03T00:00:00Z", None)
+        )
+        .is_err()
+    );
+
+    // A clock time on it is written, not dropped. The read shows no clock
+    // time, so a stated midnight over a stored noon is one too.
+    let noon = stored("2026-06-02T12:00:00", oslo, "P1D", true);
+    assert_eq!(
+        encode(&noon, at("2026-06-02", None), at("2026-06-03", None)).expect("date over noon"),
+        json!({})
+    );
+    assert_eq!(
+        encode(
+            &noon,
+            at("2026-06-02T00:00:00", oslo),
+            at("2026-06-03", None)
+        )
+        .expect("midnight")["start"],
+        "2026-06-02T00:00:00"
+    );
+    assert_eq!(
+        encode(
+            &dates,
+            at("2026-06-02T12:00:00", oslo),
+            at("2026-06-03", None)
+        )
+        .expect("noon")["start"],
+        "2026-06-02T12:00:00"
+    );
+    let second_midnight = EventTime::zoned_at(
+        "2026-11-01T00:00:00".parse().unwrap(),
+        "America/Havana",
+        "2026-11-01T05:00:00Z".parse().unwrap(),
+    );
+    let havana = stored("2026-11-01T00:00:00", Some("America/Havana"), "P1D", true);
+    assert!(encode(&havana, second_midnight, at("2026-11-02", None)).is_err());
+
+    // A stored length nobody can read does not hide the stored start.
+    let broken = stored("2026-03-28T09:00:00", oslo, "PT1H2H", false);
+    assert_eq!(
+        encode(&broken, at(z_start, None), at("2026-03-28T09:00:00Z", None)).expect("repair"),
+        json!({"duration": "PT3600S"})
+    );
+
+    // A floating event sent as an instant is pinned to it.
+    let float = stored("2026-06-02T09:00:00", None, "PT1H", false);
+    let pinned = encode(
+        &float,
+        at("2026-06-02T09:00:00Z", None),
+        at("2026-06-02T10:00:00Z", None),
+    )
+    .expect("pinned");
+    assert_eq!(pinned["timeZone"], "Etc/UTC");
+}
+
+/// A start sent back without its zone keeps the stored clock, and so does the
+/// schedule sent beside it: the user adding a cancellation keeps the earlier
+/// ones. A series moved to UTC says so.
+#[test]
+fn a_schedule_beside_a_zoneless_echo_is_on_the_stored_clock() {
+    let stored = stored_event(json!({
+        "id": "e1", "start": "2026-01-05T09:00:00", "timeZone": "Europe/Oslo",
+        "duration": "P1D",
+        "recurrenceRule": {"@type": "RecurrenceRule", "frequency": "weekly"},
+        "recurrenceOverrides": {"2026-06-08T09:00:00": {"excluded": true}},
+    }));
+    let start = time("2026-01-05T08:00:00Z");
+    let kept = rekey_gate(&start, None, &stored).expect("kept keys stay named");
+    assert!(kept.properties.is_empty(), "{kept:?}");
+
+    let schedule = EventRecurrence {
+        rrule: Some("FREQ=WEEKLY;UNTIL=20260629T070000Z".into()),
+        exdate: vec![okey("2026-06-08T09:00:00"), okey("2026-06-15T09:00:00")],
+        ..EventRecurrence::default()
+    };
+    let edited = rekey_gate(&start, Some(&schedule), &stored).expect("edited schedule");
+    for name in ["start", "timeZone", "duration"] {
+        assert!(!edited.properties.contains_key(name), "{name}");
+    }
+    assert_eq!(
+        edited.properties["recurrenceOverrides"],
+        json!({
+            "2026-06-08T09:00:00": {"excluded": true},
+            "2026-06-15T09:00:00": {"excluded": true},
+        })
+    );
+    assert_eq!(
+        edited.properties["recurrenceRule"]["until"],
+        "2026-06-29T09:00:00"
+    );
+
+    let named = EventTime::from_observed("2026-01-05T08:00:00Z", Some("Etc/UTC".into()));
+    let moved = rekey_gate(&named, Some(&schedule), &stored).expect("moved to UTC");
+    assert_eq!(moved.properties["timeZone"], "Etc/UTC");
+}
+
+/// The times and the all-day flag a full form sends back with an edit do not
+/// pin an occurrence, refuse a personal edit of an invitation, or send an
+/// empty write.
+#[tokio::test]
+async fn a_full_form_writes_only_what_changed() {
+    let key = "2026-06-08T09:00:00";
+    for id in ["e1".to_string(), format!("e1#{key}")] {
+        let transport = ScriptedQueryTransport::new(Vec::new())
+            .with_overrides(json!({key: {"title": "Swapped"}}));
+        let read = get(transport.account(), EventId(id.clone()))
+            .await
+            .expect("reads");
+        let form = EventPatch {
+            start: Some(read.start.clone()),
+            end: read.end.clone().map(Into::into),
+            is_all_day: Some(false),
+            ..EventPatch::default()
+        };
+        update(transport.account(), EventId(id.clone()), form.clone())
+            .await
+            .expect("nothing to write");
+        assert!(sent_set(&transport).is_none(), "{id}");
+        update(
+            transport.account(),
+            EventId(id.clone()),
+            EventPatch {
+                availability: Some(bifrost_types::EventAvailability::Free),
+                ..form
+            },
+        )
+        .await
+        .expect("a personal edit of an invitation");
+        let set = sent_set(&transport).expect("written");
+        let update = &set["update"]["e1"];
+        if id == "e1" {
+            assert_eq!(update, &json!({"freeBusyStatus": "free"}));
+        } else {
+            assert_eq!(
+                update[format!("recurrenceOverrides/{key}")],
+                json!({"title": "Swapped", "freeBusyStatus": "free"})
+            );
+        }
+    }
 }
 
 /// BITES the length a caller states: a day and 24 hours name the same first
