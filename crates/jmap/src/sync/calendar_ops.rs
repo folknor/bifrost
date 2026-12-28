@@ -250,7 +250,7 @@ pub(crate) fn create(
             ));
         }
         validate_shared_attendees(&event.attendees, AccountOperation::EventCreate)?;
-        let payload = jmap_create_from_event(&event, AccountOperation::EventCreate)?;
+        let mut payload = jmap_create_from_event(&event, AccountOperation::EventCreate)?;
         // An Outlook organizer expects invitations when saving a meeting.
         // Count guests after merging the organizer's own attendee entry.
         // With no explicit organizer the server picks its own address.
@@ -276,6 +276,12 @@ pub(crate) fn create(
                         .any(|identity| same_calendar_address(identity, address))
                 }
             };
+        settle_rule_spelling(
+            &calendars,
+            &mut payload.properties,
+            AccountOperation::EventCreate,
+        )
+        .await?;
         let mut set = CalendarEventSet::new().send_scheduling_messages(send);
         let create_id = set.create_item(payload);
         let mut response = calendars
@@ -366,7 +372,7 @@ pub(crate) fn update(
                 "replacing this JMAP series' recurrence would discard unreadable recurrence date data",
             ));
         }
-        let jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
+        let mut jmap_patch = jmap_patch_from_event_patch(&patch, &context, operation)?;
         check_invitation_edit(&calendars, id.as_str(), &current, &jmap_patch.properties)?;
         // Judged on the encoded patch, after the read: what reaches the
         // server, against the state the write is pinned to. Rule replaces
@@ -386,6 +392,17 @@ pub(crate) fn update(
                 operation,
                 "this JMAP series holds edited occurrences that changing its start, time zone, all-day mode, recurrence, locations or attendees would undo",
             ));
+        }
+        // The state stays the one the edit was decided on: the settling read
+        // returns no event to decide it again from.
+        // Only an authored rule looks at the stored spelling: a row holding
+        // both properties still takes a title or availability edit.
+        if jmap_patch.properties.contains_key("recurrenceRule")
+            && stored_rule_spelling(&current)
+                .map_err(|message| unsupported(operation, message))?
+                .is_none()
+        {
+            settle_rule_spelling(&calendars, &mut jmap_patch.properties, operation).await?;
         }
         let mut set = CalendarEventSet::new()
             .if_in_state(read_state)
@@ -905,8 +922,80 @@ pub(crate) fn rsvp_if_version(
     })
 }
 
+/// Put an authored rule under the property this server knows, for a write
+/// with no stored spelling to follow. Runs last, after every local refusal,
+/// and does nothing for a payload without a rule.
+///
+/// RFC 8984 servers advertise the same calendars capability as draft-26 ones
+/// but know only the `recurrenceRules` array, and one that ignored the draft
+/// property would store a meeting that never repeats. RFC 8620 section 5.1
+/// has `/get` refuse a property the server does not know, so an empty-id read
+/// asks without writing anything. It is asked per write, not remembered: a
+/// server upgrade changes the answer. A server that ignores unknown names in
+/// `/get` (Stalwart does) accepts the draft property and is written it. When
+/// both are refused the write is too: the user is told, rather than left with
+/// a one-off meeting where they asked for a series.
+async fn settle_rule_spelling(
+    calendars: &CalendarRoute,
+    properties: &mut serde_json::Map<String, serde_json::Value>,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    use crate::calendar_event::Property;
+    if !properties.contains_key("recurrenceRule") {
+        return Ok(());
+    }
+    if knows_event_property(calendars, Property::RecurrenceRule, operation).await? {
+        return Ok(());
+    }
+    if knows_event_property(calendars, Property::RecurrenceRules, operation).await? {
+        respell_rule_as_legacy(properties);
+        return Ok(());
+    }
+    Err(super::error::unsupported_error(
+        operation,
+        None,
+        bifrost_types::UnsupportedReason::OperationUnavailable,
+        "this JMAP server accepts neither recurrenceRule nor recurrenceRules, so the repeat pattern cannot be saved",
+    ))
+}
+
+async fn knows_event_property(
+    calendars: &CalendarRoute,
+    property: crate::calendar_event::Property,
+    operation: AccountOperation,
+) -> Result<bool, AccountError> {
+    let probe = CalendarEventGet::new()
+        .ids(std::iter::empty::<CalendarEventId>())
+        .properties([property]);
+    match calendars.call(probe).await {
+        Ok(_) => Ok(true),
+        Err(crate::Error::Method(error))
+            if *error.error_type() == crate::core::error::MethodErrorType::InvalidArguments =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(pre_write_read_error(operation)(error)),
+    }
+}
+
+/// The error of a read made under a write's operation before anything was
+/// written. Retrying it cannot duplicate a meeting or an answer, so a dropped
+/// connection is a retry, not a write to reconcile.
+fn pre_write_read_error(
+    operation: AccountOperation,
+) -> impl FnOnce(crate::Error) -> AccountError + Send + 'static {
+    move |error| {
+        to_acct_err(operation)(error)
+            .into_builder()
+            .idempotency_override(true)
+            .try_build()
+            .expect("valid calendar pre-write read error")
+    }
+}
+
 /// The scheduling addresses a calendar account answers as: its
-/// `ParticipantIdentity` objects (draft-26 s3).
+/// `ParticipantIdentity` objects (draft-26 s3). Every caller reads them before
+/// its write.
 async fn participant_identity_addresses(
     calendars: &CalendarRoute,
     operation: AccountOperation,
@@ -914,7 +1003,7 @@ async fn participant_identity_addresses(
     let response = calendars
         .call(crate::participant_identity::ParticipantIdentityGet::new())
         .await
-        .map_err(to_acct_err(operation))?;
+        .map_err(pre_write_read_error(operation))?;
     Ok(response
         .into_list()
         .iter()

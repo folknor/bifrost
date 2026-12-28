@@ -430,11 +430,35 @@ depend on its validity.
   meeting. A stored series of that shape still reads.
 
 The mapper accepts the draft-26 `recurrenceRule` object and the legacy
-one-element `recurrenceRules` array. Edits use the stored spelling, so the
-pattern the user sees is the one the write changes; creates and edits with
-neither spelling stored use the singular. Both spellings with a rule makes
-hydration and recurrence edits `Unsupported`. The Calendars capability has no
-dialect flag. Only an absent, null or empty legacy `excludedRecurrenceRules`
+one-element `recurrenceRules` array. Both spellings with a rule makes
+hydration and recurrence edits `Unsupported`. Edits use the stored spelling,
+an empty stored property included, so the pattern the user sees is the one the
+write changes. The Calendars capability has no dialect flag, so a write that
+sets a rule with neither spelling stored asks the server first
+(`settle_rule_spelling`): RFC 8620 section 5.1 has `/get` refuse an unknown
+property with `invalidArguments`, and a `CalendarEvent/get` with empty `ids`
+naming one property asks without writing.
+
+| `recurrenceRule` | `recurrenceRules` | Write |
+|---|---|---|
+| accepted | not asked | `recurrenceRule` |
+| refused | accepted | `recurrenceRules` with one rule |
+| refused | refused | `Unsupported(OperationUnavailable)`, nothing written: an Outlook user expects to be told, not left with a one-off |
+
+Any other failure of the read fails the operation before the write. The answer
+is not cached, since a server upgrade changes it, and the write keeps the state
+of the edit's own read. A server that ignores unknown names in `/get`, as
+Stalwart does, is written `recurrenceRule`; one that did so and stored only the
+array could not be told apart. With neither spelling stored and no rule to
+write, no rule property is sent, because a server refuses the whole edit over
+a null it does not know.
+
+A session advertising `https://cyrusimap.org/ns/jmap/jscalendarbis` gets that
+URI in `using` on every calendar call (`Request::push`): some Cyrus versions
+read and write RFC 8984 objects, and list identities by `sendTo`, unless a
+request names it.
+
+Only an absent, null or empty legacy `excludedRecurrenceRules`
 means no exclusions; anything else makes hydration unsupported and blocks
 moves to a different series clock, even with a replacement recurrence, as an
 Outlook user expects cancelled occurrences to stay excluded.
@@ -455,8 +479,8 @@ On write (`recurrence_overrides_from_shared`), keys use the written start's
 clock. A date key is written as midnight, a key both added and excluded is
 refused, a repeated key is written once, and an RDATE period is `Unsupported`
 (an override with a `duration` reads back as an edited occurrence, not a
-period). A recurrence replacement also writes `excludedDates: null`, since the
-read folded those into `exdate`. A stored split-off's midnight
+period). A recurrence replacement also writes `excludedDates: null` over a
+stored value, since the read folded those into `exdate`. A stored split-off's midnight
 `recurrenceId` is typed by the row's own `showWithoutTime`: draft-26 section
 1.4.1 lets same-`uid` objects share an account only with distinct non-null
 `recurrenceId`s, so no base is there to consult, and an instance that changed
@@ -471,7 +495,7 @@ A patch's recurrence is read through `EventPatch::recurrence_write` (see
 
 | Edit | Write |
 |---|---|
-| `Clear` | The rule property and `recurrenceOverrides` as `null` |
+| `Clear` | The stored rule property, if any, and `recurrenceOverrides` as `null` |
 | `Set` with no rule and no dates (a copied read) | No edit, dropped before the read |
 | `Set` with a schedule, marked `incomplete` | `Unsupported` before I/O: replayed after repair or onto another series it would delete the rest |
 | `Rule` | Reads the event, guards with its state, writes only the rule property, compiled against the resulting series clock |
@@ -596,6 +620,9 @@ on the destination account. Only an address matching an identity under the
 an unlisted event-specific alias, keeps the copy silent. Copying someone
 else's invitation with an existing answer could otherwise send them an RSVP
 (draft-26 section 5.9.2.3).
+
+When this read or the [recurrence spelling](#recurrence) read is dropped, the
+create is retryable: nothing was written, so there is no meeting to reconcile.
 
 For ordinary event and series updates, a non-draft origin requests
 scheduling for changes to the meeting, including the first guest added and

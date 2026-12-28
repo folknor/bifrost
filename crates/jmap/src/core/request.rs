@@ -5,7 +5,7 @@ use serde::{Serialize, Serializer};
 
 use crate::client::{Client, SessionState};
 
-use super::capability::{Capability, Core};
+use super::capability::{CYRUS_JSCALENDARBIS_URI, Calendars, CalendarsParse, Capability, Core};
 use super::id::AccountId;
 use super::method::JmapMethod;
 use super::response::Response;
@@ -284,6 +284,18 @@ impl<'x, C: Capability> Request<'x, C> {
         let uri = M::Cap::URI;
         if !self.using.contains(&uri) {
             self.using.push(uri);
+        }
+
+        // Every calendar call names it, reads included, so a spelling learned
+        // from a read is the one the write is judged by.
+        if (uri == Calendars::URI || uri == CalendarsParse::URI)
+            && !self.using.contains(&CYRUS_JSCALENDARBIS_URI)
+            && self
+                .session_state
+                .session()
+                .has_capability(CYRUS_JSCALENDARBIS_URI)
+        {
+            self.using.push(CYRUS_JSCALENDARBIS_URI);
         }
 
         self.method_calls.push(RawMethodCall {

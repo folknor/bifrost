@@ -141,6 +141,13 @@ impl Capability for Calendars {
     }
 }
 
+/// Cyrus's switch from RFC 8984 objects to the JSCalendar draft-26 builds on.
+/// The first Cyrus versions with draft-26 objects read and write the old ones
+/// (`recurrenceRules`, `sendTo` addresses) under the calendars capability
+/// unless the request names this too, and accept both rule properties in a
+/// `/get`. Later versions always use the new objects and still advertise it.
+pub(crate) const CYRUS_JSCALENDARBIS_URI: &str = "https://cyrusimap.org/ns/jmap/jscalendarbis";
+
 pub(crate) struct CalendarsParse;
 impl Capability for CalendarsParse {
     const URI: &'static str = "urn:ietf:params:jmap:calendars:parse";

@@ -4168,11 +4168,14 @@ fn a_scoped_walk_projects_its_own_calendar_and_rechecks_membership() {
 
 #[test]
 fn recurrence_patch_clears_or_writes_recurrence_rules() {
-    let clear = patch_with_patch_context(
-        &EventPatch {
-            recurrence: Some(RecurrenceEdit::Clear),
-            ..EventPatch::default()
-        },
+    let singular = stored_event(json!({"recurrenceRule": {"frequency": "daily"}}));
+    let patch = EventPatch {
+        recurrence: Some(RecurrenceEdit::Clear),
+        ..EventPatch::default()
+    };
+    let clear = jmap_patch_from_event_patch(
+        &patch,
+        &event_context_from_patch(&patch, Some(&singular)),
         AccountOperation::EventUpdate,
     )
     .expect("patch");
@@ -4229,9 +4232,31 @@ fn recurrence_patch_clears_or_writes_recurrence_rules() {
         AccountOperation::EventUpdate,
     )
     .expect("patch");
-    // The read folds `excludedDates` into `exdate`, so a replacement clears
-    // it rather than leave a removed exclusion in force.
-    assert_eq!(write.properties.get("excludedDates"), Some(&Value::Null));
+    // Nothing is stored under `excludedDates`, and a server that does not
+    // know the property would refuse the edit over a null.
+    assert!(!write.properties.contains_key("excludedDates"));
+    // The read folds a stored `excludedDates` into `exdate`, so a replacement
+    // clears it rather than leave a removed exclusion in force.
+    let excluding = stored_event(json!({
+        "recurrenceRule": {"frequency": "daily"},
+        "excludedDates": {"2026-06-05T12:00:00": true}
+    }));
+    let replace = EventPatch {
+        recurrence: Some(RecurrenceEdit::Set(EventRecurrence {
+            rrule: Some("FREQ=DAILY;COUNT=2".to_string()),
+            ..EventRecurrence::default()
+        })),
+        ..EventPatch::default()
+    };
+    for patch in [&patch, &replace] {
+        let over = jmap_patch_from_event_patch(
+            patch,
+            &event_context_from_patch(patch, Some(&excluding)),
+            AccountOperation::EventUpdate,
+        )
+        .expect("a recurrence edit over stored exclusions");
+        assert_eq!(over.properties.get("excludedDates"), Some(&Value::Null));
+    }
     let rule = &write.properties["recurrenceRule"];
     assert_eq!(rule["frequency"].as_str(), Some("daily"));
     assert_eq!(rule["count"].as_u64(), Some(2));
@@ -4271,11 +4296,14 @@ fn payload_builders_reject_a_failed_rrule_conversion_instead_of_clearing() {
     ));
 
     // An explicit clear still clears.
-    let clear = patch_with_patch_context(
-        &EventPatch {
-            recurrence: Some(RecurrenceEdit::Clear),
-            ..EventPatch::default()
-        },
+    let patch = EventPatch {
+        recurrence: Some(RecurrenceEdit::Clear),
+        ..EventPatch::default()
+    };
+    let singular = stored_event(json!({"recurrenceRule": {"frequency": "daily"}}));
+    let clear = jmap_patch_from_event_patch(
+        &patch,
+        &event_context_from_patch(&patch, Some(&singular)),
         AccountOperation::EventUpdate,
     )
     .expect("clearing patch");
@@ -6210,4 +6238,350 @@ async fn ignored_override_address_cannot_change_projection_or_rsvp() {
         )
         .is_err()
     );
+}
+
+/// A calendar server that refuses a `CalendarEvent/get` naming a property it
+/// does not know, as RFC 8620 section 5.1 asks. Any other read hydrates one
+/// event with `stored` merged in; every answer to a probe carries a state no
+/// write may adopt.
+fn dialect_server(
+    known: &'static [&'static str],
+    stored: Value,
+) -> std::sync::Arc<bifrost_net::test_support::ScriptedDispatch> {
+    crate::test_wire::api_server(move |request| {
+        let [name, args, call_id] = request["methodCalls"][0]
+            .as_array()
+            .and_then(|call| <&[Value; 3]>::try_from(call.as_slice()).ok())
+            .expect("one method call");
+        let account = &args["accountId"];
+        let answer = match name.as_str().expect("method name") {
+            "CalendarEvent/get" if args["properties"].is_array() => {
+                assert_eq!(args["ids"], json!([]), "a probe reads no event");
+                let asked = args["properties"][0].as_str().expect("a property name");
+                if !known.contains(&asked) {
+                    return crate::test_wire::ok_json(&json!({
+                        "sessionState": "session-1",
+                        "methodResponses": [["error", {"type": "invalidArguments"}, call_id]]
+                    }));
+                }
+                json!({"accountId": account, "state": "later", "list": [], "notFound": []})
+            }
+            "CalendarEvent/get" => {
+                let mut event = json!({
+                    "id": args["ids"][0], "calendarIds": {"cal": true}, "isOrigin": true,
+                    "start": "2026-06-02T09:00:00", "timeZone": "Etc/UTC", "duration": "PT1H"
+                });
+                event
+                    .as_object_mut()
+                    .expect("event object")
+                    .extend(stored.as_object().expect("properties").clone());
+                json!({"accountId": account, "state": "s1", "list": [event], "notFound": []})
+            }
+            "CalendarEvent/set" => json!({
+                "accountId": account, "oldState": "s1", "newState": "s2",
+                "created": {"c0": {"id": "n1"}}, "updated": {"e1": null}
+            }),
+            other => panic!("unexpected method {other}"),
+        };
+        crate::test_wire::ok_json(&json!({
+            "sessionState": "session-1", "methodResponses": [[name, answer, call_id]]
+        }))
+    })
+}
+
+fn dialect_route(
+    script: &std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+    account: &str,
+) -> CalendarRoute {
+    CalendarRoute::primary(JmapProtoAccount::new(
+        crate::test_wire::client(script, calendar_session()),
+        account,
+    ))
+}
+
+/// The probed property of each probe, and the arguments of each set.
+fn dialect_calls(
+    script: &bifrost_net::test_support::ScriptedDispatch,
+) -> (Vec<String>, Vec<Value>) {
+    let mut probes = Vec::new();
+    let mut sets = Vec::new();
+    for body in crate::test_wire::api_bodies(script) {
+        let call = &body["methodCalls"][0];
+        if call[0] == "CalendarEvent/set" {
+            sets.push(call[1].clone());
+        } else if let Some(asked) = call[1]["properties"][0].as_str() {
+            probes.push(asked.to_owned());
+        }
+    }
+    (probes, sets)
+}
+
+fn recurring_create() -> EventCreate {
+    let mut event = create_with("2026-06-02T09:00:00Z", "2026-06-02T10:00:00Z");
+    event.recurrence.rrule = Some("FREQ=DAILY;COUNT=3".into());
+    event
+}
+
+/// BITES the create's dialect probe: an RFC 8984 server is written the array
+/// it knows, a draft-26 or name-ignoring one the object, each in one set on
+/// the calendar's own account, and a one-off asks nothing.
+#[tokio::test]
+async fn a_recurring_create_is_spelled_for_the_server_that_stores_it() {
+    let rule = json!({"@type": "RecurrenceRule", "frequency": "daily", "count": 3});
+    let (singular, legacy) = ("recurrenceRule", "recurrenceRules");
+    for (known, probed, property, value) in [
+        (
+            &["recurrenceRules"][..],
+            vec![singular, legacy],
+            legacy,
+            json!([rule]),
+        ),
+        (&["recurrenceRule"], vec![singular], singular, rule.clone()),
+        (
+            &["recurrenceRule", "recurrenceRules"],
+            vec![singular],
+            singular,
+            rule.clone(),
+        ),
+    ] {
+        let script = dialect_server(known, json!({}));
+        let created = create(dialect_route(&script, "colleague"), recurring_create())
+            .await
+            .expect("created");
+        assert!(created.id().is_some());
+        let (probes, sets) = dialect_calls(&script);
+        assert_eq!(probes, probed);
+        let [set] = &sets[..] else {
+            panic!("one create: {sets:?}");
+        };
+        assert_eq!(set["accountId"], "colleague");
+        let payload = &set["create"]["c0"];
+        assert_eq!(payload[property], value);
+        let other = if property == legacy { singular } else { legacy };
+        assert!(payload.get(other).is_none());
+        for body in crate::test_wire::api_bodies(&script) {
+            assert_eq!(body["methodCalls"][0][1]["accountId"], "colleague");
+        }
+    }
+
+    let script = dialect_server(&["recurrenceRules"], json!({}));
+    let created = create(
+        dialect_route(&script, "primary"),
+        create_with("2026-06-02T09:00:00Z", "2026-06-02T10:00:00Z"),
+    )
+    .await
+    .expect("a one-off is created");
+    assert!(created.id().is_some());
+    assert_eq!(dialect_calls(&script).0, Vec::<String>::new());
+}
+
+/// BITES the update's settling: only a row with neither property asks, the
+/// answer moves the rule and not the guard state, and nothing else in the
+/// patch names a property the server may not know.
+#[tokio::test]
+async fn a_rule_added_to_a_one_off_is_spelled_for_the_server() {
+    let set_rule = RecurrenceEdit::Set(EventRecurrence {
+        rrule: Some("FREQ=DAILY;COUNT=3".into()),
+        ..EventRecurrence::default()
+    });
+    let dates = RecurrenceEdit::Set(EventRecurrence {
+        rdate: vec![okey("2026-06-03T09:00:00").into()],
+        ..EventRecurrence::default()
+    });
+    let both = vec!["recurrenceRule", "recurrenceRules"];
+    for (stored, edit, probed, written) in [
+        (
+            json!({}),
+            set_rule.clone(),
+            both.clone(),
+            Some("recurrenceRules"),
+        ),
+        (json!({}), partial_rule(), both, Some("recurrenceRules")),
+        (json!({}), RecurrenceEdit::Clear, vec![], None),
+        (json!({}), dates, vec![], None),
+        // An empty stored property is still the server's spelling.
+        (
+            json!({"recurrenceRules": []}),
+            set_rule.clone(),
+            vec![],
+            Some("recurrenceRules"),
+        ),
+        (
+            json!({"recurrenceRule": null}),
+            set_rule,
+            vec![],
+            Some("recurrenceRule"),
+        ),
+    ] {
+        let script = dialect_server(&["recurrenceRules"], stored.clone());
+        update(
+            dialect_route(&script, "primary"),
+            EventId("e1".into()),
+            EventPatch {
+                recurrence: Some(edit.clone()),
+                ..EventPatch::default()
+            },
+        )
+        .await
+        .expect("updated");
+        let (probes, sets) = dialect_calls(&script);
+        assert_eq!(probes, probed, "{stored} {edit:?}");
+        let [set] = &sets[..] else {
+            panic!("one update: {sets:?}");
+        };
+        assert_eq!(set["ifInState"], "s1", "the edit's own read guards it");
+        let patch = set["update"]["e1"].as_object().expect("patch");
+        for property in ["recurrenceRule", "recurrenceRules"] {
+            assert_eq!(
+                patch.contains_key(property),
+                written == Some(property),
+                "{stored} {edit:?} {patch:?}"
+            );
+        }
+        assert!(!patch.contains_key("excludedDates"));
+    }
+}
+
+/// A server that knows neither property is told nothing and the user is told
+/// the pattern cannot be saved.
+#[tokio::test]
+async fn a_rule_no_spelling_can_carry_is_refused_unwritten() {
+    let script = dialect_server(&[], json!({}));
+    let error = create(dialect_route(&script, "primary"), recurring_create())
+        .await
+        .expect_err("no property to write the rule in");
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Unsupported(AccountOperation::EventCreate)
+    );
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::OperationUnavailable)
+    );
+    assert_eq!(dialect_calls(&script).1, Vec::<Value>::new());
+}
+
+/// BITES the pre-write read mapping: a dropped probe or identity read wrote
+/// nothing, so it is retried, while a dropped create stays uncertain.
+#[tokio::test]
+async fn only_a_dropped_create_needs_reconciling() {
+    for (lost, sets) in [
+        ("CalendarEvent/get", 0),
+        ("ParticipantIdentity/get", 0),
+        ("CalendarEvent/set", 1),
+    ] {
+        let script = crate::test_wire::api_server(move |request| {
+            let call = &request["methodCalls"][0];
+            if call[0] == lost {
+                return crate::test_wire::lost("dropped");
+            }
+            let list = if call[0] == "ParticipantIdentity/get" {
+                json!([{"id": "pi1", "calendarAddress": "mailto:owner@example.test"}])
+            } else {
+                json!([])
+            };
+            crate::test_wire::ok_json(&json!({
+                "sessionState": "session-1",
+                "methodResponses": [[call[0], {
+                    "accountId": "primary", "state": "s1", "list": list, "notFound": []
+                }, call[2]]]
+            }))
+        });
+        let mut event = recurring_create();
+        event.organizer = Some(EventOrganizer {
+            address: CalendarAddress::Email("owner@example.test".into()),
+            name: None,
+        });
+        event.attendees.push(meeting_guest());
+        let error = create(dialect_route(&script, "primary"), event)
+            .await
+            .expect_err("dropped");
+        let recovery = error.recovery();
+        let expected = match recovery {
+            bifrost_types::RecoveryClass::Retry(advice) => {
+                sets == 0 && advice.disposition == bifrost_types::RetryDisposition::SameRequest
+            }
+            bifrost_types::RecoveryClass::Reconcile(_) => sets == 1,
+            _ => false,
+        };
+        assert!(expected, "{lost}: {recovery:?}");
+        assert_eq!(error.operation(), Some(AccountOperation::EventCreate));
+        assert_eq!(dialect_calls(&script).1.len(), sets, "{lost}");
+    }
+}
+
+/// BITES the Cyrus representation switch: every calendar call names it when
+/// the session advertises it, and never when it does not.
+#[tokio::test]
+async fn calendar_calls_select_the_draft_objects_where_cyrus_offers_them() {
+    const SWITCH: &str = "https://cyrusimap.org/ns/jmap/jscalendarbis";
+    for advertised in [true, false] {
+        let script = dialect_server(&["recurrenceRule", "recurrenceRules"], json!({}));
+        let mut session = json!({
+            "capabilities": {
+                "urn:ietf:params:jmap:core": {
+                    "maxSizeUpload": 1000, "maxConcurrentUpload": 2,
+                    "maxSizeRequest": 100_000, "maxConcurrentRequests": 4,
+                    "maxCallsInRequest": 1, "maxObjectsInGet": 256,
+                    "maxObjectsInSet": 256, "collationAlgorithms": []
+                },
+                "urn:ietf:params:jmap:calendars": {}
+            },
+            "accounts": {
+                "primary": {"name": "Primary", "isPersonal": true, "isReadOnly": false,
+                    "accountCapabilities": {"urn:ietf:params:jmap:calendars": {}}}
+            },
+            "primaryAccounts": {"urn:ietf:params:jmap:calendars": "primary"},
+            "username": "user@example.test",
+            "apiUrl": "https://example.test/jmap/api",
+            "downloadUrl": "https://example.test/download/{accountId}/{blobId}/{name}/{type}",
+            "uploadUrl": "https://example.test/upload/{accountId}",
+            "eventSourceUrl": "https://example.test/eventsource",
+            "state": "session-1"
+        });
+        if advertised {
+            session["capabilities"][SWITCH] = json!({});
+        }
+        let client = crate::test_wire::client_json(&script, session);
+        let route = CalendarRoute::primary(JmapProtoAccount::new(client, "primary"));
+        let created = create(route.clone(), recurring_create())
+            .await
+            .expect("created");
+        assert!(created.id().is_some());
+        get(route, EventId("e1".into())).await.expect("read");
+        let bodies = crate::test_wire::api_bodies(&script);
+        assert_eq!(bodies.len(), 3, "a probe, a create and a read");
+        for body in bodies {
+            let using = body["using"].as_array().expect("using");
+            assert_eq!(
+                using.iter().filter(|uri| *uri == SWITCH).count(),
+                usize::from(advertised),
+                "{body}"
+            );
+        }
+    }
+}
+
+/// BITES the condition on the settling: a row holding a rule under both
+/// properties refuses recurrence edits, not an unrelated one.
+#[tokio::test]
+async fn a_conflicting_stored_rule_does_not_block_a_title_edit() {
+    let rule = json!({"frequency": "daily"});
+    let script = dialect_server(
+        &["recurrenceRule"],
+        json!({"recurrenceRule": rule, "recurrenceRules": [rule]}),
+    );
+    update(
+        dialect_route(&script, "primary"),
+        EventId("e1".into()),
+        EventPatch {
+            title: Some(Some("Retitled".into())),
+            ..EventPatch::default()
+        },
+    )
+    .await
+    .expect("title saved");
+    let (probes, sets) = dialect_calls(&script);
+    assert_eq!(probes, Vec::<String>::new());
+    assert_eq!(sets[0]["update"]["e1"], json!({"title": "Retitled"}));
 }

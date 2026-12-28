@@ -1146,19 +1146,19 @@ pub(super) fn jmap_patch_from_event_patch(
             .and_then(Value::as_str);
         refuse_unsynchronized_rule(rule, wire_start, context.is_all_day, operation)?;
     }
-    let legacy = if recurrence.is_some() || partial {
+    let spelling = if recurrence.is_some() || partial {
         context
             .current
-            .map(uses_legacy_rule)
+            .map(stored_rule_spelling)
             .transpose()
             .map_err(|message| unsupported(operation, message))?
-            .unwrap_or(false)
+            .flatten()
     } else {
-        false
+        None
     };
     if let Some(recurrence) = recurrence {
         let rule = encode_shared_rule(rule, written_start.as_ref(), context.is_all_day, operation)?;
-        write_rule_patch(&mut out, legacy, rule);
+        write_rule_patch(&mut out, spelling, rule);
         let key_start = if utc_echo {
             written_start.as_ref()
         } else {
@@ -1174,8 +1174,16 @@ pub(super) fn jmap_patch_from_event_patch(
         // The read folds `excludedDates` into the shared `exdate`, and the
         // replacement writes every exclusion as an override, so the stored
         // `excludedDates` would otherwise keep excluding an occurrence the
-        // caller just removed from the list.
-        out.set_property("excludedDates", Value::Null);
+        // caller just removed from the list. Servers that do not know the
+        // property refuse the whole edit over a null, so only a stored value
+        // is cleared.
+        if context
+            .current
+            .and_then(|event| event.property("excludedDates"))
+            .is_some_and(|dates| !dates.is_null())
+        {
+            out.set_property("excludedDates", Value::Null);
+        }
     } else if partial {
         let zone = if patch.start.is_some() {
             Some(written_start.as_ref().and_then(wire_time_zone))
@@ -1223,30 +1231,56 @@ pub(super) fn jmap_patch_from_event_patch(
         };
         // An Outlook user expects individually added and cancelled meetings
         // to survive a rule edit, even when their stored dates cannot be read.
-        write_rule_patch(&mut out, legacy, Some(rule));
+        write_rule_patch(&mut out, spelling, Some(rule));
     }
     Ok(out)
 }
 
-// The calendars capability gives no recurrence dialect. Use the stored
-// spelling on edits because an Outlook user expects the same series to change.
-// With no spelling to follow, use the draft-26 singular property.
-fn uses_legacy_rule(event: &JmapCalendarEvent) -> Result<bool, &'static str> {
+/// Which property a server keeps an event's rule in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RuleSpelling {
+    /// The draft-26 `recurrenceRule` object.
+    Singular,
+    /// The RFC 8984 `recurrenceRules` array it replaced.
+    Legacy,
+}
+
+/// The spelling the stored row uses, `None` when it has neither property.
+/// Edits follow it because an Outlook user expects the same series to change.
+/// The calendars capability names no dialect, so without a stored spelling
+/// the encoders write the singular and the caller settles it with the server
+/// (`calendar_ops::settle_rule_spelling`).
+pub(super) fn stored_rule_spelling(
+    event: &JmapCalendarEvent,
+) -> Result<Option<RuleSpelling>, &'static str> {
+    let singular = event.property("recurrenceRule");
     let legacy = event.property("recurrenceRules");
     let has_legacy_rule = legacy.is_some_and(|value| {
         !value.is_null() && value.as_array().is_none_or(|rules| !rules.is_empty())
     });
-    if event.recurrence_rule().is_some() {
-        if has_legacy_rule {
-            return Err("JMAP event contains both recurrenceRule and recurrenceRules");
-        }
-        return Ok(false);
+    if event.recurrence_rule().is_some() && has_legacy_rule {
+        return Err("JMAP event contains both recurrenceRule and recurrenceRules");
     }
-    Ok(legacy.is_some() && (has_legacy_rule || event.property("recurrenceRule").is_none()))
+    Ok(if has_legacy_rule {
+        Some(RuleSpelling::Legacy)
+    } else if singular.is_some() {
+        Some(RuleSpelling::Singular)
+    } else {
+        legacy.map(|_| RuleSpelling::Legacy)
+    })
+}
+
+/// Move an authored `recurrenceRule` into the legacy array, for a server that
+/// knows only that property. Valid only over a row with neither spelling.
+pub(super) fn respell_rule_as_legacy(properties: &mut Map<String, Value>) {
+    debug_assert!(!properties.contains_key("recurrenceRules"));
+    if let Some(rule) = properties.remove("recurrenceRule") {
+        properties.insert("recurrenceRules".into(), Value::Array(vec![rule]));
+    }
 }
 
 fn single_stored_rule(event: &JmapCalendarEvent) -> Result<Option<&Value>, &'static str> {
-    if !uses_legacy_rule(event)? {
+    if stored_rule_spelling(event)? != Some(RuleSpelling::Legacy) {
         return Ok(event.recurrence_rule());
     }
     match event.property("recurrenceRules") {
@@ -1259,17 +1293,28 @@ fn single_stored_rule(event: &JmapCalendarEvent) -> Result<Option<&Value>, &'sta
     }
 }
 
-fn write_rule_patch(out: &mut CalendarEventPatch, legacy: bool, rule: Option<Value>) {
-    match (legacy, rule) {
-        (true, Some(rule)) => {
+/// With no stored spelling and no rule to write there is nothing to clear,
+/// and a null under the spelling the server does not know would make it
+/// refuse the edit.
+fn write_rule_patch(
+    out: &mut CalendarEventPatch,
+    spelling: Option<RuleSpelling>,
+    rule: Option<Value>,
+) {
+    match (spelling, rule) {
+        (Some(RuleSpelling::Legacy), Some(rule)) => {
             out.recurrence_rules(vec![rule]);
         }
-        (true, None) => {
+        (Some(RuleSpelling::Legacy), None) => {
             out.set_property("recurrenceRules", Value::Null);
         }
-        (false, rule) => {
+        (Some(RuleSpelling::Singular), rule) => {
             out.recurrence_rule(rule.unwrap_or(Value::Null));
         }
+        (None, Some(rule)) => {
+            out.recurrence_rule(rule);
+        }
+        (None, None) => {}
     }
 }
 
