@@ -513,12 +513,9 @@ impl ReplacementStamp {
     }
 
     fn keywords(&self, email: &Email) -> impl Iterator<Item = Keyword> {
-        email
-            .keywords()
-            .into_iter()
-            .filter_map(|keyword| Keyword::parse(keyword).ok())
-            // A later replacement must not match an earlier save's lookup.
-            .filter(|keyword| !keyword.as_str().starts_with(REPLACEMENT_KEYWORD_PREFIX))
+        // An earlier save's keyword stays behind with the other markers, so
+        // its lookup never matches a later replacement.
+        crate::sync::mail_set::inherited_keywords(email)
             .chain(std::iter::once(self.keyword.clone()))
     }
 }

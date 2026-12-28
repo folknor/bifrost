@@ -1057,6 +1057,8 @@ async fn uncertain_replacement_lookup_survives_a_rewritten_message_id() {
             let mut stored = stored_with_body();
             let old = "$bifrost-draft-save-00000000000000000000000000000001";
             stored["keywords"][old] = json!(true);
+            // Nor does the edit stand for the send of another draft.
+            stored["keywords"]["$bifrost-sent-for-ab"] = json!(true);
             let mut server = DraftServer::new(stored);
             server.write = write;
             let mut patch = subject_only();

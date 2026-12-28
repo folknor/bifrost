@@ -15,9 +15,10 @@
 //! (`retire`): destroyed when Drafts is all it was filed in, else taken out
 //! of Drafts and marked consumed. The staging Email inherits none of the
 //! draft's filings, so a message filed in another folder stays the message
-//! the user put there, with its stored Date.
+//! the user put there, with its stored Date. It does inherit the draft's own
+//! keywords, as the guarded import found them ([`import_keywords`]).
 //!
-//! A send that declined its Sent copy marks the staging Email with
+//! An immediate send that declined its Sent copy marks the staging Email with
 //! [`DECLINED_KEYWORD`] on acceptance. That moves the Email state, as the
 //! Sent move does for a filed send, so a door that read the staging Email
 //! before the acceptance loses its guard; and it records what the send asked
@@ -26,7 +27,14 @@
 //! it is the only proof the message went out. A scheduled declined send
 //! imports the staging Email held (`held_send`), with the draft's id in
 //! [`source_keyword`], so the held doors can retire the draft before they
-//! restore or remove its payload.
+//! restore or remove its payload. When it inherits keywords of the draft,
+//! [`DECLINED_KEYWORD`] is imported and acceptance takes it off (the hold
+//! already says the copy was declined): the Email state moves as before, and
+//! a server that limits the keywords of an Email and took the import has room
+//! for the marker a reschedule or cancel adds. Without that room a reschedule
+//! would withdraw the schedule and could then neither replace nor restore it,
+//! over the user's flags. With none inherited the import asks for no more
+//! keywords than the send needs, and acceptance adds the marker.
 //!
 //! Why this shape and not a claim on the draft: a claim (keyword plus
 //! `$draft` cleared) that exists before the staging Email does cannot be told
@@ -93,8 +101,8 @@ const STAGING_KEYWORD_PREFIX: &str = "$bifrost-sent-for-";
 /// keywords and can be decoded again.
 const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
 
-/// Set on a staging Email when the server accepted its send and the caller
-/// had declined a Sent copy.
+/// Set on a staging Email whose caller declined a Sent copy: by acceptance
+/// of the send, or until acceptance where it reserves room (module doc).
 const DECLINED_KEYWORD: &str = "$bifrost-copy-declined";
 
 /// Staging Emails one draft may have before the lookup fails closed. A
@@ -130,6 +138,67 @@ pub(super) fn source_keyword(source: &EmailId) -> Option<Keyword> {
 
 pub(super) fn declined_keyword() -> Keyword {
     Keyword::parse(DECLINED_KEYWORD).expect("valid staging keyword")
+}
+
+/// The hold of a scheduled send that declined its Sent copy.
+pub(super) struct HeldImport<'a> {
+    pub(super) message_id: &'a str,
+    pub(super) drafts: &'a MailboxId,
+    /// [`source_keyword`] of the draft.
+    pub(super) source: Keyword,
+}
+
+/// The keywords the staging Email of `draft` is imported with: the draft's
+/// own, so the Sent copy, or a payload a cancel returns to Drafts, has the
+/// flags the user set, as a draft sent as stored has; `$seen`; and the
+/// markers of this send. `inherit` off leaves the draft's own out, for a
+/// server that refused them ([`refused_for_keywords`]).
+pub(super) fn import_keywords(
+    draft: &Email,
+    draft_id: &EmailId,
+    inherit: bool,
+    held: Option<HeldImport<'_>>,
+) -> Vec<Keyword> {
+    let mut keywords = vec![
+        staging_keyword(draft_id),
+        Keyword::parse("$seen").expect("valid standard keyword"),
+    ];
+    if let Some(held) = held {
+        keywords.extend(super::held_send::hold_keywords(
+            held.message_id,
+            held.drafts,
+        ));
+        keywords.push(held.source);
+        if inherit {
+            keywords.push(declined_keyword());
+        }
+    }
+    if inherit {
+        keywords.extend(
+            crate::sync::mail_set::inherited_keywords(draft)
+                .filter(|keyword| keyword.as_str() != DRAFT_KEYWORD),
+        );
+    }
+    keywords
+}
+
+/// Whether the server refused an import for the keywords it was given and
+/// nothing else.
+pub(super) fn refused_for_keywords(error: &crate::Error) -> bool {
+    use crate::core::set::SetErrorType;
+    let crate::Error::Set(error) = error else {
+        return false;
+    };
+    match error.error_type() {
+        SetErrorType::TooManyKeywords => true,
+        SetErrorType::InvalidProperties => error.properties().is_some_and(|properties| {
+            !properties.is_empty()
+                && properties
+                    .iter()
+                    .all(|property| property == "keywords" || property.starts_with("keywords/"))
+        }),
+        _ => false,
+    }
 }
 
 /// Whether the send this staging Email carried declined its Sent copy.

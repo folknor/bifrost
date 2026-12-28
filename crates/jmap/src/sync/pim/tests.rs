@@ -3304,6 +3304,9 @@ struct SendTransport {
     /// The raw `createdIds` JSON a request asking for the map is answered
     /// with.
     created_ids_reply: Option<&'static str>,
+    /// Refuse, with this SetError, each import carrying more keywords than
+    /// the number beside it; its submission then has no Email to send.
+    import_keyword_limit: Option<(usize, serde_json::Value)>,
     /// Staging Emails a restamped send linked to the draft (`Email/query`).
     stagings: Vec<String>,
     /// Whether a submission names those staging Emails.
@@ -3395,6 +3398,7 @@ impl SendTransport {
             drop_mailbox_get: false,
             identity_rows_for: HashMap::new(),
             created_ids_reply: None,
+            import_keyword_limit: None,
             stagings: Vec::new(),
             staging_sent: false,
             held_message_id: None,
@@ -3504,6 +3508,14 @@ impl crate::test_wire::ServerDouble for SendTransport {
             .expect("recorded requests")
             .push(calls.clone());
 
+        let refused_import = self.import_keyword_limit.as_ref().filter(|(limit, _)| {
+            calls.iter().any(|call| {
+                call[0] == "Email/import"
+                    && call[1]["emails"]["i0"]["keywords"]
+                        .as_object()
+                        .is_some_and(|keywords| keywords.len() > *limit)
+            })
+        });
         let mut responses = Vec::with_capacity(calls.len());
         for call in calls {
             let method = call[0].as_str().expect("method name");
@@ -3694,6 +3706,20 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 }
             }
             let result = match method {
+                "Email/import" if refused_import.is_some() => serde_json::json!({
+                    "accountId": account_id,
+                    "oldState": "email-state",
+                    "newState": "email-state",
+                    "notCreated": {"i0": refused_import.unwrap().1}
+                }),
+                "EmailSubmission/set" if refused_import.is_some() => serde_json::json!({
+                    "accountId": account_id,
+                    "oldState": "submission-state",
+                    "newState": "submission-state",
+                    "notCreated": {"submit0": {
+                        "type": "invalidProperties", "properties": ["emailId"]
+                    }}
+                }),
                 "EmailSubmission/get" if self.race.is_some() => {
                     let race = self.race.as_ref().unwrap().lock().expect("race state");
                     serde_json::json!({
@@ -5430,7 +5456,8 @@ async fn a_scheduled_declined_draft_is_held_in_place() {
 /// import on, naming the draft it replaced, which is retired at once.
 #[tokio::test]
 async fn a_scheduled_declined_restamped_draft_holds_its_staging_email() {
-    let transport = declining_transport();
+    let mut transport = declining_transport();
+    transport.draft_keywords = Some(serde_json::json!({"$draft": true, "$flagged": true}));
     let receipt = draft_send_declined(&transport, true, Some(pressed_send()))
         .await
         .expect("scheduled");
@@ -5453,7 +5480,14 @@ async fn a_scheduled_declined_restamped_draft_holds_its_staging_email() {
             digest.as_str(): true,
             (super::staged_send::staging_keyword(&draft).as_str()): true,
             (super::staged_send::source_keyword(&draft).unwrap().as_str()): true,
+            "$bifrost-copy-declined": true,
+            "$flagged": true,
         })
+    );
+    // Acceptance leaves room for the marker a reschedule adds.
+    assert_eq!(
+        transport.calls("EmailSubmission/set")[0]["onSuccessUpdateEmail"]["#submit0"],
+        serde_json::json!({"keywords/$bifrost-copy-declined": null})
     );
     assert_eq!(import["mailboxIds"], serde_json::json!({"drafts": true}));
     assert_eq!(transport.writes_to("email-old"), ["destroy"]);
@@ -7134,6 +7168,118 @@ async fn a_draft_sent_with_an_origination_instant_goes_out_restamped() {
         &receipt.id,
         bifrost_types::SubmissionRef::Message(id) if id.0 == pq("email-created")
     ));
+}
+
+/// The keywords of each staging import, in order.
+fn staged_keywords(transport: &SendTransport) -> Vec<serde_json::Value> {
+    transport
+        .calls("Email/import")
+        .iter()
+        .map(|call| call["emails"]["i0"]["keywords"].clone())
+        .collect()
+}
+
+/// The restamped copy has the flags and labels the user set on the draft. A
+/// marker of the draft's own past says nothing about the copy and stays off.
+#[tokio::test]
+async fn a_restamped_draft_keeps_the_users_keywords() {
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.draft_keywords = Some(serde_json::json!({
+        "$DrAfT": true, "$flagged": true, "$important": true, "Project-X": true,
+        "$bifrost-draft-save-01": true, "$bifrost-sent-for-ab": true,
+        "$bifrost-source-ab": true, "$bifrost-copy-declined": true,
+    }));
+    draft_send_stamped(&transport, Some(pressed_send()))
+        .await
+        .expect("sent");
+    let link = super::staged_send::staging_keyword(&EmailId::new("email-old"));
+    assert_eq!(
+        staged_keywords(&transport),
+        [serde_json::json!({
+            "$seen": true, "$flagged": true, "$important": true, "project-x": true,
+            link.as_str(): true,
+        })]
+    );
+}
+
+/// A message goes out even when the server will not take its flags: the
+/// import is repeated once without them, whatever the moved-state retries
+/// used up. A refusal the flags did not cause is reported as itself.
+#[tokio::test]
+async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
+    let link = super::staged_send::staging_keyword(&EmailId::new("email-old"));
+    let mandatory = serde_json::json!({"$seen": true, link.as_str(): true});
+    for (refusal, limit, mismatches, sent) in [
+        (serde_json::json!({"type": "tooManyKeywords"}), 2, 0, true),
+        (serde_json::json!({"type": "tooManyKeywords"}), 2, 2, true),
+        (
+            serde_json::json!({"type": "invalidProperties", "properties": ["keywords/$flagged"]}),
+            2,
+            0,
+            true,
+        ),
+        // The mandatory set is refused too: one repeat, then the refusal.
+        (serde_json::json!({"type": "tooManyKeywords"}), 1, 0, false),
+        (
+            serde_json::json!({"type": "invalidProperties"}),
+            2,
+            0,
+            false,
+        ),
+        (
+            serde_json::json!({
+                "type": "invalidProperties", "properties": ["keywords", "mailboxIds"]
+            }),
+            2,
+            0,
+            false,
+        ),
+        (serde_json::json!({"type": "overQuota"}), 2, 0, false),
+    ] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.draft_keywords = Some(serde_json::json!({"$draft": true, "$flagged": true}));
+        transport.import_keyword_limit = Some((limit, refusal.clone()));
+        transport.create_mismatches = Arc::new(std::sync::atomic::AtomicUsize::new(mismatches));
+        let result = draft_send_stamped(&transport, Some(pressed_send())).await;
+        let mut full = mandatory.clone();
+        full["$flagged"] = serde_json::json!(true);
+        let mut expected = vec![full; mismatches + 1];
+        if sent || limit == 1 {
+            expected.push(mandatory.clone());
+        }
+        assert_eq!(result.is_ok(), sent, "{refusal}: {result:?}");
+        assert_eq!(staged_keywords(&transport), expected, "{refusal}");
+        assert_eq!(transport.uploads().len(), 1);
+        if refusal["type"] == "overQuota" {
+            let error = result.unwrap_err();
+            assert!(format!("{error:?}").contains("OverQuota"), "{error:?}");
+        }
+    }
+}
+
+/// A held import asks a server for no more keywords than the send needs once
+/// it has none of the user's to keep, and acceptance then adds the marker.
+#[tokio::test]
+async fn a_held_import_without_the_users_keywords_needs_only_five() {
+    for (keywords, imports) in [
+        (serde_json::json!({"$draft": true, "$seen": true}), 1),
+        (serde_json::json!({"$draft": true, "$flagged": true}), 2),
+    ] {
+        let mut transport = declining_transport();
+        transport.draft_keywords = Some(keywords);
+        transport.import_keyword_limit = Some((5, serde_json::json!({"type": "tooManyKeywords"})));
+        draft_send_declined(&transport, true, Some(pressed_send()))
+            .await
+            .expect("scheduled");
+        let staged = staged_keywords(&transport);
+        assert_eq!(staged.len(), imports);
+        let last = staged.last().unwrap().as_object().unwrap();
+        assert_eq!(last.len(), 5, "{last:?}");
+        assert_eq!(
+            transport.calls("EmailSubmission/set")[imports - 1]["onSuccessUpdateEmail"]["#submit0"],
+            serde_json::json!({"keywords/$bifrost-copy-declined": true})
+        );
+    }
 }
 
 /// Without an instant the stored Email is submitted as it stands: no

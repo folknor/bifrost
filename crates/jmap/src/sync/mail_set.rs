@@ -143,6 +143,20 @@ pub(crate) fn public_keywords(email: &Email) -> Vec<&str> {
     keywords
 }
 
+/// The keywords an Email passes on to the one bifrost writes in its place
+/// (an edited draft, a restamped send): the user's flags and labels, which
+/// an Outlook user expects to stay with the message. A reserved marker
+/// states a fact about the Email it is on and never travels; the writer adds
+/// the markers of the new Email itself. A `sent-for` link carried onto an
+/// edited draft would pass that draft's send off as another draft's.
+pub(crate) fn inherited_keywords(
+    email: &Email,
+) -> impl Iterator<Item = crate::email::keyword::Keyword> {
+    public_keywords(email).into_iter().map(|keyword| {
+        crate::email::keyword::Keyword::parse(keyword).expect("decoded Email keyword")
+    })
+}
+
 /// Refuse a caller flag operation that names a reserved keyword. Shared by
 /// every caller flag door (bulk, versioned bulk and `set_keyword`), so none
 /// of them can forge or strip a marker bifrost's own lifecycle rules read.

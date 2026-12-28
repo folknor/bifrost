@@ -414,19 +414,32 @@ an origination instant sends a staging Email in the draft's place
 1. The draft is downloaded, its `Date` set to the instant and its
    `Message-ID` minted fresh.
 2. The result is imported without `$draft`, in Drafts, with the linkage
-   keyword `$bifrost-sent-for-<sha256 of the draft id>`, and submitted in the
-   same request. The import is guarded by the Email state that proved the
-   draft live, the submission by the EmailSubmission state read before that.
+   keyword `$bifrost-sent-for-<sha256 of the draft id>`, `$seen` and the
+   draft's own keywords (see below), and submitted in the same request. The
+   import is guarded by the Email state that proved the draft live, the
+   submission by the EmailSubmission state read before that.
 3. The draft is retired as in [Declined Sent copy](#declined-sent-copy) once
    the send is accepted, whatever the call asked about a Sent copy, so a draft
    filed elsewhere stays there with its stored Date. With no Drafts role it is
    never destroyed. A retirement that did not finish is reported in
    `SendReceipt::source_draft`.
 4. A declined immediate send then retires the staging Email too. The
-   submission set `$bifrost-copy-declined` on it, which moves the Email state
-   at acceptance and records what the send asked for. While the draft was not
-   retired, the staging Email is the only proof the message went out, so it is
-   kept and reported `StagingOutcome::Deferred`.
+   accepted submission set `$bifrost-copy-declined` on it, which moves the
+   Email state at acceptance and records what the send asked for. While the
+   draft was not retired, the staging Email is the only proof the message went
+   out, so it is kept and reported `StagingOutcome::Deferred`.
+
+An Outlook user expects a flag or category set on a draft to be on the Sent
+copy, and on the draft a cancelled schedule gives back, so the staging Email
+has every keyword of the draft except `$draft` and the
+[reserved ones](#reserved-keywords), as the guarded import found them. A later
+change to a draft that outlived its send does not reach the sent message.
+Unlike a draft sent as stored, the copy is always `$seen`. A message is not
+held up by its flags: when the server refuses an import that inherited
+keywords of the draft over its keywords
+(`tooManyKeywords`, or `invalidProperties` naming only `keywords`) and the
+submission is proven refused with it, the preflight and the import run once
+more without the draft's keywords, and the receipt does not mention the loss.
 
 A DKIM-signed draft, a call with no instant, or a scheduled decline whose
 draft id is too long (see [Held schedules](#held-schedules)) submits the
@@ -551,7 +564,8 @@ returns the same handle, proving it a live, editable draft.
 
 ### Write the replacement
 
-The replacement has the stored keywords and mailboxes, a fresh Message-ID
+The replacement has the stored mailboxes, the stored keywords except the
+[reserved ones](#reserved-keywords), a fresh Message-ID
 (one per call, kept across re-reads: a refused write created nothing and every
 re-read reads the same Email, whose From is immutable) and `receivedAt` set to
 the save time, guarded by `ifInState` of the read state.
@@ -781,7 +795,11 @@ is unconfirmed it may. `SendReceipt::staging` reports both. The draft doors refu
 submission names it, a cancel leaves it an editable draft, and once sent it
 stays in Drafts for the user to remove. A restamped draft's staging Email is
 imported held under its minted Message-ID, with
-`$bifrost-source-<hex of the draft id>` naming the draft it replaced. A draft
+`$bifrost-source-<hex of the draft id>` naming the draft it replaced. One that
+inherits keywords of the draft also starts with `$bifrost-copy-declined`, which
+the acceptance patch removes: applied, it leaves room for a withdrawal marker
+on a server that limits the keywords of one Email. With none inherited the
+patch adds that keyword, as for an immediate send. A draft
 id over 119 octets does not fit in a keyword, and such a draft is held as
 stored, keeping its stored Date.
 
@@ -997,7 +1015,9 @@ server retaining the canceled submission until it can be observed. The
 
 ## Reserved keywords
 
-The `$bifrost-` keyword namespace is reserved. A caller flag write naming it
+The `$bifrost-` keyword namespace is reserved. A marker in it states a fact
+about the Email it is on, so no Email written in another's place inherits one
+(`mail_set::inherited_keywords`). A caller flag write naming it
 (`update_flags` in any `FlagOp` shape, versioned or not, and `set_keyword`,
 matched case-insensitively) is refused `Unsupported` with
 `UnsupportedReason::FlagOperation` before any request. The public flag views

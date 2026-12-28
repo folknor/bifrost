@@ -1944,6 +1944,10 @@ pub(crate) fn draft_send_at(
         // The restamped bytes' blob, uploaded once: `Some(None)` is a draft
         // that goes out as stored (DKIM-signed).
         let mut staged = None;
+        // An Outlook user's message goes out even when the server will not
+        // take its flags: an import refused for its keywords is tried once
+        // more without the draft's own.
+        let mut inherit = true;
         let declined = save_to_sent == Some(false);
         let (
             submission,
@@ -2064,6 +2068,9 @@ pub(crate) fn draft_send_at(
             // whose id does not fit in a keyword goes out as stored.
             let source_name = super::staged_send::source_keyword(&draft_id);
             let held = declined && scheduled.is_some();
+            let inherits = inherit
+                && crate::sync::mail_set::inherited_keywords(&draft)
+                    .any(|keyword| !matches!(keyword.as_str(), DRAFT_KEYWORD | "$seen"));
             if held && source_name.is_none() {
                 staged = Some(None);
             }
@@ -2132,7 +2139,10 @@ pub(crate) fn draft_send_at(
                     .as_ref()
                     .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
                 if restamped.is_some() {
-                    on_success.keyword(&super::staged_send::declined_keyword(), true);
+                    // Set at acceptance, or taken off a held payload that
+                    // was imported with it to reserve room (`staged_send`).
+                    let reserved = held && inherits;
+                    on_success.keyword(&super::staged_send::declined_keyword(), !reserved);
                 } else if held {
                     super::held_send::hold_stored(on_success, &draft_id, drafts);
                 } else {
@@ -2161,16 +2171,19 @@ pub(crate) fn draft_send_at(
                         Some(drafts) => entry.mailbox_ids([drafts.clone()]),
                         None => entry.mailbox_ids(draft.mailbox_ids().into_iter().cloned()),
                     };
-                    let mut keywords = vec![
-                        super::staged_send::staging_keyword(&draft_id),
-                        crate::email::keyword::Keyword::parse("$seen")
-                            .expect("valid standard keyword"),
-                    ];
-                    if held && let Some(drafts) = draft_mailbox.as_ref() {
-                        keywords.extend(super::held_send::hold_keywords(&message_id, drafts));
-                        keywords.extend(source_name.clone());
-                    }
-                    entry.keywords(keywords);
+                    let hold = match (held, draft_mailbox.as_ref(), source_name) {
+                        (true, Some(drafts), Some(source)) => {
+                            Some(super::staged_send::HeldImport {
+                                message_id: &message_id,
+                                drafts,
+                                source,
+                            })
+                        }
+                        _ => None,
+                    };
+                    entry.keywords(super::staged_send::import_keywords(
+                        &draft, &draft_id, inherits, hold,
+                    ));
                     entry.received_at(jiff::Timestamp::now());
                     entry.create_id()
                 };
@@ -2221,10 +2234,15 @@ pub(crate) fn draft_send_at(
                                 Some(result.new_state()),
                             ))
                             .await;
-                        let id = result
-                            .created(create_id)
-                            .ok()
-                            .and_then(|email| email.id().cloned());
+                        let id = match result.created(create_id) {
+                            Ok(email) => email.id().cloned(),
+                            Err(error) => {
+                                if matches!(error, crate::Error::Set(_)) {
+                                    import_failure = Some(error);
+                                }
+                                None
+                            }
+                        };
                         imported = Some((id, state));
                     }
                     Err(error)
@@ -2277,6 +2295,19 @@ pub(crate) fn draft_send_at(
                 Err(error) => {
                     let (error, rejected) =
                         submission_create_error(error, &listed, AccountOperation::DraftSend);
+                    if rejected
+                        && inherits
+                        && import_failure
+                            .as_ref()
+                            .is_some_and(super::staged_send::refused_for_keywords)
+                    {
+                        // Provably nothing was submitted. Not one of the
+                        // attempts that absorb moved states, so it is given
+                        // back; it happens once.
+                        inherit = false;
+                        attempts_left += 1;
+                        continue;
+                    }
                     return Err(if rejected {
                         discard_staging(imported).await;
                         // A refused submission behind a failed import was
