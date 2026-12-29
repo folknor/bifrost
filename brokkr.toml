@@ -2,25 +2,21 @@ project = "bifrost"
 
 [test]
 debug = true
-# This workspace is a set of published library crates and its doc examples are
-# part of the documented API surface. Brokkr leaves doctests off by default
-# because a nextest CI lane cannot run them; bifrost has no such lane, so
-# leaving them off means the examples in ~24 source files are never compiled.
+# Doctests run in the `doctests` entry below, whatever this key says. It stays
+# on because brokkr then refuses a config whose entries are all parallel, so
+# deleting that entry is a load error instead of a silent loss.
 doctests = true
-# Every sweep below runs through this profile so the plain libtest lanes run
-# tests concurrently inside each binary (`brokkr man test-lanes test_threads`).
-# Without it brokkr passes `--test-threads=1` and the whole suite runs one test
-# at a time. Plain lanes were chosen over `parallel` lanes because they keep
-# doctests inline under `doctests = true` (honouring each manifest's `doctest`
-# flag) and keep `brokkr check -p` and forwarded test selectors working;
-# a `doc_only` carrier or a complete profile gives up one of those.
+# Every test sweep is a `parallel` lane: brokkr builds it once, runs its test
+# binaries side by side, and reports every failure in the sweep. A plain lane
+# with `test_threads = 0` is not an alternative: it stops at the first failing
+# binary and hides the rest. reference/brokkr-check.md has the trade-offs.
 # `brokkr test` stays serial whatever this says.
 default_profile = "edit"
 
 # The sweep list must name every `[[check]]` entry: an entry missing here is
 # silently not run. scripts/check_profile_sweeps.py enforces that.
 [test.profiles.edit]
-description = "Every sweep, tests concurrent within each binary"
+description = "Every sweep, test binaries concurrent within each"
 sweeps = [
     "workspace",
     "smtp-dkim",
@@ -33,8 +29,8 @@ sweeps = [
     "no-default",
     "sync-pim-off-and-smtp-tokio",
     "install-shape",
+    "doctests",
 ]
-test_threads = 0
 
 # Declaring any [[check]] entry replaces brokkr's implicit single `--all-features`
 # sweep, so the entries below have to reconstruct that coverage between them. bifrost is a *virtual* workspace (no root package), so `features` is only
@@ -49,23 +45,27 @@ test_threads = 0
 # DKIM and tracing features and the workspace's optional metrics.
 [[check]]
 name = "workspace"
+parallel = { budget = "cores" }
 
 # smtp's DKIM signer is behind an optional feature no workspace member enables,
 # so it is invisible to the baseline sweep above.
 [[check]]
 name = "smtp-dkim"
+parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 features = ["dkim"]
 
 # Exercise tracing on both runtimes, with and without the account API.
 [[check]]
 name = "smtp-tracing"
+parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 features = ["tokio", "tracing"]
 feature_unification = "package"
 
 [[check]]
 name = "smtp-tracing-raw"
+parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 no_default_features = true
 features = ["tokio", "tracing", "test-support"]
@@ -77,12 +77,14 @@ feature_unification = "package"
 # riding sync's.
 [[check]]
 name = "metrics"
+parallel = { budget = "cores" }
 packages = ["bifrost-net-core", "bifrost-net", "bifrost-sync"]
 features = ["bifrost-net-core/metrics", "bifrost-net/metrics", "bifrost-sync/metrics"]
 
 # No workspace member enables the debug helpers on Email and DeliveryStatus.
 [[check]]
 name = "jmap-debug"
+parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 features = ["debug"]
 
@@ -98,6 +100,7 @@ features = ["debug"]
 # zero-feature build is `no-default`'s job.
 [[check]]
 name = "jmap-calendars-off"
+parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 no_default_features = true
 features = ["contacts"]
@@ -107,6 +110,7 @@ feature_unification = "selected"
 # leg above it proves neither PIM family leans on the other's code.
 [[check]]
 name = "jmap-contacts-off"
+parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 no_default_features = true
 features = ["calendars"]
@@ -125,6 +129,7 @@ feature_unification = "selected"
 # resolution.
 [[check]]
 name = "no-default"
+parallel = { budget = "cores" }
 packages = ["bifrost-jmap", "bifrost-smtp", "bifrost-imap"]
 no_default_features = true
 feature_unification = "package"
@@ -141,6 +146,7 @@ feature_unification = "package"
 # `tokio` would also reach jmap's implicit `tokio` feature.
 [[check]]
 name = "sync-pim-off-and-smtp-tokio"
+parallel = { budget = "cores" }
 packages = ["bifrost-jmap", "bifrost-smtp"]
 no_default_features = true
 features = ["bifrost-jmap/sync", "bifrost-smtp/tokio"]
@@ -155,6 +161,7 @@ feature_unification = "package"
 # it. Keep this list in step with the workspace's published members.
 [[check]]
 name = "install-shape"
+parallel = { budget = "cores" }
 packages = [
     "bifrost-types",
     "bifrost-types-macros",
@@ -174,9 +181,16 @@ packages = [
 ]
 feature_unification = "package"
 
-# The default profile's `sweeps` list is what `brokkr check` runs, so an entry
-# missing from it is silently skipped. Read-only, so it runs in the background
-# stage rather than in series ahead of clippy.
+# A parallel lane runs no doctests, so they get an entry of their own.
+# `cargo test --doc` ignores a manifest's `doctest = false`, so this names only
+# the crates whose examples are meant to run: dav-core, for the compile-fail
+# example that pins DavDispatch's private transport, and imap, whose manifest
+# turns doctests on. Add a crate here when it gains a runnable example.
+[[check]]
+name = "doctests"
+packages = ["bifrost-dav-core", "bifrost-imap"]
+doc_only = true
+
 # bifrost-smtp (every feature) and bifrost-imap (no default features) must not
 # reach the straumr HTTP, proxy or WebSocket crates over normal edges: that
 # HTTP stack is bifrost-net's, and the account plumbing they share with it
@@ -187,8 +201,14 @@ command = "python3 scripts/check_http_free.py"
 expect = "http-free ok"
 stage = "background"
 
+# The default profile's `sweeps` list is what `brokkr check` runs, so an entry
+# missing from it is silently skipped. This reads only brokkr.toml, so
+# `brokkr check --script profile-sweeps` need not wait for the brokkr lock.
+# http-free keeps the lock: it runs `cargo tree`, which reads the registry cache
+# and Cargo.lock.
 [[script_check]]
 name = "profile-sweeps"
 command = "python3 scripts/check_profile_sweeps.py"
 expect = "profile sweeps ok"
 stage = "background"
+needs_lock = false

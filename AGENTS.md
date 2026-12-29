@@ -79,9 +79,10 @@ restatement, including this one.
 `brokkr.toml` declares these `[[check]]` sweeps. `[test] default_profile =
 "edit"` lists every one of them, and that profile is what `brokkr check` and
 `brokkr test` run; a `[[script_check]]` fails the check if an entry is missing
-from it. The profile also runs tests concurrently inside each test binary
-(`test_threads = 0`); `brokkr test` stays serial. Why the check is shaped this
-way, and what keeps it fast, is `reference/brokkr-check.md`.
+from it. Each test sweep is a `parallel` lane, which runs its test binaries side
+by side and reports every failure in the sweep; `brokkr test` stays serial. Why
+the check is shaped this way, and what keeps it fast, is
+`reference/brokkr-check.md`.
 
 - `workspace` - every member, default features. Cargo unification across the
   workspace selection donates the non-default features in-workspace consumers
@@ -125,6 +126,9 @@ way, and what keeps it fast, is `reference/brokkr-check.md`.
   warm cost was measured small enough to keep in the gate, and it roughly
   doubles the test count because each crate's suite runs again under its own
   resolution.
+- `doctests` - `cargo test --doc` for the crates with doc examples meant to
+  run, because a parallel lane runs none. Add a crate to its `packages` when
+  that crate gains a runnable example.
 
 Declaring `[[check]]` entries replaced brokkr's implicit single `--all-features`
 sweep, so these sweeps are the coverage, not an addition to it. A new optional
@@ -143,7 +147,7 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
 
 - `brokkr check` - the full pipeline, in order: gremlins, header, textlint,
   manifest, script_check, dependency_rules, publish_cycle, clippy, tests.
-  Each phase short-circuits the next. Doctests run too (`[test] doctests = true`).
+  Each phase short-circuits the next. Doctests run in the `doctests` sweep.
 - Every check first rewrites banned Unicode that has a built-in replacement, in
   place, so a check can edit files. The `[gremlins]` table in `brokkr.toml` is
   the only opt-out.
@@ -163,7 +167,9 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
   `brokkr check` is faster than 2-3 `-p` runs.
 - `brokkr check -- --test <file>` - forward args to `cargo test`. The leading
   `--` is required, and args after a *second* `--` go to libtest
-  (`brokkr check -- -- --ignored`).
+  (`brokkr check -- -- --ignored`). The `doctests` sweep refuses a target
+  selector such as `--test`, so add `-p <crate>` for a crate that sweep does
+  not name, or use `brokkr test`.
 - `--timings` - after the check, list every test that ran by descending wall
   time. `--json` appends one machine-readable summary line.
 - A `cargo test` that succeeds having run zero tests fails the phase, so a

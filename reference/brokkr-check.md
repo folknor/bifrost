@@ -9,7 +9,8 @@ and their coverage live in `AGENTS.md`; `brokkr man sweeps` and
 ## Measurements
 
 Warm runs on one host (`plantasjen`), recorded from `brokkr check-history`
-and `brokkr check --timings` on 2026-12-03:
+and `brokkr check --timings` on 2026-12-03, before and after the fixes under
+"Where the time went". Both columns used plain lanes:
 
 | Metric | Before | After |
 |---|---|---|
@@ -19,7 +20,11 @@ and `brokkr check --timings` on 2026-12-03:
 | Test executions | 22603 | 22603 |
 | Slowest test | 5.002s | 0.88s |
 
-The warm check is almost entirely the test phase. Compilation only matters
+Moving from plain to parallel lanes was measured on the same host on
+2026-12-29, one warm run each: the test phase went from 23.9s to 14.4s and the
+whole check from 28.3s to 26.7s.
+
+The warm check is mostly the test phase. Compilation only matters
 after an edit, and this workspace has no build scripts (`build.rs`), so
 nothing rebuilds on a no-edit run.
 
@@ -49,21 +54,28 @@ lane with `--test-threads=1`, so all 22603 test executions ran one at a time.
 ## The configuration
 
 `[test] default_profile = "edit"` in `brokkr.toml` names every `[[check]]`
-entry and sets `test_threads = 0`, so tests run concurrently inside each
-test binary. Binaries within a sweep, and sweeps themselves, still run one
-after another.
+entry. Each test sweep sets `parallel = { budget = "cores" }`: brokkr builds the
+sweep once and runs its test binaries side by side, with at most one test in
+flight per physical core. Sweeps still run one after another.
 
-`parallel` lanes, which also run binaries concurrently, are not used. A
-`parallel` lane has no doctest pass of its own. Pairing it with a `doc_only`
-entry runs `cargo test --doc`, which overrides a manifest's `doctest = false`
-and makes brokkr refuse forwarded target selectors such as
-`brokkr check -p bifrost-net -- --test auth_single_flight`. A
-`certifies = "complete"` default profile derives exact doctest carriers but
-refuses `-p` and forwarded test arguments. Plain lanes keep doctests inline
-under `[test] doctests = true`, honouring each manifest, and keep both
-commands working. Revisit this if the serial tail across binaries becomes
-the dominant cost by measuring each sweep's wall time against its slowest
-binary.
+The parallel lane was chosen for its failure report. It runs every binary in
+the sweep and lists every failed test. A plain lane with `test_threads = 0`
+stops at the first failing binary, so a red run hides the failures behind it
+and each fix costs another run. A plain lane with `test_threads` unset reports
+every failure too, but runs one test at a time. On either lane a failing sweep
+still ends the run before later sweeps test.
+
+A parallel lane runs no doctests, so the `doctests` entry (`doc_only = true`)
+runs them. `cargo test --doc` ignores a manifest's `doctest = false`, so the
+entry names only the crates whose examples are meant to run. Add a crate to it
+when that crate gains a runnable example. `[test] doctests = true` stays set
+because brokkr then refuses a config in which every entry is parallel.
+
+A `doc_only` entry refuses forwarded target selectors, so
+`brokkr check -p <crate> -- --test <file>` fails for the crates the `doctests`
+entry names, and so does the unscoped form. Use `brokkr test -p <crate> <NAME>`
+there. Scoped to any other crate, the selector works, because `-p` leaves the
+`doctests` entry out.
 
 Entries that select different packages with each package's own features fold
 into one `feature_unification = "package"` entry (`no-default` and
@@ -95,10 +107,11 @@ Follow these rules when adding tests, sweeps, or scripts to the workspace:
   `std::thread::sleep`, not a production timeout). Check the slowest-tests
   list in `--timings`: a test near a whole number of seconds is the
   signature.
-- **Make every test safe to run concurrently in its binary.** Because
-  `test_threads = 0`, any test that mutates process-global state (a
+- **Make every test safe to run beside any other.** Tests in one binary
+  share a process, so any test that mutates process-global state (a
   registry, a shared `Net` resource, or a meter) uses keys no other test
-  uses. A test that needs concurrent tasks to meet in a window uses a paused
+  uses. Binaries run side by side, so no test may rely on a fixed path or
+  other machine-wide state. A test that needs concurrent tasks to meet in a window uses a paused
   clock instead of a real sleep: `crates/net/tests/auth_single_flight.rs`
   uses `start_paused = true` instead of a 50 ms wall-clock window.
 - **Keep the default profile's sweep list complete.** An entry missing from
@@ -107,7 +120,10 @@ Follow these rules when adding tests, sweeps, or scripts to the workspace:
   unless `sweeps` equals the `[[check]]` names in order.
 - **Run read-only script checks in the background stage.** Setting
   `stage = "background"` keeps script checks (`http-free` and
-  `profile-sweeps`) from running in series ahead of clippy.
+  `profile-sweeps`) from running in series ahead of clippy. An entry that
+  reads only project files also sets `needs_lock = false`, so
+  `brokkr check --script NAME` answers without waiting for the brokkr lock.
+  `http-free` does not: it runs `cargo tree`, which reads more than that.
 - **Never emit per-commit or per-run values from a build script.**
   `cargo:rustc-env` reaches every target of its package and recompiles that
   package and everything downstream on every check. The workspace has no
