@@ -52,7 +52,8 @@ re-exports those modules under the same paths (`bifrost_net::auth`,
 The split keeps `bifrost-smtp` and `bifrost-imap`, which have their own
 TCP/TLS stacks, off the HTTP, proxy and WebSocket crates. IMAP
 reaches `bifrost-net` only through its optional `dav` feature for composed
-CardDAV and CalDAV. `scripts/check_http_free.py` enforces it.
+CardDAV and CalDAV. The `http-free` dependency rules in
+`brokkr.toml` enforce it.
 
 ## Timeout limit
 

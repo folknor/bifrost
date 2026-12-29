@@ -191,21 +191,118 @@ name = "doctests"
 packages = ["bifrost-dav-core", "bifrost-imap"]
 doc_only = true
 
-# bifrost-smtp (every feature) and bifrost-imap (no default features) must not
-# reach the straumr HTTP, proxy or WebSocket crates over normal edges: that
-# HTTP stack is bifrost-net's, and the account plumbing they share with it
-# lives in bifrost-net-core for exactly this reason.
-[[script_check]]
+# The socket-protocol crates and the sync engine must not compile an HTTP stack:
+# that is bifrost-net's, and the account plumbing they share with it lives in
+# bifrost-net-core for exactly this reason. The rules below follow normal
+# dependencies transitively through these shapes. Each crate is resolved alone,
+# so no sibling donates a feature, and with every feature on, except that imap
+# leaves out `dav`, which is HTTP by design. List a new feature of these crates
+# here. `when = "off"` means the shapes are never linted, only resolved, and the
+# Windows and macOS ones cover dependencies that only those targets have.
+[[lint_sweep]]
 name = "http-free"
-command = "python3 scripts/check_http_free.py"
-expect = "http-free ok"
-stage = "background"
+when = "off"
+packages = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+no_default_features = true
+features = [
+    "bifrost-net-core/metrics",
+    "bifrost-smtp/account-error",
+    "bifrost-smtp/dkim",
+    "bifrost-smtp/test-support",
+    "bifrost-smtp/tokio",
+    "bifrost-smtp/tracing",
+    "bifrost-sync/metrics",
+]
+feature_unification = "package"
+
+[[lint_sweep]]
+name = "http-free-windows"
+when = "off"
+packages = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+no_default_features = true
+features = [
+    "bifrost-net-core/metrics",
+    "bifrost-smtp/account-error",
+    "bifrost-smtp/dkim",
+    "bifrost-smtp/test-support",
+    "bifrost-smtp/tokio",
+    "bifrost-smtp/tracing",
+    "bifrost-sync/metrics",
+]
+feature_unification = "package"
+target = "x86_64-pc-windows-msvc"
+
+[[lint_sweep]]
+name = "http-free-macos"
+when = "off"
+packages = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+no_default_features = true
+features = [
+    "bifrost-net-core/metrics",
+    "bifrost-smtp/account-error",
+    "bifrost-smtp/dkim",
+    "bifrost-smtp/test-support",
+    "bifrost-smtp/tokio",
+    "bifrost-smtp/tracing",
+    "bifrost-sync/metrics",
+]
+feature_unification = "package"
+target = "aarch64-apple-darwin"
+
+[[dependency_rule]]
+name = "http-free"
+sweep = "http-free"
+from = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+forbid = [
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-ws",
+    "reqwest",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "tokio-websockets",
+]
+kinds = ["normal"]
+
+[[dependency_rule]]
+name = "http-free-windows"
+sweep = "http-free-windows"
+from = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+forbid = [
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-ws",
+    "reqwest",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "tokio-websockets",
+]
+kinds = ["normal"]
+
+[[dependency_rule]]
+name = "http-free-macos"
+sweep = "http-free-macos"
+from = ["bifrost-net-core", "bifrost-smtp", "bifrost-imap", "bifrost-sync"]
+forbid = [
+    "straumr-http",
+    "straumr-http-core",
+    "straumr-proxy",
+    "straumr-ws",
+    "reqwest",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "tokio-websockets",
+]
+kinds = ["normal"]
 
 # The default profile's `sweeps` list is what `brokkr check` runs, so an entry
 # missing from it is silently skipped. This reads only brokkr.toml, so
 # `brokkr check --script profile-sweeps` need not wait for the brokkr lock.
-# http-free keeps the lock: it runs `cargo tree`, which reads the registry cache
-# and Cargo.lock.
 [[script_check]]
 name = "profile-sweeps"
 command = "python3 scripts/check_profile_sweeps.py"

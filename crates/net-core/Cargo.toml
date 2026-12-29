@@ -22,7 +22,7 @@ metrics = ["dep:metrics"]
 # Only straumr-tls and what it builds on belongs here. Both bifrost-smtp and
 # bifrost-imap (without its `dav` feature) depend on this crate and must not
 # compile an HTTP stack. `http` supplies only the status and header vocabulary
-# the transport error carries. scripts/check_http_free.py enforces it.
+# the transport error carries. The http-free rules in brokkr.toml enforce it.
 [dependencies]
 bifrost-sasl = { workspace = true }
 bifrost-types = { workspace = true }

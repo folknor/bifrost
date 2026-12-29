@@ -119,11 +119,10 @@ Follow these rules when adding tests, sweeps, or scripts to the workspace:
   `[[script_check]]` (`scripts/check_profile_sweeps.py`) fails `brokkr check`
   unless `sweeps` equals the `[[check]]` names in order.
 - **Run read-only script checks in the background stage.** Setting
-  `stage = "background"` keeps script checks (`http-free` and
-  `profile-sweeps`) from running in series ahead of clippy. An entry that
+  `stage = "background"` keeps a script check
+  (`profile-sweeps`) from running in series ahead of clippy. An entry that
   reads only project files also sets `needs_lock = false`, so
   `brokkr check --script NAME` answers without waiting for the brokkr lock.
-  `http-free` does not: it runs `cargo tree`, which reads more than that.
 - **Never emit per-commit or per-run values from a build script.**
   `cargo:rustc-env` reaches every target of its package and recompiles that
   package and everything downstream on every check. The workspace has no

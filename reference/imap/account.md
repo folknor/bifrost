@@ -341,7 +341,7 @@ Composition is the default `dav` feature, which alone brings `bifrost-net`,
 `bifrost-caldav` and `bifrost-carddav` (and so `straumr-http`) into the
 graph. Without it the config has no `carddav` or `caldav` fields, the factory
 has no `with_net`, and the crate compiles no HTTP stack;
-`scripts/check_http_free.py` enforces that and the `no-default` sweep builds
+the `http-free` dependency rules in `brokkr.toml` enforce that and the `no-default` sweep builds
 it. Credentials, token sources, budgets, meters and `MeteredStream` come from
 `bifrost-net-core` in both builds. Composed DAV opens clone the factory's
 selected Net, never building a transport per open, so the HTTP pool, host

@@ -19,7 +19,7 @@ Crates present:
 - `crates/smtp/` -> `bifrost-smtp` - SMTP and LMTP client. Lettre-derived. TLS through straumr-tls only.
 - `crates/mime/` -> `bifrost-mime` - RFC 5322 / MIME: tolerant inbound parser, header decoding, body selection, address-list parsing and the outbound renderer the account crates compose through. Depends on bifrost-types.
 - `crates/net/` -> `bifrost-net` - shared HTTP transport for the HTTP protocol crates, on straumr-http and straumr-proxy.
-- `crates/net-core/` -> `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, the shared TLS connector over straumr-tls, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; `scripts/check_http_free.py` keeps them off the straumr HTTP, proxy and WebSocket crates.
+- `crates/net-core/` -> `bifrost-net-core` - account plumbing every protocol shares, with no HTTP stack: credentials, token sources, the shared TLS connector over straumr-tls, bandwidth budget and meter, the transport error and its `AccountError` projection. SMTP and IMAP depend on it instead of net; the `http-free` dependency rules in `brokkr.toml` keep them off the straumr HTTP, proxy and WebSocket crates.
 - `crates/sasl/` -> `bifrost-sasl` - published shared SASL clients, zeroizing `Secret` credential storage and policy layer (SCRAM, CRAM-MD5 and OAuth).
 
 All crates are pre-1.0, API stabilization phase.
@@ -154,9 +154,10 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
 - A tree holding **only markdown edits** still gets the full run: brokkr's
   markdown-only shortcut does not apply to a project that sets
   `[test] default_profile`, as this one does.
-- Script checks see a read-only file system. `scripts/check_http_free.py` runs
-  `cargo tree`, which works there as long as cargo has nothing to download and
-  no `Cargo.lock` to update.
+- Script checks see a read-only file system. Do not run cargo from one: it
+  fails when it has to update the registry index or `Cargo.lock`. A rule about
+  which crates may depend on which is a `[[dependency_rule]]`, with `sweep` set
+  to judge a resolved graph transitively.
 - Output is never capped or scoped: every diagnostic prints, every time.
   Errors in files with unstaged changes are listed first.
 - `--gate` exists but needs a `[test] gate_profile` in `brokkr.toml`, which
