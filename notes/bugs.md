@@ -754,8 +754,10 @@ Emails.
 
 The harm is a lost, unsent draft shown as sent. It takes all of these: a copy
 that keeps its keywords, a pending or final submission in B naming that very
-copy, and a draft in B with the id of the draft in A. A copy or a migrated
-mailbox alone does nothing, because submissions do not come along. bifrost
+copy, and a draft in B with the id of the draft in A. A copy to another account
+of the same server does nothing on its own, because submissions do not come
+along and the accepted marker (`$bifrost-accepted-`) names the account. A
+mailbox moved to another server needs no submission; that is BUG-1295. bifrost
 copies no Email between accounts and `draft_send` refuses the copy, which has no
 `$draft`, so another client must submit it again as it is. Stalwart counts ids
 per account from a low number, so equal ids are possible there, but its Email
@@ -931,3 +933,57 @@ message in Sent. It was never sent and looks sent, and the cancel had reported
 `Restored`. The send door reads the implicit answer but not whether its
 submission was cancelled meanwhile. It takes a server that lets another client's
 requests in between the two steps, and a whole cancel within that moment.
+
+## BUG-1295 - After a move to another JMAP server, an old sent message can delete an unsent draft
+
+**Reported by:** the work on JMAP sends the server no longer lists (cold
+review), widened by the accounting. Read from code.
+
+`draft_check` (`crates/jmap/src/sync/pim/staged_send.rs`) hashes the native
+account id and the draft id, and nothing about the server. It is what binds
+`$bifrost-accepted-` and `$bifrost-source-` to a draft. Every restamped
+`draft_send` that keeps its Sent copy leaves the message in Sent with
+`$bifrost-sent-for-` and the accepted marker, for good. When the mailbox is
+copied to another server with its keywords, those messages come along. If the
+account has the same id there and a new draft gets the id of a draft sent on the
+old server, `judge` reads the old message as the accepted send of the new draft
+(`Fate::Accepted`; no submission is needed). `draft_send` then destroys the new
+draft without sending it and answers with a receipt that names the old message.
+`draft_update` refuses the draft as already sent.
+
+The harm is a lost message that looks sent. It takes a move between two JMAP
+servers with short ids given out in order, a copy tool and a target that keep
+the `$bifrost-` keywords, the same account id, and equal draft ids. Stalwart
+counts accounts, threads and messages with numbers, and its Email id joins a
+thread number and a message number that must both match. One such match is
+unlikely, but every message sent before the move adds a candidate and every
+draft after it can hit one, until the new numbers pass the old ones. How often
+that happens was not worked out, nor whether a given copy tool keeps the
+keywords.
+
+A fix could add something of the draft itself to the hash, such as its `blobId`,
+which RFC 8621 makes immutable, or refuse a staging Email whose `receivedAt` is
+older than the draft. Neither `$bifrost-accepted-` nor `$bifrost-source-` was in
+v0.2.0, so before the next release their form can change without a reader for the
+old one. BUG-1277 is the same gap in `$bifrost-sent-for-`.
+
+## BUG-1296 - Abandoning a held JMAP message lets a queued replay send its draft
+
+**Reported by:** the work on JMAP sends the server no longer lists (spar
+finding). Read from code.
+
+`abandon` (`crates/jmap/src/sync/pim/schedule_claim.rs`) turns a held staging
+Email no live submission names into an ordinary draft. It strips every keyword
+that ties it to the draft it was sent in place of, and leaves that draft. If the
+send's answer was lost on one device and the user takes the message back on
+another before the first device's outbox replays, the replay finds no staging
+Email and sends the draft. The user was warned that sending the message again
+may deliver it twice, but this send is automatic, and it also goes out when the
+user took the message back in order not to send it, or to change it first.
+
+It takes a lost answer, a send without a Sent copy, a submission that is
+canceled or no longer listed, and a second device used before the first one is
+back. The draft is left because "nothing proves that this Email was submitted"
+(`reference/jmap/send.md`, "Abandoning a claim"). The accepted marker does prove
+that now, so where it is present and `source_of` proves the draft, the door could
+retire the draft first, as a cancel does.

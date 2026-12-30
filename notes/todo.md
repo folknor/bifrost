@@ -279,7 +279,10 @@ by the yardstick, then build.
   after which the app closes before the settlement pass and stays closed for
   more than three days: Stalwart 0.15.5 and 0.16.27 no longer list the
   submission then, and the sent message stays in Drafts. An unanswered
-  replacement create is the other. The public flags hide the `$bifrost-` keywords and
+  replacement create is another. So is a send without a Sent copy whose answer
+  was lost and which the user then cancels in another client: the hold names no
+  submission, so the sweep does not return the message, although it never went
+  out. The public flags hide the `$bifrost-` keywords and
   `scheduled_sends_list` returns pending submissions alone. An app can offer the
   release only once the user runs into the message, and one that another client
   moved out of Drafts is hard to find. The sweep
@@ -354,6 +357,13 @@ Narrow edge cases, audits with no known defect, and design work.
   (`crates/types/src/compose.rs`). It sends a restamped copy, except for a
   DKIM-signed draft or one whose schedule cannot name it, as
   `Account::draft_send` documents.
+
+- **JMAP draft doors on an account without Submission ignore staging Emails.**
+  `settle_stagings` (`crates/jmap/src/sync/pim/staged_send.rs`) returns at once
+  there, so `draft_update` edits a draft whose staging Email records in its
+  accepted marker that the message was sent. The marker can be read without
+  submissions. It takes an account that lost its Submission capability between
+  the send and the edit, and a draft that could not be retired.
 
 - **Stale citation in the CardDAV reference.** `reference/carddav.md` "Contact
   doors" names `partition_hydrated_vcards` as what sends an unreadable card to
