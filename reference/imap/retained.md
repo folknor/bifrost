@@ -101,7 +101,8 @@ FETCH data. A listed UID whose row lacks FLAGS or never comes (an
 unattributable row, or an expunge between the two commands) is owed: it gets
 the inventory obligation and stays in the baseline as undelivered, never
 certified absent. The cursor records the canonical flag set (sorted, without
-`\Recent`) of every UID delivered.
+`\Recent` and [bifrost's markers](mail.md#bifrosts-markers-and-flag-replacement))
+of every UID delivered.
 
 A retained walk does not yield its session to queued opens: giving up the
 selection would invalidate the ids it minted. It sends while holding its

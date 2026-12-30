@@ -143,10 +143,11 @@ fn view_from_digit(digit: &str) -> Option<WireView> {
 /// The canonical flag set a Held baseline compares: ASCII-lowercased (flags
 /// and keywords are case-insensitive, RFC 9051 Section 2.3.2), sorted,
 /// deduplicated, without `\Recent` (a session property that a read-write
-/// selection clears, not a message change).
+/// selection clears, not a message change) and without bifrost's markers.
 pub(crate) fn canonical_flags(flags: &[crate::types::Flag]) -> Vec<String> {
     let mut out: Vec<String> = flags
         .iter()
+        .filter(|flag| !flag.is_bifrost_marker())
         .map(crate::types::Flag::as_imap_str)
         .filter(|flag| !flag.eq_ignore_ascii_case("\\Recent"))
         .map(str::to_ascii_lowercase)

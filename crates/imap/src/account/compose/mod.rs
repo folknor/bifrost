@@ -637,13 +637,12 @@ pub(super) async fn append_to_sent_or_fallback(
 fn inherited_flags(draft: Vec<Flag>) -> Vec<Flag> {
     let mut inherited: Vec<Flag> = Vec::new();
     for flag in draft {
-        let reserved = draft_markers::is_reserved_keyword(flag.as_imap_str());
         let writable = matches!(
             crate::types::flag::StoreFlag::from_observed(&flag),
             Ok(Some(_))
         );
         if writable
-            && !reserved
+            && !flag.is_bifrost_marker()
             && !matches!(flag, Flag::Draft | Flag::Deleted | Flag::Seen)
             && !inherited.contains(&flag)
         {

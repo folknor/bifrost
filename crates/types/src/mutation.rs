@@ -407,7 +407,8 @@ pub enum FlagOp {
     Remove(crate::FlagSet),
     /// Replace existing flags with the carried set wholesale
     /// (IMAP `FLAGS`). Not directly expressible on Gmail; the
-    /// Account impl translates via add+remove.
+    /// Account impl translates via add+remove. bifrost's own `$bifrost-`
+    /// keywords are not the caller's flags and stay on the message.
     Set(crate::FlagSet),
     /// Both add and remove in one wire operation
     /// (IMAP `+FLAGS` then `-FLAGS` is two STOREs; Gmail

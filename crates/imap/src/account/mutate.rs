@@ -3,7 +3,6 @@ use super::error::{
     concurrency_conflict_error, invalid_move_destination_error, store_failed_error,
     uidvalidity_changed_error,
 };
-use bifrost_types::FlagSet;
 use bifrost_types::{
     Application, ErrorScope, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets,
     TargetRef, TargetRole,
@@ -28,6 +27,11 @@ use crate::types::{Flag, MailboxName, ResponseCode, StoreOperation};
 use super::targets::{TargetBatch, Verdict};
 use super::{DecodedObjectId, ImapAccount, UidSet, batch, decode_object_id};
 
+mod flag_plan;
+
+use flag_plan::StorePlan;
+pub(super) use flag_plan::marker_refusal;
+
 // IMAP has no request token that a server can use to deduplicate these
 // commands. Uncertain outcomes are reconciled through the per-UID result
 // lanes and the engine's read-back guard.
@@ -37,7 +41,7 @@ pub(crate) fn bulk_set_flags(
     stop: BulkStop,
     op: FlagOp,
 ) -> BulkMutationStream {
-    if let Err(error) = op.validate_for_account(Protocol::Imap) {
+    if let Err(error) = flag_plan::admit(&op) {
         return Box::pin(futures::stream::once(async move {
             SyncEvent::Terminated(error)
         }));
@@ -71,7 +75,7 @@ pub(crate) fn bulk_set_flags_if_version(
     // The flag operation is one per call, so an invalid one is a fault of the
     // whole request, terminated before any target exactly as the unversioned
     // door does; only the per-target version admission below is per item.
-    if let Err(error) = op.validate_for_account(Protocol::Imap) {
+    if let Err(error) = flag_plan::admit(&op) {
         return Box::pin(futures::stream::once(async move {
             SyncEvent::Terminated(error)
         }));
@@ -80,7 +84,7 @@ pub(crate) fn bulk_set_flags_if_version(
     let concurrency = account.capabilities.mutation.concurrency;
     // Every target, guarded or not, feeds one worker, so a window opens each
     // folder once and sends one `UID STORE (UNCHANGEDSINCE m)` per distinct
-    // caller MODSEQ `m`. A guard is never widened to cover several values:
+    // caller MODSEQ `m` (a replacement splits further, see `flag_plan`). A guard is never widened to cover several values:
     // one command carries one value, and the max of a group would admit a
     // member that moved after the caller read it, while the min would
     // conflict members that did not. Each submission keeps its own value.
@@ -540,13 +544,19 @@ impl BulkOutput {
         self.outcomes(std::mem::take(items), 0)
     }
 
-    fn stopped(&mut self, ids: impl IntoIterator<Item = DecodedObjectId>) {
+    fn stopped(&mut self, ids: impl IntoIterator<Item = DecodedObjectId>, bytes_in: u64) {
         self.publish(
             ids.into_iter()
                 .map(|id| BulkMutationOutcome::StoppedBeforeDispatch(id.id))
                 .collect(),
-            0,
+            bytes_in,
         );
+    }
+
+    /// The wire bytes read since the last batch that was charged for them.
+    fn metered(&mut self, conn: &super::PooledConn) -> u64 {
+        let current = conn.connection().bytes_in();
+        current.saturating_sub(std::mem::replace(&mut self.wire_bytes, current))
     }
 
     fn finish(&self) {
@@ -567,7 +577,7 @@ async fn flush_mutation_groups(
                 if output.tx.is_closed() {
                     return Err(());
                 }
-                output.stopped(ids.into_iter().map(|(id, _)| id));
+                output.stopped(ids.into_iter().map(|(id, _)| id), 0);
                 continue;
             }
             match run_folder_mutation_with(
@@ -628,7 +638,20 @@ impl MutationOutput<'_> {
 
     fn stopped(&mut self, ids: impl IntoIterator<Item = DecodedObjectId>) {
         if let Self::Bulk(output) = self {
-            output.stopped(ids);
+            output.stopped(ids, 0);
+        }
+    }
+
+    /// `stopped` once the folder is open: the preparation's bytes are charged
+    /// to the first batch that follows it, and a stop can make this that batch.
+    fn stopped_on(
+        &mut self,
+        ids: impl IntoIterator<Item = DecodedObjectId>,
+        conn: &super::PooledConn,
+    ) {
+        if let Self::Bulk(output) = self {
+            let bytes_in = output.metered(conn);
+            output.stopped(ids, bytes_in);
         }
     }
 
@@ -674,10 +697,7 @@ impl MutationOutput<'_> {
         conn: &super::PooledConn,
     ) {
         let bytes_in = match self {
-            Self::Bulk(output) if !items.is_empty() => {
-                let current = conn.connection().bytes_in();
-                current.saturating_sub(std::mem::replace(&mut output.wire_bytes, current))
-            }
+            Self::Bulk(output) if !items.is_empty() => output.metered(conn),
             _ => 0,
         };
         self.outcomes(results, items, bytes_in);
@@ -971,20 +991,14 @@ async fn run_folder_mutation_with(
     output.start_meter(previous_bytes_in);
     output.wire_outcomes(&mut results, stale_results, &conn);
     if let MutationKind::Flags(op) = kind {
-        let mut unguarded = Vec::new();
-        let mut caller_groups: Vec<(crate::types::ModSeq, Vec<DecodedObjectId>)> = Vec::new();
+        let mut admitted = Vec::new();
         let mut refused = Vec::new();
         for (id, guard) in valid {
-            match guard {
-                None => unguarded.push(id),
-                // A NOMODSEQ mailbox cannot test a caller's MODSEQ at all.
-                Some(_) if !has_modseq => refused.push(id),
-                Some(modseq) => {
-                    match caller_groups.iter_mut().find(|(value, _)| *value == modseq) {
-                        Some((_, ids)) => ids.push(id),
-                        None => caller_groups.push((modseq, vec![id])),
-                    }
-                }
+            // A NOMODSEQ mailbox cannot test a caller's MODSEQ at all.
+            if guard.is_some() && !has_modseq {
+                refused.push(id);
+            } else {
+                admitted.push((id, guard));
             }
         }
         output.wire_outcomes(
@@ -995,22 +1009,37 @@ async fn run_folder_mutation_with(
             ),
             &conn,
         );
-        // Cache guards and caller guards never share a group: a caller guard
-        // must never be advanced from a push, SELECT or read cache, and the
-        // cache's opportunistic guard is not the caller's guarantee.
-        let mut groups: Vec<FlagGroup> = partition_by_modseq(&walk, uidvalidity, unguarded)
-            .into_iter()
-            .map(|(guard, ids)| FlagGroup {
-                unchanged_since: guard,
-                caller_guard: false,
-                ids,
-            })
-            .collect();
-        groups.extend(caller_groups.into_iter().map(|(modseq, ids)| FlagGroup {
-            unchanged_since: Some(modseq),
-            caller_guard: true,
-            ids,
-        }));
+        let groups = match op {
+            FlagOp::Set(flags) => {
+                flag_plan::ReplacementScope {
+                    account,
+                    conn: &conn,
+                    walk: &walk,
+                    uidvalidity,
+                    has_modseq,
+                    operation,
+                }
+                .plan(
+                    &flag_plan::wire_flags(flags),
+                    admitted,
+                    &mut output,
+                    &mut results,
+                )
+                .await
+            }
+            op => match StorePlan::for_named_flags(op) {
+                Some(plan) => named_flag_groups(&walk, uidvalidity, admitted, &plan),
+                // `FlagOp` is published and `#[non_exhaustive]`: a variant
+                // added upstream that this crate has not learned, not a
+                // server gap.
+                None => {
+                    let ids = admitted.into_iter().map(|(id, _)| id).collect();
+                    let error = AccountError::unsupported(operation, Protocol::Imap);
+                    output.wire_outcomes(&mut results, failed_all(ids, error), &conn);
+                    Vec::new()
+                }
+            },
+        };
         results.extend(
             run_flag_mutation_groups(
                 account,
@@ -1018,7 +1047,6 @@ async fn run_folder_mutation_with(
                 &walk,
                 uidvalidity,
                 groups,
-                op,
                 operation,
                 &mut output,
             )
@@ -1051,7 +1079,7 @@ async fn run_folder_mutation_with(
         return Ok(results);
     }
     if !output.ready().await {
-        output.stopped(valid);
+        output.stopped_on(valid, &conn);
         return Ok(results);
     }
     let fence = output.fence(account);
@@ -1103,7 +1131,7 @@ async fn run_folder_mutation_with(
     })
     .await;
     if fence.is_some_and(|fence| fence.rejected()) {
-        output.stopped(target_batch.into_ids());
+        output.stopped_on(target_batch.into_ids(), &conn);
         return Ok(results);
     }
 
@@ -1236,7 +1264,7 @@ async fn run_destroy_mutation_groups(
     let mut results = Vec::new();
     for (unchanged_since, ids) in partition_by_modseq(walk, uidvalidity, ids) {
         if !output.ready().await {
-            output.stopped(ids);
+            output.stopped_on(ids, conn);
             continue;
         }
         let items = run_destroy_mutation_group(
@@ -1292,7 +1320,7 @@ async fn run_destroy_mutation_group(
     )
     .await;
     if fence.is_some_and(|fence| fence.rejected()) {
-        output.stopped(target_batch.into_ids());
+        output.stopped_on(target_batch.into_ids(), conn);
         return Vec::new();
     }
     let observer = account.observer(folder, conn.connection());
@@ -1392,7 +1420,47 @@ async fn run_destroy_mutation_group(
 struct FlagGroup {
     unchanged_since: Option<crate::types::ModSeq>,
     caller_guard: bool,
+    plan: StorePlan,
     ids: Vec<DecodedObjectId>,
+}
+
+/// Group the targets of one plan by guard. Cache guards and caller guards
+/// never share a group: a caller guard must never be advanced from a push,
+/// SELECT or read cache, and the cache's opportunistic guard is not the
+/// caller's guarantee.
+fn named_flag_groups(
+    walk: &super::FolderWalk,
+    uidvalidity: crate::types::UidValidity,
+    submissions: Vec<DecodedSubmission>,
+    plan: &StorePlan,
+) -> Vec<FlagGroup> {
+    let mut unguarded = Vec::new();
+    let mut caller_groups: Vec<(crate::types::ModSeq, Vec<DecodedObjectId>)> = Vec::new();
+    for (id, guard) in submissions {
+        match guard {
+            None => unguarded.push(id),
+            Some(modseq) => match caller_groups.iter_mut().find(|(value, _)| *value == modseq) {
+                Some((_, ids)) => ids.push(id),
+                None => caller_groups.push((modseq, vec![id])),
+            },
+        }
+    }
+    let group = |unchanged_since, caller_guard, ids| FlagGroup {
+        unchanged_since,
+        caller_guard,
+        plan: plan.clone(),
+        ids,
+    };
+    let mut groups: Vec<FlagGroup> = partition_by_modseq(walk, uidvalidity, unguarded)
+        .into_iter()
+        .map(|(guard, ids)| group(guard, false, ids))
+        .collect();
+    groups.extend(
+        caller_groups
+            .into_iter()
+            .map(|(modseq, ids)| group(Some(modseq), true, ids)),
+    );
+    groups
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1402,27 +1470,18 @@ async fn run_flag_mutation_groups(
     walk: &super::FolderWalk,
     uidvalidity: crate::types::UidValidity,
     groups: Vec<FlagGroup>,
-    op: &FlagOp,
     operation: AccountOperation,
     output: &mut MutationOutput<'_>,
 ) -> Vec<ItemOutcome<MutationSuccess>> {
     let mut results = Vec::new();
     for group in groups {
         if !output.ready().await {
-            output.stopped(group.ids);
+            output.stopped_on(group.ids, conn);
             continue;
         }
-        let items = run_flag_mutation_group(
-            account,
-            conn,
-            walk,
-            uidvalidity,
-            group,
-            op,
-            operation,
-            output,
-        )
-        .await;
+        let items =
+            run_flag_mutation_group(account, conn, walk, uidvalidity, group, operation, output)
+                .await;
         output.wire_outcomes(&mut results, items, conn);
     }
     results
@@ -1435,13 +1494,13 @@ async fn run_flag_mutation_group(
     walk: &super::FolderWalk,
     uidvalidity: crate::types::UidValidity,
     group: FlagGroup,
-    op: &FlagOp,
     operation: AccountOperation,
     output: &mut MutationOutput<'_>,
 ) -> Vec<ItemOutcome<MutationSuccess>> {
     let FlagGroup {
         unchanged_since,
         caller_guard,
+        plan,
         ids,
     } = group;
     let folder = &walk.name;
@@ -1455,10 +1514,7 @@ async fn run_flag_mutation_group(
             target.seal(mutation_error_verdict(&error))
         });
     }
-    if let FlagOp::Patch { add, remove } = op
-        && !add.is_empty()
-        && !remove.is_empty()
-    {
+    if let StorePlan::Patch { add, remove } = &plan {
         return run_patch_mutation_group(
             account,
             conn,
@@ -1476,20 +1532,26 @@ async fn run_flag_mutation_group(
         .await;
     }
     let fence = output.fence(account);
-    let outcome = first_leg(
-        fence.as_ref(),
-        apply_flag_op(
-            conn,
-            account.observer(folder, conn.connection()),
-            uid_set.as_sequence_set(),
-            op,
-            unchanged_since,
-            account.command_timeout(),
-        ),
-    )
+    let outcome = first_leg(fence.as_ref(), async {
+        match &plan {
+            StorePlan::Single(store, flags) => {
+                store_flags(
+                    conn,
+                    account.observer(folder, conn.connection()),
+                    uid_set.as_sequence_set(),
+                    *store,
+                    flags,
+                    unchanged_since,
+                    account.command_timeout(),
+                )
+                .await
+            }
+            StorePlan::Patch { .. } => unreachable!("two-sided patches are handled above"),
+        }
+    })
     .await;
     if fence.is_some_and(|fence| fence.rejected()) {
-        output.stopped(target_batch.into_ids());
+        output.stopped_on(target_batch.into_ids(), conn);
         return Vec::new();
     }
     // Resolve the wire answer and the MODSEQ-cache side effect before the
@@ -1500,15 +1562,10 @@ async fn run_flag_mutation_group(
             walk.clear_modseqs(uidvalidity, &changed_uids);
             Ok(outcome)
         }
-        Err(err) => {
-            if matches!(op, FlagOp::Patch { .. }) {
-                walk.clear_modseqs(uidvalidity, &uids);
-            }
-            Err(walk.error(
-                err,
-                super::error::ImapErrorContext::operation(operation).with_folder_scope(folder),
-            ))
-        }
+        Err(err) => Err(walk.error(
+            err,
+            super::error::ImapErrorContext::operation(operation).with_folder_scope(folder),
+        )),
     };
     match classified {
         Ok(outcome) => target_batch.settle(operation, folder, |target| {
@@ -1528,8 +1585,8 @@ async fn run_flag_mutation_group(
 /// `Succeeded(Applied)`.
 struct PatchMutationWork<'a> {
     targets: TargetBatch,
-    add: &'a FlagSet,
-    remove: &'a FlagSet,
+    add: &'a [Flag],
+    remove: &'a [Flag],
     unchanged_since: Option<crate::types::ModSeq>,
     caller_guard: bool,
 }
@@ -1565,7 +1622,7 @@ async fn run_patch_mutation_group(
     )
     .await;
     if fence.is_some_and(|fence| fence.rejected()) {
-        output.stopped(target_batch.into_ids());
+        output.stopped_on(target_batch.into_ids(), conn);
         return Vec::new();
     }
     let first = match first {
@@ -1691,114 +1748,21 @@ fn partition_by_modseq(
     groups
 }
 
-async fn apply_flag_op(
-    conn: &super::PooledConn,
-    observer: super::wakes::Observer<'_>,
-    set: &crate::types::SequenceSet,
-    op: &FlagOp,
-    unchanged_since: Option<crate::types::ModSeq>,
-    timeout: std::time::Duration,
-) -> Result<StoreWireOutcome, crate::Error> {
-    match op {
-        FlagOp::Add(flags) => {
-            store_flags(
-                conn,
-                observer,
-                set,
-                StoreOperation::AddSilent,
-                flags,
-                unchanged_since,
-                timeout,
-            )
-            .await
-        }
-        FlagOp::Remove(flags) => {
-            store_flags(
-                conn,
-                observer,
-                set,
-                StoreOperation::RemoveSilent,
-                flags,
-                unchanged_since,
-                timeout,
-            )
-            .await
-        }
-        FlagOp::Set(flags) => {
-            store_flags(
-                conn,
-                observer,
-                set,
-                StoreOperation::ReplaceSilent,
-                flags,
-                unchanged_since,
-                timeout,
-            )
-            .await
-        }
-        FlagOp::Patch { add, remove } if add.is_empty() && remove.is_empty() => {
-            Ok(StoreWireOutcome::Applied)
-        }
-        FlagOp::Patch { add, remove } if add.is_empty() => {
-            store_flags(
-                conn,
-                observer,
-                set,
-                StoreOperation::RemoveSilent,
-                remove,
-                unchanged_since,
-                timeout,
-            )
-            .await
-        }
-        FlagOp::Patch { add, remove } if remove.is_empty() => {
-            store_flags(
-                conn,
-                observer,
-                set,
-                StoreOperation::AddSilent,
-                add,
-                unchanged_since,
-                timeout,
-            )
-            .await
-        }
-        FlagOp::Patch { .. } => {
-            unreachable!("two-sided patches are handled with per-UID accounting before this call")
-        }
-        // `FlagOp` is published and `#[non_exhaustive]`: this arm is a variant
-        // added upstream that this crate has not learned, not a server gap.
-        _ => Err(crate::Error::LocalRefusal(
-            crate::error::LocalRefusal::UnsupportedOperation(
-                "flag operation not implemented by bifrost-imap".into(),
-            ),
-        )),
-    }
-}
-
-fn store_flag_atoms(flags: &FlagSet) -> Vec<Flag> {
-    flags
-        .iter()
-        .map(|flag| Flag::from_neutral_keyword(flag))
-        .collect()
-}
-
 async fn store_flags(
     conn: &super::PooledConn,
     observer: super::wakes::Observer<'_>,
     set: &crate::types::SequenceSet,
     operation: StoreOperation,
-    flags: &FlagSet,
+    flags: &[Flag],
     unchanged_since: Option<crate::types::ModSeq>,
     timeout: std::time::Duration,
 ) -> Result<StoreWireOutcome, crate::Error> {
-    let flags = store_flag_atoms(flags);
     let result = conn
         .connection()
         .uid_store(
             set,
             operation,
-            &flags,
+            flags,
             unchanged_since.map(Into::into),
             timeout,
         )
@@ -2248,13 +2212,13 @@ mod tests {
 
     #[test]
     fn bulk_store_folds_neutral_keywords() {
-        let flags = FlagSet::from([
+        let flags = bifrost_types::FlagSet::from([
             "$SEEN".to_owned(),
             "$answered".to_owned(),
             "$flagged".to_owned(),
             "$Important".to_owned(),
         ]);
-        let atoms: HashSet<_> = store_flag_atoms(&flags).into_iter().collect();
+        let atoms: HashSet<_> = flag_plan::wire_flags(&flags).into_iter().collect();
         assert_eq!(
             atoms,
             HashSet::from([

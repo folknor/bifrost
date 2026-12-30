@@ -292,8 +292,10 @@ a scheduling operation marker or a consumed draft. The check ignores ASCII
 case and applies even if a client restored `\Draft`. A response that omits
 FLAGS for the message gives `Protocol(MissingField)`.
 
-IMAP can only check markers the server exposes at fetch time. It cannot
-query JMAP submissions. An unmarked message in Drafts remains eligible
+Account flag writes
+[keep the markers](mail.md#bifrosts-markers-and-flag-replacement), but
+another client's can strip one. IMAP can only check markers the server
+exposes at fetch time. It cannot query JMAP submissions. An unmarked message in Drafts remains eligible
 even without `\Draft`. Standalone `draft_discard` fetches UID and FLAGS
 before [removal](mail.md#removal-and-the-plain-expunge-fallback).
 `draft_update` is unsupported.

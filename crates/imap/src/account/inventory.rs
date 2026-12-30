@@ -1671,21 +1671,28 @@ pub(crate) fn fetch_to_inventory_in(
     })
 }
 
+/// The flags a consumer sees: every one but bifrost's markers, which its
+/// flag writes may not name. Showing one would make a client that reads the
+/// flags, edits one and writes the set back trip that refusal.
+fn public_flags(flags: &[crate::types::Flag]) -> impl Iterator<Item = &crate::types::Flag> {
+    flags.iter().filter(|flag| !flag.is_bifrost_marker())
+}
+
 pub(crate) fn flags_hash(flags: &[crate::types::Flag]) -> u64 {
-    bifrost_types::canonical_flags_hash(flags.iter().map(crate::types::Flag::as_imap_str))
+    bifrost_types::canonical_flags_hash(public_flags(flags).map(crate::types::Flag::as_imap_str))
 }
 
 pub(crate) fn flags_set(flags: &[crate::types::Flag]) -> FlagSet {
-    flags
-        .iter()
+    public_flags(flags)
         .map(|flag| flag.as_imap_str().to_ascii_lowercase())
         .collect()
 }
 
 /// The IMAP flag judge behind `ImapAccount::flag_target`. `\Recent` is
 /// server-owned, and `\*` is only a permanent-keyword grant. Neither can be
-/// requested by STORE, so naming either is undecidable. Set comparison removes
-/// both from the observation.
+/// requested by STORE, so naming either is undecidable. A `$bifrost-` marker
+/// is hidden from the observation and refused by the flag doors, so naming one
+/// is undecidable too. Set comparison removes all three from the observation.
 /// Requests use the same neutral-keyword conversion as STORE, followed by
 /// the generic case-insensitive judge. Observations retain wire identity.
 pub(crate) fn imap_flag_target(
@@ -1694,9 +1701,10 @@ pub(crate) fn imap_flag_target(
 ) -> bifrost_types::FlagTargetState {
     use bifrost_types::{FlagOp, FlagTargetState};
     let unwritable = |flags: &FlagSet| {
-        flags
-            .iter()
-            .any(|f| !crate::types::Flag::from_neutral_keyword(f).is_writable())
+        flags.iter().any(|f| {
+            let flag = crate::types::Flag::from_neutral_keyword(f);
+            !flag.is_writable() || flag.is_bifrost_marker()
+        })
     };
     let names_unwritable = match op {
         FlagOp::Add(s) | FlagOp::Remove(s) | FlagOp::Set(s) => unwritable(s),
@@ -1731,7 +1739,10 @@ pub(crate) fn imap_flag_target(
     if matches!(op, FlagOp::Set(_)) {
         let flags = observed
             .iter()
-            .filter(|f| crate::types::Flag::from_imap_str(f).is_writable())
+            .filter(|f| {
+                let flag = crate::types::Flag::from_imap_str(f);
+                flag.is_writable() && !flag.is_bifrost_marker()
+            })
             .cloned()
             .collect();
         bifrost_types::flag_target_state(&flags, &op)
@@ -1799,6 +1810,40 @@ mod tests {
         assert_eq!(
             super::imap_flag_target(&observed, &op),
             bifrost_types::FlagTargetState::Satisfied
+        );
+    }
+
+    /// A marker is no flag of the consumer's: it changes neither the flags nor
+    /// their hash nor a retained baseline, a replacement that kept it is
+    /// satisfied, and an operation naming it cannot be judged.
+    #[test]
+    fn bifrost_markers_are_outside_every_public_flag_view() {
+        use bifrost_types::{FlagOp, FlagTargetState};
+        let wire = |names: &[&str]| -> Vec<crate::types::Flag> {
+            names
+                .iter()
+                .map(|name| crate::types::Flag::from_imap_str(name))
+                .collect()
+        };
+        let plain = wire(&["\\Seen"]);
+        let marked = wire(&["\\Seen", "$Bifrost-Held", "$bifrost-hold-ab"]);
+        assert_eq!(flags_set(&marked), flags_set(&plain));
+        assert_eq!(flags_hash(&marked), flags_hash(&plain));
+        assert_eq!(
+            crate::account::envelope::canonical_flags(&marked),
+            crate::account::envelope::canonical_flags(&plain)
+        );
+        let raw = FlagSet::from(["\\seen".to_owned(), "$bifrost-held".to_owned()]);
+        assert_eq!(
+            imap_flag_target(&raw, &FlagOp::Set(FlagSet::from(["\\Seen".to_owned()]))),
+            FlagTargetState::Satisfied
+        );
+        assert_eq!(
+            imap_flag_target(
+                &FlagSet::new(),
+                &FlagOp::Remove(FlagSet::from(["$bifrost-held".to_owned()]))
+            ),
+            FlagTargetState::Indeterminate
         );
     }
 

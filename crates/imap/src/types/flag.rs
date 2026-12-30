@@ -94,6 +94,13 @@ impl Flag {
         !matches!(self, Self::Recent | Self::Wildcard)
     }
 
+    /// Whether this is one of bifrost's own `$bifrost-` keywords. They state
+    /// facts about the message they are on (a scheduled send holds it, say),
+    /// so they are no part of the flags a consumer reads or writes.
+    pub(crate) fn is_bifrost_marker(&self) -> bool {
+        bifrost_types::compose::draft_markers::is_reserved_keyword(self.as_imap_str())
+    }
+
     /// Convert a provider-neutral mutation keyword to an IMAP flag.
     ///
     /// The neutral `$seen`, `$answered`, and `$flagged` aliases name system

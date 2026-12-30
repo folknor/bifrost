@@ -1,0 +1,425 @@
+//! What a caller's `FlagOp` becomes on the wire, and how a replacement keeps
+//! bifrost's own markers.
+//!
+//! A `$bifrost-` keyword states a fact about the message it is on. bifrost's
+//! JMAP doors write them, and one mailbox can be open over both protocols: a
+//! message without its hold marker looks like an ordinary draft, and an
+//! Outlook user whose scheduled message is then sent as a draft has sent it
+//! twice. So no caller names one ([`admit`]), and a `FlagOp::Set`, the only
+//! operation that touches flags it does not name, reads each target's flags
+//! first.
+//!
+//! The read decides how each target is written:
+//!
+//! - With a MODSEQ, the replacement stays one STORE that lists the target's
+//!   own markers beside the requested flags, guarded by a MODSEQ no newer than
+//!   the flags read. A marker added after the read makes the server refuse it.
+//! - Without one no guard exists, and a marker added after the read would be
+//!   stripped by any replacing STORE. The replacement is sent as the flags to
+//!   add and the flags to remove instead, which never touches a marker. It is
+//!   not atomic: two clients replacing flags at once can leave a mixture.
+
+use bifrost_types::{
+    AccountError, AccountOperation, BatchFailure, BatchSuccess, FlagOp, FlagSet, ItemOutcome,
+    MutationSuccess, Protocol, UnsupportedReason,
+};
+
+use super::super::{DecodedObjectId, FolderWalk, ImapAccount, PooledConn};
+use super::{DecodedSubmission, FlagGroup, MutationOutput, unusable_checkout_error};
+use crate::types::flag::StoreFlag;
+use crate::types::{
+    FetchAttr, FetchResponse, Flag, ModSeq, StoreOperation, UidSetExpr, UidValidity,
+};
+
+/// The STOREs one group of targets needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum StorePlan {
+    Single(StoreOperation, Vec<Flag>),
+    /// `+FLAGS`, then `-FLAGS`.
+    Patch {
+        add: Vec<Flag>,
+        remove: Vec<Flag>,
+    },
+}
+
+impl StorePlan {
+    /// The plan of an operation that touches only the flags it names, the same
+    /// for every target. `None` for `FlagOp::Set`, which needs each target's
+    /// flags, and for a variant this crate has not learned.
+    pub(super) fn for_named_flags(op: &FlagOp) -> Option<Self> {
+        Some(match op {
+            FlagOp::Add(flags) => Self::Single(StoreOperation::AddSilent, wire_flags(flags)),
+            FlagOp::Remove(flags) => Self::Single(StoreOperation::RemoveSilent, wire_flags(flags)),
+            FlagOp::Patch { add, remove } => {
+                return Self::delta(wire_flags(add), wire_flags(remove));
+            }
+            _ => return None,
+        })
+    }
+
+    /// `None` when there is nothing to add or remove.
+    fn delta(add: Vec<Flag>, remove: Vec<Flag>) -> Option<Self> {
+        Some(match (add.is_empty(), remove.is_empty()) {
+            (true, true) => return None,
+            (false, true) => Self::Single(StoreOperation::AddSilent, add),
+            (true, false) => Self::Single(StoreOperation::RemoveSilent, remove),
+            (false, false) => Self::Patch { add, remove },
+        })
+    }
+}
+
+pub(super) fn wire_flags(flags: &FlagSet) -> Vec<Flag> {
+    canonical(
+        flags
+            .iter()
+            .map(|flag| Flag::from_neutral_keyword(flag))
+            .collect(),
+    )
+}
+
+/// One order per set, so two targets with the same flags compare equal.
+fn canonical(mut flags: Vec<Flag>) -> Vec<Flag> {
+    flags.sort_by_cached_key(|flag| flag.as_imap_str().to_ascii_lowercase());
+    flags.dedup();
+    flags
+}
+
+/// Refuse a caller flag operation no target can be given: an invalid one, or
+/// one naming a marker. Both bulk doors run this before any target.
+pub(super) fn admit(op: &FlagOp) -> Result<(), AccountError> {
+    op.validate_for_account(Protocol::Imap)?;
+    let names_marker = match op {
+        FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => names_marker(flags),
+        FlagOp::Patch { add, remove } => names_marker(add) || names_marker(remove),
+        _ => false,
+    };
+    if names_marker {
+        return Err(marker_refusal(AccountOperation::UpdateFlags));
+    }
+    Ok(())
+}
+
+fn names_marker(flags: &FlagSet) -> bool {
+    flags
+        .iter()
+        .any(|flag| Flag::from_imap_str(flag).is_bifrost_marker())
+}
+
+/// The refusal of a caller write that names one of bifrost's markers.
+pub(in crate::account) fn marker_refusal(operation: AccountOperation) -> AccountError {
+    super::super::error::unsupported_with_reason(operation, UnsupportedReason::FlagOperation)
+}
+
+/// The guard and flags one target is replaced under, from the flags read.
+/// `guard` is the caller's MODSEQ or the cache's, if either is known.
+///
+/// The guard is never newer than `observed`, even when the caller's is: a
+/// value ahead of the message would admit a marker added after the read.
+/// `None` for the plan means the flags read already are the requested state.
+fn replacement(
+    requested: &[Flag],
+    observed: &[Flag],
+    observed_at: Option<ModSeq>,
+    guard: Option<ModSeq>,
+) -> (Option<ModSeq>, Option<StorePlan>) {
+    if let Some(observed_at) = observed_at {
+        let markers = observed.iter().filter(|flag| flag.is_bifrost_marker());
+        let flags = canonical(requested.iter().chain(markers).cloned().collect());
+        return (
+            Some(guard.map_or(observed_at, |guard| guard.min(observed_at))),
+            Some(StorePlan::Single(StoreOperation::ReplaceSilent, flags)),
+        );
+    }
+    let add = requested
+        .iter()
+        .filter(|flag| flag.is_writable() && !observed.contains(flag))
+        .cloned()
+        .collect();
+    // An observed flag no STORE can spell (a server's own `\` extension, a
+    // malformed keyword) stays on the message: a user marking it read expects
+    // that to work, not a refusal over a flag no client could have set.
+    let remove = observed
+        .iter()
+        .filter(|flag| !flag.is_bifrost_marker() && !requested.contains(flag))
+        .filter(|flag| matches!(StoreFlag::from_observed(flag), Ok(Some(_))))
+        .cloned()
+        .collect();
+    (None, StorePlan::delta(canonical(add), canonical(remove)))
+}
+
+/// One target's flags and the MODSEQ read with them.
+type ReadFlags<'a> = (&'a [Flag], Option<ModSeq>);
+
+/// Where the targets of one folder's replacement are selected.
+pub(super) struct ReplacementScope<'a> {
+    pub(super) account: &'a ImapAccount,
+    pub(super) conn: &'a PooledConn,
+    pub(super) walk: &'a FolderWalk,
+    pub(super) uidvalidity: UidValidity,
+    pub(super) has_modseq: bool,
+    pub(super) operation: AccountOperation,
+}
+
+impl ReplacementScope<'_> {
+    /// Read the targets' flags and group them by the STORE each needs, those
+    /// without a caller guard first. A target that gets no STORE is answered
+    /// here, into `results` or the bulk output.
+    ///
+    /// The read is preparation: a stop, a close or a failure before the first
+    /// STORE leaves every target unsent. A failed read answers its own targets
+    /// and never ends the stream, not even one the server refused for lack of
+    /// rights: this folder could be selected, so the refusal says nothing about
+    /// the next one, whose messages the user also asked to change.
+    pub(super) async fn plan(
+        &self,
+        requested: &[Flag],
+        submissions: Vec<DecodedSubmission>,
+        output: &mut MutationOutput<'_>,
+        results: &mut Vec<ItemOutcome<MutationSuccess>>,
+    ) -> Vec<FlagGroup> {
+        let ids = |submissions: Vec<DecodedSubmission>| submissions.into_iter().map(|(id, _)| id);
+        let uids: Vec<_> = submissions.iter().map(|(id, _)| id.uid).collect();
+        let Some(operand) = UidSetExpr::from_uids(uids.iter().copied()) else {
+            return Vec::new();
+        };
+        if !output.ready().await {
+            output.stopped_on(ids(submissions), self.conn);
+            return Vec::new();
+        }
+        // Taken before the read: the cache can only advance meanwhile.
+        let mut submissions: Vec<_> = submissions
+            .into_iter()
+            .map(|(id, caller)| {
+                let cached = match caller {
+                    Some(_) => None,
+                    None => self.walk.modseq(self.uidvalidity, id.uid.get()),
+                };
+                (id, caller, cached)
+            })
+            .collect();
+        let read = match unusable_checkout_error(self.conn, self.operation, &self.walk.name) {
+            Some(error) => Err(error),
+            None => {
+                let fence = output.fence(self.account);
+                let read = self.read_flags(&operand, &uids);
+                let read = match &fence {
+                    Some(fence) => fence.scope(false, read).await,
+                    None => read.await,
+                };
+                // Also after a read that completed: a target answered below
+                // without a STORE never meets the fence of a first leg.
+                if fence.is_some_and(|fence| fence.rejected()) || !output.ready().await {
+                    output.stopped_on(submissions.into_iter().map(|(id, ..)| id), self.conn);
+                    return Vec::new();
+                }
+                read.map_err(|error| self.unsent(error))
+            }
+        };
+        let mut answered = Vec::new();
+        let mut groups: Vec<FlagGroup> = Vec::new();
+        submissions.sort_by_key(|(_, caller, _)| caller.is_some());
+        for (id, caller, cached) in submissions {
+            let row = match &read {
+                Ok(rows) => self.target_flags(rows, &id, caller.is_some()),
+                Err(error) => Err(error.clone()),
+            };
+            let (observed, observed_at) = match row {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    // The read proved the message gone, as hydration reads it.
+                    answered.push(ItemOutcome::Succeeded(BatchSuccess::new(
+                        id.id,
+                        MutationSuccess::Skipped,
+                    )));
+                    continue;
+                }
+                Err(error) => {
+                    answered.push(ItemOutcome::Failed(BatchFailure::new(id.id, error)));
+                    continue;
+                }
+            };
+            let (unchanged_since, plan) =
+                replacement(requested, observed, observed_at, caller.or(cached));
+            let Some(plan) = plan else {
+                answered.push(ItemOutcome::Succeeded(BatchSuccess::new(
+                    id.id,
+                    MutationSuccess::Applied,
+                )));
+                continue;
+            };
+            let caller_guard = caller.is_some();
+            match groups.iter_mut().find(|group| {
+                group.unchanged_since == unchanged_since
+                    && group.caller_guard == caller_guard
+                    && group.plan == plan
+            }) {
+                Some(group) => group.ids.push(id),
+                None => groups.push(FlagGroup {
+                    unchanged_since,
+                    caller_guard,
+                    plan,
+                    ids: vec![id],
+                }),
+            }
+        }
+        output.wire_outcomes(results, answered, self.conn);
+        groups
+    }
+
+    async fn read_flags(
+        &self,
+        operand: &UidSetExpr,
+        uids: &[crate::types::Uid],
+    ) -> Result<super::super::get::RequestedRows, crate::Error> {
+        let mut attrs = vec![FetchAttr::Uid, FetchAttr::Flags];
+        if self.has_modseq {
+            attrs.push(FetchAttr::ModSeq);
+        }
+        let requested: Vec<u32> = uids.iter().map(|uid| uid.get()).collect();
+        let fetches = self
+            .conn
+            .connection()
+            .uid_fetch(
+                operand.as_sequence_set(),
+                &attrs,
+                self.account.command_timeout(),
+            )
+            .await?;
+        // The MODSEQs stay out of the cache: it guards writes against what the
+        // consumer was last shown, and the consumer does not see these.
+        let rows = super::super::get::merge_requested_fetches(fetches, &requested, |_, _| {
+            Ok::<(), crate::Error>(())
+        })?;
+        rows.observe_outside(
+            self.account
+                .observer(&self.walk.name, self.conn.connection()),
+        );
+        Ok(rows)
+    }
+
+    /// The flags of one target and the MODSEQ read with them; `None` when it
+    /// is gone. `merge_requested_fetches` never pairs flags with a MODSEQ
+    /// newer than they are.
+    fn target_flags<'r>(
+        &self,
+        read: &'r super::super::get::RequestedRows,
+        id: &DecodedObjectId,
+        caller_guard: bool,
+    ) -> Result<Option<ReadFlags<'r>>, AccountError> {
+        let uid = id.uid.get();
+        let Some(row) = read.rows.get(&uid) else {
+            if read.unattributed {
+                return Err(self.unsent(super::super::get::unattributed_answer(uid)));
+            }
+            return Ok(None);
+        };
+        let missing = |item: &str| {
+            self.unsent(crate::Error::Provider(
+                crate::error::ProviderFailure::Missing(format!(
+                    "FETCH response lacked {item} for UID {uid}"
+                )),
+            ))
+        };
+        let FetchResponse { flags, mod_seq, .. } = row;
+        let flags = flags.as_deref().ok_or_else(|| missing("FLAGS"))?;
+        let observed_at = mod_seq
+            .filter(|_| self.has_modseq)
+            .and_then(|modseq| ModSeq::new(modseq.get()));
+        if caller_guard && observed_at.is_none() {
+            // Only a guarded replacement keeps the caller's guarantee.
+            return Err(missing("MODSEQ"));
+        }
+        Ok(Some((flags, observed_at)))
+    }
+
+    /// A failure of the read, which is evidence about the read alone: the
+    /// flag write it prepared was never sent.
+    fn unsent(&self, error: crate::Error) -> AccountError {
+        self.walk.error(
+            error.for_unsent_operation(),
+            super::super::error::ImapErrorContext::operation(self.operation)
+                .with_folder_scope(&self.walk.name),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags(names: &[&str]) -> Vec<Flag> {
+        canonical(names.iter().map(|name| Flag::from_imap_str(name)).collect())
+    }
+
+    #[test]
+    fn a_guarded_replacement_lists_the_markers_and_is_never_newer_than_the_read() {
+        let observed = flags(&["old", "$Bifrost-Held", "\\Recent"]);
+        for (guard, expected) in [(None, 10), (ModSeq::new(7), 7), (ModSeq::new(100), 10)] {
+            assert_eq!(
+                replacement(&flags(&["\\Seen"]), &observed, ModSeq::new(10), guard),
+                (
+                    ModSeq::new(expected),
+                    Some(StorePlan::Single(
+                        StoreOperation::ReplaceSilent,
+                        flags(&["$bifrost-held", "\\Seen"])
+                    ))
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_unguarded_replacement_is_the_difference_and_names_no_marker() {
+        let plan = |requested: &[&str], observed: &[&str]| {
+            replacement(&flags(requested), &flags(observed), None, None)
+        };
+        assert_eq!(
+            plan(
+                &["\\Seen", "kept"],
+                &["KEPT", "old", "$bifrost-held", "\\Recent", "\\Vendor"]
+            ),
+            (
+                None,
+                Some(StorePlan::Patch {
+                    add: flags(&["\\Seen"]),
+                    remove: flags(&["old"]),
+                })
+            )
+        );
+        // A literal keyword `$seen` is not `\Seen`, which stays.
+        assert_eq!(
+            plan(&["\\Seen"], &["\\Seen", "$seen"]).1,
+            Some(StorePlan::Single(
+                StoreOperation::RemoveSilent,
+                flags(&["$seen"])
+            ))
+        );
+        assert_eq!(plan(&[], &["$bifrost-held"]).1, None);
+    }
+
+    #[test]
+    fn every_operation_shape_naming_a_marker_is_refused() {
+        let marker = || FlagSet::from(["$BIFROST-held".to_owned()]);
+        let plain = || FlagSet::from(["\\Seen".to_owned()]);
+        for op in [
+            FlagOp::Add(marker()),
+            FlagOp::Remove(marker()),
+            FlagOp::Set(marker()),
+            FlagOp::Patch {
+                add: marker(),
+                remove: plain(),
+            },
+            FlagOp::Patch {
+                add: plain(),
+                remove: marker(),
+            },
+        ] {
+            let error = admit(&op).expect_err("a marker is not the caller's to write");
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::UpdateFlags)
+            );
+        }
+        assert!(admit(&FlagOp::Set(plain())).is_ok());
+    }
+}

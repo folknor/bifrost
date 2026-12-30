@@ -281,7 +281,8 @@ and rename. A tolerated zero MODSEQ or zero UIDVALIDITY is ignored: neither
 can guard a STORE, and the cache must not turn them into failures. It is
 bounded per folder (50,000 entries, pruned to 40,000) keeping the highest
 UIDs, the cheap stand-in for most likely to be mutated; a miss costs an
-unprotected STORE.
+unprotected STORE. A replacement is the exception:
+[it reads its own guard](#bifrosts-markers-and-flag-replacement).
 
 The cache is opportunistic: cold means unprotected, and entries can advance
 through push or reads ahead of the consumer, so it is not caller-version
@@ -333,6 +334,49 @@ conflicts.
   (`High` sets, `Normal` and `Low` clear; one constant in `mail_actions.rs`),
   and its presence becomes `Message.importance`.
 
+### Bifrost's markers and flag replacement
+
+One mailbox can be open over IMAP and JMAP, so an IMAP message can carry the
+[reserved `$bifrost-` keywords](../jmap/send.md#reserved-keywords) the JMAP
+side writes. A [draft action](submission.md#drafts) relies on them to
+refuse a message that is already scheduled: a user whose marker was stripped
+would send it twice. `Flag::is_bifrost_marker` is the one predicate.
+
+- **By name**: both bulk flag doors (one `Terminated` before any target) and
+  `set_keyword` (before the target resolves) refuse an operation naming a
+  marker, `Unsupported` with `UnsupportedReason::FlagOperation`.
+- **Views**: `Message::flags`, `FlagsOnly`, the inventory flags hash and the
+  retained baseline leave markers out, so reading flags and writing them back
+  never trips that refusal. A marker write still advances the MODSEQ, so it
+  can report the message as `Updated`.
+- **Replacement**: `FlagOp::Set` is the only operation that touches flags it
+  does not name, so it first reads the flags of a folder group's targets with
+  one `UID FETCH` (`mutate/flag_plan.rs`). Other operations send no read.
+
+The read decides how each target of a replacement is written:
+
+- **With a MODSEQ**: one `UID STORE FLAGS` listing the requested flags and the
+  message's own markers. Its `UNCHANGEDSINCE` is the MODSEQ read with the
+  flags, or the caller's or cached one when that is older, so a marker added
+  after the read is a `ConcurrencyConflict`, not a loss. Targets share a STORE
+  when that guard, its origin (caller or not) and the markers are equal.
+- **With a caller version but no usable MODSEQ in the row**: the target fails
+  unwritten.
+- **Otherwise**: nothing can guard a replacing STORE, so the difference
+  is sent as `+FLAGS` then `-FLAGS`, grouped by equal difference and accounted
+  like a two-sided patch. A marker is never named, so no race strips it. The
+  pair is not atomic: two clients replacing flags at once can leave a mixture.
+  A flag no STORE can spell stays on the message. A message whose flags
+  already match gets no STORE and is `Applied`.
+
+A target the read proves gone, by the rule hydration uses, is
+`Succeeded(Skipped)`. One whose row lacks FLAGS or cannot be attributed fails
+unwritten. A failed read fails its targets as `Unsent` and the stream goes on,
+even after a refusal for lack of rights: the folder could be selected, so the
+refusal says nothing about the next folder's messages. The read is preparation: after a stop every target is
+`StoppedBeforeDispatch`, but a read already on the wire is finished first,
+since abandoning it would cost a retained selection its session.
+
 ### Caller versions
 
 Capabilities advertise `MutationConcurrency::ExpectedVersion(VersionedDoors)`
@@ -355,7 +399,8 @@ Guarded and unguarded targets share one worker and window, so a window opens
 each folder once. Within a folder, targets with equal caller MODSEQ share one
 `UID STORE (UNCHANGEDSINCE m)`; each distinct value gets its own, in order of
 first appearance, after the cache-guarded groups. No value is widened to cover
-a group: the largest would admit a member changed after the caller read it,
+a group (a [replacement](#bifrosts-markers-and-flag-replacement) can split or
+join these groups, never loosening a guard): the largest would admit a member changed after the caller read it,
 the smallest would conflict members that were not. Caller and cache guards
 never share a group. A guarded occurrence of a message never shares a window
 with another occurrence of it (same folder, UIDVALIDITY and UID under any
@@ -368,9 +413,10 @@ call before any target.
 UIDVALIDITY and UID identities. The flag judge compares ASCII-case-
 insensitively and applies the neutral keyword conversion to requested Add,
 Remove, Set and Patch flags. Observations keep wire identity, so a literal
-server keyword `$seen` does not satisfy setting `\Seen`. `\Recent` and the
-wildcard are excluded from observed Set equality, and a request naming either,
-or a patch whose sets overlap after conversion, is `Indeterminate`.
+server keyword `$seen` does not satisfy setting `\Seen`. `\Recent`, the
+wildcard and bifrost's markers are excluded from observed Set equality, and a
+request naming any of them, or a patch whose sets overlap after conversion, is
+`Indeterminate`.
 
 A server can re-add maintained keywords, or accept but not keep a new keyword
 when PERMANENTFLAGS lacks the wildcard; after an uncertain write, an
@@ -468,7 +514,7 @@ A recoverable folder preparation failure produces one per-item outcome per
 affected target, restamped `Unsent` relative to the mutation, and the worker
 continues to the next folder; shared-folder denials become scoped
 `ScopeRevoked`. Account-wide authorization loss or a schema or capability
-break publishes the affected verdicts before ending `Terminated`.
+break while opening the folder publishes the affected verdicts before ending `Terminated`.
 
 ## PIM primitives
 

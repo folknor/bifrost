@@ -1605,3 +1605,296 @@ async fn bulk_stop_publishes_store_conflict_before_expunge_verdict() {
         "{events:?}"
     );
 }
+
+/// Runs one `FlagOp::Set` over INBOX UIDs and records what the server was
+/// sent after the SELECT. `rows` answers the flag read, and `guards` pairs
+/// each UID with the caller's MODSEQ. `stop` trips once the read has arrived.
+async fn replace_flags(
+    condstore: bool,
+    rows: &'static str,
+    guards: &[(u32, Option<u64>)],
+    flags: &[&str],
+    stop_at_read: bool,
+) -> (Vec<String>, Vec<bifrost_types::BulkMutationOutcome>, u64) {
+    use bifrost_types::SyncEvent;
+    use bifrost_types::{Account, BulkStop, FlagOp, FlagSet, MailMutationTarget, ServerVersion};
+    use futures::StreamExt;
+
+    let greeting = if condstore {
+        "IMAP4rev1 CONDSTORE"
+    } else {
+        "IMAP4rev1"
+    };
+    let (conn, mut server) = driver_pair(&preauth_greeting(greeting)).await;
+    let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+    let stop = BulkStop::default();
+    let trip = stop.clone();
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sent);
+    let script = tokio::spawn(async move {
+        let select = read_line(&mut server).await;
+        let modseq = if condstore {
+            "* OK [HIGHESTMODSEQ 900] ok\r\n"
+        } else {
+            ""
+        };
+        respond(&mut server, &format!(
+            "{SELECT_PREAMBLE}* 3 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 9] ok\r\n{modseq}{} OK [READ-WRITE] selected\r\n",
+            tag_of(&select))).await;
+        loop {
+            let line = read_line(&mut server).await;
+            let read = line.contains("UID FETCH");
+            if !read && !line.contains("UID STORE") {
+                return;
+            }
+            let tag = tag_of(&line).to_owned();
+            seen.lock().unwrap().push(line);
+            if read && stop_at_read {
+                trip.stop();
+            }
+            let untagged = if read { rows } else { "" };
+            respond(&mut server, &format!("{untagged}{tag} OK done\r\n")).await;
+        }
+    });
+    let targets: Vec<_> = guards
+        .iter()
+        .map(|(uid, guard)| MailMutationTarget {
+            id: crate::account::encode_object_id(
+                &inbox(),
+                crate::types::UidValidity::new(5).expect("nonzero epoch"),
+                crate::types::Uid::new(*uid).expect("nonzero UID"),
+            ),
+            expected_version: guard.map(ServerVersion::ModSeq),
+        })
+        .collect();
+    let op = FlagOp::Set(
+        flags
+            .iter()
+            .map(|flag| (*flag).to_owned())
+            .collect::<FlagSet>(),
+    );
+    let events = Arc::new(account)
+        .bulk_set_flags_if_version(Box::pin(futures::stream::iter(targets)), stop, op)
+        .collect::<Vec<_>>()
+        .await;
+    script.abort();
+    let mut items = Vec::new();
+    let mut bytes_in = 0;
+    for event in events {
+        if let SyncEvent::Batch(batch) = event {
+            items.extend(batch.items);
+            bytes_in += batch.bytes_in;
+        }
+    }
+    let sent = sent.lock().unwrap().clone();
+    (sent, items, bytes_in)
+}
+
+fn applied(items: &[bifrost_types::BulkMutationOutcome]) -> usize {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                bifrost_types::BulkMutationOutcome::Outcome(
+                    bifrost_types::ItemOutcome::Succeeded(success)
+                ) if matches!(success.output, bifrost_types::MutationSuccess::Applied)
+            )
+        })
+        .count()
+}
+
+/// Replacing flags keeps the marker that stops an IMAP draft send from
+/// repeating a scheduled one, on the message that has it and no other. The
+/// guard is the MODSEQ read with the flags, so a marker added since conflicts.
+#[tokio::test]
+async fn a_flag_replacement_keeps_each_messages_own_markers() {
+    let (sent, items, _) = replace_flags(
+        true,
+        "* 1 FETCH (UID 1 FLAGS (old $Bifrost-Held) MODSEQ (10))\r\n\
+         * 2 FETCH (UID 2 FLAGS (old) MODSEQ (10))\r\n\
+         * 3 FETCH (UID 3 FLAGS () MODSEQ (10))\r\n",
+        &[(1, None), (2, None), (3, None)],
+        &["\\Seen"],
+        false,
+    )
+    .await;
+    assert_eq!(applied(&items), 3, "{items:?}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent[0].contains("UID FETCH 1:3 (UID FLAGS MODSEQ)"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[1].contains("UID STORE 1 (UNCHANGEDSINCE 10) FLAGS.SILENT ($Bifrost-Held \\Seen)"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[2].contains("UID STORE 2:3 (UNCHANGEDSINCE 10) FLAGS.SILENT (\\Seen)"),
+        "{sent:?}"
+    );
+}
+
+/// A caller MODSEQ ahead of the message would admit a marker added after the
+/// read; the read's own MODSEQ bounds it.
+#[tokio::test]
+async fn a_caller_modseq_ahead_of_the_message_does_not_loosen_the_guard() {
+    let (sent, items, _) = replace_flags(
+        true,
+        "* 1 FETCH (UID 1 FLAGS () MODSEQ (10))\r\n\
+         * 2 FETCH (UID 2 FLAGS () MODSEQ (300))\r\n\
+         * 3 FETCH (UID 3 FLAGS ())\r\n",
+        &[(1, Some(100)), (2, Some(200)), (3, Some(100))],
+        &["\\Seen"],
+        false,
+    )
+    .await;
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent[1].contains("UID STORE 1 (UNCHANGEDSINCE 10)"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[2].contains("UID STORE 2 (UNCHANGEDSINCE 200)"),
+        "{sent:?}"
+    );
+    // UID 3 was read without the MODSEQ its guarantee needs, and is not written.
+    assert_eq!((applied(&items), items.len()), (2, 3), "{items:?}");
+}
+
+/// Without MODSEQs nothing guards a replacing STORE, so none is sent: the
+/// flags to add and remove are named, a marker never is, and a message
+/// already in the requested state gets no STORE at all.
+#[tokio::test]
+async fn an_unguarded_flag_replacement_never_names_a_marker() {
+    let (sent, items, _) = replace_flags(
+        false,
+        "* 1 FETCH (UID 1 FLAGS (old $bifrost-held))\r\n\
+         * 2 FETCH (UID 2 FLAGS (\\Seen $bifrost-consumed))\r\n",
+        &[(1, None), (2, None)],
+        &["\\Seen"],
+        false,
+    )
+    .await;
+    assert_eq!(applied(&items), 2, "{items:?}");
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    assert!(
+        sent[1].contains("UID STORE 1 +FLAGS.SILENT (\\Seen)"),
+        "{sent:?}"
+    );
+    assert!(
+        sent[2].contains("UID STORE 1 -FLAGS.SILENT (old)"),
+        "{sent:?}"
+    );
+}
+
+/// A message the read proves gone is skipped; one it answers without FLAGS
+/// may carry a marker nobody saw, so it fails unwritten.
+#[tokio::test]
+async fn a_flag_replacement_writes_only_messages_whose_flags_it_read() {
+    use bifrost_types::{BulkMutationOutcome, ItemOutcome, MutationSuccess};
+
+    let (sent, items, _) = replace_flags(
+        true,
+        "* 1 FETCH (UID 1 MODSEQ (10))\r\n",
+        &[(1, None), (2, None)],
+        &["\\Seen"],
+        false,
+    )
+    .await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let [
+        BulkMutationOutcome::Outcome(ItemOutcome::Failed(_)),
+        BulkMutationOutcome::Outcome(ItemOutcome::Succeeded(gone)),
+    ] = items.as_slice()
+    else {
+        panic!("{items:?}");
+    };
+    assert!(matches!(gone.output, MutationSuccess::Skipped));
+}
+
+/// A stop during the read leaves every target undispatched, a message the
+/// read found gone and one that needed no STORE included, and still charges
+/// for the preparation.
+#[tokio::test]
+async fn a_stop_during_the_flag_read_dispatches_no_target() {
+    let (sent, items, bytes_in) = replace_flags(
+        false,
+        "* 2 FETCH (UID 2 FLAGS (\\Seen))\r\n",
+        &[(1, None), (2, None)],
+        &["\\Seen"],
+        true,
+    )
+    .await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(
+        items.iter().all(|item| matches!(
+            item,
+            bifrost_types::BulkMutationOutcome::StoppedBeforeDispatch(_)
+        )),
+        "{items:?}"
+    );
+    assert!(bytes_in > 100, "the preparation is charged: {bytes_in}");
+}
+
+/// No caller flag door writes a marker by name, and none reaches the wire.
+#[tokio::test]
+async fn caller_flag_doors_refuse_a_marker_by_name() {
+    use bifrost_types::container::MutationTarget;
+    use bifrost_types::{Account, AccountErrorKind, AccountOperation, FlagOp, FlagSet, SyncEvent};
+    use futures::StreamExt;
+
+    let (conn, server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let mut caps = crate::account::test_support::stub_capabilities();
+    caps.pim_methods.set_keyword = true;
+    let account = ImapAccount::new(ImapAccountParts {
+        capabilities: caps,
+        ..scripted_account_parts(conn, 1)
+    });
+    let id = crate::account::encode_object_id(
+        &inbox(),
+        crate::types::UidValidity::new(5).expect("nonzero epoch"),
+        crate::types::Uid::new(1).expect("nonzero UID"),
+    );
+    let op = || FlagOp::Remove(FlagSet::from(["$BIFROST-held".to_owned()]));
+    let account = Arc::new(account);
+    let plain = account.bulk_set_flags(
+        Box::pin(futures::stream::iter([id.clone()])),
+        bifrost_types::BulkStop::default(),
+        op(),
+    );
+    let versioned = Arc::clone(&account).bulk_set_flags_if_version(
+        Box::pin(futures::stream::iter([bifrost_types::MailMutationTarget {
+            id: id.clone(),
+            expected_version: None,
+        }])),
+        bifrost_types::BulkStop::default(),
+        op(),
+    );
+    for stream in [plain, versioned] {
+        let events = stream.collect::<Vec<_>>().await;
+        let [SyncEvent::Terminated(error)] = events.as_slice() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::UpdateFlags)
+        );
+    }
+    for value in [true, false] {
+        let error = account
+            .set_keyword(
+                MutationTarget::Message(id.clone()),
+                "$bifrost-held".into(),
+                value,
+            )
+            .await
+            .expect_err("a marker is not the caller's to write");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Unsupported(AccountOperation::SetKeyword)
+        );
+    }
+    drop(server);
+}

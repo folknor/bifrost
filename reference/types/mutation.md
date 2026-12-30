@@ -53,7 +53,9 @@ comes from `Flag`, so `Set({"\Seen", "\SEEN"})` equals an observed
 `{"\seen"}`. Providers whose write translates flags override it.
 
 The judge relies on a `get_stream` contract: a `FlagsOnly` success has the
-object's whole flag state. When a provider cannot establish that from the
+object's whole flag state, except bifrost's own `$bifrost-` keywords, which
+JMAP and IMAP leave out, refuse in a caller's flag write and keep through a
+`Set`. When a provider cannot establish that from the
 response, the item is a per-item `Failed(Protocol(MissingField |
 ParseFailed))`, never an empty set. A wire that legitimately omits an empty
 flag collection (Gmail's `labelIds`) reports the empty set it means.
