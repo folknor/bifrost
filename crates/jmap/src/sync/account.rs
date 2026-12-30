@@ -1518,7 +1518,7 @@ impl Account for JmapAccount {
         };
         Box::pin(async move {
             let native = mail.family_wire(&message.0, operation)?;
-            pim::filed_send::abandon(&mail, &crate::email::EmailId::new(native))
+            pim::schedule_claim::abandon(&mail, &crate::email::EmailId::new(native))
                 .await
                 .map_err(|error| {
                     super::error::into_account_error(

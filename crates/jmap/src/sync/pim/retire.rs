@@ -23,6 +23,7 @@
 
 use super::MailAccount;
 use super::submission::write_leg_error;
+use crate::core::id::ObjectState;
 use crate::email::keyword::Keyword;
 use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailPatch, EmailSet, Property};
 use crate::mailbox::MailboxId;
@@ -94,6 +95,110 @@ impl NotRetired {
     }
 }
 
+fn retirement_read(id: &EmailId) -> EmailGet {
+    EmailGet::new().ids([id.clone()]).properties([
+        Property::Id,
+        Property::Keywords,
+        Property::MailboxIds,
+    ])
+}
+
+/// The one write that takes a read Email out of Drafts (module doc).
+async fn write(
+    mail: &MailAccount,
+    id: &EmailId,
+    email: &Email,
+    state: &ObjectState<Email>,
+    drafts: Option<&MailboxId>,
+) -> Result<Retired, crate::Error> {
+    let destroy = drafts.is_some_and(|drafts| only_in(email, drafts));
+    let member = drafts.filter(|drafts| email.mailbox_ids().contains(drafts));
+    let mut response = execute(mail, Guard::Exact(state), || {
+        let mut set = EmailSet::new();
+        if destroy {
+            return Ok(set.destroy([id.clone()]));
+        }
+        unfile(set.update(id.clone()), member);
+        Ok(set)
+    })
+    .await?;
+    if destroy {
+        response.destroyed(id).map(|()| Retired::Gone)
+    } else {
+        response.updated(id).map(|_| Retired::Kept)
+    }
+}
+
+/// Whether an Email already is what [`write`] makes of one filed elsewhere.
+fn is_retired(email: &Email, drafts: Option<&MailboxId>) -> bool {
+    !drafts.is_some_and(|drafts| email.mailbox_ids().contains(&drafts))
+        && is_consumed(email)
+        && !has_keyword(email, DRAFT_KEYWORD)
+}
+
+/// Whether a scheduled send still needs the Email.
+fn backs_schedule(email: &Email) -> bool {
+    super::held_send::carries_hold(email) || !super::held_send::operation_markers(email).is_empty()
+}
+
+/// How one attempt at one Email state left a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RetiredAt {
+    /// It was no draft any more at that state.
+    Already,
+    /// It was retired, or the state had moved, or the write went unanswered:
+    /// the caller reads its evidence again.
+    Moved,
+    /// It may still be a draft.
+    Stays,
+}
+
+/// Retire `id` in one attempt, only while the account is still at the Email
+/// state `at`: the state at which the caller read what entitles it to. Any
+/// change since may have ended that, so the retries of [`retire`] are not for
+/// it.
+pub(super) async fn retire_at(
+    mail: &MailAccount,
+    id: &EmailId,
+    drafts: Option<&MailboxId>,
+    at: &ObjectState<Email>,
+) -> RetiredAt {
+    let Ok(read) = mail.call(retirement_read(id)).await else {
+        return RetiredAt::Stays;
+    };
+    if read.state() != at {
+        return RetiredAt::Moved;
+    }
+    let email = match read.answer(id, |email| email.id() == Some(id)) {
+        crate::core::answer::IdAnswer::NotFound(_) => return RetiredAt::Already,
+        answer => match answer.into_result(id.as_str(), read.answer_context) {
+            Ok(email) => email,
+            Err(_) => return RetiredAt::Stays,
+        },
+    };
+    if !email.has_keywords() || email.mailbox_ids().is_empty() || backs_schedule(email) {
+        return RetiredAt::Stays;
+    }
+    if is_retired(email, drafts) {
+        return RetiredAt::Already;
+    }
+    let applied = match write(mail, id, email, at, drafts).await {
+        Ok(_) => true,
+        Err(crate::Error::Set(error)) => {
+            matches!(error.error_type(), crate::core::set::SetErrorType::NotFound)
+        }
+        Err(error) => {
+            is_state_mismatch(&error)
+                || write_leg_error(error, AccountOperation::DraftSend).1 == Application::Uncertain
+        }
+    };
+    if applied {
+        RetiredAt::Moved
+    } else {
+        RetiredAt::Stays
+    }
+}
+
 /// Take `id` out of Drafts (module doc). `drafts` is the Drafts-role mailbox.
 /// A held Email, or one a scheduled-send operation has marked, is left
 /// alone: a schedule may still need it.
@@ -104,14 +209,7 @@ pub(super) async fn retire(
 ) -> Result<Retired, NotRetired> {
     let mut last = None;
     for _ in 0..ATTEMPTS {
-        let read = match mail
-            .call(EmailGet::new().ids([id.clone()]).properties([
-                Property::Id,
-                Property::Keywords,
-                Property::MailboxIds,
-            ]))
-            .await
-        {
+        let read = match mail.call(retirement_read(id)).await {
             Ok(read) => read,
             // Behind an unanswered write the outcome is still that write's.
             Err(error) => {
@@ -139,39 +237,17 @@ pub(super) async fn retire(
                 )
             }));
         }
-        if super::held_send::carries_hold(email)
-            || !super::held_send::operation_markers(email).is_empty()
-        {
+        if backs_schedule(email) {
             return Err(NotRetired::new(
                 StagingOutcome::NotAttempted,
                 "the Email backs a scheduled send",
             ));
         }
-        let destroy = drafts.is_some_and(|drafts| only_in(email, drafts));
-        let member = drafts.filter(|drafts| email.mailbox_ids().contains(drafts));
-        if !destroy && member.is_none() && is_consumed(email) && !has_keyword(email, DRAFT_KEYWORD)
-        {
+        if is_retired(email, drafts) {
             return Ok(Retired::Kept);
         }
-        let written = execute(mail, Guard::Exact(&state), || {
-            let mut set = EmailSet::new();
-            if destroy {
-                return Ok(set.destroy([id.clone()]));
-            }
-            unfile(set.update(id.clone()), member);
-            Ok(set)
-        })
-        .await
-        .and_then(|mut response| {
-            if destroy {
-                response.destroyed(id)
-            } else {
-                response.updated(id).map(drop)
-            }
-        });
-        match written {
-            Ok(()) if destroy => return Ok(Retired::Gone),
-            Ok(()) => return Ok(Retired::Kept),
+        match write(mail, id, email, &state, drafts).await {
+            Ok(retired) => return Ok(retired),
             Err(crate::Error::Set(error))
                 if matches!(error.error_type(), crate::core::set::SetErrorType::NotFound) =>
             {

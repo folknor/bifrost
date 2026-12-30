@@ -179,7 +179,7 @@ impl Wire {
             Some(step) if step.door == door && step.account == account => match step.reply {
                 Reply::CancelIntentReadback => {
                     let mut row = email_row("m1");
-                    row["keywords"] = json!(cancel_intent_keywords(&state.seen));
+                    row["keywords"] = json!(claim_keywords(&state.seen));
                     Reply::Ok(json!({"list": [row], "notFound": [], "state": "e1"}))
                 }
                 reply => reply,
@@ -561,20 +561,19 @@ fn check_send_batch(report: &mut Report, flag: &str, seen: &[Seen]) -> Value {
 }
 
 /// A Mail owner records the cancel intent under the Email state before
-/// withdrawing the submission under its own state.
+/// withdrawing the submission under its own state, which it reads again after
+/// the Email.
 fn cancel_plan(account: &'static str, withdrawal: Step) -> Vec<Step> {
+    let pending = json!({"list": [{"id": "sub-1", "emailId": "m1", "undoStatus": "pending"}],
+                         "notFound": []});
     vec![
-        ok(
-            "EmailSubmission/get",
-            account,
-            json!({"list": [{"id": "sub-1", "emailId": "m1", "undoStatus": "pending"}],
-                   "notFound": []}),
-        ),
+        ok("EmailSubmission/get", account, pending.clone()),
         ok(
             "Email/get",
             account,
             json!({"list": [email_row("m1")], "notFound": [], "state": "e0"}),
         ),
+        ok("EmailSubmission/get", account, pending),
         ok(
             "Email/set",
             account,
@@ -582,6 +581,18 @@ fn cancel_plan(account: &'static str, withdrawal: Step) -> Vec<Step> {
         ),
         withdrawal,
     ]
+}
+
+/// A refused cancel re-reads the Email to release its claim. This one shows
+/// none, so nothing more is written.
+fn refused_cancel_plan(account: &'static str) -> Vec<Step> {
+    let mut plan = cancel_plan(account, forbidden("EmailSubmission/set", account));
+    plan.push(ok(
+        "Email/get",
+        account,
+        json!({"list": [email_row("m1")], "notFound": [], "state": "e1"}),
+    ));
+    plan
 }
 
 fn cancel_intent_keywords(seen: &[Seen]) -> std::collections::BTreeMap<&str, &Value> {
@@ -594,12 +605,30 @@ fn cancel_intent_keywords(seen: &[Seen]) -> std::collections::BTreeMap<&str, &Va
         .collect()
 }
 
+/// The keywords every `Email/set` so far leaves on the Email.
+fn claim_keywords(seen: &[Seen]) -> std::collections::BTreeMap<&str, &Value> {
+    let mut left = std::collections::BTreeMap::new();
+    for call in seen.iter().filter(|call| call.door == "Email/set") {
+        for (key, value) in call.args["update"]["m1"].as_object().into_iter().flatten() {
+            let Some(keyword) = key.strip_prefix("keywords/") else {
+                continue;
+            };
+            if value.is_null() {
+                left.remove(keyword);
+            } else {
+                left.insert(keyword, value);
+            }
+        }
+    }
+    left
+}
+
 fn check_filed_cancel(report: &mut Report, flag: &str, seen: &[Seen]) {
     check_cancels(report, flag, seen);
     let intent = cancel_intent_keywords(seen);
     report.check(
         flag,
-        seen.get(2).zip(seen.get(3)).is_some_and(|(claim, cancel)| {
+        seen.get(3).zip(seen.get(4)).is_some_and(|(claim, cancel)| {
             claim.args["ifInState"] == "e0"
                 && claim.args["update"]["m1"]
                     .as_object()
@@ -1059,10 +1088,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
         format!("the submission must hold until {at_wire}: {submission}"),
     );
 
-    wire.arm(cancel_plan(
-        PRIMARY,
-        forbidden("EmailSubmission/set", PRIMARY),
-    ));
+    wire.arm(refused_cancel_plan(PRIMARY));
     let seen = report.judge(
         "scheduled_send (cancel)",
         wire,
@@ -1074,10 +1100,10 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     );
     check_filed_cancel(report, "scheduled_send (cancel)", &seen);
 
-    // Reschedule reads the submission it replaces, confirms its Email,
-    // claims the (not held) Email, then cancels it. The refused cancel
-    // re-reads the row (still pending) and the Email to release its claim;
-    // this scripted Email shows no claim, so nothing more is written.
+    // Reschedule reads the submission it replaces, its Email, and the
+    // submission again, claims the (not held) Email, then cancels it. The
+    // refused cancel re-reads the Email to release its claim; this scripted
+    // Email shows no claim, so nothing more is written.
     let pending_row = json!({"list": [{"id": "sub-1", "identityId": "ident-1", "emailId": "m1",
         "threadId": "t1", "undoStatus": "pending",
         "sendAt": "2030-01-01T00:00:00Z",
@@ -1091,13 +1117,13 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             PRIMARY,
             json!({"list": [email_row("m1")], "notFound": []}),
         ),
+        ok("EmailSubmission/get", PRIMARY, pending_row),
         ok(
             "Email/set",
             PRIMARY,
             json!({"oldState": "e0", "newState": "e1", "updated": {"m1": null}}),
         ),
         forbidden("EmailSubmission/set", PRIMARY),
-        ok("EmailSubmission/get", PRIMARY, pending_row),
         ok(
             "Email/get",
             PRIMARY,
@@ -1853,10 +1879,7 @@ fn plain_send() -> SendRequest {
 async fn handles_route_to_their_owner_and_unqualified_ones_are_refused() {
     let Opened { account, wire, .. } = open(Families::ALL).await;
     let mut report = Report::default();
-    wire.arm(cancel_plan(
-        SHARED,
-        forbidden("EmailSubmission/set", SHARED),
-    ));
+    wire.arm(refused_cancel_plan(SHARED));
     let seen = report.judge(
         "cancel (share-owned handle)",
         &wire,
@@ -1952,8 +1975,9 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
 
     // A send queued before the window closed is still cancellable: cancel
     // needs only the owner's Submission, never a window.
-    // After withdrawal, read back the intent. An Email in Inbox keeps its
-    // placement while the intent is cleared under the fresh Email state.
+    // The confirmed withdrawal is recorded on the claim first. An Email in
+    // Inbox then keeps its placement while the claim is cleared under the
+    // fresh Email state.
     let mut plan = cancel_plan(
         PRIMARY,
         ok(
@@ -1962,13 +1986,25 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
             json!({"oldState": "s0", "newState": "s1", "updated": {"sub-1": null}}),
         ),
     );
+    let readback = || Step {
+        door: "Email/get",
+        account: PRIMARY,
+        reply: Reply::CancelIntentReadback,
+    };
     plan.extend([
+        readback(),
+        ok(
+            "Email/set",
+            PRIMARY,
+            json!({"oldState": "e0", "newState": "e1", "updated": {"m1": null}}),
+        ),
+        readback(),
+        ok(
+            "EmailSubmission/query",
+            PRIMARY,
+            json!({"queryState": "q0", "canCalculateChanges": false, "position": 0, "ids": []}),
+        ),
         mailboxes(PRIMARY),
-        Step {
-            door: "Email/get",
-            account: PRIMARY,
-            reply: Reply::CancelIntentReadback,
-        },
         ok(
             "Email/set",
             PRIMARY,
@@ -1988,15 +2024,15 @@ async fn a_zero_delay_window_turns_off_scheduling_alone() {
     );
     let (seen, problems) = wire.take();
     assert!(
-        seen.len() == 7 && problems.is_empty(),
+        seen.len() == 11 && problems.is_empty(),
         "{seen:?} {problems:?}"
     );
     let mut report = Report::default();
     check_filed_cancel(&mut report, "cancel (zero delay window)", &seen);
     report.finish();
-    let cleanup = &seen[6];
+    let cleanup = &seen[10];
     assert_eq!(cleanup.args["ifInState"], "e1");
-    let expected_patch: serde_json::Map<String, Value> = cancel_intent_keywords(&seen)
+    let expected_patch: serde_json::Map<String, Value> = claim_keywords(&seen[..10])
         .keys()
         .map(|keyword| (format!("keywords/{keyword}"), Value::Null))
         .collect();

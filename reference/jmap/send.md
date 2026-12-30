@@ -441,10 +441,11 @@ keywords of the draft over its keywords
 submission is proven refused with it, the preflight and the import run once
 more without the draft's keywords, and the receipt does not mention the loss.
 
-A DKIM-signed draft, a call with no instant, or a scheduled decline whose
-draft id is too long (see [Held schedules](#held-schedules)) submits the
-stored Email as it stands. There is no claim on the draft; every door reads the linked
-staging Emails instead. `draft_send` reads them first, and a pending or final
+The staging Email of a scheduled send also
+[names the draft](#the-draft-behind-a-payload). A DKIM-signed draft, a call
+with no instant, or a scheduled send whose draft id does not fit in that
+keyword (over 111 octets) submits the stored Email as it stands. There is no claim on the draft; every door reads the linked staging
+Emails instead. `draft_send` reads them first, and a pending or final
 submission naming one completes that earlier send (retiring the draft, never
 submitting again), so a lost answer finishes on the outbox's next replay. What
 that send asked for comes from the staging Email's own keywords, never from
@@ -471,9 +472,7 @@ destroyed by a concurrent discard or edit between that door's submission
 check and its guarded destroy, which erases the evidence and lets a surviving
 draft be sent again. The same holds for a declined send whose
 `$bifrost-copy-declined` patch was refused, and for a user who deletes a
-staging Email kept as evidence. A reschedule whose withdrawal marker the
-server refused leaves a surviving draft sendable until the worker claims the
-Email directly.
+staging Email kept as evidence.
 
 ## Drafts
 
@@ -742,10 +741,11 @@ idempotent.
   loses a second to the network expects the message to go out, not to find it
   silently unscheduled.
 
-The cancel has `ifInState` set to the submission read's state, so of two
-concurrent reschedules only the first cancel lands; the loser re-runs the
-preflight, sees `canceled` and refuses instead of creating a second
-replacement. Up to three guarded attempts absorb unrelated traffic, then the
+The Email is [claimed](#claims-on-a-schedules-email) before the cancel, and a
+server that refuses the claim leaves the schedule as it was. The cancel has
+`ifInState` set to the state of the last submission read, so of two concurrent
+reschedules only the first cancel lands; the loser re-runs the preflight, sees
+`canceled` and refuses instead of creating a second replacement. Up to three guarded attempts absorb unrelated traffic, then the
 mismatch surfaces as `ConcurrencyConflict`.
 
 The replacement repeats the original `identityId`, `emailId`, every `rcptTo`
@@ -757,7 +757,7 @@ submission is canceled, nothing stops another door submitting the same Email,
 so the replacement is never unguarded: each attempt queries for a pending or
 final submission naming the Email, then creates under `ifInState` with a state
 read no later than that query (the cancel's `newState` first, a fresh read
-after a `stateMismatch`). A rival found is terminal `Request(PreconditionFailed)`
+after a `stateMismatch`), under a claim of its own. A rival found is terminal `Request(PreconditionFailed)`
 with a record of the committed `Cancelled` step and an unapplied replacement:
 the message goes out once, through the other send. Three attempts absorb
 churn, and exhausting them surfaces the `stateMismatch` with the same record.
@@ -770,6 +770,7 @@ rival immediate send.
 | Cancel refused (proven) | Plain leaf; no replacement can be live |
 | Cancel uncertain (unanswered, contradicted, undecodable, wire failure neither `Unsent` nor proven refusal) | Leaf with a lone uncertain `Blocking` `Cancelled` primary, no replacement, projecting `[CheckTarget]` |
 | Replacement fails after a confirmed cancel | Leaf with a `Blocking` `Cancelled` step and the replacement Submitted primary |
+| A read or claim before the replacement fails | Leaf with the committed `Cancelled` step and no replacement leg |
 | Replacement refused, terminal | Stays terminal |
 | Replacement refused, retryable | Protected `PartialCommit` reconciliation |
 | Replacement uncertain | Requires observation with `CheckTarget` and `ObserveOnly` |
@@ -794,159 +795,143 @@ If that patch is refused the schedule stands over an ordinary draft, and if it
 is unconfirmed it may. `SendReceipt::staging` reports both. The draft doors refuse it while a
 submission names it, a cancel leaves it an editable draft, and once sent it
 stays in Drafts for the user to remove. A restamped draft's staging Email is
-imported held under its minted Message-ID, with
-`$bifrost-source-<hex of the draft id>` naming the draft it replaced. One that
-inherits keywords of the draft also starts with `$bifrost-copy-declined`, which
-the acceptance patch removes: applied, it leaves room for a withdrawal marker
-on a server that limits the keywords of one Email. With none inherited the
-patch adds that keyword, as for an immediate send. A draft
-id over 119 octets does not fit in a keyword, and such a draft is held as
-stored, keeping its stored Date.
+imported held under its minted Message-ID. One that inherits keywords of the
+draft also starts with `$bifrost-copy-declined`, which the acceptance patch
+removes. With none inherited the patch adds that keyword, as for an immediate
+send.
 
 An Email counts as held only while its single Message-ID, or its own id,
-reproduces the digest with one of its mailboxes, `$bifrost-held` is present,
-and (for the removing sweep only) `$draft` is absent; a copied keyword or an
+reproduces the digest (in its own keyword or in a claim) with one of its
+mailboxes, `$bifrost-held` is present, and (for the removing sweep only)
+`$draft` is absent; a copied keyword or an
 Email moved out of Drafts no longer verifies, while one also filed elsewhere
 does. A created hold's digest is a consistency check, not bound to the
 server-assigned id: binding it needs a write after the create, which opens a
 held-but-unverifiable window or splits the create-and-submit request. A
 same-mailbox, same-Message-ID copy that keeps the markers and that another
 client then submits and leaves in Drafts therefore satisfies the sweep and is
-destroyed. Restores are unaffected, since their Email id comes from the
-withdrawn submission.
-
-### The draft behind a held payload
-
-A restamped payload and the draft it replaced are one message, and a user who
-cancels expects one draft back. The draft is normally retired when the send is
-accepted. Every door that would restore or remove the payload makes sure of it
-first, on proof that the payload was submitted: the pending row being
-cancelled, the worker's own withdrawal, a withdrawal marker, or a final
-submission. An import whose submission never landed says nothing about its
-draft and touches it never. The source keyword counts only when it is the
-single one, decodes, does not name the payload itself and reproduces the
-linkage keyword.
-
-When the draft cannot be retired, a cancel leaves a `$bifrost-withdrawn-*`
-marker in place of the restore and reports the restoration `Unconfirmed`, and a
-refused reschedule exchanges its dispatching marker for one. No worker owns
-that generation, so it waits for the [recovery sweep](#recovery-sweep), and
-until then both Emails refuse to be sent. A payload whose link does not prove
-its draft gets no marker and stays held, reported `NotAttempted`, because no
-sweep could settle it. A restore strips the linkage, source
-and `$bifrost-copy-declined` keywords: the payload is an ordinary draft again.
-
-### Cancelling a held schedule
-
-Only a caller whose own guarded withdrawal (`ifInState` at the state its read
-saw the row pending at) landed may return the held Email to a draft, so a
-rival withdrawal loses with `stateMismatch` and no stale answer authorizes a
-restore over a replacement. `cancel_scheduled_send` of a pending held schedule
-rides the restore on the cancel (`onSuccessUpdateEmail` keyed by the
-submission id: `$draft` on, both hold keywords off), as Outlook returns a
-cancelled scheduled message to Drafts. RFC 8621 section 7.5 runs that patch in
-the same method as the withdrawal, so no crash falls between them; the
-accepted cost is that the patch is conditional on the withdrawal rather than
-on the Email's contents.
-
-The patch is attached only when the hold has no operation markers and one
-`EmailSubmission/query` (pending or final, naming the Email, `limit` 2 with
-`calculateTotal`) proves the withdrawn submission is the only one. A
-dispatching marker can denote a replacement with unresolved cleanup, and a
-withdrawal marker beside a pending row is ambiguous evidence of another
-submission; either, a rival, or an inconclusive lookup leaves the Email held
-while the guarded cancel proceeds. The implicit answer classifies restoration
-as restored, gone, refused or unconfirmed, and the receipt reports the
-confirmed withdrawal with that evidence.
-
-Reschedule preflight requests the Email's keywords and hold evidence. An
-unreadable keyword set or an existing `$bifrost-withdrawn-*` or
-`$bifrost-dispatching-*` marker refuses before the cancel.
-
-### Rescheduling a held schedule
-
-A held reschedule's guarded cancel adds
-`$bifrost-withdrawn-<generation>-<unix seconds>` through
-`onSuccessUpdateEmail` keyed by the old submission, with a random 64-bit
-lowercase hex generation per attempt.
-
-1. Before looking for a rival or dispatching, the worker proves its marker is
-   the sole operation marker on the verified hold and replaces it with
-   `$bifrost-dispatching-<generation>` under the exact state of that read. A
-   proven refusal of the implicit patch permits installing the dispatching
-   marker directly on a freshly verified, marker-free hold; a missing or
-   undecodable implicit answer requires read-back evidence of the
-   withdrawal. On `stateMismatch` the worker re-reads, up to three attempts.
-2. Losing the marker to recovery leaves a committed cancellation and an
-   unapplied replacement. An unanswered claim write authorizes dispatch only
-   when a fresh read verifies the sole dispatching claim.
-3. The replacement's `onSuccessUpdateEmail`, keyed by `#submit0`, removes the
-   claim. A cleanup failure leaves the accepted replacement intact.
-
-Only a proven-unapplied replacement, with no rival from the last attempt and
-the dispatching claim still the sole marker, restores the Email to Drafts: an
-exact-state patch adds `$draft` and strips the hold, digest and dispatching
-marker. A lost guard needs a fresh claim check and rival query before retry.
-A failed rival query, a rival found, an uncertain create or a terminal
-`stateMismatch` leaves the hold. A user whose send was withdrawn and whose
-replacement was refused expects to find it in Drafts when that is safe.
+destroyed.
 
 ## Filed schedules
 
-A filed schedule (`filed_send`) is one whose Email moved to Sent when the
-submission was created. An Outlook user expects a withdrawn scheduled message
-back in Drafts, and a message whose send time is moving to stay a scheduled
-send the generic doors refuse. A filed Email has no hold keyword, and between
-a reschedule's cancel and its replacement no pending row names it, so the
-reschedule claims it before cancelling.
+A filed schedule is one whose Email moved to Sent when the submission was
+created. It has no hold keyword, so only its pending submission and a claim
+protect it from the generic doors.
 
-1. Under the exact Email state of the preflight read, the worker adds
-   `$bifrost-rescheduling` (fixed, queryable) and
-   `$bifrost-withdrawing-<generation>-<hint>-<unix seconds>`, `hint` being the
-   first 16 hex digits of the SHA-256 of the original submission id (ids are
-   case-sensitive and servers lowercase keywords). A moved state refuses the
-   claim with nothing written and restarts from the preflight; a lost answer
-   is read back.
-2. The cancel has no `onSuccessUpdateEmail`.
-3. After the confirmed cancel the worker swaps withdrawing for
-   `$bifrost-dispatching-<generation>` under the exact state of a read showing
-   only its own claim. Losing that swap ends the reschedule with the committed
-   cancel and no replacement.
-4. The replacement's `onSuccessUpdateEmail` strips the dispatching marker and
-   the fixed keyword; when an acknowledged create's implicit answer does not
-   confirm that, the worker releases the claim itself under exact state.
+## Claims on a schedule's Email
 
-Who may end a claim follows one rule: its own worker, someone whose
-exact-state write the worker must lose before it can send another
-queue-changing request, or anyone once that request's outcome is settled.
+An Outlook user expects a withdrawn scheduled message back in Drafts as one
+editable draft, and a message whose send time is moving to stay a scheduled
+send that the other doors refuse. JMAP reschedules by cancel-then-create, has
+no guard spanning EmailSubmission and Email, and leaves a moment in which no
+pending row names the Email. So the cancel door and the reschedule claim the
+Email first, with one protocol for held and filed schedules
+(`schedule_claim`). A claim is a keyword naming its phase and a random 64-bit
+generation:
 
-- A worker whose cancel was proven not applied releases its withdrawing claim
-  only while a fresh read shows the original pending or final; otherwise the
-  claim stays for the cancel door or recovery.
-- A worker releases its dispatching claim when no attempt of its generation
-  can have been applied, and on the same evidence that restores a held Email
-  returns the Email to Drafts. An unknown dispatch keeps the Email fenced,
-  because the provider may have purged an applied submission.
+| Phase | Keyword | Meaning |
+|---|---|---|
+| Withdrawing | `$bifrost-withdrawing-<generation>-<hint>-<unix seconds>` | A reschedule is about to cancel the submission |
+| Cancelling | `$bifrost-cancelling-<generation>-<hint>-<unix seconds>` | The cancel door is about to |
+| Withdrawn | `$bifrost-withdrawn-<generation>` | It was canceled, and nothing of this generation can still be sent |
+| Dispatching | `$bifrost-dispatching-<generation>` | One replacement create of this generation may still land |
 
-The restore is a fresh read and a separate exact-state `Email/set`, never a
-patch riding the cancel, because the move is right only while the Email is
-where its submission filed it. It applies only to a member of the Sent-role
-mailbox without `$draft` or a hold keyword, with no marker but the caller's
-own, when a fresh pending-or-final query finds no submission naming it. It
-writes `mailboxIds/<sent>` null, `mailboxIds/<drafts>` true, `keywords/$draft`
-true and the caller's markers null as dotted paths. Placement is a heuristic,
-not provenance: a client resubmitting an old Sent message whose first
-submission was purged gets it back as a draft, and schedules other clients
-filed have no provenance. An Email outside Sent keeps its placement, and the
-caller's settled markers are still released.
+`hint` is the first 16 hex digits of the SHA-256 of the submission id, since
+ids are case-sensitive and servers lowercase keywords. On a filed Email the
+claim stands beside `$bifrost-rescheduling`, which recovery finds with
+`hasKeyword`. On a held Email it replaces the digest keyword and ends in
+`-<digest>`, so claiming never adds to the keywords of the Email and the hold
+stays verifiable. bifrost 0.2 left `$bifrost-withdrawn-<generation>-<unix
+seconds>` beside the digest; it is still recovered, an hour after its time.
 
-A filed cancel first installs a distinct marker in the same fixed-keyword
-sweep, replacing a withdrawing reschedule claim only when it names the same
-submission, which prevents the reschedule worker from taking that claim into
-dispatch. Once the withdrawal is confirmed, one exact-state Email write
-restores Drafts and clears the marker. A cancel can still stop a send when the
-Email or its claim cannot be read or written; the receipt reports the
-withdrawal and its separate draft outcome.
+### Claim rules
+
+- Every change to a claim is an `Email/set` under the exact state of a read
+  showing the claim it replaces, never an `onSuccessUpdateEmail`, which the
+  server runs as a separate write with no such guard.
+- A claim is installed under an Email read that is older than a read showing
+  the submission pending, and the cancel is guarded by the state of that last
+  read. So a claim never overwrites that of a caller who canceled the
+  submission first.
+- A generation dispatches at most once. Each replacement attempt reads the
+  submission state, proves that no pending or final submission names the
+  Email, swaps to a new dispatching generation, then creates under that state.
+  A submission found beside a dispatching claim is that replacement, or it
+  moved the state the create is guarded by, so the create is settled either
+  way.
+- An accepted replacement is followed by an exact-state release of its claim.
+- A caller whose cancel is proven not applied releases its claim once the
+  submission reads pending or final, unless it took the claim from a
+  withdrawing or cancelling one. That worker's cancel may still land, and the
+  claim is then all that says the withdrawal has to be finished. Such a claim
+  stays for the next cancel, for a reschedule an hour later, or for recovery.
+
+| Door | May take over, while its own submission is pending |
+|---|---|
+| Cancel | A withdrawing or cancelling claim naming the same submission; any withdrawn or dispatching one |
+| Reschedule | The same, but a dated claim only once it is an hour old. A younger one refuses, with the schedule unchanged |
+
+An unreadable keyword set, or markers that are not exactly one readable claim,
+refuse a reschedule and leave a cancel without a claim.
+
+### Finishing a withdrawal
+
+The cancel door, a reschedule none of whose creates can have been applied, and
+recovery finish a withdrawal the same way, each step under a fresh read:
+
+1. The claim becomes withdrawn, so the server may purge the canceled
+   submission without losing the draft.
+2. A pending or final submission naming the Email releases the claim: the
+   message belongs to that schedule. A failed query keeps the claim.
+3. A filed Email that is not a member of the Sent-role mailbox, or already has
+   `$draft`, is released where it is. Placement is a heuristic, not
+   provenance: a client resubmitting an old Sent message whose first
+   submission was purged gets it back as a draft, and schedules other clients
+   filed have no provenance. A schedule's staging Email still in Drafts, whose
+   move to Sent failed, is bifrost's own and goes on to the next step.
+4. The draft [behind a restamped payload](#the-draft-behind-a-payload) is
+   retired.
+5. One write puts `$draft` on, moves a filed Email from Sent to Drafts by
+   dotted paths, and takes off every keyword of the hold, the claim and the
+   staged send: the Email is an ordinary draft again.
+
+The receipt reports the withdrawal and, separately, what became of the draft.
+A claim that could not be finished stays for the
+[recovery sweep](#recovery-sweep) and is reported `Unconfirmed`. The exception
+is a dispatching claim whose first step the server refused: if a later step
+fails too, the claim still reads as a dispatch nobody can vouch for.
+
+### The draft behind a payload
+
+A restamped payload and the draft it replaced are one message. The draft is
+normally retired when the send is accepted. When that failed, whoever restores
+or removes the payload retires it first, on proof that the payload was
+submitted, under the Email state that proof was read at. An import whose
+submission never landed says nothing about its draft and never touches it.
+
+The payload of a schedule names its draft in
+`$bifrost-source-<account check>-<hex of the draft id>`, the check being the
+first 16 hex digits of the SHA-256 of the account id, a NUL and the draft id.
+The name counts only when it is the single one, was made in this account, does
+not name the payload itself and reproduces the single linkage keyword: ids may
+coincide between accounts, and a copied Email keeps its keywords. A named draft
+is retired wherever it is filed by then. One that cannot be retired leaves the
+payload claimed, and until the sweep succeeds both Emails refuse to be sent.
+
+A link that proves no draft (a payload of bifrost 0.2, a copy, contradicting
+keywords) retires none. A withdrawn payload is returned all the same, because
+an extra draft costs the user less than a lost or a stuck one. A sent hold is
+kept, because its link is what stops a surviving draft from being sent again.
+
+### Cancelling without a claim
+
+Stopping the send comes first, so a cancel whose claim the server refuses
+still goes out. The Email is restored after it only where no other door can
+have acted on the message in between: it has no draft behind it, or that draft
+was retired before the cancel, while the pending submission still proved the
+send. Otherwise a repeated `draft_send` of that draft could submit the message
+again, so the payload stays as it is and the receipt says `Unconfirmed`. With
+no claim nothing survives a crash either: no sweep finishes such a cancel.
 
 ### Abandoning a claim
 
@@ -957,8 +942,8 @@ the read's Email state. The caller offers it after the user accepts that the
 message may already have been delivered or may still go out. It writes only
 the claim keywords. A pending submission still protects the Email through the
 generic submission check, a released pre-withdrawal claim no longer blocks a
-fresh reschedule, and releasing a cancel claim gives up the outstanding draft
-restoration.
+fresh reschedule, and releasing a withdrawal gives up the outstanding draft
+restoration. It does nothing for a held Email.
 
 ## Listing scheduled sends
 
@@ -988,24 +973,21 @@ Submission, by the handle doors' owner rule. The door is unflagged (no
 ### Recovery sweep
 
 Each readable owner is then swept best effort; sweep failures never reach the
-listing. Each call visits one window of 64 held Emails and keeps an in-memory
-position per owner, advancing over unresolved rows and wrapping at the end;
+listing. Each call visits one window of 64 held Emails and one of 64 claimed
+filed ones, and keeps an in-memory position in each per owner, advancing over unresolved rows and wrapping at the end;
 concurrent changes can shift rows across a window.
 
-| Hold state | Sweep action |
+| Email state | Sweep action |
 |---|---|
-| Verified hold, exactly one withdrawal marker older than one hour (client clock) | Restored as a draft if a pending-or-final query finds no submission naming it, stripping the marker under the read's exact state |
-| Marker-free verified hold without `$draft`, a final submission and no pending one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released |
-| Either of the two above, sent in place of a draft | That draft retired first, then everything read again; left as it is when the draft cannot be retired |
-| Dispatching marker, ambiguous markers | Left held |
-| Unmarked canceled-only or unsubmitted hold | Left in Drafts |
+| Withdrawn claim | [Finished](#finishing-a-withdrawal) |
+| Cancelling claim, or a withdrawing one older than an hour (client clock), whose submission is found by its hint in the complete list of those naming the Email | Finished when canceled, released when final |
+| Dispatching claim beside a pending or final submission | Released |
+| Unclaimed verified hold without `$draft`, a final submission and no pending one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released. The draft behind it is retired first, and when it cannot be the hold stays |
+| Any other claim, or conflicting markers | Left |
+| Unclaimed hold with only a canceled submission, or none | Left in Drafts. After a reschedule whose replacement went out and was purged, that is what remains |
 | Sent Email whose final submission was purged first, or still pending | Left |
-| Filed cancel claim with a matching canceled submission on a complete query page | Completes the restore |
-| Filed claim with a matching final submission | Claim released |
-| Filed claim with pending, missing or ambiguous evidence | Left |
 
-The one-hour lease gives the reschedule worker time to finish; ordinary
-withdrawing reschedule claims keep it before automatic recovery. A provider
+The one-hour lease gives the reschedule worker time to finish. A provider
 can purge evidence of a dispatched submission, so the sweep cannot assume
 absence in the cases it leaves. A non-bifrost client submitting between the
 last submission read and the guarded Email write is outside the fence, since

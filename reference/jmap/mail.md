@@ -117,8 +117,8 @@ destroying mail first read the correlated Email ids and keywords, split at
 - A missing or contradictory answer, missing keywords or an empty Email state
   refuses that target; a correlated `notFound` follows the operation's
   absent-target policy. Eligible siblings proceed.
-- An Email carrying `$bifrost-held` or any reschedule marker
-  (`$bifrost-rescheduling`, a withdrawing, withdrawn or dispatching marker) is
+- An Email carrying `$bifrost-held` or any
+  [claim](send.md#claims-on-a-schedules-email) is
   refused with message-scoped `Unsupported`. An Outlook user changes a
   scheduled message through the scheduled queue; a filed schedule
   mid-reschedule has no pending row between its cancel and its replacement,

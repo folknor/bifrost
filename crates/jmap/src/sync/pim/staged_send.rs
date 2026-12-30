@@ -25,16 +25,23 @@
 //! for, so a later call completes it by that and never by its own argument.
 //! The staging Email is removed only after the draft was retired: until then
 //! it is the only proof the message went out. A scheduled declined send
-//! imports the staging Email held (`held_send`), with the draft's id in
-//! [`source_keyword`], so the held doors can retire the draft before they
-//! restore or remove its payload. When it inherits keywords of the draft,
-//! [`DECLINED_KEYWORD`] is imported and acceptance takes it off (the hold
-//! already says the copy was declined): the Email state moves as before, and
-//! a server that limits the keywords of an Email and took the import has room
-//! for the marker a reschedule or cancel adds. Without that room a reschedule
-//! would withdraw the schedule and could then neither replace nor restore it,
-//! over the user's flags. With none inherited the import asks for no more
-//! keywords than the send needs, and acceptance adds the marker.
+//! imports the staging Email held (`held_send`). When it inherits keywords of
+//! the draft, [`DECLINED_KEYWORD`] is imported and acceptance takes it off
+//! (the hold already says the copy was declined): the Email state moves as
+//! before, even on a server that limits the keywords of an Email. With none
+//! inherited the import asks for no more keywords than the send needs, and
+//! acceptance adds the marker.
+//!
+//! A schedule can stand beside a draft whose retirement failed. So the
+//! staging Email of a scheduled send also names its draft
+//! ([`source_keyword`]), and the doors that return such a payload to Drafts,
+//! or remove a sent one, retire the draft first ([`settle_source`]). The
+//! linkage keyword cannot serve: it is one-way, and hashing the ids of the
+//! account's drafts misses a draft another device moved away and unflagged,
+//! which a stale flag write can make sendable again once the payload that
+//! proves its send is gone. Nor does it say which account it was made in,
+//! while ids may coincide between accounts and a copied Email keeps its
+//! keywords.
 //!
 //! Why this shape and not a claim on the draft: a claim (keyword plus
 //! `$draft` cleared) that exists before the staging Email does cannot be told
@@ -96,13 +103,14 @@ use bifrost_types::{
 /// so the id cannot be embedded as written.
 const STAGING_KEYWORD_PREFIX: &str = "$bifrost-sent-for-";
 
-/// The prefix of the keyword naming the draft a held staging Email replaced:
-/// the lowercase hex of its native id, which survives the case folding of
-/// keywords and can be decoded again.
+/// The prefix of the keyword naming the draft the staging Email of a scheduled
+/// send replaced: 16 hex digits binding the account, then the lowercase hex of
+/// the draft's native id, which survives the case folding of keywords and can
+/// be decoded again.
 const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
 
 /// Set on a staging Email whose caller declined a Sent copy: by acceptance
-/// of the send, or until acceptance where it reserves room (module doc).
+/// of the send, or until acceptance on a held one that inherited keywords (module doc).
 const DECLINED_KEYWORD: &str = "$bifrost-copy-declined";
 
 /// Staging Emails one draft may have before the lookup fails closed. A
@@ -123,13 +131,22 @@ pub(super) fn staging_keyword(source: &EmailId) -> Keyword {
     Keyword::parse(&keyword).expect("a prefix and lowercase hex form a valid keyword")
 }
 
-/// The keyword naming the draft of a held staging Email, or `None` when the
-/// id does not fit in a keyword (over 119 octets). Without it the held doors
-/// could not find the draft, so such a send holds the stored draft itself and
-/// keeps its stored Date, as a DKIM-signed draft does.
-pub(super) fn source_keyword(source: &EmailId) -> Option<Keyword> {
+/// The keyword naming the draft of a scheduled staging Email in `mail`, or
+/// `None` when the id does not fit in a keyword (over 111 octets). Without it
+/// no door could find a draft left beside its schedule, so such a draft is
+/// scheduled itself and keeps its stored Date, as a DKIM-signed one does.
+pub(super) fn source_keyword(mail: &MailAccount, source: &EmailId) -> Option<Keyword> {
+    use sha2::Digest;
     use std::fmt::Write;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(mail.id_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(source.as_str().as_bytes());
     let mut keyword = String::from(SOURCE_KEYWORD_PREFIX);
+    for byte in &hasher.finalize()[..8] {
+        let _ = write!(keyword, "{byte:02x}");
+    }
+    keyword.push('-');
     for byte in source.as_str().bytes() {
         let _ = write!(keyword, "{byte:02x}");
     }
@@ -144,8 +161,6 @@ pub(super) fn declined_keyword() -> Keyword {
 pub(super) struct HeldImport<'a> {
     pub(super) message_id: &'a str,
     pub(super) drafts: &'a MailboxId,
-    /// [`source_keyword`] of the draft.
-    pub(super) source: Keyword,
 }
 
 /// The keywords the staging Email of `draft` is imported with: the draft's
@@ -153,22 +168,24 @@ pub(super) struct HeldImport<'a> {
 /// flags the user set, as a draft sent as stored has; `$seen`; and the
 /// markers of this send. `inherit` off leaves the draft's own out, for a
 /// server that refused them ([`refused_for_keywords`]).
+/// `source` is [`source_keyword`], for a scheduled send.
 pub(super) fn import_keywords(
     draft: &Email,
     draft_id: &EmailId,
     inherit: bool,
+    source: Option<Keyword>,
     held: Option<HeldImport<'_>>,
 ) -> Vec<Keyword> {
     let mut keywords = vec![
         staging_keyword(draft_id),
         Keyword::parse("$seen").expect("valid standard keyword"),
     ];
+    keywords.extend(source);
     if let Some(held) = held {
         keywords.extend(super::held_send::hold_keywords(
             held.message_id,
             held.drafts,
         ));
-        keywords.push(held.source);
         if inherit {
             keywords.push(declined_keyword());
         }
@@ -221,42 +238,40 @@ pub(super) fn link_keywords(email: &Email) -> Vec<Keyword> {
         .collect()
 }
 
-/// The draft a held Email was made from.
+/// The draft the Email of a schedule was sent in place of.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Source {
     /// The Email is its own message: no staged send made it.
     Itself,
     Draft(EmailId),
     /// Linked to a draft its keywords do not name provably.
-    Unknown,
+    Unproven,
 }
 
-/// Read the draft a held Email names. The name gives the held doors
-/// authority over another Email, so it counts only when it is the single
-/// one, decodes to an id, is not the Email itself, and reproduces the single
-/// linkage keyword.
-pub(super) fn source_of(email: &Email) -> Source {
-    let keywords = email.keywords();
+/// Read the draft `links`, the keywords of `payload`, name. The name gives
+/// authority over another Email, so it counts only when it is the single one,
+/// was made in this account, is not the payload itself, and reproduces the
+/// single linkage keyword.
+pub(super) fn source_of(mail: &MailAccount, links: &[Keyword], payload: &EmailId) -> Source {
     let with = |prefix: &str| {
-        keywords
+        links
             .iter()
-            .filter_map(|keyword| keyword.strip_prefix(prefix))
+            .filter(|link| link.as_str().starts_with(prefix))
             .collect::<Vec<_>>()
     };
     let named = with(SOURCE_KEYWORD_PREFIX);
     let linked = with(STAGING_KEYWORD_PREFIX);
     match (&named[..], &linked[..]) {
         ([], []) => Source::Itself,
-        ([hex], [digest]) => decode_id(hex)
-            .filter(|source| email.id() != Some(source))
-            .filter(|source| {
-                staging_keyword(source)
-                    .as_str()
-                    .strip_prefix(STAGING_KEYWORD_PREFIX)
-                    == Some(*digest)
-            })
-            .map_or(Source::Unknown, Source::Draft),
-        _ => Source::Unknown,
+        ([name], [link]) => name
+            .as_str()
+            .rsplit_once('-')
+            .and_then(|(_, hex)| decode_id(hex))
+            .filter(|source| source != payload)
+            .filter(|source| source_keyword(mail, source).as_ref() == Some(*name))
+            .filter(|source| staging_keyword(source) == **link)
+            .map_or(Source::Unproven, Source::Draft),
+        _ => Source::Unproven,
     }
 }
 
@@ -274,18 +289,55 @@ fn decode_id(hex: &str) -> Option<EmailId> {
     String::from_utf8(bytes).ok().map(EmailId::new)
 }
 
-/// Retire the draft behind a held Email, so that restoring or removing the
-/// payload never leaves two drafts of one message, nor a draft whose send
-/// left no trace. The caller has proved the payload was submitted: a held
-/// Email's existence alone does not say its draft was ever sent. `true` when
-/// no draft is left to send.
-pub(super) async fn settle_source(mail: &MailAccount, source: &Source, drafts: &MailboxId) -> bool {
-    match source {
-        Source::Itself => true,
-        Source::Draft(source) => super::retire::retire(mail, source, Some(drafts))
-            .await
-            .is_ok(),
-        Source::Unknown => false,
+/// Whether `links` are those of a schedule's staging Email, the only kind
+/// that names its draft. The working copy of an immediate send is not: that
+/// send may still be about to remove it.
+pub(super) fn is_schedules(links: &[Keyword]) -> bool {
+    links
+        .iter()
+        .any(|link| link.as_str().starts_with(SOURCE_KEYWORD_PREFIX))
+}
+
+/// Whether a draft is left behind a payload.
+pub(super) enum Settled {
+    /// None, as of the Email state asked about.
+    Clear,
+    /// The payload is linked to a draft it does not prove. None was touched.
+    Unproven,
+    /// One was retired, or the state moved: read the payload again.
+    Moved,
+    /// One is or may be left, and it could not be retired.
+    Stays,
+}
+
+/// Retire the draft behind the payload `payload`, whose keywords include
+/// `links`, so that restoring or removing the payload never leaves two drafts
+/// of one message, nor a draft whose send left no trace. The caller proved at
+/// `state` that the payload is its to settle and that it was submitted: a
+/// payload's existence alone does not say its draft was ever sent.
+///
+/// A link that proves no draft (a payload of bifrost 0.2, a copy from another
+/// account, contradicting keywords) retires none. A withdrawn payload is
+/// returned all the same: an extra draft costs the user less than a lost or a
+/// stuck one. A sent payload stays, because its link is what keeps a
+/// surviving draft from being sent again.
+pub(super) async fn settle_source(
+    mail: &MailAccount,
+    links: &[Keyword],
+    payload: &EmailId,
+    drafts: Option<&MailboxId>,
+    state: &ObjectState<Email>,
+) -> Settled {
+    use super::retire::{RetiredAt, retire_at};
+    let draft = match source_of(mail, links, payload) {
+        Source::Itself => return Settled::Clear,
+        Source::Unproven => return Settled::Unproven,
+        Source::Draft(draft) => draft,
+    };
+    match retire_at(mail, &draft, drafts, state).await {
+        RetiredAt::Already => Settled::Clear,
+        RetiredAt::Moved => Settled::Moved,
+        RetiredAt::Stays => Settled::Stays,
     }
 }
 
@@ -527,44 +579,6 @@ mod tests {
         assert!(lower.as_str().starts_with(STAGING_KEYWORD_PREFIX));
         assert_eq!(lower.as_str(), lower.as_str().to_ascii_lowercase());
         assert!(lower.as_str().len() <= 255);
-    }
-
-    fn row(id: &str, keywords: &[&str]) -> Email {
-        let keywords: serde_json::Map<_, _> = keywords
-            .iter()
-            .map(|keyword| ((*keyword).to_owned(), serde_json::Value::Bool(true)))
-            .collect();
-        serde_json::from_value(serde_json::json!({"id": id, "keywords": keywords})).unwrap()
-    }
-
-    /// The name lets a sweep retire another Email, so anything short of one
-    /// consistent answer names nothing.
-    #[test]
-    fn a_payload_names_its_draft_only_when_every_keyword_agrees() {
-        let draft = EmailId::new("Draft-1");
-        let link = staging_keyword(&draft);
-        let name = source_keyword(&draft).unwrap();
-        let (link, name) = (link.as_str(), name.as_str());
-        assert_eq!(source_of(&row("h", &[])), Source::Itself);
-        assert_eq!(source_of(&row("h", &[link, name])), Source::Draft(draft));
-
-        let other = source_keyword(&EmailId::new("draft-1")).unwrap();
-        for (id, keywords) in [
-            ("h", vec![link]),
-            ("h", vec![name]),
-            ("h", vec![link, other.as_str()]),
-            ("h", vec![link, name, other.as_str()]),
-            ("h", vec![link, "$bifrost-source-0"]),
-            ("h", vec![link, "$bifrost-source-"]),
-            ("Draft-1", vec![link, name]),
-        ] {
-            assert_eq!(
-                source_of(&row(id, &keywords)),
-                Source::Unknown,
-                "{keywords:?}"
-            );
-        }
-        assert!(source_keyword(&EmailId::new("a".repeat(200))).is_none());
     }
 
     #[test]

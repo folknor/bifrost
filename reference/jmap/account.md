@@ -36,7 +36,7 @@ crates/jmap/src/sync/
   blob.rs             open_blob / open_blob_range / open_raw_rfc822
   pim.rs              mail-door facade over pim/
   pim/                mail doors: mail_mutation, submission, staged_send,
-                      scheduled, held_send, filed_send, drafts,
+                      scheduled, held_send, schedule_claim, drafts,
                       draft_update, draft_edit, body, search,
                       search_verify, containers, message, settings
   pim_route.rs        contact and calendar owner routing

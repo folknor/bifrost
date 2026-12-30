@@ -1,7 +1,8 @@
 //! `scheduled_sends_list`: the pending `EmailSubmission`s of every owner.
 //!
 //! A readable owner is also swept for held Emails whose send went out
-//! (`held_send`); the sweep's own failures never touch the listing.
+//! (`held_send`) and for claims a cancel or reschedule left unsettled
+//! (`schedule_claim`); the sweep's own failures never touch the listing.
 //!
 //! Each owner's queue is read as one pinned walk: `EmailSubmission/query`
 //! filtered to `undoStatus: pending`, paged until the server's own `total`
@@ -64,14 +65,15 @@ pub(crate) fn scheduled_sends_list(
                     // owners whose routing slot is rebuilt on each call.
                     let mut positions = sweep_positions.lock().await;
                     let position = positions.entry(owner.id_str().to_owned()).or_default();
-                    super::held_send::sweep(&owner, position).await;
+                    use super::schedule_claim::{Kind, sweep};
+                    sweep(&owner, Kind::Held, position).await;
                     // Filed Emails under a cancel or reschedule claim have
                     // their own recovery window. A NUL cannot occur in an
                     // account id, so the key cannot collide.
                     let position = positions
                         .entry(format!("{}\0filed", owner.id_str()))
                         .or_default();
-                    super::filed_send::sweep(&owner, position).await;
+                    sweep(&owner, Kind::Filed, position).await;
                 }
                 Err(error) => {
                     first_error.get_or_insert_with(|| error.clone());

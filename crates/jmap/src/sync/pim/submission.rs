@@ -2064,14 +2064,16 @@ pub(crate) fn draft_send_at(
                     "The draft requires one From field with a single address.",
                 )
             })?;
-            // A held payload must be able to name the draft it replaces; one
-            // whose id does not fit in a keyword goes out as stored.
-            let source_name = super::staged_send::source_keyword(&draft_id);
+            // The payload of a schedule must be able to name the draft it
+            // replaces; one whose id does not fit in a keyword goes out as
+            // stored.
+            let source_name =
+                scheduled.and_then(|_| super::staged_send::source_keyword(&mail, &draft_id));
             let held = declined && scheduled.is_some();
             let inherits = inherit
                 && crate::sync::mail_set::inherited_keywords(&draft)
                     .any(|keyword| !matches!(keyword.as_str(), DRAFT_KEYWORD | "$seen"));
-            if held && source_name.is_none() {
+            if scheduled.is_some() && source_name.is_none() {
                 staged = Some(None);
             }
             if let (Some(at), None) = (origination, &staged) {
@@ -2140,7 +2142,7 @@ pub(crate) fn draft_send_at(
                     .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
                 if restamped.is_some() {
                     // Set at acceptance, or taken off a held payload that
-                    // was imported with it to reserve room (`staged_send`).
+                    // was imported with it (`staged_send`).
                     let reserved = held && inherits;
                     on_success.keyword(&super::staged_send::declined_keyword(), !reserved);
                 } else if held {
@@ -2171,18 +2173,18 @@ pub(crate) fn draft_send_at(
                         Some(drafts) => entry.mailbox_ids([drafts.clone()]),
                         None => entry.mailbox_ids(draft.mailbox_ids().into_iter().cloned()),
                     };
-                    let hold = match (held, draft_mailbox.as_ref(), source_name) {
-                        (true, Some(drafts), Some(source)) => {
-                            Some(super::staged_send::HeldImport {
-                                message_id: &message_id,
-                                drafts,
-                                source,
-                            })
+                    let hold = draft_mailbox.as_ref().filter(|_| held).map(|drafts| {
+                        super::staged_send::HeldImport {
+                            message_id: &message_id,
+                            drafts,
                         }
-                        _ => None,
-                    };
+                    });
                     entry.keywords(super::staged_send::import_keywords(
-                        &draft, &draft_id, inherits, hold,
+                        &draft,
+                        &draft_id,
+                        inherits,
+                        source_name,
+                        hold,
                     ));
                     entry.received_at(jiff::Timestamp::now());
                     entry.create_id()
@@ -2859,133 +2861,97 @@ pub(crate) fn cancel_scheduled_send(
     })
 }
 
-/// Cancel a pending schedule whose Email is held (`held_send`), and return
-/// that Email to Drafts: an Outlook user who cancels a scheduled send finds
-/// the message back in Drafts. The cancel is guarded by the EmailSubmission
-/// state at which this call's own read saw the row pending, so the restore
-/// only follows a withdrawal this call made; a rival cancel or reschedule
-/// that withdrew it first answers `stateMismatch`, and the fresh read no
-/// longer sees a pending row.
+/// Cancel a pending schedule and return its Email to Drafts: an Outlook user
+/// who cancels a scheduled send finds the message back in Drafts. The Email is
+/// claimed first (`schedule_claim`), under a read older than the one showing
+/// the row pending, and the cancel is guarded by the EmailSubmission state of
+/// that second read. A rival cancel or reschedule that withdrew the row first
+/// answers `stateMismatch`, and the fresh read no longer sees a pending row.
+/// The restore follows the confirmed withdrawal, and the queue sweep finishes
+/// it after a crash.
 ///
-/// The restore rides on the cancel itself: `onSuccessUpdateEmail` keyed by
-/// the submission id (RFC 8621 s7.5 runs it after a successful update as
-/// well as a create), patching `$draft` on and both hold keywords off. The
-/// server applies it in the same method as the withdrawal, so no client
-/// crash between the two can leave a withdrawn schedule's Email held. The
-/// cost, accepted: the patch is conditional on the withdrawal, not on the
-/// Email's current contents, so a writer that moved the Email between the
-/// hold read and the cancel gets a draft where it moved it. The patch is
-/// only attached when the same submission state proves no OTHER pending or
-/// final submission names the Email (`only_submission_naming`); a rival
-/// appearing before the cancel moves that state and the guard refuses.
-/// When that cannot be proven the guarded cancel still goes out, with no
-/// patch, and the Email stays held.
+/// Stopping the send comes first: when the Email cannot be claimed the cancel
+/// still goes out. The Email is then restored only where nothing else can
+/// have acted on the message in between. The draft a restamped Email was sent
+/// in place of is the one door that could: until it is gone, a repeated
+/// `draft_send` of it may submit the message again once this row is canceled.
+/// So it is retired before the cancel, while the pending row still proves the
+/// send, or the Email stays as it is.
 ///
-/// A filed Email gets a durable cancel intent before the guarded withdrawal.
-/// Its exact-state restore can be finished by the queue sweep after a crash.
-///
-/// `None` falls through to the plain withdrawal when preflight cannot find
-/// a pending row and read its Email. A held Email a restamped `draft_send`
-/// submitted in a draft's place is restored only once that draft was
-/// retired; otherwise the cancel leaves a withdrawn marker the queue sweep
-/// finishes. A confirmed withdrawal still succeeds
-/// when restoration is refused or unconfirmed, so the user can see that the
+/// `None` falls through to the plain withdrawal when preflight cannot find a
+/// pending row and read its Email. A confirmed withdrawal still succeeds when
+/// restoration is refused or unconfirmed, so the user can see that the
 /// scheduled send stopped without being invited to cancel it again.
 pub(super) async fn cancel_pending(
     submission_account: &SubmissionAccount,
     submission_id: &crate::email_submission::EmailSubmissionId,
     handle: &bifrost_types::ScheduledSendHandle,
 ) -> Option<Result<DraftRestoration, AccountError>> {
+    use super::schedule_claim::{self, Authority, Installed, Phase};
     const OP: AccountOperation = AccountOperation::CancelScheduledSend;
     let mail = submission_account
         .view::<crate::core::capability::Mail>()
         .ok()?;
-    for _ in 0..RESCHEDULE_CANCEL_ATTEMPTS {
+    let email_id = {
         let read = submission_account
             .call(crate::email_submission::EmailSubmissionGet::new().ids([submission_id.clone()]))
             .await
             .ok()?;
-        let state = read.state().clone();
-        let email_id = match read.answer(submission_id, |row| row.id() == Some(submission_id)) {
-            crate::core::answer::IdAnswer::NotFound(_) => return None,
-            answer => {
-                let row = answer
-                    .into_result(submission_id.as_str(), read.answer_context)
-                    .ok()?;
-                if !matches!(row.undo_status(), Some(UndoStatus::Pending)) {
-                    return None;
-                }
+        match read.answer(submission_id, |row| row.id() == Some(submission_id)) {
+            crate::core::answer::IdAnswer::Ok(row)
+                if matches!(row.undo_status(), Some(UndoStatus::Pending)) =>
+            {
                 row.email_id()?.clone()
             }
-        };
-        let mut filed = None;
-        let mut restore = HeldRestore::None;
-        let held = match super::held_send::read_hold(&mail, &email_id).await.ok()? {
-            super::held_send::Hold::Held(held) => {
-                // A failed or inconclusive rival read only drops the patch:
-                // the guarded cancel still serves the user's request.
-                // An unresolved dispatch can still have sent this Email. A
-                // withdrawal marker beside a new pending row is also
-                // ambiguous.
-                if held.markers.is_empty()
-                    && only_submission_naming(submission_account, &email_id, submission_id)
-                        .await
-                        .unwrap_or(false)
+            _ => return None,
+        }
+    };
+    let mut claims_left = CANCEL_CLAIM_ATTEMPTS;
+    let mut cancels_left = RESCHEDULE_CANCEL_ATTEMPTS;
+    let mut authority: Option<Authority> = None;
+    loop {
+        let seen = schedule_claim::read(&mail, &email_id).await.ok()??;
+        let state = schedule_claim::pending_state(submission_account, submission_id, &email_id)
+            .await
+            .ok()??;
+        let held = seen.hold.is_some();
+        // An attempt before this one left its claim, and its cancel is proven
+        // not applied.
+        let claimed = authority.as_ref().is_some_and(|own| own.holds(&seen));
+        if !claimed {
+            authority = None;
+        }
+        if !claimed && seen.cancellable(submission_id) {
+            let installed = if claims_left == 0 {
+                Installed::Moved
+            } else {
+                claims_left -= 1;
+                match schedule_claim::install(&mail, &seen, Phase::Cancelling, submission_id, OP)
+                    .await
                 {
-                    // The pending row proves this payload was submitted, so
-                    // the draft it was sent in place of is retired before the
-                    // payload becomes the one draft of this message.
-                    restore =
-                        if super::staged_send::settle_source(&mail, &held.source, &held.drafts)
-                            .await
-                        {
-                            HeldRestore::Now(held)
-                        } else if held.source == super::staged_send::Source::Unknown {
-                            HeldRestore::None
-                        } else {
-                            HeldRestore::Later
-                        };
-                }
-                true
-            }
-            super::held_send::Hold::NotHeld {
-                state,
-                markers: Some(markers),
-            } => {
-                match super::filed_send::prepare_cancel(
-                    &mail,
-                    &email_id,
-                    state,
-                    markers,
-                    submission_id,
-                )
-                .await
-                {
-                    Ok(intent) => filed = intent,
+                    Ok(installed) => installed,
                     Err(error) => return Some(Err(error)),
                 }
-                false
-            }
-            super::held_send::Hold::NotHeld { markers: None, .. } => false,
-            super::held_send::Hold::Gone => return None,
-        };
+            };
+            authority = Some(match installed {
+                Installed::Claimed(authority) => authority,
+                Installed::Moved if claims_left > 0 => continue,
+                unclaimed => {
+                    let mut authority = match unclaimed {
+                        Installed::Refused(_, authority) => authority,
+                        _ => Authority::default(),
+                    }
+                    .and_existing(&seen);
+                    authority.unclaimed =
+                        source_settled(&mail, submission_account, submission_id, seen).await;
+                    authority
+                }
+            });
+        }
         let mut cancel = EmailSubmissionSet::new().if_in_state(state);
         cancel
             .update(submission_id.clone())
             .undo_status(UndoStatus::Canceled);
-        match &restore {
-            HeldRestore::Now(held) => {
-                super::held_send::attach_restore(&mut cancel, submission_id, held);
-            }
-            // The queue sweep retires the draft and restores the payload
-            // later; until then the marker keeps either from being sent.
-            HeldRestore::Later => {
-                if !super::held_send::attach_withdrawn(&mut cancel, submission_id) {
-                    restore = HeldRestore::None;
-                }
-            }
-            HeldRestore::None => {}
-        }
         let mut batch = submission_account.build();
         let call = match batch.call_as(cancel) {
             Ok(call) => call,
@@ -2995,101 +2961,100 @@ pub(super) async fn cancel_pending(
             Ok(response) => response,
             Err(error) => return Some(Err(to_acct_err(OP)(error))),
         };
-        let mut set_response = match response.get(&call) {
-            Ok(set_response) => set_response,
-            Err(error) if crate::sync::error::is_state_mismatch(&error) => continue,
-            Err(error) => return Some(Err(to_acct_err(OP)(error))),
+        let refused = match response.get(&call) {
+            Ok(mut set_response) => set_response.updated(submission_id).map(drop).err(),
+            Err(error) if crate::sync::error::is_state_mismatch(&error) => {
+                cancels_left -= 1;
+                if cancels_left == 0 {
+                    return None;
+                }
+                continue;
+            }
+            Err(error) => Some(error),
         };
-        let scope = ErrorScope::Submission {
-            id: ObjectId(handle.0.clone()),
-        };
-        if let Err(error) = set_response
-            .updated(submission_id)
-            .map_err(crate::sync::error::withdraw_answer_error(OP, scope))
-        {
-            return Some(Err(error));
+        if let Some(error) = refused {
+            // The user can still move or cancel a send that was not stopped.
+            if proves_not_created(&error)
+                && let Some(authority) = &authority
+            {
+                schedule_claim::release_unwithdrawn(
+                    submission_account,
+                    &mail,
+                    &email_id,
+                    submission_id,
+                    authority,
+                )
+                .await;
+            }
+            let scope = ErrorScope::Submission {
+                id: ObjectId(handle.0.clone()),
+            };
+            return Some(Err(crate::sync::error::withdraw_answer_error(OP, scope)(
+                error,
+            )));
         }
-        if let Some(markers) = &filed {
-            return Some(Ok(super::filed_send::restore_cancel(
-                submission_account,
-                &mail,
-                &email_id,
-                markers,
-            )
-            .await));
-        }
-        if matches!(restore, HeldRestore::None) {
-            return Some(Ok(if held {
-                DraftRestoration::NotAttempted
-            } else {
-                DraftRestoration::Unconfirmed
-            }));
-        }
-        let (transition, outcome) =
-            take_implicit_email_set(&mut response, &call, &email_id, OnSuccess::File);
-        mail.email_states.observe_set(transition).await;
-        if matches!(restore, HeldRestore::Later) {
-            return Some(Ok(DraftRestoration::Unconfirmed));
-        }
-        return Some(Ok(match outcome {
-            ImplicitOutcome::Applied => DraftRestoration::Restored,
-            ImplicitOutcome::Missing(_) => DraftRestoration::Gone,
-            ImplicitOutcome::Refused(_) => DraftRestoration::Refused,
-            ImplicitOutcome::Unknown(_) => DraftRestoration::Unconfirmed,
+        return Some(Ok(match &authority {
+            Some(authority) => {
+                schedule_claim::finish(submission_account, &mail, &email_id, authority, OP).await
+            }
+            None if held => DraftRestoration::NotAttempted,
+            None => DraftRestoration::Unconfirmed,
         }));
     }
-    None
 }
 
-/// What a cancel asks the server to do to a held Email once it is withdrawn.
-enum HeldRestore {
-    /// Nothing: the hold's evidence does not permit a restore.
-    None,
-    /// Return it to Drafts.
-    Now(Box<super::held_send::Held>),
-    /// Mark it withdrawn for the sweep: the draft it was sent in place of
-    /// could not be retired, and two drafts of one message must not remain.
-    Later,
-}
+/// Exact-state claims a cancel tries before it goes out without one.
+const CANCEL_CLAIM_ATTEMPTS: u32 = 3;
 
-/// Whether `submission` is provably the only pending or final submission
-/// naming `email`: the first page, with every id it lists being
-/// `submission`, and complete by its `total` or by ending short of the
-/// limit the server applied. Anything less is `false`, and the caller
-/// attaches no restore to its cancel.
-async fn only_submission_naming(
+/// Whether no draft is left behind the Email of a schedule about to be
+/// canceled without a claim, retiring the one there is. Each round reads the
+/// Email, then that the schedule is still pending, then the draft.
+async fn source_settled(
+    mail: &MailAccount,
     submission_account: &SubmissionAccount,
-    email: &EmailId,
     submission: &crate::email_submission::EmailSubmissionId,
-) -> Result<bool, crate::Error> {
-    use crate::email_submission::query::Filter;
-    const LIMIT: usize = 2;
-    let found = submission_account
-        .call(
-            crate::email_submission::EmailSubmissionQuery::new()
-                .filter(crate::core::query::Filter::and([
-                    crate::core::query::Filter::from(Filter::email_ids([email.clone()])),
-                    crate::core::query::Filter::or([
-                        Filter::undo_status(UndoStatus::Pending),
-                        Filter::undo_status(UndoStatus::Final),
-                    ]),
-                ]))
-                .limit(LIMIT)
-                .calculate_total(true),
-        )
-        .await?;
-    let ids = found.ids();
-    // The withdrawn submission itself must be listed: an empty page proves
-    // nothing about it, and a total contradicting the page proves nothing
-    // about completeness.
-    if found.position() != 0 || ids != [submission.clone()] {
-        return Ok(false);
+    mut seen: super::schedule_claim::Scheduled,
+) -> bool {
+    use super::schedule_claim;
+    use super::staged_send::{Settled, Source, settle_source, source_of};
+    for _ in 0..CANCEL_CLAIM_ATTEMPTS {
+        match source_of(mail, &seen.links, &seen.id) {
+            // No door links an existing Email to a draft.
+            Source::Itself => return true,
+            Source::Draft(_) => {}
+            // There is a draft and nothing says which: it cannot be ruled out.
+            Source::Unproven => return false,
+        }
+        if !matches!(
+            schedule_claim::pending_state(submission_account, submission, &seen.id).await,
+            Ok(Some(_))
+        ) {
+            return false;
+        }
+        let drafts = match &seen.hold {
+            Some(hold) => Some(hold.drafts.clone()),
+            None => match role_mailboxes(
+                mail,
+                &[FolderRole::Drafts],
+                AccountOperation::CancelScheduledSend,
+            )
+            .await
+            {
+                Ok(mut roles) => roles.remove(&FolderRole::Drafts),
+                Err(_) => return false,
+            },
+        };
+        match settle_source(mail, &seen.links, &seen.id, drafts.as_ref(), &seen.state).await {
+            Settled::Clear => return true,
+            Settled::Moved => {}
+            Settled::Stays | Settled::Unproven => return false,
+        }
+        let Ok(Some(now)) = schedule_claim::read(mail, &seen.id).await else {
+            return false;
+        };
+        seen = now;
     }
-    let applied = found.limit().unwrap_or(LIMIT);
-    Ok(match found.total() {
-        Some(total) => total == ids.len(),
-        None => applied > 0 && ids.len() < applied,
-    })
+    false
 }
 
 /// Reschedule a scheduled JMAP submission. JMAP has no in-place
@@ -3166,7 +3131,7 @@ pub(crate) fn reschedule_send(
         // sees `canceled` and refuses. Unrelated submission traffic also
         // moves the state; a bounded number of fresh reads absorbs that.
         let mut attempts_left = RESCHEDULE_CANCEL_ATTEMPTS;
-        let (preflight, canceled_state, intent, filed) = loop {
+        let (preflight, canceled_state, mut authority) = loop {
             attempts_left -= 1;
             let preflight = reschedule_preflight(
                 &submission_account,
@@ -3181,48 +3146,49 @@ pub(crate) fn reschedule_send(
             // the cancel is confirmed the replacement is attempted whatever
             // the clock says, since dropping it would leave nothing queued.
             validate()?;
-            let intent = preflight
-                .held
-                .then(super::held_send::Intent::mint)
-                .transpose()?;
-            // A filed schedule (its Email in Sent, no hold keyword behind it)
-            // is claimed BEFORE the cancel: from the cancel until the
-            // replacement no pending row names the Email, and the claim is
-            // the only thing the generic doors can see (`filed_send`). A
-            // moved Email state refuses the claim with nothing written and
-            // the attempt starts over from the preflight.
-            let filed = if preflight.held {
-                None
-            } else {
-                let claim = super::filed_send::Claim::mint(&submission_id)?;
-                let installed = super::filed_send::install(
-                    &mail_account,
-                    &preflight.email_id,
-                    &preflight.email_state,
-                    &claim,
-                )
-                .await
-                .map_err(to_acct_err(AccountOperation::RescheduleSend))?;
-                if !installed {
-                    if attempts_left > 0 {
-                        continue;
-                    }
+            // The Email is claimed BEFORE the cancel: from the cancel until
+            // the replacement no pending row names it, and the claim is the
+            // only thing the other doors can see (`schedule_claim`). A server
+            // that refuses the claim leaves the schedule as it was. A moved
+            // Email state wrote nothing, and the attempt starts over.
+            let authority = match super::schedule_claim::install(
+                &mail_account,
+                &preflight.email,
+                super::schedule_claim::Phase::Withdrawing,
+                &submission_id,
+                AccountOperation::RescheduleSend,
+            )
+            .await?
+            {
+                super::schedule_claim::Installed::Claimed(authority) => authority,
+                super::schedule_claim::Installed::Refused(error, _) => {
+                    return Err(to_acct_err(AccountOperation::RescheduleSend)(*error));
+                }
+                super::schedule_claim::Installed::Moved if attempts_left > 0 => continue,
+                super::schedule_claim::Installed::Moved => {
                     return Err(crate::sync::error::reschedule_intent_conflict(
                         submission_scope.clone(),
                         false,
                     ));
                 }
-                Some(claim)
             };
+            // Claiming took a write: the old schedule is not given up for a
+            // time that passed meanwhile.
+            if let Err(error) = validate() {
+                super::schedule_claim::release_unwithdrawn(
+                    &submission_account,
+                    &mail_account,
+                    &preflight.email_id,
+                    &submission_id,
+                    &authority,
+                )
+                .await;
+                return Err(error);
+            }
             let mut cancel = EmailSubmissionSet::new().if_in_state(preflight.state.clone());
             cancel
                 .update(submission_id.clone())
                 .undo_status(UndoStatus::Canceled);
-            if let Some(intent) = &intent {
-                cancel
-                    .on_success_update_email_id(submission_id.clone())
-                    .keyword(&intent.withdrawn, true);
-            }
             // Ok(None): a `stateMismatch` with attempts left. Err carries
             // the leaf and whether the cancel is proven not applied.
             let cancelled = async {
@@ -3257,26 +3223,24 @@ pub(crate) fn reschedule_send(
                         ),
                         error => cancel_failure(error),
                     })?;
-                Ok(Some((response, call, cancel_response)))
+                Ok(Some(cancel_response.new_state().cloned()))
             }
             .await;
-            let (mut response, call, cancel_response) = match cancelled {
-                Ok(Some(cancelled)) => cancelled,
+            let canceled_state = match cancelled {
+                Ok(Some(state)) => state,
                 Ok(None) | Err((_, true)) => {
                     // Proven not withdrawn by this call. The claim is
                     // released only while the original still reads pending
                     // or final; withdrawn by someone else or gone, it is
-                    // handed to the cancel door or recovery.
-                    if let Some(claim) = &filed {
-                        super::filed_send::release_unwithdrawn(
-                            &submission_account,
-                            &mail_account,
-                            &preflight.email_id,
-                            &submission_id,
-                            claim,
-                        )
-                        .await;
-                    }
+                    // left for recovery.
+                    super::schedule_claim::release_unwithdrawn(
+                        &submission_account,
+                        &mail_account,
+                        &preflight.email_id,
+                        &submission_id,
+                        &authority,
+                    )
+                    .await;
                     match cancelled {
                         Err((error, _)) => return Err(error),
                         _ => continue,
@@ -3284,30 +3248,7 @@ pub(crate) fn reschedule_send(
                 }
                 Err((error, false)) => return Err(error),
             };
-            let intent = if let Some(intent) = intent {
-                let (transition, outcome) = take_implicit_email_set(
-                    &mut response,
-                    &call,
-                    &preflight.email_id,
-                    OnSuccess::File,
-                );
-                mail_account.email_states.observe_set(transition).await;
-                Some((
-                    intent,
-                    matches!(
-                        outcome,
-                        ImplicitOutcome::Refused(_) | ImplicitOutcome::Missing(_)
-                    ),
-                ))
-            } else {
-                None
-            };
-            break (
-                preflight,
-                cancel_response.new_state().cloned(),
-                intent,
-                filed,
-            );
+            break (preflight, canceled_state, authority);
         };
         let ReschedulePreflight {
             identity_id,
@@ -3323,35 +3264,16 @@ pub(crate) fn reschedule_send(
         // status-only classifier here would re-raise the proven refusals it
         // lowered. The confirmed cancel is a committed `Cancelled` step.
         //
-        // `restorable` is whether the failure leaves the withdrawn schedule
-        // with no replacement that may still commit and no rival known: the
-        // LAST attempt's rival query answered "none", and its create was
-        // proven not applied (or never dispatched). Only then may a held
-        // Email (a schedule that declined its Sent copy) go back to Drafts:
-        // this call's own guarded cancel made it the only owner, and an
-        // Outlook user whose reschedule failed after the original was
-        // withdrawn expects to find the message in Drafts to send again.
-        // Earlier attempts refused with a clean `stateMismatch` wrote
-        // nothing and do not count against it; a failed rival query, a rival
-        // found, an uncertain create, or a terminal `stateMismatch` (the
-        // write that moved the state may be a rival send, which invalidates
-        // the last "none") all keep the hold. A client submitting the Email
-        // between the last query and the restore is not fenced; base JMAP
-        // has no guard spanning both object types.
-        let restorable = std::sync::atomic::AtomicBool::new(false);
-        let rival_cleared = std::sync::atomic::AtomicBool::new(false);
-        // Whether any create attempt of this call may have been applied. A
-        // filed claim is released on failure only while this stays false.
+        // Whether any create attempt of this call may have been applied. Only
+        // while none can may a failure return the Email to Drafts: an Outlook
+        // user whose reschedule failed after the original was withdrawn
+        // expects to find the message there to send again.
         let maybe_dispatched = std::sync::atomic::AtomicBool::new(false);
         let relaxed = std::sync::atomic::Ordering::Relaxed;
         let unreplaced = |error: AccountError, application: Application| {
             if application == Application::Uncertain {
                 maybe_dispatched.store(true, relaxed);
             }
-            restorable.store(
-                application == Application::NotApplied && rival_cleared.load(relaxed),
-                relaxed,
-            );
             let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
                 StepEffect::Submitted,
                 submission_targets(None),
@@ -3366,47 +3288,28 @@ pub(crate) fn reschedule_send(
             finish_partial(error, record)
         };
         let replacement_error = |error: crate::Error| {
-            if crate::sync::error::is_state_mismatch(&error) {
-                rival_cleared.store(false, relaxed);
-            }
             let (error, application) = reschedule_leg_error(error);
             unreplaced(error, application)
         };
-        // A read between the cancel and the replacement wrote nothing more:
-        // the cancel stands committed and no replacement was sent.
+        // A read or a claim between the cancel and the replacement sent
+        // nothing: the cancel stands committed and no replacement exists. Its
+        // record has no replacement leg, since a dropped answer to a read
+        // would contradict one declared not applied.
         let lookup_error = |error: crate::Error| {
-            unreplaced(
-                to_acct_err(AccountOperation::RescheduleSend)(error),
-                Application::NotApplied,
-            )
+            let error = to_acct_err(AccountOperation::RescheduleSend)(error)
+                .into_builder()
+                .idempotency_override(true)
+                .try_build()
+                .expect("valid replacement lookup error");
+            let mut record =
+                PartialCommitBuilder::new(PrimaryLeg::effectless(StepTargets::unknown()));
+            record.committed(
+                StepEffect::Cancelled,
+                submission_targets(Some(&public_submission_id)),
+                StepReplay::Blocking,
+            );
+            finish_partial(error, record)
         };
-        let intent = if let Some((intent, withdrawal_refused)) = intent {
-            if !super::held_send::claim(&mail_account, &email_id, &intent, withdrawal_refused)
-                .await
-                .map_err(lookup_error)?
-            {
-                return Err(unreplaced(
-                    crate::sync::error::reschedule_intent_conflict(submission_scope.clone(), true),
-                    Application::NotApplied,
-                ));
-            }
-            Some(intent)
-        } else {
-            None
-        };
-        // A filed claim moves from withdrawing to dispatching before any
-        // rival query or create. Losing it means the cancel door or
-        // recovery took the withdrawn Email over; nothing may be sent.
-        if let Some(claim) = &filed
-            && !super::filed_send::dispatch(&mail_account, &email_id, claim)
-                .await
-                .map_err(lookup_error)?
-        {
-            return Err(unreplaced(
-                crate::sync::error::reschedule_intent_conflict(submission_scope.clone(), true),
-                Application::NotApplied,
-            ));
-        }
         // Once the old submission is canceled, nothing on the server stops
         // another door from submitting the same Email: a `draft_send` of it
         // (its `$draft` survived a failed Sent move) passes its eligibility
@@ -3419,7 +3322,8 @@ pub(crate) fn reschedule_send(
         // reported, never replaced over; a rival landing after the query
         // moves the state and its mismatch re-runs the query. Unrelated
         // submission traffic also moves the state, and a bounded number of
-        // attempts absorbs it; exhausting them surfaces the mismatch with
+        // attempts absorbs it (each takes a new claim, so none can land
+        // unnoticed later); exhausting them surfaces the mismatch with
         // the canceled schedule recorded and no replacement created (the
         // write behind the last mismatch may itself be a rival send, so the
         // error claims nothing about what is queued). An unguarded fallback
@@ -3434,7 +3338,6 @@ pub(crate) fn reschedule_send(
             let mut attempts_left = RESCHEDULE_REPLACE_ATTEMPTS;
             let new_submission = loop {
                 attempts_left -= 1;
-                rival_cleared.store(false, relaxed);
                 let state = match guard.take() {
                     Some(state) => state,
                     None => submission_account
@@ -3451,43 +3354,19 @@ pub(crate) fn reschedule_send(
                     .await
                     .map_err(lookup_error)?
                 {
-                    let error = unreplaced(
+                    return Err(unreplaced(
                         crate::sync::error::reschedule_rival_submitted(submission_scope.clone()),
                         Application::NotApplied,
-                    );
-                    // Another submission holds the Email: never restore over it.
-                    restorable.store(false, relaxed);
-                    return Err(error);
+                    ));
                 }
-                rival_cleared.store(true, relaxed);
-                let mut set = EmailSubmissionSet::new().if_in_state(state);
-                {
-                    let submit = set.create_with_id(SUBMISSION_CREATE_ID);
-                    submit.identity_id(identity_id.clone());
-                    submit.email_id(email_id.clone());
-                    submit.envelope(mail_from.clone(), rcpt_to.clone());
-                }
-                if let Some(intent) = &intent {
-                    set.on_success_update_email(SUBMISSION_CREATE_ID)
-                        .keyword(&intent.dispatching, false);
-                }
-                if let Some(claim) = &filed {
-                    set.on_success_update_email(SUBMISSION_CREATE_ID)
-                        .keyword(&claim.dispatching, false)
-                        .keyword(&super::filed_send::rescheduling_keyword(), false);
-                }
-                // Asks for `createdIds`, as the send doors do: its `submit0`
-                // entry can name the replacement the create answer left out.
-                let mut request = submission_account.build();
-                request.created_ids = Some(std::collections::HashMap::new());
-                let call = request.call(set).map_err(replacement_error)?;
-                // Explicit abandonment can retire the claim during the rival
-                // query or between guarded attempts. Check immediately before
-                // sending so a worker that sees the release stops here.
-                if let Some(claim) = &filed
-                    && !super::filed_send::still_dispatching(&mail_account, &email_id, claim)
-                        .await
-                        .map_err(lookup_error)?
+                // The claim of this one attempt. Losing the last one means
+                // the cancel door, recovery or an explicit abandonment took
+                // the withdrawn Email over; nothing may be sent.
+                let next = super::schedule_claim::next_dispatch()
+                    .map_err(|error| unreplaced(error, Application::NotApplied))?;
+                if !super::schedule_claim::dispatch(&mail_account, &email_id, &mut authority, &next)
+                    .await
+                    .map_err(lookup_error)?
                 {
                     return Err(unreplaced(
                         crate::sync::error::reschedule_intent_conflict(
@@ -3497,6 +3376,18 @@ pub(crate) fn reschedule_send(
                         Application::NotApplied,
                     ));
                 }
+                let mut set = EmailSubmissionSet::new().if_in_state(state);
+                {
+                    let submit = set.create_with_id(SUBMISSION_CREATE_ID);
+                    submit.identity_id(identity_id.clone());
+                    submit.email_id(email_id.clone());
+                    submit.envelope(mail_from.clone(), rcpt_to.clone());
+                }
+                // Asks for `createdIds`, as the send doors do: its `submit0`
+                // entry can name the replacement the create answer left out.
+                let mut request = submission_account.build();
+                request.created_ids = Some(std::collections::HashMap::new());
+                let call = request.call(set).map_err(replacement_error)?;
                 let mut response = request.send().await.map_err(replacement_error)?;
                 let listed = response.created_id(SUBMISSION_CREATE_ID);
                 let mut set_response = match response.get(&call) {
@@ -3534,33 +3425,12 @@ pub(crate) fn reschedule_send(
                             replacement_error(error)
                         }
                     })?;
-                if intent.is_some() {
-                    let (transition, _) =
-                        take_implicit_email_set(&mut response, &call, &email_id, OnSuccess::File);
-                    mail_account.email_states.observe_set(transition).await;
-                }
-                if let Some(claim) = &filed {
-                    let (transition, outcome) =
-                        take_implicit_email_set(&mut response, &call, &email_id, OnSuccess::File);
-                    mail_account.email_states.observe_set(transition).await;
-                    if !matches!(outcome, ImplicitOutcome::Applied) {
-                        // The replacement is acknowledged, so this
-                        // generation is settled: release its claim under
-                        // the exact state of a fresh read (the replacement's
-                        // pending row now fences the doors). Best effort.
-                        let _ = super::filed_send::settle(
-                            &submission_account,
-                            &mail_account,
-                            &email_id,
-                            |markers| {
-                                super::filed_send::same_set(markers, &claim.dispatching_set())
-                            },
-                            false,
-                            AccountOperation::RescheduleSend,
-                        )
-                        .await;
-                    }
-                }
+                // Accepted: from here on the replacement's own pending row
+                // protects the Email. Released by a guarded write of its own,
+                // never a patch riding the create (`schedule_claim`).
+                maybe_dispatched.store(true, relaxed);
+                super::schedule_claim::release_dispatched(&mail_account, &email_id, &authority)
+                    .await;
                 break (created, listed);
             };
             let (new_submission, listed) = new_submission;
@@ -3591,36 +3461,15 @@ pub(crate) fn reschedule_send(
             ))
         }
         .await;
-        if replaced.is_err()
-            && restorable.load(relaxed)
-            && let Some(intent) = &intent
-        {
-            // The error already records the withdrawn schedule; the restore
-            // is best effort on top of it. One that fails leaves the Email
-            // held, which `held_send` documents.
-            let _ = super::held_send::restore_claim(
+        if replaced.is_err() && !maybe_dispatched.load(relaxed) {
+            // The error already records the withdrawn schedule; returning the
+            // Email to Drafts is best effort on top of it, and what cannot be
+            // finished here is left to the queue sweep.
+            let _ = super::schedule_claim::finish(
                 &submission_account,
                 &mail_account,
                 &email_id,
-                intent,
-            )
-            .await;
-        }
-        if replaced.is_err()
-            && !maybe_dispatched.load(relaxed)
-            && let Some(claim) = &filed
-        {
-            // No attempt of this generation can have been applied, so its
-            // dispatching claim is released. It also returns the Email to
-            // Drafts on the same evidence that restores a held one (the last
-            // attempt proved no rival and its create unapplied), after a
-            // fresh rival query and placement check of its own.
-            let _ = super::filed_send::settle(
-                &submission_account,
-                &mail_account,
-                &email_id,
-                |markers| super::filed_send::same_set(markers, &claim.dispatching_set()),
-                restorable.load(relaxed),
+                &authority,
                 AccountOperation::RescheduleSend,
             )
             .await;
@@ -3644,14 +3493,13 @@ const RESCHEDULE_REPLACE_ATTEMPTS: u32 = 3;
 /// What one reschedule attempt read before it may cancel.
 struct ReschedulePreflight {
     state: crate::core::id::ObjectState<crate::email_submission::EmailSubmission>,
-    /// The Email state the preflight read the Email at: a filed
-    /// reschedule's claim is installed under it.
-    email_state: crate::core::id::ObjectState<Email>,
+    /// The Email as read before `state`: the reschedule's claim is installed
+    /// under this read.
+    email: super::schedule_claim::Scheduled,
     identity_id: JmapIdentityId,
     email_id: EmailId,
     mail_from: SubmissionAddress,
     rcpt_to: Vec<SubmissionAddress>,
-    held: bool,
 }
 
 /// Read and validate everything a reschedule replays, before any write.
@@ -3744,7 +3592,6 @@ async fn reschedule_preflight(
             "the scheduled submission has no envelope recipients",
         ));
     }
-    let state = submission_response.state().clone();
 
     // A schedule's Email can be removed by another client (a schedule that
     // declined its Sent copy keeps it held, `held_send`, rather than
@@ -3788,28 +3635,33 @@ async fn reschedule_preflight(
             crate::Error::MissingResponseField("Email/get.keywords"),
         ));
     }
-    // Visible conflicting intent leaves the user's original time intact.
-    if !super::held_send::operation_markers(email).is_empty() {
-        return Err(crate::sync::error::reschedule_intent_conflict(
-            submission_scope.clone(),
-            false,
-        ));
-    }
-    let held = super::held_send::verified_digest(email).is_some();
     let email_state = email_response.state().clone();
     if email_state.as_str().is_empty() {
         return Err(read_error(Some(email_scope))(
             crate::Error::MissingResponseField("Email/get.state"),
         ));
     }
+    let email = super::schedule_claim::Scheduled::of(email, &email_id, email_state);
+    // Visible conflicting intent leaves the user's original time intact.
+    if !email.reschedulable(submission_id) {
+        return Err(crate::sync::error::reschedule_intent_conflict(
+            submission_scope.clone(),
+            false,
+        ));
+    }
+    // Read once more, after the Email: a claim must not name a submission
+    // that was withdrawn before the read it is installed under.
+    let state = super::schedule_claim::pending_state(submission_account, submission_id, &email_id)
+        .await
+        .map_err(read_error(Some(submission_scope.clone())))?
+        .ok_or_else(|| reschedule_not_found(submission_scope.clone()))?;
     Ok(ReschedulePreflight {
         state,
-        email_state,
+        email,
         identity_id,
         email_id,
         mail_from,
         rcpt_to,
-        held,
     })
 }
 
