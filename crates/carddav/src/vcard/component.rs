@@ -20,6 +20,12 @@ impl Component {
     }
 }
 
+impl AsRef<str> for Component {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
+}
+
 /// The components of a line, padded to `least`.
 pub(super) fn components(
     line: &ContentLine,

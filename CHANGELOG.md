@@ -51,6 +51,10 @@ runtime. Internal work stays in the git history.
 - Renaming a contact also updates the structured name other clients show and
   sort by, and clearing the name clears it. A name of only spaces counts as no
   name.
+- A contact whose display name is only spaces shows the name from its
+  structured name, as does one with an empty structured name after a filled
+  one. Read contacts with a blank name again before editing them: sending the
+  blank name back clears the stored one.
 - Saving a contact nobody edited writes nothing, and moving one with unchanged
   fields only moves it. An unchanged save in place with an `expected_version`
   is a `ConcurrencyConflict` when the server's version differs, and

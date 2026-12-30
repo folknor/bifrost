@@ -1,13 +1,14 @@
-//! What a new display name does to the structured name (N) a card already has.
+//! The name a structured name (N) shows, and what a new display name does to
+//! the N a card already has.
 //!
 //! `bifrost_types::contact::name` decides which parts a rename touches. A name
 //! that is none of the old one's parts goes whole into the family part, as on a
 //! created card.
 
-use bifrost_types::contact::name::{NameEdit, NamePart, NamePartKind, edit};
+use bifrost_types::contact::name::{NameEdit, NamePart, NamePartKind, compose, edit};
 
 use super::component::{self, Component};
-use super::{ContentLine, LineWriter, VCardVersion, VCardWriteError};
+use super::{ContentLine, LineWriter, VCardVersion, VCardWriteError, has_text};
 
 const FAMILY: usize = 0;
 const SUFFIX: usize = 4;
@@ -24,6 +25,12 @@ const COMPONENTS: usize = KINDS.len();
 const SECONDARY_SURNAME: usize = 5;
 const GENERATION: usize = 6;
 
+/// The name the components of an N line show, if they show any. A card without
+/// a display name of its own shows the last N line that has one.
+pub(super) fn display<T: AsRef<str>>(parts: &[T]) -> Option<String> {
+    Some(compose(&name_parts(parts))).filter(|name| has_text(name))
+}
+
 /// The components of the one N line that replaces `lines`, or `None` when
 /// those lines stay. `current` is the name the card shows, and an empty `new`
 /// clears it.
@@ -35,23 +42,18 @@ pub(super) fn rewrite(
 ) -> Option<Vec<Component>> {
     let names = lines
         .iter()
-        .filter(|line| !line.value.is_empty())
         .map(|line| component::components(line, version, COMPONENTS))
+        .filter(|parts| parts.iter().any(|part| has_text(&part.text)))
         .collect::<Vec<_>>();
     // SORT-AS spells the old name for sorting, on an empty N too, so a line
     // that has it never stays as it is.
     let sorts_apart = lines
         .iter()
         .any(|line| line.param("SORT-AS").next().is_some());
-    let mut populated = names
-        .iter()
-        .filter(|parts| parts.iter().any(|part| !part.text.is_empty()))
-        .peekable();
-    if populated.peek().is_none() {
+    if names.is_empty() {
         // Nothing in the card holds the old name. Company cards carry an empty
         // N on purpose, so only a card that had no name at all gets one.
-        let unnamed = current.is_none_or(|name| name.trim().is_empty());
-        if unnamed && !new.is_empty() {
+        if current.is_none() && !new.is_empty() {
             return Some(whole(new));
         }
         return sorts_apart.then(|| whole(""));
@@ -59,14 +61,15 @@ pub(super) fn rewrite(
     if new.is_empty() {
         return Some(whole(""));
     }
-    if populated.all(|parts| spells(parts, new)) {
+    if names.iter().all(|parts| spells(parts, new)) {
         return names
             .into_iter()
             .rfind(|parts| sorts_apart && spells(parts, new));
     }
-    // The last N is the one a read shows.
+    // The one a read shows. A later line can hold only parts it does not.
     let edited = names
-        .last()
+        .iter()
+        .rfind(|parts| display(parts).is_some())
         .zip(current)
         .and_then(|(parts, current)| corrected(parts, current, new));
     Some(edited.unwrap_or_else(|| whole(new)))
@@ -87,13 +90,13 @@ fn spells(parts: &[Component], name: &str) -> bool {
     edit(&name_parts(parts), None, None, name) == NameEdit::Keep
 }
 
-fn name_parts(parts: &[Component]) -> Vec<NamePart<'_>> {
+fn name_parts<T: AsRef<str>>(parts: &[T]) -> Vec<NamePart<'_>> {
     KINDS
         .into_iter()
         .zip(parts)
         .map(|(kind, part)| NamePart {
             kind,
-            text: &part.text,
+            text: part.as_ref(),
         })
         .collect()
 }
@@ -121,7 +124,10 @@ fn corrected(parts: &[Component], current: &str, new: &str) -> Option<Vec<Compon
 
 #[cfg(test)]
 mod tests {
-    use super::super::{contact_from_vcard, raw_components, split_content_line, vcard_from_patch};
+    use super::super::{
+        contact_from_vcard, directory_from_vcard, raw_components, split_content_line,
+        vcard_from_patch,
+    };
     use bifrost_types::ContactPatch;
 
     /// Rename a card and return its N and SORT-STRING lines, unfolded.
@@ -291,7 +297,18 @@ mod tests {
                 "Kim  Kim",
                 vec!["N:Kim;Kim;;;"],
             ),
+            // An N of spaces is an empty one too.
+            (
+                "FN:Acme\r\nN;LANGUAGE=en: ;;;;".to_string(),
+                "Acme Ltd",
+                vec!["N;LANGUAGE=en: ;;;;"],
+            ),
             // A card with no name gets both.
+            (
+                "FN:\r\nN: ;;;;".to_string(),
+                "Ada King",
+                vec!["N:Ada King;;;;"],
+            ),
             ("N:;;;;".to_string(), "Ada King", vec!["N:Ada King;;;;"]),
             ("NOTE:x".to_string(), "Ada King", vec!["N:Ada King;;;;"]),
             // One stale line among several.
@@ -320,6 +337,41 @@ mod tests {
                 }
                 assert!(rename(version, "FN:Jane\r\nSORT-STRING:J", new).is_empty());
             }
+        }
+    }
+
+    /// A blank name line hides no name, so a form that was shown the contact
+    /// does not clear it by saving, and a rename edits the line that was shown.
+    #[test]
+    fn a_blank_name_line_hides_no_name() {
+        let several = "FN;QUOTED-PRINTABLE:=20=09\r\nN:Brown;Alice;;;\r\nN:Smith;Jane;Anne;;\r\n\
+            N:;;;;;Garcia;III\r\nN;QUOTED-PRINTABLE:=20;;;;";
+        for version in ["2.1", "3.0", "4.0"] {
+            for (body, shown) in [
+                (several, Some("Jane Anne Smith")),
+                ("FN:  \r\nN:Smith;Jane;Anne;;", Some("Jane Anne Smith")),
+                ("FN:\r\nN:Smith;Jane\r\nN:;;;;", Some("Jane Smith")),
+                ("FN:Jane\r\nFN: \r\nN:Smith;Jane", Some("Jane")),
+                ("FN: \r\nN: ;;;;", None),
+            ] {
+                let source = format!(
+                    "BEGIN:VCARD\r\nVERSION:{version}\r\n{body}\r\nEMAIL:a@x\r\nEND:VCARD\r\n"
+                );
+                let current = contact_from_vcard("/ab/1.vcf".into(), None, None, &source).unwrap();
+                assert_eq!(current.display_name.as_deref(), shown, "{source}");
+                let directory = directory_from_vcard(&source).unwrap().unwrap();
+                assert_eq!(directory.display_name.as_deref(), shown, "{source}");
+                let unedited = ContactPatch {
+                    display_name: Some(current.display_name.clone()),
+                    ..ContactPatch::default()
+                };
+                assert_eq!(vcard_from_patch(&current, &source, &unedited), Ok(None));
+            }
+            assert_eq!(
+                rename(version, several, Some("Jane Anne Jones")),
+                ["N:Jones;Jane;Anne;;"]
+            );
+            assert_eq!(rename(version, several, None), ["N:;;;;"]);
         }
     }
 

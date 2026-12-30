@@ -720,16 +720,20 @@ fn holds_name(group: &LineGroup<'_>, version: VCardVersion) -> bool {
                 "N" => split_components(&line),
                 _ => return false,
             };
-            line.param("SORT-AS").next().is_some()
-                || texts.iter().any(|text| !text.trim().is_empty())
+            line.param("SORT-AS").next().is_some() || texts.iter().any(|text| has_text(text))
         })
 }
 
-/// The display name as it is written. A name of spaces shows as nothing, so it
-/// is no name.
+/// Whether a name, or a part of one, is there at all. One of spaces shows as
+/// nothing, so it is none, for the reader and the writer alike.
+fn has_text(name: &str) -> bool {
+    !name.trim().is_empty()
+}
+
+/// The display name as it is written.
 fn written_name(display_name: Option<&str>) -> &str {
     display_name
-        .filter(|name| !name.trim().is_empty())
+        .filter(|name| has_text(name))
         .unwrap_or_default()
 }
 
@@ -1211,9 +1215,11 @@ fn parse_vcard_for(
         let raw_value = content.value.as_str();
         let value = content.text(raw_value);
         match name {
-            "FN" if !value.is_empty() => parsed.display_name = Some(value),
-            "N" if !raw_value.is_empty() => {
-                structured_name = Some(display_name_from_n(&split_components(&content)));
+            // A blank name line hides no name the card has. A form sends back
+            // what it was shown, so hiding one would clear it on the next save.
+            "FN" if has_text(&value) => parsed.display_name = Some(value),
+            "N" => {
+                structured_name = name::display(&split_components(&content)).or(structured_name);
             }
             "EMAIL" => {
                 let email: Option<ContactEmail> = read_row(line, &content, &mut email_ids);
@@ -1278,7 +1284,7 @@ fn parse_vcard_for(
 
     parsed.organizations = jobs.organizations(owner);
     if parsed.display_name.is_none() {
-        parsed.display_name = structured_name.filter(|name| !name.is_empty());
+        parsed.display_name = structured_name;
     }
     mark_lowest_preference_primary(&mut parsed.emails, &email_preferences, |email| {
         &mut email.is_primary
@@ -1535,19 +1541,6 @@ fn address_from_adr(
 
 fn non_empty_part(value: Option<&String>) -> Option<String> {
     value.filter(|value| !value.is_empty()).cloned()
-}
-
-fn display_name_from_n(parts: &[String]) -> String {
-    let family = parts.first().map(String::as_str).unwrap_or_default();
-    let given = parts.get(1).map(String::as_str).unwrap_or_default();
-    let additional = parts.get(2).map(String::as_str).unwrap_or_default();
-    let prefix = parts.get(3).map(String::as_str).unwrap_or_default();
-    let suffix = parts.get(4).map(String::as_str).unwrap_or_default();
-    [prefix, given, additional, family, suffix]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn split_components(content: &ContentLine) -> Vec<String> {

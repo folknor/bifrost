@@ -243,8 +243,8 @@ The query uses `Depth: 1`. `contact_matches` over the hydrated page is the
 authority, through `hydrated_contacts_page`: it reads projected fields and
 folds case with Unicode lowercasing, where `i;unicode-casemap` sees raw vCard
 properties. So FN, EMAIL, ORG, TITLE and NOTE are text-matched against the
-query's inert run, N against its run without spaces (with no FN the display
-name is the N components re-ordered and space-joined, so "john doe" matches
+query's inert run, N against its run without spaces (a display name from N is
+its components re-ordered and space-joined, so "john doe" matches
 `N:Doe;John`), and a query with no inert run lists the book. TEL and ADR are
 presence tests: the multiget asks for the default vCard 3.0, and a server
 storing vCard 4.0 may convert their spelling on the way out (a `tel:` URI
@@ -289,6 +289,11 @@ line such as an unterminated parameter quote or missing value delimiter is a
 `VCardParseError`: on `failed_ids` in bulk lanes, `parse_error` on single
 reads. A present-but-empty value is indistinguishable
 from absent.
+
+The display name is the last FN with text, else the last N that has some in its
+first five components. A name of only spaces is no name, on a read as on a
+write. A form sends back the name it was shown, so a blank line that hid a
+stored name would clear it on the next save.
 
 For legacy imports, personal and directory text projection honors
 `ENCODING=QUOTED-PRINTABLE`, or the bare `QUOTED-PRINTABLE` (vCard 2.1
@@ -466,7 +471,8 @@ client.
     or `SORT-AS`, it changes nothing.
   - The name the card already shows leaves every name line, translations
     included.
-  - An empty or missing N stays when the card had a display name, because
+  - Where several N lines hold text, the one shown is the one corrected.
+  - An empty, blank or missing N stays when the card had a display name, because
     company cards leave it empty on purpose.
   - A name written undivided goes into the family component, as on create.
 
