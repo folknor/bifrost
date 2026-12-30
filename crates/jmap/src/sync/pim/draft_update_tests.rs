@@ -193,6 +193,21 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     "list": [{"id": "identity-selected", "name": "Sender",
                         "email": "selected@example.test"}]
                 }, call[2]]),
+                "EmailSubmission/query" if args["filter"]["emailIds"] == json!(["st1"]) => {
+                    let ids = if self.staging_canceled {
+                        vec!["sub1"]
+                    } else {
+                        vec![]
+                    };
+                    json!([method, {
+                        "accountId": "primary", "queryState": "q1", "canCalculateChanges": false,
+                        "position": 0, "total": ids.len(), "ids": ids
+                    }, call[2]])
+                }
+                "EmailSubmission/get" => json!([method, {
+                    "accountId": "primary", "state": "sub-state", "notFound": [],
+                    "list": [{"id": "sub1", "emailId": "st1", "undoStatus": "canceled"}]
+                }, call[2]]),
                 "EmailSubmission/query" => {
                     let named = &args["filter"]["conditions"][0]["emailIds"][0];
                     let staged = self.stagings.iter().any(|id| named == &json!(id));
@@ -725,6 +740,59 @@ async fn a_draft_door_never_removes_a_staging_email_that_is_not_a_leftover() {
     assert!(server.args("Email/import").is_empty());
 }
 
+/// The keywords of `st1`, held in Drafts for `submission`.
+fn held_for(submission: &str) -> serde_json::Value {
+    let mut patch = crate::email::EmailPatch::default();
+    super::super::held_send::hold_stored(
+        &mut patch,
+        &EmailId::new("st1"),
+        &crate::mailbox::MailboxId::new("drafts"),
+        &super::super::held_send::Carrier::named(&submission.into()),
+    );
+    serde_json::to_value(&patch)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, on)| **on == true)
+        .filter_map(|(path, on)| Some((path.strip_prefix("keywords/")?.to_owned(), on.clone())))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// A staging Email that records its acceptance proves the send when no
+/// submission is listed any more, in Drafts as in Sent. The draft is a leftover
+/// then: it can be thrown away and not edited, and the proof stays.
+#[tokio::test]
+async fn a_staging_email_that_records_its_send_is_never_a_leftover() {
+    for mailbox in ["drafts", "sent"] {
+        let mut server = DraftServer::new(stored_header_only());
+        let marker = super::super::staged_send::accepted_keyword(
+            &test_mail(&server),
+            &EmailId::new("d1"),
+            &super::super::held_send::Carrier::Accepted,
+        );
+        let link = super::super::staged_send::staging_keyword(&EmailId::new("d1"));
+        server.stagings = vec!["st1"];
+        server.staging_row = (
+            json!({marker.as_str(): true, link.as_str(): true}),
+            json!({mailbox: true}),
+        );
+        let error = update(&server, subject_only()).await.unwrap_err();
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(UnsupportedReason::RequestShape)
+        );
+        assert!(server.args("Email/set").is_empty());
+        assert!(server.args("Email/import").is_empty());
+
+        discard(&server).await.unwrap();
+        let destroys = server.args("Email/set");
+        assert_eq!(destroys.len(), 1);
+        assert_eq!(destroys[0]["destroy"], json!(["d1"]));
+    }
+}
+
 /// A held staging Email whose send was cancelled waits for the sweep to give
 /// it back. An edit or a discard of the draft beside it takes it away first,
 /// however fresh it is, or is refused: the sweep would bring back the old
@@ -737,7 +805,7 @@ async fn a_draft_door_takes_a_withdrawn_payload_with_the_draft_or_refuses() {
         server.stagings = vec!["st1"];
         server.staging_canceled = true;
         server.staging_received = jiff::Timestamp::now().to_string();
-        server.staging_row = (json!({"$bifrost-held": true}), mailboxes);
+        server.staging_row = (held_for("sub1"), mailboxes);
         server
     };
     let server = withdrawn(json!({"drafts": true}));

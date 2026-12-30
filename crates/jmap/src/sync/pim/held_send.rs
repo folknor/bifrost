@@ -22,17 +22,24 @@
 //!
 //! The digest keyword also names the [`Carrier`]: the last submission that
 //! can carry the message. A cancel in another client leaves an unclaimed hold
-//! beside a canceled submission, and so does a reschedule whose replacement
-//! went out and was purged by the server. Restoring the second would offer a
-//! sent message as unsent. The carrier tells them apart: only a hold whose
-//! own carrier was canceled is restored. It is positive evidence, so a hold
-//! without one (bifrost 0.2 wrote none, and a server may leave a replacement
-//! unnamed) is never restored on its own.
+//! beside a canceled submission, and so do a reschedule whose replacement
+//! went out and was purged by the server, and another client that submitted a
+//! message bifrost had sent and canceled only that. Restoring the last two
+//! would offer a sent message as unsent. The carrier tells them apart: only a
+//! hold whose own carrier was canceled is restored. It is positive evidence,
+//! so a hold without a name is never restored on its own.
+//!
+//! No hold is created with a carrier: the submission has no id yet. The send
+//! door adds it once its create answered (`declined`). Only an operation that
+//! was told the id writes one. A submission found by a query is not proven to
+//! be the one that carries the message, however alone it is and whenever it
+//! is due: the server may have dropped the right one, and any client can
+//! submit the Email again. So a send whose answer was lost, once canceled in
+//! another client, waits for the user (`schedule_claim::abandon`).
 //!
 //! A stored draft is submitted as it stands, and the submission's
-//! `onSuccessUpdateEmail` turns it into a hold ([`hold_stored`]) with no
-//! carrier: the submission is not known yet, and an earlier, canceled one may
-//! name the same Email. `declined` adds it. That patch is not part of the
+//! `onSuccessUpdateEmail` turns it into a hold ([`hold_stored`]). An earlier,
+//! canceled submission may name the same Email. That patch is not part of the
 //! submission: refused, it leaves an ordinary draft behind a live send. A
 //! restamped draft (`staged_send`) goes out as a staging Email imported held,
 //! naming the draft it replaced. Whoever restores or removes that payload
@@ -139,18 +146,22 @@ fn digest_of(parts: &[&str]) -> String {
 
 /// Which submission carries the message of a hold nothing claims. If it was
 /// canceled, no bifrost door sent the message since.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) enum Carrier {
-    /// The one submitted by the request that created the Email. Only written
-    /// on such an Email: one that existed before may already be named by a
-    /// canceled submission of an earlier send.
-    First,
     /// The one whose id hashes to this [`submission_hint`].
     Named(String),
+    /// A submission of the Email was accepted, and which one carries the
+    /// message is not known. Whatever ends a claim without a name writes
+    /// this: a claim is only installed on an Email a pending submission names.
+    /// It keeps the draft behind a payload from being sent again, and never
+    /// restores anything.
+    Accepted,
+    /// Nothing says that a submission was accepted.
+    #[default]
     Unknown,
 }
 
-const FIRST_CARRIER: &str = "first";
+const ACCEPTED_CARRIER: &str = "accepted";
 
 impl Carrier {
     pub(super) fn named(submission: &EmailSubmissionId) -> Self {
@@ -167,8 +178,8 @@ impl Carrier {
 pub(super) fn digest_keyword(digest: &str, carrier: &Carrier) -> Keyword {
     let mut text = format!("{DIGEST_PREFIX}{digest}");
     match carrier {
-        Carrier::First => text.push_str(&format!("-{FIRST_CARRIER}")),
         Carrier::Named(hint) => text.push_str(&format!("-{hint}")),
+        Carrier::Accepted => text.push_str(&format!("-{ACCEPTED_CARRIER}")),
         Carrier::Unknown => {}
     }
     Keyword::parse(text).expect("a prefix, lowercase hex and a carrier form a valid keyword")
@@ -181,21 +192,33 @@ fn parse_digest(keyword: &str) -> Option<(&str, Carrier)> {
         |text: &str, len| text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit());
     let (digest, carrier) = match text.split_once('-') {
         None => (text, Carrier::Unknown),
-        Some((digest, FIRST_CARRIER)) => (digest, Carrier::First),
+        Some((digest, ACCEPTED_CARRIER)) => (digest, Carrier::Accepted),
         Some((digest, hint)) if hex(hint, 16) => (digest, Carrier::Named(hint.to_owned())),
-        Some(_) => return None,
+        // The digest holds whatever is stated beside it.
+        Some((digest, _)) => (digest, Carrier::Unknown),
     };
     hex(digest, 64).then_some((digest, carrier))
 }
 
-/// `mark` with its carrier taken off. A hold that does not verify where the
-/// Email is now may verify again after a move, and must not name a submission
-/// that was replaced meanwhile.
-pub(super) fn without_carrier(mark: &Keyword) -> Keyword {
+/// `mark` after a claim: with no name, and saying that a submission was
+/// accepted. A hold that does not verify where the Email is now may verify
+/// again after a move, and must not name a submission that was replaced
+/// meanwhile.
+pub(super) fn unnamed(mark: &Keyword) -> Keyword {
     match parse_digest(mark.as_str()) {
-        Some((digest, _)) => digest_keyword(digest, &Carrier::Unknown),
+        Some((digest, _)) => digest_keyword(digest, &Carrier::Accepted),
         None => mark.clone(),
     }
+}
+
+/// The carrier an Email's one digest keyword states, whether or not the
+/// digest verifies where the Email is now.
+pub(super) fn stated_carrier(email: &Email) -> Carrier {
+    match &digest_keywords(email)[..] {
+        [mark] => parse_digest(mark.as_str()).map(|(_, carrier)| carrier),
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 pub(super) fn is_digest(keyword: &Keyword) -> bool {
@@ -219,7 +242,7 @@ fn hold_keyword() -> Keyword {
 pub(super) fn hold_keywords(message_id: &str, mailbox: &MailboxId) -> [Keyword; 2] {
     [
         hold_keyword(),
-        digest_keyword(&created_digest(message_id, mailbox), &Carrier::First),
+        digest_keyword(&created_digest(message_id, mailbox), &Carrier::Unknown),
     ]
 }
 
@@ -227,7 +250,7 @@ pub(super) fn hold_keywords(message_id: &str, mailbox: &MailboxId) -> [Keyword; 
 pub(super) fn imported_hold_keywords(blob: &BlobId, mailbox: &MailboxId) -> [Keyword; 2] {
     [
         hold_keyword(),
-        digest_keyword(&imported_digest(blob, mailbox), &Carrier::First),
+        digest_keyword(&imported_digest(blob, mailbox), &Carrier::Unknown),
     ]
 }
 
@@ -604,13 +627,13 @@ mod tests {
             let verified = verified(&row);
             assert_eq!(verified.is_some(), held, "{blob}");
             if let Some(hold) = verified {
-                assert_eq!(hold.carrier, Carrier::First);
+                assert_eq!(hold.carrier, Carrier::Unknown);
             }
         }
     }
 
-    /// The carrier reads back from the keyword, a hold of bifrost 0.2 states
-    /// none, and two that disagree state none either.
+    /// The carrier reads back from the keyword, a fresh hold states none, and
+    /// two that disagree state none either.
     #[test]
     fn a_hold_names_its_carrier() {
         let submission = EmailSubmissionId::new("Sub-1");
@@ -625,17 +648,14 @@ mod tests {
             verified(&email(row)).expect("held").carrier
         };
         let carriers = [
-            Carrier::First,
+            Carrier::Accepted,
             Carrier::named(&submission),
             Carrier::Unknown,
         ];
         for carrier in &carriers {
             let mark = digest_keyword(&digest, carrier);
             assert_eq!(marked(std::slice::from_ref(&mark)), *carrier);
-            assert_eq!(
-                without_carrier(&mark),
-                digest_keyword(&digest, &Carrier::Unknown)
-            );
+            assert_eq!(unnamed(&mark), digest_keyword(&digest, &Carrier::Accepted));
         }
         assert_eq!(
             marked(
@@ -645,6 +665,8 @@ mod tests {
             ),
             Carrier::Unknown
         );
+        let unread = Keyword::parse(format!("{DIGEST_PREFIX}{digest}-someone")).unwrap();
+        assert_eq!(marked(&[unread]), Carrier::Unknown);
         assert!(carriers.iter().all(|carrier| carrier.admits(&submission)));
         let other = EmailSubmissionId::new("sub-1");
         assert!(!Carrier::named(&submission).admits(&other));

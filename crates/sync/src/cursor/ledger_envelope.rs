@@ -819,7 +819,7 @@ pub(crate) fn decode_ledger_strict(bytes: &[u8]) -> Result<DebtLedger, Error> {
             let digest = match record {
                 0 if version < OBSERVATIONS_VERSION => entries
                     .get_mut(&key)
-                    .and_then(|entry| entry.observations.get_mut(0))
+                    .and_then(|entry| entry.observations.first_mut())
                     .map(|observation| &mut observation.last_error),
                 2 => entries
                     .get_mut(&key)

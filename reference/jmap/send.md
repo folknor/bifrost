@@ -381,7 +381,7 @@ answer or a read:
 |---|---|---|
 | Final | Removed | None |
 | Pending | Stays held | `Held` |
-| Canceled | Stays held for the cancel or the [sweep](#recovery-sweep), or for the submission that replaced it | `Held`, with a warning when the send was cancelled |
+| Canceled | Stays held for the cancel, for the submission that replaced it, or for the [sweep](#recovery-sweep) if the hold could name it as its [carrier](#held-schedules). Otherwise [the user](#abandoning-a-claim) takes it back | `Held`, with a warning when the send was cancelled |
 | Not readable | Stays held | `Held` |
 
 A submission answered `notFound` counts as final only under the very
@@ -440,7 +440,9 @@ an origination instant sends a staging Email in the draft's place
    draft's own keywords (see below), held when the Sent copy was declined, and
    submitted in the same request. The
    import is guarded by the Email state that proved the draft live, the
-   submission by the EmailSubmission state read before that.
+   submission by the EmailSubmission state read before that. The submission's
+   `onSuccessUpdateEmail` [records the acceptance](#proof-of-an-earlier-send)
+   on the staging Email.
 3. The draft is retired (`sync/pim/retire.rs`), by the same rule as an Email
    in [Declined Sent copy](#declined-sent-copy), once the send is accepted,
    whatever the call asked about a Sent copy, so a draft filed elsewhere stays
@@ -450,10 +452,10 @@ an origination instant sends a staging Email in the draft's place
    draft door then removed the staging Email. An unnamed staging Email cannot
    be checked, and the draft stays. A retirement that did not finish is
    reported in `SendReceipt::source_draft`.
-4. A declined immediate send then settles the staging Email too. Acceptance
-   flips `$bifrost-copy-declined` on it, which moves the Email state. While
+4. A declined send then settles the staging Email too. While
    the draft was not retired, the staging Email is the only proof the message
-   went out, so it is kept and reported `StagingOutcome::Deferred`.
+   went out, so it is kept, and for an immediate send reported
+   `StagingOutcome::Deferred`.
 
 An Outlook user expects a flag or category set on a draft to be on the Sent
 copy, and on the draft a cancelled schedule gives back, so the staging Email
@@ -466,6 +468,8 @@ keywords of the draft over its keywords
 (`tooManyKeywords`, or `invalidProperties` naming only `keywords`) and the
 submission is proven refused with it, the preflight and the import run once
 more without the draft's keywords, and the receipt does not mention the loss.
+A second such refusal drops the placeholder of the
+[accepted marker](#proof-of-an-earlier-send) as well.
 
 The staging Email of a scheduled or a declined send also
 [names the draft](#the-draft-behind-a-payload). A DKIM-signed draft, a call
@@ -476,36 +480,68 @@ reads them first, and a pending or final submission naming one completes that
 earlier send (retiring the draft, never submitting again), so a lost answer
 finishes on the outbox's next replay. What that send asked for comes from the
 staging Email's own keywords, never from the repeated call's arguments: only a
-recorded decline removes the copy, and a declined send is reported as
+hold removes the copy, and a declined send is reported as
 scheduled while it is pending with its `sendAt` ahead. `draft_update` refuses a draft whose staging Email was sent, and
 `draft_discard` removes it as a leftover.
-
-A linked staging Email that no pending or final submission names is
-classified from its own read:
-
-| Staging Email | Draft doors |
-|---|---|
-| Under a reschedule or cancel claim | Refuse with `ConcurrencyConflict`; the message may be about to go out again |
-| Held, and a canceled submission names it | All three doors remove it first when Drafts alone contains it, and else refuse with `ConcurrencyConflict`. The [sweep](#recovery-sweep) would return it beside what the door made of the draft |
-| Any other, for an hour after its import | `draft_update` and `draft_discard` refuse with `ConcurrencyConflict`, since its request may still submit it; `draft_send` ignores it |
-| Any other, later, carrying `$draft` or filed anywhere but Drafts alone | The user's own. Never destroyed, and it blocks nothing |
-| Any other, later, in Drafts alone | A leftover: `draft_update` and `draft_discard` remove it; `draft_send` ignores it |
-
-A staging Email is removed only under the state of one read that also shows
-its draft still an editable draft (`settle_unsubmitted`). With the matching
-guard on the retirement of the draft, the two never both disappear.
 
 A staging Email is submitted only by the request that imported it. A repaired import (RFC 8621
 section 4.8) is what goes out. An Outlook user expects a queued message to
 have the moment they pressed Send and to go out once.
 
-Accepted limits: a server that forgets accepted submissions; a non-bifrost
-client sending the draft; and a staging Email whose Sent filing failed being
-destroyed by a concurrent discard or edit between that door's submission
-check and its guarded destroy, which erases the evidence and lets a surviving
-draft be sent again. The same holds for a declined send whose
-`$bifrost-copy-declined` patch was refused, and for a user who deletes a
-staging Email kept as evidence.
+### Proof of an earlier send
+
+A server forgets submissions, Stalwart three days after their send time. A
+draft that outlived its send, because the answer was lost or the draft could
+not be retired, must not go out again then. So the staging Email says itself
+that it was accepted, in a keyword the submission's own patch puts on:
+
+| Keyword | Meaning |
+|---|---|
+| `$bifrost-sent-for-<sha256 of the draft id>` | The Email stands for that draft, submitted or not |
+| `$bifrost-staged` | A placeholder of the import, which acceptance replaces. The patch adds no keyword to those the server took with the import |
+| `$bifrost-accepted-<draft check>[-<hint>]` | A submission of it was accepted, `hint` being its [carrier](#held-schedules) |
+
+The draft check is the one of the
+[source name](#the-draft-behind-a-payload), so a copy in another account of the
+server proves nothing about a draft there with the same id. Where the Email lies is no proof
+either way: the user files, archives and deletes mail, sent or not.
+
+Accepted is not sent, since another client can cancel the send. The carrier says
+which submission to look at. A held staging Email has it in its digest keyword,
+and a filed one in the accepted marker. It is known only from the create's
+answer, so on a filed Email it is written when the draft could not be retired
+and when a reschedule ends.
+
+No pending or final submission naming it, a linked staging Email is judged by
+what it records (`staged_send::judge`):
+
+| Staging Email | Draft doors |
+|---|---|
+| Under a reschedule or cancel claim | Refuse with `ConcurrencyConflict`; the message may be about to go out again |
+| Its carrier is canceled | Withdrawn. In Drafts alone all three doors remove it first. Elsewhere a held one refuses them with `ConcurrencyConflict`, since the [sweep](#recovery-sweep) would return it beside what the door made of the draft. A filed one stays where it is and loses every keyword that ties it to the draft |
+| Accepted, and its carrier is not listed, or it names none and no canceled submission names the Email | The send went out as far as anyone can tell. `draft_send` completes it like a listed one, `draft_update` refuses and `draft_discard` goes on |
+| It names no carrier, and a canceled submission names the Email | Nothing says whether that cancel stopped the message. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`, so no outbox repeats the call. `draft_discard` goes on |
+| Not accepted, for an hour after its import | `draft_update` and `draft_discard` refuse with `ConcurrencyConflict`, since its request may still submit it; `draft_send` ignores it |
+| Not accepted, later, filed anywhere but Drafts alone, or not held and carrying `$draft` | The user's own. Never destroyed, and it blocks nothing |
+| Not accepted, later, in Drafts alone | A leftover: `draft_update` and `draft_discard` remove it; `draft_send` ignores it |
+
+A receipt states that the server accepted the message, and nothing that
+happened later. So completing a send the server no longer lists is as true as
+the first receipt would have been, also when another client cancelled it
+since. A held staging Email stays then, reported `NotAttempted`, because no
+final submission was seen; it is [the user's](#abandoning-a-claim) to take
+back.
+
+A staging Email is removed, or loses its tie, only under the state of one read
+that also shows its draft still an editable draft. With the matching
+guard on the retirement of the draft, the two never both disappear.
+
+Accepted limits: a non-bifrost client sending the draft; a user who deletes a
+staging Email that is proof of a send; and a server that forgets an accepted
+submission whose acceptance patch was refused or has not run yet. That staging
+Email cannot be told from one whose submission was refused. Holding the draft
+back for it would block every resend after a failed cleanup. Staging Emails of
+bifrost 0.2 have no marker and are in the same position.
 
 ## Drafts
 
@@ -832,26 +868,28 @@ The carrier names the submission that carries the message, as evidence for the
 
 | Carrier | Meaning |
 |---|---|
-| `first` | The submission of the request that created the Email |
 | 16 hex digits | The [`hint`](#claims-on-a-schedules-email) of the submission |
-| None | Unknown: a hold of bifrost 0.2, a replacement the server left unnamed, or a stored draft whose send answered nothing |
+| `accepted` | A submission was accepted, and which one carries the message is not known. What a claim leaves when it ends without a name, since a claim is only put on an Email with a pending submission |
+| None | Unknown: a send that answered nothing, or a hold of bifrost 0.2 |
 
-A stored draft may already be named by a canceled submission of an earlier
-send, so its own patch states no carrier. The door adds it after acceptance.
-It reads the Email, then the submission, and writes under the state of the
-first read, the order [claims](#claim-rules) use. A submission found canceled
-is named only if the patch started from the state the draft was read at and
-nothing moved the Email state since, or since the create or import of an Email
-the request made. The same write holds, under its id, an
+Only an answer that named the submission writes its hint: that of the send or
+of the reschedule. A submission found by a query is not proven to be the
+carrier, however alone it is and whenever it is due. The server may have
+dropped the right one, and any client can submit the Email again. An Outlook
+user who has to take back a message themselves is better off than one who is
+offered a sent message as a draft.
+
+So no Email is created with a carrier. The door adds it after acceptance, for
+an immediate and a scheduled send alike. It reads the Email, then the
+submission, and writes under the state of the first read, the order
+[claims](#claim-rules) use. A submission found canceled is named only if
+nothing moved the Email state since the create or import of an Email the
+request made, or since the read of a stored draft, but the submission's own
+patch. The same write holds, under its id, an
 Email whose hold patch was refused, or whose import the server repaired into
 another blob. If that write fails too, `SendReceipt::staging` says so. The
 draft doors refuse such a draft while a submission names it, a cancel leaves
 it an editable draft, and once sent it stays in Drafts for the user to remove.
-
-A staging Email that inherits keywords of the draft starts with
-`$bifrost-copy-declined`, which the acceptance patch removes. With none
-inherited the patch adds that keyword. Either way acceptance moves the Email
-state, without exceeding the keywords the import was accepted with.
 
 An Email counts as held only while its single Message-ID, its blob or its own
 id reproduces the digest (in its own keyword or in a claim) with one of its
@@ -921,11 +959,14 @@ seconds>` beside the digest; it is still recovered, an hour after its time.
   moved the state the create is guarded by, so the create is settled either
   way.
 - An accepted replacement is followed by an exact-state release of its claim.
-- Ending a claim on a held Email names its [carrier](#held-schedules): the
-  acknowledged replacement, the submission a refused cancel left in place, or
-  the one pending or final submission naming the Email. When there is not
-  provably one, the carrier is unknown. A hold that does not verify where the
+- A claim takes the [carrier](#held-schedules) off a held Email, and off the
+  [accepted marker](#proof-of-an-earlier-send) of a filed one. Ending it names
+  the acknowledged replacement, or an original found final. Any other end
+  writes that a submission was accepted. A hold that does not verify where the
   Email is now loses its carrier with any change of a claim.
+- A claim whose cancel was refused names its target only if the Email did
+  before. Another client may have sent the Email again, or moved the schedule,
+  and no cancel then says that the message never went out.
 - A caller whose cancel is proven not applied releases its claim once the
   submission reads pending or final, unless it took the claim from a
   withdrawing or cancelling one. That worker's cancel may still land, and the
@@ -955,7 +996,8 @@ recovery finish a withdrawal the same way, each step under a fresh read:
    `$draft`, is released where it is. Placement is a heuristic, not
    provenance: a client resubmitting an old Sent message whose first
    submission was purged gets it back as a draft, and schedules other clients
-   filed have no provenance. A schedule's staging Email still in Drafts, whose
+   filed have no provenance. A staging Email released this way loses its tie to
+   the draft behind it, which may be sent again. A schedule's staging Email still in Drafts, whose
    move to Sent failed, is bifrost's own and goes on to the next step.
 4. The draft [behind a restamped payload](#the-draft-behind-a-payload) is
    retired.
@@ -1026,7 +1068,7 @@ twice.
 
 | Email | Effect | `AbandonedClaim` |
 |---|---|---|
-| Filed, with one claim | The claim keywords go, and it keeps its place | `Released` |
+| Filed, with one claim | The claim keywords go, and it keeps its place. With a withdrawn claim a staging Email also loses its tie to the draft | `Released` |
 | Held, or with a hold that does not verify, and a pending or final submission names it | Any claim goes, and it stays held for that send | `Released`, or `Nothing` without a claim |
 | The same, and none does | An ordinary draft in Drafts, claimed or not | `ReturnedToDrafts` |
 | Any other | None | `Nothing` |
@@ -1130,19 +1172,22 @@ never reach the listing.
 | Email state | Sweep action |
 |---|---|
 | Withdrawn claim | [Finished](#finishing-a-withdrawal) |
-| Cancelling claim, or a withdrawing one older than an hour (client clock), whose submission is found by its hint in the complete list of those naming the Email | Finished when canceled, released when final |
+| Cancelling claim, or a withdrawing one older than an hour (client clock), whose submission is found by its hint in the complete list of those naming the Email | Finished when canceled, released when final. The user cancelled or moved that very submission here, so this holds whichever carrier the Email named |
 | Dispatching claim beside a pending or final submission | Released |
-| Unclaimed verified hold whose [carrier](#held-schedules) is canceled, and no pending or final submission | Claimed as withdrawn, then finished. For `first`, any canceled submission naming the Email is the carrier |
+| Unclaimed verified hold whose named [carrier](#held-schedules) is canceled, and no pending or final submission | Claimed as withdrawn, then finished |
 | Unclaimed verified hold without `$draft`, a final submission and no [queued](#pending-or-final) one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released. The draft behind it is retired first, and when it cannot be the hold stays |
 | Any other claim, or conflicting markers | Left |
-| Unclaimed hold with an unknown carrier, or whose carrier the server no longer lists | Left in Drafts for [the user](#abandoning-a-claim). After a reschedule whose replacement went out and was purged, that is what remains |
+| Unclaimed hold that names no carrier, or one the server no longer lists | Left in Drafts for [the user](#abandoning-a-claim), whatever canceled submission names it. After a reschedule whose replacement went out and was purged, that is what remains |
 | Sent Email whose final submission was purged first, or still pending | Left |
 
 The one-hour lease gives the reschedule worker time to finish. A provider
 can purge evidence of a dispatched submission, so the sweep cannot assume
 absence in the cases it leaves. A non-bifrost client submitting between the
 last submission read and the guarded Email write is outside the fence, since
-JMAP has no guard spanning both types. Automatic recovery depends on the
+JMAP has no guard spanning both types. So is one that moves a schedule of bifrost by
+canceling its submission and creating another. When the server drops that other
+one first, the canceled one reads like a plain cancel, and the sweep returns a
+message that went out. Automatic recovery depends on the
 server retaining the final or canceled submission until it can be observed.
 Stalwart 0.15.5 by default purges one three days after its send time, and
 0.16.27 no longer lists it. An app that is not running between the send and

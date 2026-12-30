@@ -168,6 +168,10 @@ runtime. Internal work stays in the git history.
   listed. Warn that the message may already have gone out.
 - `SendRequest::message_id` is kept on a JMAP send without a Sent copy. A
   scheduled one got another id.
+- Repeating a JMAP `draft_send` with an origination date no longer sends the
+  message twice when the server has dropped its record of the first send. If a
+  cancelled send of the draft is listed and nothing says whether it stopped the
+  message, `draft_send` and `draft_update` refuse with `Unsupported`.
 
 ### bifrost-graph and bifrost-types
 

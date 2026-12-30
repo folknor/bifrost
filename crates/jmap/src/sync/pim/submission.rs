@@ -1275,8 +1275,14 @@ pub(crate) fn send_message(
         };
         let public_email_id = EmailId::new(public(email_id.as_str()));
         let public_object = ObjectId(public_email_id.as_str().to_owned());
+        // A scheduled send returns its EmailSubmission id for
+        // cancel/reschedule (scheduled send-as is refused upstream, so this
+        // arm is primary-only). An immediate send returns the Email.
+        let scheduled_id = scheduled
+            .is_some()
+            .then(|| scheduled_ref(handle.as_deref(), Some(&public_object), public));
 
-        if on_success == OnSuccess::Hold && scheduled.is_none() {
+        if on_success == OnSuccess::Hold {
             let disposed = super::declined::Accepted {
                 mail: &mail,
                 owner: &submission_account,
@@ -1285,6 +1291,7 @@ pub(crate) fn send_message(
                 submission: handle
                     .map(crate::email_submission::EmailSubmissionId::new)
                     .as_ref(),
+                own: true,
                 status: submission.undo_status().copied(),
                 created_at: submission_state.as_ref(),
                 may_be_unheld: false,
@@ -1292,16 +1299,12 @@ pub(crate) fn send_message(
             }
             .settle()
             .await;
-            return Ok(declined_receipt(disposed, public_object));
+            return Ok(match scheduled_id {
+                Some(id) => declined_schedule_receipt(id, disposed, public_object),
+                None => declined_receipt(disposed, public_object),
+            });
         }
-        // A scheduled send returns its EmailSubmission id for
-        // cancel/reschedule (scheduled send-as is refused upstream, so this
-        // arm is primary-only). An immediate send returns the Email.
-        let id = if scheduled.is_some() {
-            scheduled_ref(handle.as_deref(), Some(&public_object), public)
-        } else {
-            submitted_email_ref(&implicit, &public_object)
-        };
+        let id = scheduled_id.unwrap_or_else(|| submitted_email_ref(&implicit, &public_object));
         let (sent_copy, staging) = implicit_sent_copy(
             implicit,
             on_success,
@@ -1602,6 +1605,7 @@ pub(crate) fn send_raw_message(
                 submission: handle
                     .map(crate::email_submission::EmailSubmissionId::new)
                     .as_ref(),
+                own: true,
                 status: submission.undo_status().copied(),
                 created_at: submission_state.as_ref(),
                 may_be_unheld: false,
@@ -1956,7 +1960,9 @@ pub(crate) fn draft_send_at(
         // after the submission state and before the draft itself: a pending
         // or final submission naming one is this draft's send, already
         // accepted, and the call completes it instead of sending again,
-        // whatever state the draft is in (see `staged_send`). One no
+        // whatever state the draft is in (see `staged_send`). So does one that
+        // records its acceptance itself, once the server no longer lists the
+        // submission. One no
         // submission names but a reschedule or cancel has claimed is a
         // schedule between its withdrawal and its replacement: sending the
         // draft now would send the message twice, so the call refuses and
@@ -1970,8 +1976,10 @@ pub(crate) fn draft_send_at(
         let mut staged = None;
         // An Outlook user's message goes out even when the server will not
         // take its flags: an import refused for its keywords is tried once
-        // more without the draft's own.
+        // more without the draft's own, and if that is still too many without
+        // the placeholder of the accepted marker.
         let mut inherit = true;
+        let mut placeholder = true;
         let declined = save_to_sent == Some(false);
         let (
             submission,
@@ -1995,32 +2003,37 @@ pub(crate) fn draft_send_at(
                 .map_err(read_error)?
                 .state()
                 .clone();
-            let stagings = super::staged_send::linked_stagings(&mail, &draft_id)
+            let stagings = super::staged_send::judge_all(&mail, &submission, &draft_id)
                 .await
                 .map_err(to_acct_err(op))
                 .map_err(read_error)?;
-            for staging in &stagings {
-                if let Some(found) = super::draft_update::submission_naming(&submission, staging)
-                    .await
-                    .map_err(to_acct_err(op))
-                    .map_err(read_error)?
-                {
-                    return Ok(complete_staged_send(
-                        &mail,
-                        &submission,
-                        &draft_id,
-                        staging,
-                        &found,
-                        scheduled.is_some(),
-                    )
-                    .await);
-                }
+            // One the server still lists says the most about the send.
+            let live = |staged: &super::staged_send::Judged| match &staged.fate {
+                super::staged_send::Fate::Live(found) => Some(found.clone()),
+                _ => None,
+            };
+            let accepted = stagings
+                .iter()
+                .find(|staged| live(staged).is_some())
+                .or_else(|| {
+                    stagings
+                        .iter()
+                        .find(|staged| staged.fate == super::staged_send::Fate::Accepted)
+                });
+            if let Some(staged) = accepted {
+                return Ok(complete_staged_send(
+                    &mail,
+                    &submission,
+                    &draft_id,
+                    staged.id(),
+                    live(staged).as_ref(),
+                    scheduled.is_some(),
+                )
+                .await);
             }
-            for staging in &stagings {
-                super::staged_send::settle_unsubmitted(&mail, &submission, staging, &draft_id, op)
-                    .await
-                    .map_err(read_error)?;
-            }
+            super::staged_send::settle_all(&mail, &submission, stagings, &draft_id, op)
+                .await
+                .map_err(read_error)?;
             let from_fields = Header::as_raw("From", true);
             let mut properties = vec![
                 EmailProperty::Id,
@@ -2161,11 +2174,7 @@ pub(crate) fn draft_send_at(
                 let drafts = draft_mailbox
                     .as_ref()
                     .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
-                if restamped.is_some() {
-                    // Set at acceptance, or taken off a payload that was
-                    // imported with it (`staged_send`).
-                    on_success.keyword(&super::staged_send::declined_keyword(), !inherits);
-                } else {
+                if restamped.is_none() {
                     super::held_send::hold_stored(
                         on_success,
                         &draft_id,
@@ -2173,6 +2182,9 @@ pub(crate) fn draft_send_at(
                         &super::held_send::Carrier::Unknown,
                     );
                 }
+            }
+            if restamped.is_some() {
+                super::staged_send::accept(on_success, &mail, &draft_id, placeholder);
             }
             // The staging Email: outside the draft lifecycle (no `$draft`, so
             // no door offers it for editing or sending), in Drafts (or where
@@ -2200,6 +2212,7 @@ pub(crate) fn draft_send_at(
                         &draft,
                         &draft_id,
                         inherits,
+                        placeholder,
                         source_name,
                         hold,
                     ));
@@ -2319,15 +2332,19 @@ pub(crate) fn draft_send_at(
                     let (error, rejected) =
                         submission_create_error(error, &listed, AccountOperation::DraftSend);
                     if rejected
-                        && inherits
+                        && (inherits || placeholder)
                         && import_failure
                             .as_ref()
                             .is_some_and(super::staged_send::refused_for_keywords)
                     {
                         // Provably nothing was submitted. Not one of the
                         // attempts that absorb moved states, so it is given
-                        // back; it happens once.
-                        inherit = false;
+                        // back; each of the two happens once.
+                        if inherits {
+                            inherit = false;
+                        } else {
+                            placeholder = false;
+                        }
                         attempts_left += 1;
                         continue;
                     }
@@ -2373,11 +2390,15 @@ pub(crate) fn draft_send_at(
             ),
             _ => take_unattributed_implicit(&mut response, &submission_handle),
         };
-        // The state the hold patch of a stored draft left, when nothing moved
-        // it between the read of the draft and that patch.
+        // The state the submission's patch left, when nothing moved it since
+        // the import of the staging Email, or since the read of a stored draft.
+        let unmoved = match &import {
+            Some((_, imported)) => imported.as_ref().map(|(_, state)| state.clone()),
+            None => Some(draft_state),
+        };
         let held_at = implicit_state
             .as_ref()
-            .filter(|(before, _)| *before == draft_state)
+            .filter(|(before, _)| Some(before) == unmoved.as_ref())
             .map(|(_, after)| after.clone());
         if implicit_state.is_some() {
             email_states.observe_set(implicit_state).await;
@@ -2443,55 +2464,43 @@ pub(crate) fn draft_send_at(
                 mail.public_id(native)
             })
         });
+        let handle = handle.map(crate::email_submission::EmailSubmissionId::new);
+        let accepted = drafts.as_ref().map(|drafts| super::declined::Accepted {
+            mail: &mail,
+            owner: &submission_account,
+            email: &email_id,
+            drafts,
+            submission: handle.as_ref(),
+            own: true,
+            status: submission.undo_status().copied(),
+            created_at: submission_created_at.as_ref(),
+            may_be_unheld: import.is_none() && !matches!(implicit, ImplicitOutcome::Applied),
+            held_at: held_at.as_ref(),
+        });
+        // While the draft may still be sendable, the staging Email is what a
+        // repeated send recognizes the message by.
+        if !source_retired && let Some(accepted) = &accepted {
+            accepted.record(&draft_id).await;
+        }
         if declined {
-            use super::declined::Disposed;
             use bifrost_types::{SentCopy, SubmissionRef};
-            // A restamped payload was imported held, and its schedule needs
-            // nothing more. While its draft may still be sendable, it is what
-            // a repeated send recognizes the message by.
-            if import.is_some()
-                && let Some(id) = scheduled_id
-            {
-                return Ok(with_retirement(receipt(id, SentCopy::NotRequested, None)));
-            }
             if !source_retired {
-                return Ok(with_retirement(receipt(
-                    SubmissionRef::Message(email.clone()),
-                    SentCopy::NotRequested,
-                    Some(kept_as_evidence(Some(email))),
-                )));
+                return Ok(with_retirement(match scheduled_id {
+                    Some(id) => receipt(id, SentCopy::NotRequested, None),
+                    None => receipt(
+                        SubmissionRef::Message(email.clone()),
+                        SentCopy::NotRequested,
+                        Some(kept_as_evidence(Some(email))),
+                    ),
+                }));
             }
-            let disposed = super::declined::Accepted {
-                mail: &mail,
-                owner: &submission_account,
-                email: &email_id,
-                drafts: drafts.as_ref().expect("a decline requires a Drafts role"),
-                submission: handle
-                    .map(crate::email_submission::EmailSubmissionId::new)
-                    .as_ref(),
-                status: submission.undo_status().copied(),
-                created_at: submission_created_at.as_ref(),
-                may_be_unheld: import.is_none() && !matches!(implicit, ImplicitOutcome::Applied),
-                held_at: held_at.as_ref().filter(|_| import.is_none()),
-            }
-            .settle()
-            .await;
-            return Ok(match (scheduled_id, disposed) {
-                (None, disposed) => declined_receipt(disposed, email),
-                (Some(id), Disposed::Left(failure)) => receipt(
-                    id,
-                    SentCopy::NotRequested,
-                    Some(leftover_in_drafts(
-                        Some(email),
-                        failure.outcome,
-                        "Message scheduled, but its draft may remain in Drafts after it is sent.",
-                        &failure.detail,
-                    )),
-                ),
-                (Some(id), Disposed::Cancelled) => {
-                    receipt(id, SentCopy::NotRequested, Some(cancelled_already(email)))
-                }
-                (Some(id), _) => receipt(id, SentCopy::NotRequested, None),
+            let disposed = accepted
+                .expect("a decline requires a Drafts role")
+                .settle()
+                .await;
+            return Ok(match scheduled_id {
+                None => declined_receipt(disposed, email),
+                Some(id) => declined_schedule_receipt(id, disposed, email),
             });
         }
         let id = scheduled_id.unwrap_or_else(|| submitted_email_ref(&implicit, &email));
@@ -2627,6 +2636,38 @@ fn declined_receipt(
     receipt(id, SentCopy::NotRequested, leftover)
 }
 
+/// The receipt of an accepted schedule that declined its Sent copy.
+fn declined_schedule_receipt(
+    id: bifrost_types::SubmissionRef,
+    disposed: super::declined::Disposed,
+    email: ObjectId,
+) -> bifrost_types::SendReceipt {
+    use super::declined::Disposed;
+    let leftover = match disposed {
+        Disposed::Left(failure) => Some(leftover_in_drafts(
+            Some(email),
+            failure.outcome,
+            "Message scheduled, but its draft may remain in Drafts after it is sent.",
+            &failure.detail,
+        )),
+        Disposed::Cancelled => Some(cancelled_already(email)),
+        Disposed::Removed(_) | Disposed::Held => None,
+    };
+    receipt(id, bifrost_types::SentCopy::NotRequested, leftover)
+}
+
+/// The record of the Email of a declined send the server accepted earlier and
+/// no longer lists. Nothing says any more whether it went out, so the Email
+/// stays, for the user to take back or remove.
+fn unlisted_since(email: ObjectId) -> bifrost_types::StagingEmail {
+    leftover_in_drafts(
+        Some(email),
+        bifrost_types::StagingOutcome::NotAttempted,
+        "Message accepted for sending earlier. The server no longer says whether it went out, so its working copy stays in Drafts.",
+        "no submission of the staging Email is listed any more",
+    )
+}
+
 /// A restamped draft's uploaded message and the Message-ID minted for it.
 #[derive(Clone)]
 struct Restamped {
@@ -2705,7 +2746,11 @@ async fn waits_for_its_time(
 
 /// Finish a send another call (or an earlier attempt of this one) already
 /// submitted from the draft's staging Email: retire the draft if it is still
-/// there, and report the send. What that send asked for is read from the
+/// there, and report the send. `submission` is `None` when the server no
+/// longer lists it and the staging Email itself says that it was accepted
+/// (`staged_send::Fate::Accepted`). A receipt states acceptance and nothing
+/// later, so it is as true then: another client may have cancelled the send
+/// since, as it may after any receipt. What that send asked for is read from the
 /// staging Email, never from this call's arguments: one that declined its
 /// Sent copy is reported so, and removed when no schedule needs it. Otherwise
 /// this call filed nothing, so the Sent copy is what the staging Email's
@@ -2716,7 +2761,7 @@ async fn complete_staged_send(
     submission_account: &SubmissionAccount,
     draft_id: &EmailId,
     staging: &EmailId,
-    submission: &crate::email_submission::EmailSubmissionId,
+    submission: Option<&crate::email_submission::EmailSubmissionId>,
     scheduled: bool,
 ) -> bifrost_types::SendReceipt {
     use bifrost_types::{SentCopy, StagingAction, StagingEmail, StagingOutcome};
@@ -2741,16 +2786,19 @@ async fn complete_staged_send(
             .find(|email| email.id() == Some(staging)),
         Err(_) => None,
     };
-    let declined = row.as_ref().is_some_and(super::staged_send::declined);
+    let declined = row.as_ref().is_some_and(super::held_send::carries_hold);
     // Whatever this call asks, a payload without a Sent copy outlives its
     // send until it is removed, so its submission says which it is.
-    let scheduled = if declined {
-        waits_for_its_time(submission_account, submission)
+    let schedule = match submission {
+        // Its time has passed, or it was cancelled: there is no schedule left.
+        None => None,
+        Some(submission) if declined => waits_for_its_time(submission_account, submission)
             .await
             .unwrap_or(scheduled)
-    } else {
-        scheduled
+            .then_some(submission),
+        submission => submission.filter(|_| scheduled),
     };
+    let scheduled = schedule.is_some();
     // An unread role listing is not an account without a Drafts role: the
     // cleanup it would steer is reported as not run.
     let (roles, source_draft) = match roles {
@@ -2771,27 +2819,29 @@ async fn complete_staged_send(
         Some(leftover) => receipt.with_source_draft(leftover),
         None => receipt,
     };
-    let id = if scheduled {
-        scheduled_ref(Some(submission.as_str()), Some(&email), |native| {
+    let id = match schedule {
+        Some(submission) => scheduled_ref(Some(submission.as_str()), Some(&email), |native| {
             mail.public_id(native)
-        })
-    } else {
-        bifrost_types::SubmissionRef::Message(email.clone())
+        }),
+        None => bifrost_types::SubmissionRef::Message(email.clone()),
     };
     if declined {
         let done = match drafts {
             _ if scheduled => receipt(id, SentCopy::NotRequested, None),
+            Some(_) if source_retired && submission.is_none() => {
+                receipt(id, SentCopy::NotRequested, Some(unlisted_since(email)))
+            }
             Some(drafts) if source_retired => declined_receipt(
                 super::declined::Accepted {
                     mail,
                     owner: submission_account,
                     email: staging,
                     drafts,
-                    submission: Some(submission),
+                    submission,
+                    own: false,
                     status: None,
                     created_at: None,
-                    // bifrost 0.2 held no immediate send.
-                    may_be_unheld: true,
+                    may_be_unheld: false,
                     held_at: None,
                 }
                 .settle()
@@ -2823,7 +2873,7 @@ async fn complete_staged_send(
             if scheduled {
                 "Message scheduled earlier, but its copy was not confirmed in Sent; it may remain in Drafts."
             } else {
-                "Message sent earlier, but its copy was not confirmed in Sent; it may remain in Drafts."
+                "Message accepted for sending earlier, but its copy was not confirmed in Sent; it may remain in Drafts."
             },
         );
         (
@@ -3609,7 +3659,7 @@ pub(crate) fn reschedule_send(
                 let new_id = named_submission(&created, listed)
                     .map(crate::email_submission::EmailSubmissionId::new);
                 let carrier = new_id.as_ref().map_or(
-                    super::held_send::Carrier::Unknown,
+                    super::held_send::Carrier::Accepted,
                     super::held_send::Carrier::named,
                 );
                 super::schedule_claim::release_dispatched(

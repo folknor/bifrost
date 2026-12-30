@@ -12,7 +12,7 @@
 //! |---|---|
 //! | Final | Removed: destroyed in Drafts alone, else taken out of Drafts |
 //! | Pending | Stays held, its hold naming this submission. The queue sweep removes it once final, a cancel returns it to Drafts |
-//! | Canceled | Stays held for the cancel, or the sweep, to return |
+//! | Canceled | Stays held for the cancel to return, or for the sweep if the hold could name the submission (below) |
 //! | Not readable | Stays held |
 //!
 //! A submission the server answers `notFound` for counts as final only when
@@ -32,9 +32,15 @@
 //!
 //! A canceled submission is named only if no claim can have come before the
 //! hold either: the Email state is still the one its create or import left,
-//! or for a stored draft the hold patch started from the state the draft was
-//! read at, and nothing moved the state since. Otherwise a reschedule may
-//! already have replaced it, and the hold keeps an unknown carrier.
+//! or the patch of the submission started from that state, or for a stored
+//! draft from the one the draft was read at, and nothing moved the state since.
+//! Otherwise a reschedule may already have replaced it, and the hold keeps an
+//! unknown carrier.
+//!
+//! A staging Email whose draft could not be retired is what proves the send,
+//! whether or not it keeps a Sent copy, and it may have to do so after the
+//! server dropped the submission (`staged_send`). [`Accepted::record`] names
+//! the submission on it, by the same rules.
 
 use super::held_send::{Carrier, Standing, remove_sent, standing};
 use super::retire::{NotRetired, Retired};
@@ -58,6 +64,9 @@ pub(super) struct Accepted<'a> {
     pub(super) drafts: &'a MailboxId,
     /// `None` when the server named none.
     pub(super) submission: Option<&'a EmailSubmissionId>,
+    /// Whether `submission` is what this door's own create answered with, and
+    /// not one a query found, which may be another client's.
+    pub(super) own: bool,
     /// The `undoStatus` its create answered with.
     pub(super) status: Option<UndoStatus>,
     /// The EmailSubmission state its create produced.
@@ -66,10 +75,10 @@ pub(super) struct Accepted<'a> {
     /// to hold it did not confirm. Otherwise an Email without one was given
     /// back to the user meanwhile and is not touched.
     pub(super) may_be_unheld: bool,
-    /// The Email state at which the Email came to be held, when nothing can
-    /// have claimed it before: that of its create or import, or the one the
-    /// hold patch of a stored draft left when it started from the state the
-    /// draft was read at.
+    /// The Email state at which the submission was accepted, when nothing can
+    /// have claimed the Email before: that of its create or import, or the one
+    /// the submission's patch left when it started from that state, or for a
+    /// stored draft from the one the draft was read at.
     pub(super) held_at: Option<&'a ObjectState<Email>>,
 }
 
@@ -183,7 +192,11 @@ impl Accepted<'_> {
                     };
                 }
                 Fate::Pending(submission) => {
-                    let carrier = Carrier::named(&submission);
+                    let carrier = if self.own {
+                        Carrier::named(&submission)
+                    } else {
+                        Carrier::Accepted
+                    };
                     let written = match &seen.hold {
                         _ if !seen.is_free() => return Disposed::Held,
                         Some(hold) if hold.carrier != Carrier::Unknown => return Disposed::Held,
@@ -245,6 +258,51 @@ impl Accepted<'_> {
             }
         }
         last.expect("every attempt that did not return recorded its failure")
+    }
+
+    /// Make the staging Email say for good that it was sent in place of
+    /// `draft`, which could not be retired, and name the submission where that
+    /// is proven. Best effort: without it the submission says so for as long
+    /// as the server lists it, and the marker of its own patch after that.
+    pub(super) async fn record(&self, draft: &EmailId) {
+        for _ in 0..ATTEMPTS {
+            let Ok(Some(seen)) = read(self.mail, self.email).await else {
+                return;
+            };
+            if !seen.is_free() || matches!(seen.carrier, Carrier::Named(_)) {
+                return;
+            }
+            // A claim ended on this hold, so the submission may be replaced.
+            if seen.hold.is_some() && seen.carrier == Carrier::Accepted {
+                return;
+            }
+            let carrier = match self.fate().await {
+                // A final submission is never canceled or replaced any more.
+                Fate::Final => self.submission.map(Carrier::named),
+                Fate::Pending(submission) => Some(Carrier::named(&submission)),
+                Fate::Canceled(submission) if self.held_at == Some(&seen.state) => {
+                    Some(Carrier::named(&submission))
+                }
+                _ => None,
+            }
+            .unwrap_or(Carrier::Accepted);
+            if carrier == seen.carrier {
+                return;
+            }
+            let written = if seen.hold.is_some() {
+                seen.release(self.mail, &carrier).await
+            } else if !seen.carries_hold && super::staged_send::stands_for(&seen.links, draft) {
+                let marker = super::staged_send::accepted_keyword(self.mail, draft, &carrier);
+                seen.write(self.mail, |patch| seen.put_marker(patch, &marker))
+                    .await
+            } else {
+                return;
+            };
+            match written {
+                Err(error) if is_state_mismatch(&error) => {}
+                _ => return,
+            }
+        }
     }
 }
 

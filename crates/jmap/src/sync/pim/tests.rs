@@ -4184,6 +4184,17 @@ impl crate::test_wire::ServerDouble for SendTransport {
                                             email[name] = row[name].clone();
                                         }
                                     }
+                                    // An import has the one of its bytes.
+                                    if wants("messageId")
+                                        && row["messageId"].is_null()
+                                        && let Some(raw) = self.uploads().last()
+                                        && let Some(id) = String::from_utf8_lossy(raw)
+                                            .lines()
+                                            .find_map(|line| line.strip_prefix("Message-ID: <"))
+                                            .and_then(|rest| rest.strip_suffix('>'))
+                                    {
+                                        email["messageId"] = serde_json::json!([id]);
+                                    }
                                 }
                                 if let Some(blob) = self.repaired_blob
                                     && wants("blobId")
@@ -5579,7 +5590,7 @@ async fn a_declined_restamped_send_keeps_its_evidence_until_the_draft_is_retired
     assert_eq!(destroyed, ["email-old", "email-created"]);
     assert_eq!(
         transport.calls("EmailSubmission/set")[0]["onSuccessUpdateEmail"]["#submit0"],
-        serde_json::json!({"keywords/$bifrost-copy-declined": true})
+        acceptance(true)
     );
 
     let mut transport = declining_transport();
@@ -5596,7 +5607,335 @@ async fn a_declined_restamped_send_keeps_its_evidence_until_the_draft_is_retired
         leftover(receipt.staging.as_ref()),
         Some((pq("email-created"), StagingOutcome::Deferred))
     );
-    assert!(transport.writes_to("email-created").is_empty());
+    assert!(
+        !transport
+            .writes_to("email-created")
+            .contains(&"destroy".into())
+    );
+}
+
+/// The part of a submission's patch that records its acceptance on the staging
+/// Email of `email-old`.
+fn acceptance(placeholder: bool) -> serde_json::Value {
+    let marker = accepted_marker("email-old", None);
+    let mut patch = serde_json::json!({ (format!("keywords/{marker}")): true });
+    if placeholder {
+        patch["keywords/$bifrost-staged"] = serde_json::Value::Null;
+    }
+    patch
+}
+
+/// The accepted marker of a staging Email of `draft`, naming `submission`.
+fn accepted_marker(draft: &str, submission: Option<&str>) -> String {
+    let mail = send_account(SendTransport::new(false, false, false, false));
+    let carrier = submission.map_or(super::held_send::Carrier::Accepted, carried_by);
+    super::staged_send::accepted_keyword(&mail, &EmailId::new(draft), &carrier)
+        .as_str()
+        .to_owned()
+}
+
+fn carried_by(submission: &str) -> super::held_send::Carrier {
+    super::held_send::Carrier::named(&crate::email_submission::EmailSubmissionId::new(submission))
+}
+
+/// The keywords of the Email `id` held in Drafts for `carrier`.
+fn hold_marks(id: &str, carrier: &super::held_send::Carrier) -> Vec<String> {
+    let mut patch = crate::email::EmailPatch::default();
+    super::held_send::hold_stored(
+        &mut patch,
+        &EmailId::new(id),
+        &crate::mailbox::MailboxId::new("drafts"),
+        carrier,
+    );
+    serde_json::to_value(&patch)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, on)| **on == true)
+        .filter_map(|(path, _)| path.strip_prefix("keywords/").map(ToOwned::to_owned))
+        .collect()
+}
+
+fn keyword_row(keywords: impl IntoIterator<Item = String>) -> serde_json::Value {
+    keywords
+        .into_iter()
+        .map(|keyword| (keyword, true.into()))
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// One staging Email, `email-staged`, beside its draft `email-old`. No pending
+/// or final submission names it, and `canceled` is the one that does.
+fn unlisted_staging(
+    keywords: Vec<String>,
+    mailboxes: serde_json::Value,
+    canceled: Option<&'static str>,
+) -> SendTransport {
+    let mut transport = declining_transport();
+    transport.stagings = vec!["email-staged".into()];
+    transport.submission_query_total = true;
+    if let Some(id) = canceled {
+        transport.held_statuses = vec!["canceled"];
+        transport.original_ids = vec![id];
+        transport.submission_get = Some((
+            serde_json::json!([{"id": id, "emailId": "email-staged", "undoStatus": "canceled"}]),
+            serde_json::json!([]),
+        ));
+    }
+    transport
+        .keyword_rows
+        .insert("email-staged", keyword_row(keywords));
+    transport.placements.insert("email-staged", mailboxes);
+    transport
+}
+
+/// Once the server lists no pending or final submission of a staging Email,
+/// what the Email records decides. Accepted and not withdrawn, the earlier send
+/// is completed and nothing goes out again, wherever the user keeps the copy.
+/// Its own carrier canceled, the draft is sent and the copy no longer speaks
+/// for it. A cancel that may be another submission's stops the send for good.
+#[tokio::test]
+async fn a_draft_whose_send_is_no_longer_listed_goes_out_only_if_it_was_stopped() {
+    use super::held_send::Carrier;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Outcome {
+        Completed,
+        Refused,
+        Sent,
+    }
+    use Outcome::{Completed, Refused, Sent};
+    let drafts = || serde_json::json!({"drafts": true});
+    let sent = || serde_json::json!({"sent": true});
+    let filed = |marker: String| [links_for("email-old"), vec![marker]].concat();
+    let held =
+        |carrier: &Carrier| [links_for("email-old"), hold_marks("email-staged", carrier)].concat();
+    let accepted = |submission| accepted_marker("email-old", submission);
+    let staged = || "$bifrost-staged".to_owned();
+    for (name, keywords, mailboxes, canceled, outcome, writes) in [
+        ("filed", filed(accepted(None)), sent(), None, Completed, 0),
+        (
+            "archived",
+            filed(accepted(None)),
+            serde_json::json!({"archive": true}),
+            None,
+            Completed,
+            0,
+        ),
+        (
+            "held",
+            [held(&Carrier::Unknown), vec![accepted(None)]].concat(),
+            drafts(),
+            None,
+            Completed,
+            0,
+        ),
+        (
+            "held after a claim, its marker refused",
+            held(&Carrier::Accepted),
+            drafts(),
+            None,
+            Completed,
+            0,
+        ),
+        (
+            "held, moved to an earlier time",
+            held(&carried_by("replacement")),
+            drafts(),
+            Some("original"),
+            Completed,
+            0,
+        ),
+        (
+            "filed, moved to an earlier time",
+            filed(accepted(Some("replacement"))),
+            sent(),
+            Some("original"),
+            Completed,
+            0,
+        ),
+        (
+            "held, some cancel",
+            held(&Carrier::Accepted),
+            drafts(),
+            Some("original"),
+            Refused,
+            0,
+        ),
+        (
+            "filed, some cancel",
+            filed(accepted(None)),
+            sent(),
+            Some("original"),
+            Refused,
+            0,
+        ),
+        (
+            "held, cancelled",
+            held(&carried_by("original")),
+            drafts(),
+            Some("original"),
+            Sent,
+            1,
+        ),
+        (
+            "filed, cancelled",
+            filed(accepted(Some("original"))),
+            sent(),
+            Some("original"),
+            Sent,
+            1,
+        ),
+        ("never accepted", filed(staged()), drafts(), None, Sent, 0),
+        (
+            "accepted for another draft, or in another account",
+            filed(accepted_marker("elsewhere", Some("replacement"))),
+            sent(),
+            None,
+            Sent,
+            0,
+        ),
+        (
+            "made a draft by the user",
+            [filed(accepted(None)), vec!["$draft".to_owned()]].concat(),
+            drafts(),
+            None,
+            Sent,
+            0,
+        ),
+    ] {
+        let on_hold = keywords.contains(&"$bifrost-held".to_owned());
+        let transport = unlisted_staging(keywords.clone(), mailboxes, canceled);
+        let result = draft_send_against(&transport).await;
+        assert_eq!(
+            transport.calls("EmailSubmission/set").is_empty(),
+            outcome != Sent,
+            "{name}"
+        );
+        let touched = transport.writes_to("email-staged");
+        assert_eq!(touched.len(), writes, "{name}: {touched:?}");
+        match outcome {
+            Completed => {
+                let receipt = result.expect("the earlier send is reported");
+                assert_eq!(receipt.id, message_ref("email-staged"), "{name}");
+                assert_eq!(transport.writes_to("email-old"), ["destroy"], "{name}");
+                assert_eq!(
+                    receipt
+                        .staging
+                        .is_some_and(|staging| { staging.outcome == StagingOutcome::NotAttempted }),
+                    on_hold,
+                    "{name}"
+                );
+            }
+            Refused => {
+                // Not a conflict: an outbox would try that again.
+                assert_eq!(
+                    result.unwrap_err().unsupported_reason(),
+                    Some(bifrost_types::UnsupportedReason::RequestShape),
+                    "{name}"
+                );
+                assert!(transport.calls("Email/set").is_empty(), "{name}");
+            }
+            Sent => {
+                result.expect("the draft goes out");
+                if on_hold {
+                    assert_eq!(touched, ["destroy"], "{name}");
+                } else if let [write] = &touched[..] {
+                    // It stays where it is and names the draft no more, or the
+                    // cancel would read as a delivery once it is unlisted too.
+                    let off: serde_json::Map<_, _> = keywords
+                        .iter()
+                        .map(|keyword| (format!("keywords/{keyword}"), serde_json::Value::Null))
+                        .collect();
+                    assert_eq!(*write, serde_json::Value::Object(off), "{name}");
+                }
+            }
+        }
+    }
+}
+
+/// A staging Email whose draft could not be retired names its submission, since
+/// it may have to prove the send after the server forgot it.
+#[tokio::test]
+async fn a_staging_email_beside_its_draft_names_its_submission() {
+    for (declined, scheduled) in [(false, false), (true, false), (true, true)] {
+        for status in ["final", "pending"] {
+            let mut transport = declining_transport();
+            transport.accepted_status = status;
+            transport.write_refused = vec!["email-old"];
+            let receipt = if declined {
+                draft_send_declined(&transport, scheduled, Some(pressed_send())).await
+            } else {
+                draft_send_stamped(&transport, Some(pressed_send())).await
+            }
+            .expect("sent");
+            assert!(receipt.source_draft.is_some());
+            let writes = transport.writes_to("email-created");
+            let [write] = &writes[..] else {
+                panic!("{declined} {status}: {writes:?}");
+            };
+            let named = accepted_marker("email-old", Some("new-submission"));
+            let hint = named.rsplit_once('-').unwrap().1;
+            let on: Vec<_> = write
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, on)| **on == true)
+                .map(|(path, _)| path.clone())
+                .collect();
+            let [on] = &on[..] else {
+                panic!("one keyword for another: {write}");
+            };
+            assert!(on.ends_with(hint), "{on}");
+            assert_eq!(on.starts_with("keywords/$bifrost-hold-"), declined, "{on}");
+            assert_eq!(*on == format!("keywords/{named}"), !declined, "{on}");
+        }
+    }
+}
+
+/// A reschedule names its replacement on a filed staging Email too. One that
+/// did not withdraw the submission it was for leaves that name only if the
+/// Email had it before: the submission may be another client's, sent after
+/// bifrost's own or in its place. Without a name the acceptance stays recorded.
+#[tokio::test]
+async fn a_reschedule_keeps_the_carrier_of_a_staging_email_true() {
+    for (refused, unnamed, before, after) in [
+        (false, false, "old-submission", Some("new-submission")),
+        (false, true, "old-submission", None),
+        (true, false, "old-submission", Some("old-submission")),
+        (true, false, "another", None),
+    ] {
+        for (name, mut transport) in payloads_beside_their_draft() {
+            let mut keywords = source_links();
+            if name == "held" {
+                keywords.extend(hold_marks("email-old", &carried_by(before)));
+            } else {
+                keywords.push(accepted_marker("source-draft", Some(before)));
+            }
+            if unnamed {
+                transport.submission_reply = Some("missing_submission_id");
+            }
+            transport
+                .keyword_rows
+                .insert("email-old", keyword_row(keywords));
+            transport.fail_cancel = refused;
+            assert_eq!(
+                reschedule_against(&transport).await.is_err(),
+                refused || unnamed
+            );
+            let mail = send_account(transport.clone());
+            let seen = super::schedule_claim::read(&mail, &EmailId::new("email-old"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(seen.is_free());
+            assert_eq!(
+                seen.carrier,
+                after.map_or(super::held_send::Carrier::Accepted, carried_by),
+                "{name}, refused {refused}, unnamed {unnamed}, {before}"
+            );
+        }
+    }
 }
 
 /// A declined copy the server never named cannot be removed or addressed, nor
@@ -5655,18 +5994,15 @@ async fn a_draft_is_not_retired_once_its_payload_is_gone() {
 #[tokio::test]
 async fn sending_a_draft_again_removes_its_withdrawn_payload() {
     for (filed, refused) in [(false, false), (true, true)] {
-        let mut transport = declining_transport();
-        transport.stagings = vec!["email-staged".into()];
-        transport.held_statuses = vec!["canceled"];
-        transport
-            .keyword_rows
-            .insert("email-staged", serde_json::json!({"$bifrost-held": true}));
-        if filed {
-            transport.placements.insert(
-                "email-staged",
-                serde_json::json!({"drafts": true, "projects": true}),
-            );
-        }
+        let transport = unlisted_staging(
+            hold_marks("email-staged", &carried_by("original")),
+            if filed {
+                serde_json::json!({"drafts": true, "projects": true})
+            } else {
+                serde_json::json!({"drafts": true})
+            },
+            Some("original"),
+        );
         let sent = draft_send_against(&transport).await;
         assert_eq!(sent.is_err(), refused);
         assert_eq!(transport.calls("EmailSubmission/set").is_empty(), refused);
@@ -5685,10 +6021,9 @@ async fn a_replay_that_cannot_read_the_roles_reports_what_it_left() {
     transport.stagings = vec!["email-staged".into()];
     transport.staging_sent = true;
     transport.drop_mailbox_get = true;
-    transport.keyword_rows.insert(
-        "email-staged",
-        serde_json::json!({"$bifrost-copy-declined": true}),
-    );
+    transport
+        .keyword_rows
+        .insert("email-staged", serde_json::json!({"$bifrost-held": true}));
     let receipt = draft_send_against(&transport).await.expect("already sent");
     assert!(transport.calls("Email/set").is_empty());
     assert_eq!(
@@ -5785,6 +6120,7 @@ async fn a_scheduled_declined_draft_is_held_in_place() {
 #[tokio::test]
 async fn a_scheduled_declined_restamped_draft_holds_its_staging_email() {
     let mut transport = declining_transport();
+    transport.accepted_status = "pending";
     transport.draft_keywords = Some(serde_json::json!({"$draft": true, "$flagged": true}));
     let receipt = draft_send_declined(&transport, true, Some(pressed_send()))
         .await
@@ -5810,18 +6146,29 @@ async fn a_scheduled_declined_restamped_draft_holds_its_staging_email() {
             (super::staged_send::source_keyword(&send_account(transport.clone()), &draft)
                 .unwrap()
                 .as_str()): true,
-            "$bifrost-copy-declined": true,
+            "$bifrost-staged": true,
             "$flagged": true,
         })
     );
     // Acceptance moves the Email state without a keyword more than the import.
     assert_eq!(
         transport.calls("EmailSubmission/set")[0]["onSuccessUpdateEmail"]["#submit0"],
-        serde_json::json!({"keywords/$bifrost-copy-declined": null})
+        acceptance(true)
     );
     assert_eq!(import["mailboxIds"], serde_json::json!({"drafts": true}));
     assert_eq!(transport.writes_to("email-old"), ["destroy"]);
-    assert!(transport.writes_to("email-created").is_empty());
+    // The answer named the submission, and the hold names it now.
+    let named = super::held_send::digest_keyword(
+        digest.as_str().strip_prefix("$bifrost-hold-").unwrap(),
+        &carried_by("new-submission"),
+    );
+    assert_eq!(
+        transport.writes_to("email-created"),
+        [serde_json::json!({
+            (format!("keywords/{}", digest.as_str())): null,
+            (format!("keywords/{}", named.as_str())): true,
+        })]
+    );
 }
 
 /// A replayed declined send completes by what the staging Email records,
@@ -5838,11 +6185,13 @@ async fn a_replayed_declined_send_is_completed_by_its_own_record() {
         transport.stagings = vec!["email-staged".into()];
         transport.staging_sent = true;
         let keywords = if recorded {
-            serde_json::json!({"$seen": true, "$bifrost-copy-declined": true})
+            hold_marks("email-staged", &super::held_send::Carrier::Unknown)
         } else {
-            serde_json::json!({"$seen": true})
+            vec!["$seen".to_owned()]
         };
-        transport.keyword_rows.insert("email-staged", keywords);
+        transport
+            .keyword_rows
+            .insert("email-staged", keyword_row(keywords));
         let receipt = if recorded {
             draft_send_against(&transport).await
         } else {
@@ -5858,10 +6207,15 @@ async fn a_replayed_declined_send_is_completed_by_its_own_record() {
         let writes = transport.writes_to("email-staged");
         assert_eq!(writes.len(), usize::from(recorded));
         if recorded {
-            // One bifrost 0.2 left without a hold gets it while a cancel can
-            // still stop the send.
+            // A submission found by a query proves that one was accepted, and
+            // not that its cancel would be the withdrawal of this message.
+            let [_, unnamed] =
+                &hold_marks("email-staged", &super::held_send::Carrier::Accepted)[..]
+            else {
+                panic!("the hold keyword and its digest");
+            };
             assert_eq!(
-                writes[0]["keywords/$bifrost-held"] == true,
+                writes[0][format!("keywords/{unnamed}")] == true,
                 status == "pending"
             );
         }
@@ -6227,10 +6581,7 @@ async fn a_sent_payload_of_an_unproven_draft_is_kept_as_evidence() {
 /// copy of an immediate send may still be about to be removed by that send.
 #[tokio::test]
 async fn a_cancel_returns_a_payload_that_never_reached_sent() {
-    let immediate = vec![
-        source_links().remove(0),
-        "$bifrost-copy-declined".to_owned(),
-    ];
+    let immediate = vec![source_links().remove(0), "$bifrost-staged".to_owned()];
     for links in [source_links(), immediate, Vec::new()] {
         let ours = links == source_links();
         let expected = if ours {
@@ -6457,6 +6808,8 @@ async fn a_declined_email_is_removed_only_once_its_send_is_final() {
         for (status, removed, outcome) in [
             ("final", true, None),
             ("unstored", true, None),
+            // The hold names the submission, so a cancel of it anywhere gives
+            // the message back.
             ("pending", false, Some(StagingOutcome::Held)),
             ("canceled", false, Some(StagingOutcome::Held)),
         ] {
@@ -6488,11 +6841,29 @@ async fn a_declined_email_is_removed_only_once_its_send_is_final() {
             let written = transport.created_email().unwrap()["keywords"].clone();
             assert_eq!(written[super::held_send::HOLD_KEYWORD], true);
             assert!(written.get("$draft").is_none());
+            let writes = transport.writes_to("email-created");
+            // The double moves the Email state after an import, so a reschedule
+            // could have replaced the canceled submission.
             assert_eq!(
-                transport.writes_to("email-created"),
-                if removed { vec!["destroy"] } else { vec![] },
+                writes.len(),
+                usize::from(status != "canceled" || !raw),
                 "raw {raw}, {status}"
             );
+            if removed {
+                assert_eq!(writes, ["destroy"]);
+            } else if let [write] = &writes[..] {
+                let super::held_send::Carrier::Named(hint) = carried_by("new-submission") else {
+                    unreachable!()
+                };
+                assert!(
+                    write
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .any(|(path, on)| path.ends_with(&hint) && on == true),
+                    "raw {raw}: {write}"
+                );
+            }
             assert_eq!(
                 receipt.id,
                 if removed {
@@ -6668,6 +7039,7 @@ async fn a_final_send_never_removes_an_email_something_else_needs() {
             email: &EmailId::new("email-old"),
             drafts: &crate::mailbox::MailboxId::new("drafts"),
             submission: None,
+            own: true,
             status: Some(crate::email_submission::UndoStatus::Final),
             created_at: None,
             may_be_unheld: true,
@@ -7987,7 +8359,7 @@ async fn a_restamped_draft_keeps_the_users_keywords() {
     transport.draft_keywords = Some(serde_json::json!({
         "$DrAfT": true, "$flagged": true, "$important": true, "Project-X": true,
         "$bifrost-draft-save-01": true, "$bifrost-sent-for-ab": true,
-        "$bifrost-source-ab": true, "$bifrost-copy-declined": true,
+        "$bifrost-source-ab": true, "$bifrost-accepted-ab": true,
     }));
     draft_send_stamped(&transport, Some(pressed_send()))
         .await
@@ -7997,19 +8369,21 @@ async fn a_restamped_draft_keeps_the_users_keywords() {
         staged_keywords(&transport),
         [serde_json::json!({
             "$seen": true, "$flagged": true, "$important": true, "project-x": true,
-            link.as_str(): true,
+            link.as_str(): true, "$bifrost-staged": true,
         })]
     );
 }
 
 /// A message goes out even when the server will not take its flags: the
-/// import is repeated once without them, whatever the moved-state retries
-/// used up. A refusal the flags did not cause is reported as itself.
+/// import is repeated once without them, and once more without the placeholder
+/// of the accepted marker, whatever the moved-state retries used up. A refusal
+/// the keywords did not cause is reported as itself.
 #[tokio::test]
 async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
     let link = super::staged_send::staging_keyword(&EmailId::new("email-old"));
     let mandatory = serde_json::json!({"$seen": true, link.as_str(): true});
     for (refusal, limit, mismatches, sent) in [
+        (serde_json::json!({"type": "tooManyKeywords"}), 3, 0, true),
         (serde_json::json!({"type": "tooManyKeywords"}), 2, 0, true),
         (serde_json::json!({"type": "tooManyKeywords"}), 2, 2, true),
         (
@@ -8018,7 +8392,7 @@ async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
             0,
             true,
         ),
-        // The mandatory set is refused too: one repeat, then the refusal.
+        // The mandatory set is refused too, and that refusal is told.
         (serde_json::json!({"type": "tooManyKeywords"}), 1, 0, false),
         (
             serde_json::json!({"type": "invalidProperties"}),
@@ -8041,11 +8415,16 @@ async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
         transport.import_keyword_limit = Some((limit, refusal.clone()));
         transport.create_mismatches = Arc::new(std::sync::atomic::AtomicUsize::new(mismatches));
         let result = draft_send_stamped(&transport, Some(pressed_send())).await;
-        let mut full = mandatory.clone();
+        let mut unflagged = mandatory.clone();
+        unflagged["$bifrost-staged"] = serde_json::json!(true);
+        let mut full = unflagged.clone();
         full["$flagged"] = serde_json::json!(true);
         let mut expected = vec![full; mismatches + 1];
         if sent || limit == 1 {
-            expected.push(mandatory.clone());
+            expected.push(unflagged);
+            if limit < 3 {
+                expected.push(mandatory.clone());
+            }
         }
         assert_eq!(result.is_ok(), sent, "{refusal}: {result:?}");
         assert_eq!(staged_keywords(&transport), expected, "{refusal}");
@@ -8057,13 +8436,13 @@ async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
     }
 }
 
-/// A held import asks a server for no more keywords than the send needs once
-/// it has none of the user's to keep, and acceptance then adds the marker.
+/// A held import asks a server that refused more for no keyword but those the
+/// send needs, and acceptance then adds the marker.
 #[tokio::test]
 async fn a_held_import_without_the_users_keywords_needs_only_five() {
     for (keywords, imports) in [
-        (serde_json::json!({"$draft": true, "$seen": true}), 1),
-        (serde_json::json!({"$draft": true, "$flagged": true}), 2),
+        (serde_json::json!({"$draft": true, "$seen": true}), 2),
+        (serde_json::json!({"$draft": true, "$flagged": true}), 3),
     ] {
         let mut transport = declining_transport();
         transport.draft_keywords = Some(keywords);
@@ -8077,7 +8456,7 @@ async fn a_held_import_without_the_users_keywords_needs_only_five() {
         assert_eq!(last.len(), 5, "{last:?}");
         assert_eq!(
             transport.calls("EmailSubmission/set")[imports - 1]["onSuccessUpdateEmail"]["#submit0"],
-            serde_json::json!({"keywords/$bifrost-copy-declined": true})
+            acceptance(false)
         );
     }
 }
@@ -9745,7 +10124,7 @@ async fn a_held_schedule_is_rescheduled_and_stays_held() {
     .to_owned();
     let digest = format!(
         "{}-{}",
-        first.strip_suffix("-first").unwrap(),
+        first,
         super::schedule_claim::submission_hint(&crate::email_submission::EmailSubmissionId::new(
             "new-submission"
         ))
@@ -10404,8 +10783,9 @@ async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
 
 /// A held Email whose own carrier was canceled, in another client or by a
 /// cancel here that could not claim it, comes back as a draft, claimed on the
-/// way. One whose carrier is another submission, or unknown, may have gone
-/// out through a replacement the server no longer lists, and is left.
+/// way. One whose carrier is another submission, or not named, may have gone
+/// out through one the server no longer lists, and is left: another client can
+/// submit a message bifrost had sent, and cancel only that.
 #[tokio::test]
 async fn the_sweep_returns_a_hold_whose_own_carrier_was_canceled() {
     use super::held_send::{Carrier, digest_keyword, hold_keywords};
@@ -10418,12 +10798,11 @@ async fn the_sweep_returns_a_hold_whose_own_carrier_was_canceled() {
     let digest = first.split('-').nth(2).unwrap().to_owned();
     let named = |id: &str| Carrier::named(&crate::email_submission::EmailSubmissionId::new(id));
     for (carrier, listed, live, returned) in [
-        (Carrier::First, true, false, true),
         (named("old-submission"), true, false, true),
+        (named("old-submission"), true, true, false),
         (named("replacement"), true, false, false),
+        (Carrier::Accepted, true, false, false),
         (Carrier::Unknown, true, false, false),
-        (Carrier::First, false, false, false),
-        (Carrier::First, true, true, false),
     ] {
         for flagged in [false, true] {
             let mut transport = held_cancel_transport();

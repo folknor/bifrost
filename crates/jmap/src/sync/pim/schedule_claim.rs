@@ -31,7 +31,9 @@
 //! keyword, and claiming never adds to the keywords of the Email, so a server
 //! that limits them and took the hold takes the claim. Ending the claim
 //! writes the digest keyword again with the submission that carries the
-//! message from then on (`held_send::Carrier`).
+//! message from then on (`held_send::Carrier`). A filed staging Email states
+//! the same in its accepted marker (`staged_send`). A claim takes the name
+//! out of either, since the operation may replace that submission.
 //!
 //! The rules, for every caller:
 //!
@@ -57,6 +59,12 @@
 //!   while the submission is pending.** The worker it was taken from may have
 //!   a cancel in flight that its submission guard still admits. When that
 //!   lands, the claim is all that says the withdrawal has to be finished.
+//! - **The target of a claim is not its carrier.** Another client may have
+//!   submitted the Email again, or moved the schedule itself, and the Email
+//!   does not say which. So a claim that ends without withdrawing its target
+//!   leaves that name only where the Email stated it before, and else none. A
+//!   name comes from a create that answered, never from the one submission a
+//!   query happens to list.
 //! - **A confirmed withdrawal is recorded first.** [`finish`] turns the claim
 //!   to withdrawn before anything that can fail, because the server may purge
 //!   the canceled submission that was the other proof of it.
@@ -104,6 +112,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+use super::draft_update::email_submitted;
 use super::held_send::{Carrier, Hold};
 use super::staged_send::{Settled, settle_source};
 use super::{MailAccount, SubmissionAccount};
@@ -315,6 +324,9 @@ enum Standing {
 pub(super) struct Scheduled {
     pub(super) id: EmailId,
     pub(super) state: ObjectState<Email>,
+    /// The submission carrying the message, as the Email states it. Not known
+    /// under a claim.
+    pub(super) carrier: Carrier,
     /// The verified hold, for a held Email.
     pub(super) hold: Option<Hold>,
     /// Whether it has the hold keyword, verified or not.
@@ -352,14 +364,22 @@ impl Scheduled {
         };
         let mut marks = markers;
         marks.extend(super::held_send::digest_keywords(email));
+        let carries_hold = super::held_send::carries_hold(email);
+        let links = super::staged_send::link_keywords(email);
+        let carrier = match &hold {
+            Some(hold) => hold.carrier.clone(),
+            None if carries_hold => super::held_send::stated_carrier(email),
+            None => super::staged_send::filed_carrier(&links),
+        };
         Self {
             id: id.clone(),
             state,
+            carrier,
             hold,
-            carries_hold: super::held_send::carries_hold(email),
+            carries_hold,
             standing,
             marks,
-            links: super::staged_send::link_keywords(email),
+            links,
             draft: email.keywords().contains(&DRAFT_KEYWORD),
             mailboxes: email
                 .has_mailbox_ids()
@@ -431,26 +451,74 @@ impl Scheduled {
                 vec![super::held_send::digest_keyword(&hold.digest, carrier)]
             }
             (None, mark) => {
-                // An unverifiable hold keeps its digest, but not its carrier,
-                // which the change of claims may outdate.
-                let mut wanted: Vec<_> = self
-                    .marks
-                    .iter()
-                    .filter(|mark| super::held_send::is_digest(mark))
-                    .map(super::held_send::without_carrier)
-                    .collect();
-                if let Mark::Claim(claim) = mark {
-                    wanted.extend([rescheduling_keyword(), claim.keyword(None)]);
+                let mut wanted = self.unnamed_digests();
+                match mark {
+                    Mark::Claim(claim) => {
+                        wanted.extend([rescheduling_keyword(), claim.keyword(None)]);
+                        // The marker is only ever added in place of a claim.
+                        if self.carrier != Carrier::Unknown {
+                            self.mark_filed(patch, &Carrier::Accepted);
+                        }
+                    }
+                    Mark::Carrier(carrier) => self.mark_filed(patch, carrier),
                 }
                 wanted
             }
         };
+        self.replace_marks(patch, &wanted);
+    }
+
+    /// An unverifiable hold keeps its digest, but not its carrier, which the
+    /// change of claims may outdate.
+    fn unnamed_digests(&self) -> Vec<Keyword> {
+        self.marks
+            .iter()
+            .filter(|mark| super::held_send::is_digest(mark))
+            .map(super::held_send::unnamed)
+            .collect()
+    }
+
+    /// State `carrier` in the accepted marker of a filed staging Email.
+    fn mark_filed(&self, patch: &mut EmailPatch, carrier: &Carrier) {
+        if !self.carries_hold
+            && let Some(marker) = super::staged_send::restated_marker(&self.links, carrier)
+        {
+            self.put_marker(patch, &marker);
+        }
+    }
+
+    /// Put the accepted marker `marker` in place of the one the Email has, or
+    /// of the placeholder its import left for it.
+    pub(super) fn put_marker(&self, patch: &mut EmailPatch, marker: &Keyword) {
+        for link in &self.links {
+            if link != marker && super::staged_send::is_acceptance(link) {
+                patch.keyword(link, false);
+            }
+        }
+        if !self.links.contains(marker) {
+            patch.keyword(marker, true);
+        }
+    }
+
+    /// End any claim and the relation to the draft the Email was sent in place
+    /// of, on proof that the send was withdrawn. The Email is the user's from
+    /// then on, where it is, and the draft may be sent again. While the
+    /// relation stood, the server dropping the canceled submission would turn
+    /// the withdrawn send into an accepted one.
+    pub(super) fn detach(&self, patch: &mut EmailPatch) {
+        self.replace_marks(patch, &self.unnamed_digests());
+        for link in &self.links {
+            patch.keyword(link, false);
+        }
+    }
+
+    fn replace_marks(&self, patch: &mut EmailPatch, wanted: &[Keyword]) {
         for mark in &self.marks {
             if !wanted.contains(mark) {
                 patch.keyword(mark, false);
             }
         }
-        for mark in &wanted {
+        for mark in wanted {
             if !self.marks.contains(mark) {
                 patch.keyword(mark, true);
             }
@@ -490,7 +558,7 @@ impl Scheduled {
         .map(drop)
     }
 
-    /// End any claim, leaving a hold whose message `carrier` carries.
+    /// End any claim, leaving an Email whose message `carrier` carries.
     pub(super) async fn release(
         &self,
         mail: &MailAccount,
@@ -520,22 +588,9 @@ impl Scheduled {
 /// What a write leaves an Email marked as.
 enum Mark<'a> {
     Claim(&'a Claim),
-    /// No claim, and for a hold the submission carrying its message.
+    /// No claim, and for a hold or a staging Email the submission carrying
+    /// its message.
     Carrier(&'a Carrier),
-}
-
-/// The submission carrying the message `id`, when a pending or final one
-/// names it. `Some(Unknown)`: one does, but not provably exactly one.
-async fn live_carrier(
-    owner: &SubmissionAccount,
-    id: &EmailId,
-) -> Result<Option<Carrier>, crate::Error> {
-    let found = super::draft_update::live_submissions(owner, id, 2).await?;
-    Ok(match found.ids() {
-        [] => None,
-        [only] if found.position() == 0 && found.total() == Some(1) => Some(Carrier::named(only)),
-        _ => Some(Carrier::Unknown),
-    })
 }
 
 /// Read a schedule's Email. `None`: it is gone.
@@ -598,6 +653,8 @@ pub(super) struct Authority {
     /// The caller canceled the submission without a claim, and no other door
     /// can have acted on the message since.
     pub(super) unclaimed: bool,
+    /// The carrier the Email stated before the caller's claim.
+    replaced: Carrier,
 }
 
 impl Authority {
@@ -716,6 +773,7 @@ pub(super) async fn install(
 ) -> Result<Installed, bifrost_types::AccountError> {
     let claim = Claim::mint(phase, Some(original), operation)?;
     let mut authority = Authority::over(&claim);
+    authority.replaced = seen.carrier.clone();
     authority.sole = !matches!(
         &seen.standing,
         Standing::Claimed(replaced)
@@ -805,12 +863,12 @@ pub(super) async fn finish_unclaimed(
         if !seen.cancellable(submission) {
             return DraftRestoration::NotAttempted;
         }
-        match live_carrier(owner, id).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return DraftRestoration::NotAttempted,
+        match email_submitted(owner, id).await {
+            Ok(false) => {}
+            Ok(true) => return DraftRestoration::NotAttempted,
             Err(_) => return DraftRestoration::Unconfirmed,
         }
-        if !seen.links.is_empty() {
+        if source_of(mail, &seen.links, id) != Source::Itself {
             let none = Vec::<EmailSubmissionId>::new();
             let unchanged = match owner.call(EmailSubmissionGet::new().ids(none)).await {
                 Ok(now) => withdrawn_at == Some(now.state()) && !now.state().as_str().is_empty(),
@@ -923,7 +981,11 @@ pub(super) async fn release_dispatched(
 }
 
 /// Release the caller's claim after its own cancel was proven not applied,
-/// but only while the submission still reads pending or final. Proof that
+/// but only while the submission still reads pending or final. The Email names
+/// it again if it did before. One it did not name is another client's, made
+/// after bifrost's own went out or in its place, and then neither the cancel
+/// of this one nor that of the one named before says that the message was
+/// never sent. Proof that
 /// this cancel failed is not proof that nobody withdrew the send: canceled by
 /// another client, gone, or unreadable, the claim is left for recovery, and
 /// so is one taken from a worker that may still cancel. Best effort.
@@ -957,7 +1019,12 @@ pub(super) async fn release_unwithdrawn(
         ) {
             return;
         }
-        match seen.release(mail, &Carrier::named(original)).await {
+        let carrier = if authority.replaced == Carrier::named(original) {
+            &authority.replaced
+        } else {
+            &Carrier::Accepted
+        };
+        match seen.release(mail, carrier).await {
             Err(error) if is_state_mismatch(&error) => {}
             _ => return,
         }
@@ -1024,14 +1091,14 @@ async fn finish_noting(
             None if authority.unclaimed && seen.is_free() => {}
             None => return Unconfirmed,
         }
-        let live = match live_carrier(owner, id).await {
+        let live = match email_submitted(owner, id).await {
             Ok(live) => live,
             Err(error) => {
                 lost.note(error);
                 return Unconfirmed;
             }
         };
-        let drafts = if live.is_some() {
+        let drafts = if live {
             None
         } else if let Some(hold) = &seen.hold {
             Some((hold.drafts.clone(), None))
@@ -1074,7 +1141,12 @@ async fn finish_noting(
             if seen.is_free() {
                 return NotAttempted;
             }
-            match seen.release(mail, &live.unwrap_or(Carrier::Unknown)).await {
+            let ended = if live {
+                seen.release(mail, &Carrier::Accepted).await
+            } else {
+                seen.write(mail, |patch| seen.detach(patch)).await
+            };
+            match ended {
                 Ok(()) => return NotAttempted,
                 Err(error) if is_state_mismatch(&error) => continue,
                 Err(error) => {
@@ -1125,7 +1197,8 @@ async fn finish_noting(
 /// outcome. Nothing here recalls a submission already in flight.
 ///
 /// A filed Email only loses its claim and keeps its place; releasing a
-/// withdrawal also gives up its return to Drafts. A held one would still be
+/// withdrawal also gives up its return to Drafts, and leaves the draft it was
+/// sent in place of to be sent again. A held one would still be
 /// held without its claim, and every door refuses it, so it becomes an
 /// ordinary draft: claimed or not, with a hold that verifies or not. While a
 /// pending or final submission names it, it is that send's, and loses at most
@@ -1148,12 +1221,15 @@ pub(in crate::sync) async fn abandon(
             return Ok(AbandonedClaim::Nothing);
         };
         let written = if !seen.carries_hold {
-            if !matches!(seen.standing, Standing::Claimed(_)) {
+            let Standing::Claimed(claim) = &seen.standing else {
                 return Ok(AbandonedClaim::Nothing);
+            };
+            if claim.phase == Phase::Withdrawn {
+                seen.write(mail, |patch| seen.detach(patch)).await
+            } else {
+                seen.release(mail, &Carrier::Accepted).await
             }
-            seen.release(mail, &Carrier::Unknown)
-                .await
-                .map(|()| AbandonedClaim::Released)
+            .map(|()| AbandonedClaim::Released)
         } else {
             let owner = owner.ok_or_else(|| {
                 crate::sync::error::unsupported_error(
@@ -1163,13 +1239,13 @@ pub(in crate::sync) async fn abandon(
                     "JMAP submission capability not available",
                 )
             })?;
-            match live_carrier(owner, id).await.map_err(failed)? {
-                Some(_) if seen.is_free() => return Ok(AbandonedClaim::Nothing),
-                Some(carrier) => seen
-                    .release(mail, &carrier)
+            match email_submitted(owner, id).await.map_err(failed)? {
+                true if seen.is_free() => return Ok(AbandonedClaim::Nothing),
+                true => seen
+                    .release(mail, &Carrier::Accepted)
                     .await
                     .map(|()| AbandonedClaim::Released),
-                None => {
+                false => {
                     // One moved out of the mailbox it was held in keeps its
                     // place and is a draft again as well.
                     let drafts = match &seen.hold {
@@ -1379,17 +1455,25 @@ async fn recover(
         // Only bifrost 0.2 dated one, and its worker may still be running.
         Phase::Withdrawn if !claim.expired() => return Ok(false),
         Phase::Withdrawn => None,
-        // Any submission settles its one create (module doc).
-        Phase::Dispatching => match live_carrier(owner, id).await? {
-            None => return Ok(false),
-            live => live,
-        },
+        // Any submission settles its one create (module doc), and none is
+        // proven to be it.
+        Phase::Dispatching => {
+            if !email_submitted(owner, id).await? {
+                return Ok(false);
+            }
+            Some(Carrier::Accepted)
+        }
         Phase::Withdrawing if !claim.expired() => return Ok(false),
+        // The user cancelled or moved this very submission in this client, so
+        // its cancel returns the message, whoever made it and whichever
+        // carrier the Email stated. Another client may have moved the schedule
+        // before, and then nothing was ever sent. A final one is never
+        // canceled any more, so its name returns nothing.
         Phase::Withdrawing | Phase::Cancelling => {
             let hint = claim.hint.clone().unwrap_or_default();
-            match original_status(owner, id, &hint).await? {
-                Some(UndoStatus::Canceled) => None,
-                Some(UndoStatus::Final) => Some(Carrier::Named(hint)),
+            match listed_status(owner, id, &hint).await? {
+                Listed::Row(Some(UndoStatus::Canceled)) => None,
+                Listed::Row(Some(UndoStatus::Final)) => Some(Carrier::Named(hint)),
                 _ => return Ok(false),
             }
         }
@@ -1423,9 +1507,8 @@ fn left_the_walk(ended: DraftRestoration, kind: Kind) -> bool {
 
 /// Finish the withdrawal of a hold nobody claims, once its own carrier is
 /// canceled and nothing else can send it. The claim is installed under
-/// `seen`, which is older than that evidence. A hold with an unknown carrier,
-/// or whose submission the server no longer lists, is left: it may have gone
-/// out.
+/// `seen`, which is older than that evidence. A hold that names no carrier,
+/// or one the server no longer lists, is left: it may have gone out.
 async fn recover_unclaimed(
     owner: &SubmissionAccount,
     mail: &MailAccount,
@@ -1434,19 +1517,12 @@ async fn recover_unclaimed(
 ) -> Result<bool, crate::Error> {
     const OP: AccountOperation = AccountOperation::ScheduledSendsList;
     let id = &seen.id;
-    let Some(hold) = &seen.hold else {
+    let (Some(_), Carrier::Named(hint)) = (&seen.hold, &seen.carrier) else {
         return Ok(false);
     };
-    if hold.carrier == Carrier::Unknown || live_carrier(owner, id).await?.is_some() {
-        return Ok(false);
-    }
-    let canceled = match &hold.carrier {
-        Carrier::Named(hint) => {
-            original_status(owner, id, hint).await? == Some(UndoStatus::Canceled)
-        }
-        _ => super::held_send::named_by(owner, id, UndoStatus::Canceled).await?,
-    };
-    if !canceled {
+    if email_submitted(owner, id).await?
+        || listed_status(owner, id, hint).await? != Listed::Row(Some(UndoStatus::Canceled))
+    {
         return Ok(false);
     }
     let authority = match take_withdrawn(mail, seen, OP).await {
@@ -1463,21 +1539,31 @@ async fn recover_unclaimed(
     ))
 }
 
-/// The status of the one submission naming `id` whose id hashes to `hint`,
-/// found in the complete list, read under one `queryState`. `None` when no
-/// single one is found.
-async fn original_status(
+/// What the server says of one submission naming an Email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Listed {
+    /// It is listed, with this readable `undoStatus`.
+    Row(Option<UndoStatus>),
+    /// The complete list does not have it.
+    Absent,
+    /// The answers prove neither.
+    Unclear,
+}
+
+/// Look up the submission naming `id` whose id hashes to `hint`, in the
+/// complete list read under one `queryState`.
+pub(super) async fn listed_status(
     owner: &SubmissionAccount,
     id: &EmailId,
     hint: &str,
-) -> Result<Option<UndoStatus>, crate::Error> {
+) -> Result<Listed, crate::Error> {
     use crate::email_submission::query::Filter;
     let mut ids: Vec<EmailSubmissionId> = Vec::new();
     let mut pinned = None;
     for page in 0.. {
         let position = u64::try_from(ids.len()).unwrap_or(u64::MAX);
         let Ok(position) = crate::core::query::QueryPosition::try_from(position) else {
-            return Ok(None);
+            return Ok(Listed::Unclear);
         };
         let found = owner
             .call(
@@ -1489,12 +1575,12 @@ async fn original_status(
             .await?;
         let state = found.query_state().to_string();
         let Some(total) = found.total() else {
-            return Ok(None);
+            return Ok(Listed::Unclear);
         };
         if *pinned.get_or_insert_with(|| state.clone()) != state
             || usize::try_from(found.position()) != Ok(ids.len())
         {
-            return Ok(None);
+            return Ok(Listed::Unclear);
         }
         let more = found.into_ids();
         let empty = more.is_empty();
@@ -1503,15 +1589,17 @@ async fn original_status(
             break;
         }
         if empty || page == ORIGINAL_LOOKUP_PAGES {
-            return Ok(None);
+            return Ok(Listed::Unclear);
         }
     }
     let matching: Vec<_> = ids
         .iter()
         .filter(|candidate| submission_hint(candidate) == hint)
         .collect();
-    let [original] = matching.as_slice() else {
-        return Ok(None);
+    let original = match matching.as_slice() {
+        [original] => original,
+        [] => return Ok(Listed::Absent),
+        _ => return Ok(Listed::Unclear),
     };
     let original = (*original).clone();
     let rows = owner
@@ -1519,9 +1607,9 @@ async fn original_status(
         .await?;
     match rows.answer(&original, |row| row.id() == Some(&original)) {
         crate::core::answer::IdAnswer::Ok(row) if row.email_id() == Some(id) => {
-            Ok(row.undo_status().copied())
+            Ok(Listed::Row(row.undo_status().copied()))
         }
-        _ => Ok(None),
+        _ => Ok(Listed::Unclear),
     }
 }
 
