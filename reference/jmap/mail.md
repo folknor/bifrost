@@ -129,14 +129,16 @@ destroying mail first read the correlated Email ids and keywords, split at
 - Moves, membership changes and destroys also refuse ready Emails named by a
   pending submission on the same owner, filed schedules from other clients
   included: an Outlook user moving a scheduled message to Trash expects the
-  send to stop, so the refusal directs them to cancel or reschedule.
-  Keyword-only writes and Mail-only owners skip this check.
+  send to stop, so the refusal directs them to cancel or reschedule. The
+  submission's row, not a query, says that it is
+  [pending](send.md#pending-or-final). Keyword-only writes and Mail-only owners skip this check.
 
-The pending-submission guard queries by ready Email ids and pending status,
-then correlates the hits to an `EmailSubmission/get` by result reference in
-one request. A full page without a total, or a total beyond the page,
-triggers independent limit-one checks, so a heavily scheduled Email cannot
-block its siblings. A vanished submission row gets one fresh lookup.
+The pending-submission guard queries the pending and final submissions of the
+ready Emails and reads their rows by result reference in one request. Unless
+every Email turns out pending, or none is named, it asks the query again and
+needs the same answer. A full page without a total, or a total beyond the page,
+splits the Emails in halves, so a much-submitted Email cannot block its
+siblings. A vanished row or a changed answer gets one fresh lookup.
 Unproven results fail closed as pre-write failures. The Email state guard
 cannot detect a new submission that leaves the Email unchanged after the
 lookup.

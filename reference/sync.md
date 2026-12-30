@@ -108,6 +108,7 @@ SyncEngine
     Control applier task    -> priority / bandwidth-cap watchers
     Bandwidth feed (optional) -> BandwidthMeter -> control atomic
     Clock advisory          -> Account::server_clocks -> clock health / warning
+    Send settlement         -> Account::settle_sends on a timer and after sends
     Reopen listener         -> worker queue + slot lifecycle inbox -> serial dispatch
     Mutation campaigns      -> bulk_set_flags retry loop
   Shared:

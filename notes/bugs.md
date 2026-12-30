@@ -744,11 +744,23 @@ made in (`staging_keyword` in `crates/jmap/src/sync/pim/staged_send.rs`), ids
 may coincide between accounts (RFC 8620 section 1.2), and a copied Email keeps
 its keywords. If a client copies account A's staging Email of draft `D` into
 account B and it is submitted there, `draft_send` of B's own draft `D` takes the
-copy for its earlier send, retires the draft unsent and reports success.
-`draft_update` and `draft_discard` read the same link. Hashing the account id
-into the keyword closes it, with the old form still looked up for existing
-Emails. It takes a server with small per-account ids, such an Email copied
-between accounts and sent again there, and the same draft id in both.
+copy for its earlier send (`linked_stagings`, `complete_staged_send`), retires
+the draft unsent and reports success. `retire` (`retire.rs`) checks the same
+keyword, so it does not stop this. The queue sweep and the cancel do, because
+`source_of` requires `$bifrost-source-`, which names the account.
+`draft_update` and `draft_discard` read the open link too. Hashing the account
+id into the keyword closes it, with the old form still looked up for existing
+Emails.
+
+The harm is a lost, unsent draft shown as sent. It takes all of these: a copy
+that keeps its keywords, a pending or final submission in B naming that very
+copy, and a draft in B with the id of the draft in A. A copy or a migrated
+mailbox alone does nothing, because submissions do not come along. bifrost
+copies no Email between accounts and `draft_send` refuses the copy, which has no
+`$draft`, so another client must submit it again as it is. Stalwart counts ids
+per account from a low number, so equal ids are possible there, but its Email
+id joins a thread number and a message number and both must match. The versions
+read (0.14.0 and 1.4.0) hand out no number twice in one account.
 
 ## BUG-1278 - A repeated JMAP `draft_send` can report a scheduled message as sent, or the reverse
 
@@ -885,3 +897,37 @@ CardDAV, JMAP and Google do that. `graph_contact_from_patch` and the create
 builder (`crates/graph/src/account/contacts.rs`) send the spaces as given, and
 the reader shows them back; the EWS public folder reader filters them. What
 Exchange makes of such a name was not checked. It takes a form that sends one.
+
+## BUG-1290 - Cancelling an immediate JMAP send whose Sent move failed leaves the message uneditable
+
+**Reported by:** the JMAP held and declined sends work (lateral). Read from code.
+
+A restamped `draft_send` puts its staging Email in Drafts without `$draft` and
+retires the draft. If the move to Sent then fails and the user cancels while the
+submission is pending, `finish` (`crates/jmap/src/sync/pim/schedule_claim.rs`)
+returns an Email still in Drafts only when it names its source draft
+(`is_schedules` in `staged_send.rs`). The Email of an immediate send that keeps
+its Sent copy names none (`returnable` in `draft_send_at`). The cancel answers
+`NotAttempted`, and the only copy of the message stays in Drafts, where the
+draft doors refuse it for want of `$draft`. No sweep or claim release helps,
+since it has neither hold nor claim. The content is still readable, and a flag
+write that adds `$draft` makes it a draft again.
+
+`a_cancel_returns_a_payload_that_never_reached_sent` pins the `NotAttempted`.
+One of its reasons, that the send may still remove the copy, is gone now that a
+declined send is held. The other, a move to Sent that still runs, remains. It
+takes a refused Sent move and a cancel while the server still has the message
+queued.
+
+## BUG-1291 - The implicit move to Sent can undo a cancel that came first
+
+**Reported by:** the JMAP held and declined sends work (spar finding). Read from
+RFC 8621 section 7.5, not seen.
+
+The server runs `onSuccessUpdateEmail` as a separate, unguarded `Email/set`
+after the submission. If another client lists, cancels and gets the message back
+in Drafts between the two, the move then takes off `$draft` and files the
+message in Sent. It was never sent and looks sent, and the cancel had reported
+`Restored`. The send door reads the implicit answer but not whether its
+submission was cancelled meanwhile. It takes a server that lets another client's
+requests in between the two steps, and a whole cancel within that moment.

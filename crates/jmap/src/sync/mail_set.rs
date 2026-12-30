@@ -1,5 +1,5 @@
 //! Email/set execution and per-target answers shared by bulk and single doors.
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -314,33 +314,79 @@ fn scheduled_refusal(mail: &MailAccount, id: &EmailId, operation: AccountOperati
 enum PendingPage {
     Complete(HashSet<EmailId>),
     Overflow,
-    Vanished(crate::Error),
+    /// The submissions changed while they were read.
+    Unsettled(crate::Error),
+    /// The server cannot run the filter.
+    UnsupportedFilter,
 }
 
+/// The submissions `emails` are asked about. A server may filter `undoStatus`
+/// by the value it stored when it accepted a submission and compute the one
+/// `EmailSubmission/get` answers: Stalwart up to 0.15.5 at least stores
+/// `final` for a message that waits in its queue. So the query only leaves
+/// out canceled ones, and the rows say which are pending.
+fn submissions_naming(emails: &[EmailId], limit: usize, any_status: bool) -> EmailSubmissionQuery {
+    let named = SubmissionFilter::email_ids(emails.iter().cloned());
+    let query = EmailSubmissionQuery::new();
+    let query = if any_status {
+        query.filter(named)
+    } else {
+        query.filter(Filter::and([
+            Filter::from(named),
+            Filter::or([
+                SubmissionFilter::undo_status(UndoStatus::Pending),
+                SubmissionFilter::undo_status(UndoStatus::Final),
+            ]),
+        ]))
+    };
+    query.limit(limit).calculate_total(true)
+}
+
+type SubmissionPage = crate::core::query::QueryResponse<crate::email_submission::EmailSubmission>;
+
+/// Whether `page` is a usable first page, and lists all there is.
+fn first_page_complete(page: &SubmissionPage, limit: usize) -> crate::Result<bool> {
+    let ids = page.ids();
+    let applied = page.limit().unwrap_or(limit).min(limit);
+    if page.position() != 0
+        || ids.len() > applied
+        || page.total().is_some_and(|total| total < ids.len())
+        || ids.iter().any(|id| id.as_str().is_empty())
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(crate::Error::MissingResponseField(
+            "a valid first EmailSubmission/query page",
+        ));
+    }
+    Ok(page
+        .total()
+        .map_or(ids.len() < applied, |total| total == ids.len()))
+}
+
+fn is_unsupported_filter(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::Method(method)
+        if matches!(method.error_type(), crate::core::error::MethodErrorType::UnsupportedFilter))
+}
+
+/// Which of `emails` a pending submission names. One that is in the queue
+/// under a submission no row showed would lose its protection, so an Email
+/// counts as free only when the same submissions are still all there are
+/// after their rows were read.
 async fn pending_page(
     owner: &super::registry::Slot<Submission>,
-    emails: &HashSet<EmailId>,
+    emails: &[EmailId],
     limit: usize,
+    any_status: bool,
     bulk: Option<&BulkDispatch>,
 ) -> Option<crate::Result<PendingPage>> {
-    let mut ordered: Vec<_> = emails.iter().collect();
-    ordered.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
     let mut request = owner.build();
     let calls = (|| {
-        let query = request.call(
-            EmailSubmissionQuery::new()
-                .filter(Filter::and([
-                    SubmissionFilter::email_ids(ordered.into_iter().cloned()),
-                    SubmissionFilter::undo_status(UndoStatus::Pending),
-                ]))
-                .limit(limit)
-                .calculate_total(true),
-        )?;
-        // JMAP includes id even when only emailId is requested.
+        let query = request.call(submissions_naming(emails, limit, any_status))?;
+        // JMAP includes id even when it is not requested.
         let get = request.call(
             EmailSubmissionGet::new()
                 .ids_ref(query.result_reference("/ids"))
-                .properties([SubmissionProperty::EmailId]),
+                .properties([SubmissionProperty::EmailId, SubmissionProperty::UndoStatus]),
         )?;
         Ok((query, get))
     })();
@@ -348,74 +394,134 @@ async fn pending_page(
         Ok(calls) => calls,
         Err(error) => return Some(Err(error)),
     };
-    let response = send(request, bulk).await?;
-    Some(response.and_then(|mut response| {
-        let page = response.get(&query)?;
-        let ids = page.ids();
-        let applied = page.limit().unwrap_or(limit).min(limit);
-        if page.position() != 0
-            || ids.len() > applied
-            || page.total().is_some_and(|total| total < ids.len())
-            || ids.iter().any(|id| id.as_str().is_empty())
-            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
-        {
-            return Err(crate::Error::MissingResponseField(
-                "a valid first pending EmailSubmission/query page",
-            ));
-        }
-        let complete = page
-            .total()
-            .map_or(ids.len() < applied, |total| total == ids.len());
+    let mut response = match send(request, bulk).await? {
+        Ok(response) => response,
+        Err(error) => return Some(Err(error)),
+    };
+    let read = (|| {
+        let page = match response.get(&query) {
+            Err(error) if !any_status && is_unsupported_filter(&error) => {
+                return Ok(Err(PendingPage::UnsupportedFilter));
+            }
+            page => page?,
+        };
+        let complete = first_page_complete(&page, limit)?;
+        let ids = page.into_ids();
         let rows = response.get(&get)?;
         let mut pending = HashSet::new();
-        for id in ids {
+        for id in &ids {
             let answer = rows.answer(id, |row| row.id() == Some(id));
             if matches!(answer, IdAnswer::NotFound(_)) {
                 // A vanished Submission leaves the Email's eligibility unknown.
-                return Ok(PendingPage::Vanished(crate::Error::IdUnanswered {
+                return Ok(Err(PendingPage::Unsettled(crate::Error::IdUnanswered {
                     id: id.to_string(),
                     context: rows.answer_context,
-                }));
+                })));
             }
             let row = answer.into_result(id.as_str(), rows.answer_context)?;
-            let email = row.email_id().filter(|id| emails.contains(*id)).ok_or(
+            let email = row.email_id().filter(|id| emails.contains(id)).ok_or(
                 crate::Error::MissingResponseField("a matching EmailSubmission/get emailId"),
             )?;
-            pending.insert(email.clone());
+            match row.undo_status() {
+                Some(UndoStatus::Pending) => {
+                    pending.insert(email.clone());
+                }
+                Some(UndoStatus::Final | UndoStatus::Canceled) => {}
+                _ => {
+                    return Err(crate::Error::MissingResponseField(
+                        "a readable EmailSubmission/get undoStatus",
+                    ));
+                }
+            }
         }
         // For one Email a single correlated pending row proves the refusal,
         // regardless of how many additional submissions the query matched.
+        if emails.iter().all(|email| pending.contains(email)) || (complete && ids.is_empty()) {
+            return Ok(Err(PendingPage::Complete(pending)));
+        }
         if complete {
-            Ok(PendingPage::Complete(pending))
-        } else if limit > 1 || emails.len() > 1 {
-            Ok(PendingPage::Overflow)
-        } else if !pending.is_empty() {
-            Ok(PendingPage::Complete(pending))
+            Ok(Ok((ids, pending, rows.answer_context)))
+        } else if emails.len() > 1 {
+            Ok(Err(PendingPage::Overflow))
         } else {
             Err(crate::Error::MissingResponseField(
-                "a complete pending EmailSubmission/query result",
+                "a complete EmailSubmission/query result",
             ))
+        }
+    })();
+    let (ids, pending, context) = match read {
+        Ok(Ok(open)) => open,
+        Ok(Err(page)) => return Some(Ok(page)),
+        Err(error) => return Some(Err(error)),
+    };
+    let again = call(owner, submissions_naming(emails, limit, any_status), bulk).await?;
+    Some(again.and_then(|page| {
+        let complete = first_page_complete(&page, limit)?;
+        let before: HashSet<_> = ids.iter().collect();
+        let after: HashSet<_> = page.ids().iter().collect();
+        match before.symmetric_difference(&after).next() {
+            None if complete => Ok(PendingPage::Complete(pending)),
+            changed => Ok(PendingPage::Unsettled(crate::Error::IdUnanswered {
+                id: changed.map_or_else(String::new, ToString::to_string),
+                context,
+            })),
         }
     }))
 }
 
+/// [`pending_page`], once more when the submissions changed, and without the
+/// status filter on a server that cannot run it.
 async fn pending_submissions(
     owner: &super::registry::Slot<Submission>,
-    emails: &HashSet<EmailId>,
+    emails: &[EmailId],
     limit: usize,
     bulk: Option<&BulkDispatch>,
 ) -> Option<crate::Result<PendingPage>> {
-    match pending_page(owner, emails, limit, bulk).await? {
-        Ok(PendingPage::Vanished(_)) => {
-            pending_page(owner, emails, limit, bulk)
-                .await
-                .map(|page| match page {
-                    Ok(PendingPage::Vanished(error)) => Err(error),
-                    page => page,
-                })
+    let mut any_status = false;
+    let mut retried = false;
+    loop {
+        match pending_page(owner, emails, limit, any_status, bulk).await? {
+            Ok(PendingPage::UnsupportedFilter) => any_status = true,
+            Ok(PendingPage::Unsettled(error)) if retried => return Some(Err(error)),
+            Ok(PendingPage::Unsettled(_)) => retried = true,
+            page => return Some(page),
         }
-        page => Some(page),
     }
+}
+
+/// Whether a pending submission names each of `emails`. More submissions than
+/// one page holds split the Emails in halves, so a failure stays with the
+/// part it hit. `None`: the bulk was stopped before it was known.
+async fn queued(
+    owner: &super::registry::Slot<Submission>,
+    mut emails: Vec<EmailId>,
+    limit: usize,
+    bulk: Option<&BulkDispatch>,
+    map_error: impl Fn(crate::Error) -> AccountError,
+) -> HashMap<EmailId, Option<Result<bool, AccountError>>> {
+    emails.sort_unstable_by(|left, right| left.as_str().cmp(right.as_str()));
+    emails.dedup();
+    let mut found = HashMap::with_capacity(emails.len());
+    let mut parts = vec![emails];
+    while let Some(mut part) = parts.pop() {
+        let page = pending_submissions(owner, &part, limit, bulk)
+            .await
+            .map(|page| page.map_err(&map_error));
+        if matches!(page, Some(Ok(PendingPage::Overflow))) {
+            let rest = part.split_off(part.len().div_ceil(2));
+            parts.extend([rest, part]);
+            continue;
+        }
+        for email in part {
+            let answer = page.as_ref().map(|page| match page {
+                Ok(PendingPage::Complete(pending)) => Ok(pending.contains(&email)),
+                Err(error) => Err(error.clone()),
+                Ok(_) => unreachable!("every other page was resolved above"),
+            });
+            found.insert(email, answer);
+        }
+    }
+    found
 }
 
 fn checks_pending(mail: &MailAccount, operation: AccountOperation) -> bool {
@@ -431,29 +537,6 @@ fn checks_pending(mail: &MailAccount, operation: AccountOperation) -> bool {
         .account(mail.id_str())
         .and_then(|account| account.submission_capabilities())
         .is_some()
-}
-
-fn apply_pending_page(
-    mail: &MailAccount,
-    operation: AccountOperation,
-    id: &EmailId,
-    decision: &mut Eligibility,
-    page: &Result<PendingPage, AccountError>,
-) {
-    if matches!(decision, Eligibility::Ready(_)) {
-        match page {
-            Ok(PendingPage::Complete(pending)) if pending.contains(id) => {
-                *decision = scheduled_refusal(mail, id, operation);
-            }
-            Ok(PendingPage::Complete(_)) => {}
-            Err(error) => {
-                *decision = Eligibility::Refused(scoped_read_refusal(mail, id, error.clone()));
-            }
-            Ok(PendingPage::Overflow | PendingPage::Vanished(_)) => {
-                unreachable!("single-Email overflow and repeated vanishing resolve before dispatch")
-            }
-        }
-    }
 }
 
 pub(super) enum EligibilityEvent {
@@ -645,40 +728,32 @@ pub(super) fn eligible_writes<'a>(
             if checks_pending(mail, operation) {
                 let context = super::error::JmapErrorContext::new(operation);
                 let map_error = |error| super::error::into_account_error(error, context.clone());
-                let emails = targets.iter().map(|(i, _)| ids[*i].clone()).collect();
-                let (owner, page) = match mail.view::<Submission>() {
+                let emails: Vec<_> = targets.iter().map(|(i, _)| ids[*i].clone()).collect();
+                let answers = match mail.view::<Submission>() {
                     Ok(owner) => {
-                        let page = pending_submissions(&owner, &emails, mail.limits.max_objects_in_get.get(), bulk)
-                            .await.map(|result| result.map_err(map_error));
-                        (Some(owner), page)
+                        let limit = mail.limits.max_objects_in_get.get();
+                        queued(&owner, emails, limit, bulk, map_error).await
                     }
-                    Err(error) => (None, Some(Err(map_error(error)))),
+                    Err(error) => {
+                        let error = map_error(error);
+                        emails.into_iter().map(|id| (id, Some(Err(error.clone())))).collect()
+                    }
                 };
-                let mut per_email = HashMap::new();
                 let mut ready = Vec::with_capacity(targets.len());
                 for (index, keywords) in targets {
                     let id = &ids[index];
-                    let page = if matches!(page, Some(Ok(PendingPage::Overflow))) {
-                        match per_email.entry(id.clone()) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => entry.insert(pending_submissions(
-                                owner.as_ref().expect("overflow came from a submission account"),
-                                &HashSet::from([id.clone()]), 1, bulk,
-                            ).await.map(|result| result.map_err(map_error))),
+                    let decision = match answers.get(id).expect("every target was asked about") {
+                        Some(Ok(false)) => {
+                            ready.push((index, keywords));
+                            continue;
                         }
-                    } else {
-                        &page
+                        Some(Ok(true)) => scheduled_refusal(mail, id, operation),
+                        Some(Err(error)) => {
+                            Eligibility::Refused(scoped_read_refusal(mail, id, error.clone()))
+                        }
+                        None => Eligibility::Stopped,
                     };
-                    let mut decision = Eligibility::Ready(keywords);
-                    if let Some(page) = page {
-                        apply_pending_page(mail, operation, id, &mut decision, page);
-                    } else {
-                        decision = Eligibility::Stopped;
-                    }
-                    match decision {
-                        Eligibility::Ready(keywords) => ready.push((index, keywords)),
-                        decision => yield EligibilityEvent::Decided(index, decision),
-                    }
+                    yield EligibilityEvent::Decided(index, decision);
                 }
                 targets = ready;
             }

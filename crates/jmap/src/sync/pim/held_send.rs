@@ -48,7 +48,8 @@
 //! has the protocol, for held and filed Emails alike. The queue sweep settles
 //! abandoned claims and canceled carriers there and removes, here, an
 //! unclaimed hold once a final submission and no pending one names it
-//! ([`settle_sent`]).
+//! ([`settle_sent`]). Which of the two a submission is comes from its row,
+//! never from a query ([`standing`]).
 //!
 //! What protects the hold from other doors: the `$bifrost-` keyword
 //! namespace is reserved (`mail_set::is_reserved_keyword`), so no caller
@@ -62,19 +63,20 @@
 //! same doors.
 
 use super::retire::Retired;
-use super::schedule_claim::{Claim, Scheduled, submission_hint};
+use super::schedule_claim::{Claim, Lost, Scheduled, submission_hint};
 use super::staged_send::{Settled, settle_source};
 use super::{MailAccount, SubmissionAccount};
 use crate::core::id::BlobId;
 use crate::email::keyword::Keyword;
 use crate::email::{DRAFT_KEYWORD, Email, EmailId, EmailPatch, EmailSet, Property};
-use crate::email_submission::EmailSubmissionId;
+use crate::email_submission::{EmailSubmissionGet, EmailSubmissionId, UndoStatus};
 use crate::mailbox::MailboxId;
 use crate::sync::error::is_state_mismatch;
 use crate::sync::mail_set::{Guard, execute};
 
 pub(super) use bifrost_types::compose::draft_markers::HOLD_KEYWORD;
 use bifrost_types::compose::draft_markers::is_operation_marker;
+use std::collections::HashSet;
 
 /// The prefix of the digest keyword binding a hold to its Email.
 const DIGEST_PREFIX: &str = "$bifrost-hold-";
@@ -349,8 +351,8 @@ pub(super) async fn settle_sent(
     owner: &SubmissionAccount,
     mail: &MailAccount,
     id: &EmailId,
+    lost: &mut Lost,
 ) -> Result<bool, crate::Error> {
-    use crate::email_submission::UndoStatus;
     for _ in 0..ATTEMPTS {
         let Some(seen) = super::schedule_claim::read(mail, id).await? else {
             return Ok(false);
@@ -358,13 +360,13 @@ pub(super) async fn settle_sent(
         let Some(hold) = seen.hold.as_ref().filter(|_| seen.is_free() && !seen.draft) else {
             return Ok(false);
         };
-        if !named_by(owner, id, UndoStatus::Final).await?
-            || named_by(owner, id, UndoStatus::Pending).await?
-        {
+        if standing(owner, id).await? != Standing::Final {
             return Ok(false);
         }
-        match settle_source(mail, &seen.links, id, Some(&hold.drafts), &seen.state).await {
+        let drafts = Some(&hold.drafts);
+        match settle_source(mail, &seen.links, id, drafts, &seen.state, lost).await {
             Settled::Clear => {}
+            Settled::Moved if lost.throttled() => return Ok(false),
             Settled::Moved => continue,
             Settled::Stays | Settled::Unproven => return Ok(false),
         }
@@ -402,13 +404,87 @@ pub(super) async fn remove_sent(
     .map(|()| Retired::Gone)
 }
 
-/// Whether a submission in `status` names `id`. An empty answer proves
+/// What the submissions naming an Email say about its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// No pending or final submission names it.
+    Unlisted,
+    /// At least one names it, and every one of them is final.
+    Final,
+    /// One is pending, or may be.
+    Waiting,
+}
+
+/// Read whether the message of `id` went out, before its Email is removed.
+///
+/// A server may filter `undoStatus` by the value it stored when it accepted
+/// a submission and compute the one `EmailSubmission/get` answers. Stalwart
+/// up to 0.15.5 at least stores `final` for a schedule that waits in its
+/// queue, and a removal on that answer would destroy a message nobody has
+/// been sent. So the query only leaves out canceled submissions, and the rows
+/// decide. Another client can submit the Email again while they are read:
+/// `Final` needs the same submissions to be all there are afterwards.
+pub(super) async fn standing(
+    owner: &SubmissionAccount,
+    id: &EmailId,
+) -> Result<Standing, crate::Error> {
+    let named = live_ids(owner, id).await?;
+    if named.is_empty() {
+        return Ok(Standing::Unlisted);
+    }
+    let wanted: Vec<_> = named.iter().cloned().collect();
+    for ids in wanted.chunks(owner.limits.max_objects_in_get.get()) {
+        let rows = owner
+            .call(EmailSubmissionGet::new().ids(ids.to_vec()))
+            .await?;
+        for submission in ids {
+            let sent = matches!(
+                rows.answer(submission, |row| row.id() == Some(submission)),
+                crate::core::answer::IdAnswer::Ok(row)
+                    if matches!(row.undo_status(), Some(UndoStatus::Final))
+                        && row.email_id() == Some(id)
+            );
+            if !sent {
+                return Ok(Standing::Waiting);
+            }
+        }
+    }
+    Ok(if live_ids(owner, id).await? == named {
+        Standing::Final
+    } else {
+        Standing::Waiting
+    })
+}
+
+/// Every pending or final submission naming `id`.
+async fn live_ids(
+    owner: &SubmissionAccount,
+    id: &EmailId,
+) -> Result<HashSet<EmailSubmissionId>, crate::Error> {
+    // More than one, or the query would not be asked for its total.
+    let limit = owner.limits.max_objects_in_get.get().max(2);
+    let found = super::draft_update::live_submissions(owner, id, limit).await?;
+    let ids: HashSet<_> = found.ids().iter().cloned().collect();
+    if found.position() != 0
+        || found.total().unwrap_or_default() != found.ids().len()
+        || ids.len() != found.ids().len()
+    {
+        return Err(crate::Error::MissingResponseField(
+            "an EmailSubmission/query page listing every submission of the Email",
+        ));
+    }
+    Ok(ids)
+}
+
+/// Whether a submission in `status` names `id`, by the server's own filter,
+/// which can tell a canceled submission from any other and no more
+/// ([`standing`]). An empty answer proves
 /// absence only as the complete first page; anything else fails closed,
 /// which for every caller means "leave the Email alone".
 pub(super) async fn named_by(
     owner: &SubmissionAccount,
     id: &EmailId,
-    status: crate::email_submission::UndoStatus,
+    status: UndoStatus,
 ) -> Result<bool, crate::Error> {
     use crate::email_submission::query::Filter;
     let found = owner

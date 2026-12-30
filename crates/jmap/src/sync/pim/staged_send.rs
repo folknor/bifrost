@@ -334,6 +334,7 @@ pub(super) async fn settle_source(
     payload: &EmailId,
     drafts: Option<&MailboxId>,
     state: &ObjectState<Email>,
+    lost: &mut super::schedule_claim::Lost,
 ) -> Settled {
     use super::retire::{RetiredAt, retire_at};
     let draft = match source_of(mail, links, payload) {
@@ -341,7 +342,7 @@ pub(super) async fn settle_source(
         Source::Unproven => return Settled::Unproven,
         Source::Draft(draft) => draft,
     };
-    match retire_at(mail, &draft, drafts, state).await {
+    match retire_at(mail, &draft, drafts, state, lost).await {
         RetiredAt::Already => Settled::Clear,
         RetiredAt::Moved => Settled::Moved,
         RetiredAt::Stays => Settled::Stays,

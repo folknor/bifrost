@@ -105,7 +105,7 @@ engine.shutdown().await?; // explicit cleanup; preferred over Drop
 6. Spawn workers: ack writer, control applier, push reconciler,
    push lane supervisor, multiplexer,
    backfill orchestrator, deferred-inventory worker (if any),
-   reopen listener, bandwidth feed (if a meter is wired). Store
+   reopen listener, send settlement, bandwidth feed (if a meter is wired). Store
    all `WorkerTask`s. The push lane supervisor parks while
    `effective_push_lanes` is empty and wakes on the reopen-generation signal,
    so a capability change does not require spawning a new task.
@@ -608,6 +608,33 @@ unchanged. A confirmed withdrawal can reach the caller with restoration
 unconfirmed, so the caller can report that the send stopped while the draft
 is still being reconciled. `abandon_scheduled_send_claim` forwards the user's
 decision to take a message back from a send the provider lost track of.
+
+### Settling accepted sends
+
+A provider can need a message after it accepted it. JMAP keeps the one of a
+send that declined its Sent copy in Drafts until the send is final (see
+"Recovery sweep" in `reference/jmap/send.md`). One worker per attachment
+(`engine/settlement.rs`) calls `Account::settle_sends`, so that a consumer has
+nothing to do for it.
+
+- A pass is due 30 seconds after attach, after a reattach, and after
+  `send_message`, `send_raw_message`, `draft_send`, `cancel_scheduled_send` or
+  `reschedule_send` ends, also when the caller drops it. Such an event only
+  brings a pass forward, so constant sending does not put it off. One during a
+  pass is due after it.
+- With nothing happening the wait doubles from pass to pass up to 15 minutes. A
+  pass gets 5 minutes; one that runs out of them or fails counts like any
+  other, so a long one cannot keep the account busy without new sends.
+- `Unsupported` stops the passes until the next of those events.
+- A pass is admitted through `MaintenanceGate`, waits out a pause and account
+  holds, and runs in the backfill work class. A pause, a checkpoint, a reattach
+  or detach drops it, so none of them waits for the provider; it is due again
+  30 seconds later at the earliest. It holds no scheduler permit while it runs,
+  because a reattach needs one before it can interrupt it. The trait requires that a dropped pass is continued and not
+  started over. That holds within one connection: the provider's position does
+  not survive a reattach.
+- An error records its throttle holds and is logged. It starts no recovery,
+  because the sync lanes observe a broken account themselves.
 
 ### Attachment teardown ownership
 

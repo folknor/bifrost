@@ -273,6 +273,15 @@ by the yardstick, then build.
   move and field legs address the contact as `{prefix}/contacts/{id}` in any
   folder, as every Graph contact read and write already does, where Graph
   documents folder-qualified routes for non-default folders.
+- **No door lists the JMAP messages that need `abandon_scheduled_send_claim`.**
+  A held or claimed Email whose submission the server no longer lists, after an
+  unanswered replacement create or a purged submission, shows up only by
+  refusing changes. The public flags hide the `$bifrost-` keywords and
+  `scheduled_sends_list` returns pending submissions alone. An app can offer the
+  release only once the user runs into the message, and one that another client
+  moved out of Drafts is hard to find. The sweep
+  (`crates/jmap/src/sync/pim/schedule_claim.rs`) already visits these Emails, so
+  the listing could return the ones it leaves without a live submission.
 
 ### Proposals
 

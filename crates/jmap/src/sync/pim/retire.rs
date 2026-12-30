@@ -167,9 +167,14 @@ pub(super) async fn retire_at(
     id: &EmailId,
     drafts: Option<&MailboxId>,
     at: &ObjectState<Email>,
+    lost: &mut super::schedule_claim::Lost,
 ) -> RetiredAt {
-    let Ok(read) = mail.call(retirement_read([id.clone()])).await else {
-        return RetiredAt::Stays;
+    let read = match mail.call(retirement_read([id.clone()])).await {
+        Ok(read) => read,
+        Err(error) => {
+            lost.note(error);
+            return RetiredAt::Stays;
+        }
     };
     if read.state() != at {
         return RetiredAt::Moved;
@@ -189,12 +194,20 @@ pub(super) async fn retire_at(
     }
     let applied = match write(mail, id, email, at, drafts).await {
         Ok(_) => true,
-        Err(crate::Error::Set(error)) => {
-            matches!(error.error_type(), crate::core::set::SetErrorType::NotFound)
+        Err(crate::Error::Set(error))
+            if matches!(error.error_type(), crate::core::set::SetErrorType::NotFound) =>
+        {
+            true
         }
+        Err(error @ crate::Error::Set(_)) => {
+            lost.note(error);
+            false
+        }
+        Err(error) if is_state_mismatch(&error) => true,
         Err(error) => {
-            is_state_mismatch(&error)
-                || write_leg_error(error, AccountOperation::DraftSend).1 == Application::Uncertain
+            let (error, application) = write_leg_error(error, AccountOperation::DraftSend);
+            lost.keep(error);
+            application == Application::Uncertain
         }
     };
     if applied {

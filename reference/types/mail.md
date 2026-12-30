@@ -267,8 +267,8 @@ draft a `draft_send` was given when the message went out as another Email.
 it out of Drafts and does not delete it. `Deferred` means it is the proof of
 the send while `source_draft` survives, and stays until that draft no longer
 exists. `Held` means the server has not reported the send as gone out, so a
-cancel may still give the Email back. It needs no cleanup: a later
-`scheduled_sends_list` removes it. Only JMAP sets either, including for a scheduled send, whose receipt
+cancel may still give the Email back. It needs no cleanup:
+`Account::settle_sends`, which bifrost-sync runs on its own, removes it. Only JMAP sets either, including for a scheduled send, whose receipt
 id is the schedule handle. `email` is `None` when the server
 acknowledged the send without naming its Email: the warning still tells the
 user a working copy may remain in Drafts, with no target to clean up by id.

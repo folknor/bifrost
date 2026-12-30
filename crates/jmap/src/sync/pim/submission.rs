@@ -3219,7 +3219,9 @@ async fn source_settled(
                 Err(_) => return false,
             },
         };
-        match settle_source(mail, &seen.links, &seen.id, drafts.as_ref(), &seen.state).await {
+        let mut lost = schedule_claim::Lost::default();
+        let drafts = drafts.as_ref();
+        match settle_source(mail, &seen.links, &seen.id, drafts, &seen.state, &mut lost).await {
             Settled::Clear => return true,
             Settled::Moved => {}
             Settled::Stays | Settled::Unproven => return false,
@@ -3337,7 +3339,7 @@ pub(crate) fn reschedule_send(
             {
                 super::schedule_claim::Installed::Claimed(authority) => authority,
                 super::schedule_claim::Installed::Refused(error, _) => {
-                    return Err(to_acct_err(AccountOperation::RescheduleSend)(*error));
+                    return Err(*error);
                 }
                 super::schedule_claim::Installed::Moved if attempts_left > 0 => continue,
                 super::schedule_claim::Installed::Moved => {

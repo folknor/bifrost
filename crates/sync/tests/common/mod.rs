@@ -427,7 +427,10 @@ pub struct PushRegistrationLane {
 pub struct PageLane {
     pub contacts_list: Option<ContactsListHook>,
     pub scheduled_sends_list: Option<ScheduledSendsListHook>,
+    pub settle_sends: Option<SettleSendsHook>,
 }
+
+pub type SettleSendsHook = Arc<dyn Fn() -> AccountFuture<Result<(), AccountError>> + Send + Sync>;
 
 pub type ScheduledSendsListHook = Arc<
     dyn Fn() -> AccountFuture<Result<Page<bifrost_types::ScheduledSend>, AccountError>>
@@ -1860,6 +1863,17 @@ impl Account for StubAccount {
         &self,
     ) -> AccountFuture<Result<Page<bifrost_types::ScheduledSend>, AccountError>> {
         if let Some(hook) = &self.lanes.pages.scheduled_sends_list {
+            return hook();
+        }
+        Box::pin(async {
+            Err(unsupported(
+                bifrost_types::AccountOperation::ScheduledSendsList,
+            ))
+        })
+    }
+
+    fn settle_sends(&self) -> AccountFuture<Result<(), AccountError>> {
+        if let Some(hook) = &self.lanes.pages.settle_sends {
             return hook();
         }
         Box::pin(async {

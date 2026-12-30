@@ -77,7 +77,8 @@
 //! copy the user archived) keeps its placement, except a staging Email still
 //! in Drafts: bifrost made it for a schedule, and its move to Sent failed.
 //!
-//! Recovery is the scheduled-queue listing's sweep ([`sweep`]). A withdrawing
+//! Recovery is the sweep ([`sweep`]) of `Account::settle_sends` and of the
+//! scheduled-queue listing. A withdrawing
 //! claim gets one hour before anyone but the cancel door takes it. A
 //! dispatching claim with no submission beside it is never cleared on its
 //! own: the replacement may have gone out and been purged. The user can end
@@ -98,7 +99,10 @@
 //! canceled to show where the message went, and the message lies in Sent for
 //! it to move, where a hold is bifrost's own and no other client knows it.
 
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex;
 
 use super::held_send::{Carrier, Hold};
 use super::staged_send::{Settled, settle_source};
@@ -628,6 +632,69 @@ impl Authority {
     }
 }
 
+/// The errors a recovery step turned into a mere outcome, such as
+/// [`DraftRestoration::Unconfirmed`]. The user needs no more than that, but
+/// the sweep has to stop at them, and to know when the server asked to wait.
+/// A step that lost a throttle sends nothing more for its Email.
+#[derive(Debug, Default)]
+pub(super) struct Lost(Option<bifrost_types::AccountError>);
+
+impl Lost {
+    pub(super) fn note(&mut self, error: crate::Error) {
+        self.keep(sweep_error(error));
+    }
+
+    /// Keep `error`, unless one that reaches further is kept already.
+    pub(super) fn keep(&mut self, error: bifrost_types::AccountError) {
+        if self.0.as_ref().map(Reach::of) <= Some(Reach::of(&error)) {
+            self.0 = Some(error);
+        }
+    }
+
+    pub(super) fn throttled(&self) -> bool {
+        self.0.as_ref().map(Reach::of) == Some(Reach::Pass)
+    }
+}
+
+/// What a failed recovery says about the Emails after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reach {
+    /// Nothing: a refusal or an unusable answer about this one.
+    Email,
+    /// The server does not answer now.
+    Walk,
+    /// The server asked to wait.
+    Pass,
+}
+
+/// Whether the server wants no more requests for now.
+pub(super) fn asks_to_wait(error: &bifrost_types::AccountError) -> bool {
+    Reach::of(error) == Reach::Pass
+}
+
+impl Reach {
+    fn of(error: &bifrost_types::AccountError) -> Self {
+        use bifrost_types::AccountErrorKind as Kind;
+        if !error.throttle_holds().is_empty() {
+            return Self::Pass;
+        }
+        match error.kind() {
+            Kind::Transport(_)
+            | Kind::Authentication(_)
+            | Kind::Server(_)
+            | Kind::AccountClosed => Self::Walk,
+            _ => Self::Email,
+        }
+    }
+}
+
+fn sweep_error(error: crate::Error) -> bifrost_types::AccountError {
+    crate::sync::error::into_account_error(
+        error,
+        crate::sync::error::JmapErrorContext::new(AccountOperation::ScheduledSendsList),
+    )
+}
+
 /// How installing a claim ended.
 pub(super) enum Installed {
     Claimed(Authority),
@@ -635,7 +702,7 @@ pub(super) enum Installed {
     Moved,
     /// Refused, or unanswered with no sign of it since. The authority is over
     /// the claim an unanswered write may still leave.
-    Refused(Box<crate::Error>, Authority),
+    Refused(Box<bifrost_types::AccountError>, Authority),
 }
 
 /// Claim an Email to cancel `original`, under the exact state of the read
@@ -654,7 +721,7 @@ pub(super) async fn install(
         Standing::Claimed(replaced)
             if matches!(replaced.phase, Phase::Withdrawing | Phase::Cancelling)
     );
-    Ok(put(mail, seen, &claim, authority).await)
+    Ok(put(mail, seen, &claim, authority, operation).await)
 }
 
 async fn put(
@@ -662,18 +729,35 @@ async fn put(
     seen: &Scheduled,
     claim: &Claim,
     authority: Authority,
+    operation: AccountOperation,
 ) -> Installed {
+    let convert = super::to_acct_err(operation);
     match seen
         .write(mail, |patch| seen.mark(patch, Mark::Claim(claim)))
         .await
     {
         Ok(()) => Installed::Claimed(authority),
         Err(error) if is_state_mismatch(&error) => Installed::Moved,
-        Err(error @ crate::Error::Set(_)) => Installed::Refused(Box::new(error), authority),
-        Err(error) => match read(mail, &seen.id).await {
-            Ok(Some(now)) if authority.owned(&now).is_some() => Installed::Claimed(authority),
-            _ => Installed::Refused(Box::new(error), authority),
-        },
+        Err(error @ crate::Error::Set(_)) => {
+            Installed::Refused(Box::new(convert(error)), authority)
+        }
+        Err(error) => {
+            let error = convert(error);
+            // Not even a read while the server asks to wait. The authority
+            // covers a claim that landed all the same.
+            if asks_to_wait(&error) {
+                return Installed::Refused(Box::new(error), authority);
+            }
+            match read(mail, &seen.id).await {
+                Ok(Some(now)) if authority.owned(&now).is_some() => Installed::Claimed(authority),
+                Ok(_) => Installed::Refused(Box::new(error), authority),
+                Err(second) => {
+                    let second = convert(second);
+                    let told = if asks_to_wait(&second) { second } else { error };
+                    Installed::Refused(Box::new(told), authority)
+                }
+            }
+        }
     }
 }
 
@@ -758,7 +842,7 @@ async fn take_withdrawn(
     operation: AccountOperation,
 ) -> Option<Installed> {
     let claim = Claim::mint(Phase::Withdrawn, None, operation).ok()?;
-    Some(put(mail, seen, &claim, Authority::over(&claim)).await)
+    Some(put(mail, seen, &claim, Authority::over(&claim), operation).await)
 }
 
 /// A new dispatching generation, for one replacement attempt.
@@ -892,6 +976,18 @@ pub(super) async fn finish(
     authority: &Authority,
     operation: AccountOperation,
 ) -> DraftRestoration {
+    finish_noting(owner, mail, id, authority, operation, &mut Lost::default()).await
+}
+
+/// [`finish`], leaving in `lost` the error behind an outcome that has one.
+async fn finish_noting(
+    owner: &SubmissionAccount,
+    mail: &MailAccount,
+    id: &EmailId,
+    authority: &Authority,
+    operation: AccountOperation,
+    lost: &mut Lost,
+) -> DraftRestoration {
     use DraftRestoration::{Gone, NotAttempted, Refused, Restored, Unconfirmed};
     let mut roles = None;
     let mut unrecordable = false;
@@ -899,7 +995,10 @@ pub(super) async fn finish(
         let seen = match read(mail, id).await {
             Ok(Some(seen)) => seen,
             Ok(None) => return Gone,
-            Err(_) => return Unconfirmed,
+            Err(error) => {
+                lost.note(error);
+                return Unconfirmed;
+            }
         };
         match authority.owned(&seen) {
             Some(claim) if claim.phase != Phase::Withdrawn && !unrecordable => {
@@ -911,7 +1010,13 @@ pub(super) async fn finish(
                     Ok(()) => {}
                     Err(error) if is_state_mismatch(&error) => {}
                     // The claim it has still protects the rest.
-                    Err(_) => unrecordable = true,
+                    Err(error) => {
+                        lost.note(error);
+                        if lost.throttled() {
+                            return Unconfirmed;
+                        }
+                        unrecordable = true;
+                    }
                 }
                 continue;
             }
@@ -921,7 +1026,10 @@ pub(super) async fn finish(
         }
         let live = match live_carrier(owner, id).await {
             Ok(live) => live,
-            Err(_) => return Unconfirmed,
+            Err(error) => {
+                lost.note(error);
+                return Unconfirmed;
+            }
         };
         let drafts = if live.is_some() {
             None
@@ -929,16 +1037,14 @@ pub(super) async fn finish(
             Some((hold.drafts.clone(), None))
         } else {
             if roles.is_none() {
-                let Ok(found) = super::containers::role_mailboxes(
-                    mail,
-                    &[FolderRole::Sent, FolderRole::Drafts],
-                    operation,
-                )
-                .await
-                else {
-                    return Unconfirmed;
-                };
-                roles = Some(found);
+                let wanted = [FolderRole::Sent, FolderRole::Drafts];
+                match super::containers::role_mailboxes(mail, &wanted, operation).await {
+                    Ok(found) => roles = Some(found),
+                    Err(error) => {
+                        lost.keep(error);
+                        return Unconfirmed;
+                    }
+                }
             }
             let roles = roles.as_ref().expect("resolved above");
             let Some(mailboxes) = &seen.mailboxes else {
@@ -971,12 +1077,16 @@ pub(super) async fn finish(
             match seen.release(mail, &live.unwrap_or(Carrier::Unknown)).await {
                 Ok(()) => return NotAttempted,
                 Err(error) if is_state_mismatch(&error) => continue,
-                Err(crate::Error::Set(_)) => return Refused,
-                Err(_) => return Unconfirmed,
+                Err(error) => {
+                    let refused = matches!(error, crate::Error::Set(_));
+                    lost.note(error);
+                    return if refused { Refused } else { Unconfirmed };
+                }
             }
         };
-        match settle_source(mail, &seen.links, id, Some(&drafts), &seen.state).await {
+        match settle_source(mail, &seen.links, id, Some(&drafts), &seen.state, lost).await {
             Settled::Clear | Settled::Unproven => {}
+            Settled::Moved if lost.throttled() => return Unconfirmed,
             Settled::Moved => continue,
             Settled::Stays => return Unconfirmed,
         }
@@ -999,8 +1109,11 @@ pub(super) async fn finish(
             {
                 return Gone;
             }
-            Err(crate::Error::Set(_)) => return Refused,
-            Err(_) => return Unconfirmed,
+            Err(error) => {
+                let refused = matches!(error, crate::Error::Set(_));
+                lost.note(error);
+                return if refused { Refused } else { Unconfirmed };
+            }
         }
     }
     Unconfirmed
@@ -1085,50 +1198,153 @@ pub(in crate::sync) async fn abandon(
 }
 
 /// The Emails one sweep walks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Kind {
     Held,
     Filed,
 }
 
-/// Recover one window of schedule Emails and advance the owner's walk.
-/// Failures only leave Emails for a later pass.
-pub(super) async fn sweep(owner: &SubmissionAccount, kind: Kind, position: &mut u64) {
+/// Where every walk of an account stands, by owner. Kept for as long as the
+/// connection.
+#[derive(Debug, Default)]
+pub(in crate::sync) struct Walks {
+    positions: HashMap<(String, Kind), u64>,
+    /// The walk [`settle_sends`] last started, so that one cut short is
+    /// followed by the others and not by itself.
+    last: Option<(String, Kind)>,
+}
+
+impl Walks {
+    pub(super) fn position(&mut self, owner: &SubmissionAccount, kind: Kind) -> &mut u64 {
+        self.positions
+            .entry((owner.id_str().to_owned(), kind))
+            .or_default()
+    }
+}
+
+/// Walk the schedule Emails of every owner (`Account::settle_sends`). A
+/// server that asks to wait ends it. Any other failure ends only the walk it
+/// hit, and the first one is returned, save that of an owner whose server
+/// cannot list such Emails: `Unsupported` would speak for the whole account.
+pub(in crate::sync) async fn settle_sends(
+    owners: Vec<SubmissionAccount>,
+    walks: Arc<Mutex<Walks>>,
+) -> Result<(), bifrost_types::AccountError> {
+    let mut walks = walks.lock().await;
+    let mut units: Vec<_> = owners
+        .iter()
+        .flat_map(|owner| [Kind::Held, Kind::Filed].map(|kind| (owner, kind)))
+        .collect();
+    let key = |(owner, kind): &(&SubmissionAccount, Kind)| (owner.id_str().to_owned(), *kind);
+    units.sort_unstable_by_key(key);
+    let first = units
+        .iter()
+        .position(|unit| Some(key(unit)) > walks.last)
+        .unwrap_or(0);
+    units.rotate_left(first);
+    let mut failed = None;
+    for unit in units {
+        walks.last = Some(key(&unit));
+        let (owner, kind) = unit;
+        if let Err(error) = sweep(owner, kind, walks.position(owner, kind), Extent::Walk).await {
+            if asks_to_wait(&error) {
+                return Err(error);
+            }
+            if !matches!(
+                error.kind(),
+                bifrost_types::AccountErrorKind::Unsupported(_)
+            ) {
+                failed.get_or_insert(error);
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// How far one sweep goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Extent {
+    Window,
+    /// Every Email there is when it starts, so that mail arriving meanwhile
+    /// cannot keep it going.
+    Walk,
+}
+
+/// Recover schedule Emails and advance the owner's walk. A failure that says
+/// something about the server ends it, and the Email it hit has its turn
+/// again with the next round. The position is moved past each Email before the work on it starts,
+/// so a caller that drops this future has not wasted what came before.
+pub(super) async fn sweep(
+    owner: &SubmissionAccount,
+    kind: Kind,
+    position: &mut u64,
+    extent: Extent,
+) -> Result<(), bifrost_types::AccountError> {
+    // An owner that serves no mail holds no Email.
     let Ok(mail) = owner.view::<crate::core::capability::Mail>() else {
-        return;
+        return Ok(());
     };
-    let Ok(query_position) = crate::core::query::QueryPosition::try_from(*position) else {
-        *position = 0;
-        return;
-    };
+    let mut left: Option<usize> = None;
+    loop {
+        let found = window(&mail, kind, *position).await.map_err(sweep_error)?;
+        let all = match extent {
+            Extent::Window => SWEEP_LIMIT,
+            Extent::Walk => found.total().unwrap_or(SWEEP_LIMIT),
+        };
+        let budget = left.get_or_insert(all);
+        if found.ids().is_empty() || found.position() != *position {
+            // Past the end: the walk starts again.
+            if std::mem::take(position) == 0 || extent == Extent::Window {
+                return Ok(());
+            }
+            continue;
+        }
+        for id in found.into_ids() {
+            if *budget == 0 {
+                return Ok(());
+            }
+            *budget -= 1;
+            *position = position.saturating_add(1);
+            let mut lost = Lost::default();
+            match recover(owner, &mail, &id, kind, &mut lost).await {
+                // Removal shrinks the walk behind the position. With concurrent
+                // mail changes a window may skip rows until the next round.
+                Ok(true) => *position -= 1,
+                Ok(false) => {}
+                Err(error) => lost.note(error),
+            }
+            if let Some(error) = lost.0
+                && Reach::of(&error) > Reach::Email
+            {
+                return Err(error);
+            }
+        }
+        if *budget == 0 || extent == Extent::Window {
+            return Ok(());
+        }
+    }
+}
+
+async fn window(
+    mail: &MailAccount,
+    kind: Kind,
+    position: u64,
+) -> Result<crate::core::query::QueryResponse<Email>, crate::Error> {
+    // A position no server could have answered starts the walk again.
+    let position = crate::core::query::QueryPosition::try_from(position)
+        .unwrap_or_else(|_| crate::core::query::QueryPosition::from(0));
     let fixed = match kind {
         Kind::Held => keyword(super::held_send::HOLD_KEYWORD),
         Kind::Filed => rescheduling_keyword(),
     };
-    let Ok(found) = mail
-        .call(
-            crate::email::EmailQuery::new()
-                .filter(crate::email::query::Filter::has_keyword(fixed))
-                .position(query_position)
-                .limit(SWEEP_LIMIT),
-        )
-        .await
-    else {
-        return;
-    };
-    if found.ids().is_empty() || found.position() != *position {
-        *position = 0;
-        return;
-    }
-    let mut retained = 0;
-    for id in found.into_ids() {
-        if !matches!(recover(owner, &mail, &id, kind).await, Ok(true)) {
-            retained += 1;
-        }
-    }
-    // Removal shrinks the preceding query window. With concurrent mail
-    // changes a window may skip rows until the next wrap.
-    *position = position.checked_add(retained).unwrap_or(0);
+    mail.call(
+        crate::email::EmailQuery::new()
+            .filter(crate::email::query::Filter::has_keyword(fixed))
+            .position(position)
+            .limit(SWEEP_LIMIT)
+            .calculate_total(true),
+    )
+    .await
 }
 
 /// Recover one Email. `Ok(true)` when it left the walk.
@@ -1137,6 +1353,7 @@ async fn recover(
     mail: &MailAccount,
     id: &EmailId,
     kind: Kind,
+    lost: &mut Lost,
 ) -> Result<bool, crate::Error> {
     let Some(seen) = read(mail, id).await? else {
         return Ok(false);
@@ -1146,10 +1363,13 @@ async fn recover(
     }
     let claim = match &seen.standing {
         Standing::Free if kind == Kind::Held => {
-            if super::held_send::settle_sent(owner, mail, id).await? {
+            if super::held_send::settle_sent(owner, mail, id, lost).await? {
                 return Ok(true);
             }
-            return recover_unclaimed(owner, mail, &seen).await;
+            if lost.throttled() {
+                return Ok(false);
+            }
+            return recover_unclaimed(owner, mail, &seen, lost).await;
         }
         Standing::Claimed(claim) => claim,
         _ => return Ok(false),
@@ -1180,12 +1400,13 @@ async fn recover(
         return Ok(kind == Kind::Filed);
     }
     Ok(left_the_walk(
-        finish(
+        finish_noting(
             owner,
             mail,
             id,
             &Authority::over(claim),
             AccountOperation::ScheduledSendsList,
+            lost,
         )
         .await,
         kind,
@@ -1209,6 +1430,7 @@ async fn recover_unclaimed(
     owner: &SubmissionAccount,
     mail: &MailAccount,
     seen: &Scheduled,
+    lost: &mut Lost,
 ) -> Result<bool, crate::Error> {
     const OP: AccountOperation = AccountOperation::ScheduledSendsList;
     let id = &seen.id;
@@ -1227,11 +1449,16 @@ async fn recover_unclaimed(
     if !canceled {
         return Ok(false);
     }
-    let Some(Installed::Claimed(authority)) = take_withdrawn(mail, seen, OP).await else {
-        return Ok(false);
+    let authority = match take_withdrawn(mail, seen, OP).await {
+        Some(Installed::Claimed(authority)) => authority,
+        Some(Installed::Refused(error, _)) => {
+            lost.keep(*error);
+            return Ok(false);
+        }
+        Some(Installed::Moved) | None => return Ok(false),
     };
     Ok(left_the_walk(
-        finish(owner, mail, id, &authority, OP).await,
+        finish_noting(owner, mail, id, &authority, OP, lost).await,
         Kind::Held,
     ))
 }

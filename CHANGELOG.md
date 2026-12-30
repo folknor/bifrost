@@ -130,7 +130,7 @@ runtime. Internal work stays in the git history.
   labels on the sent message, unless the server refuses them there.
 - Cancelling a scheduled JMAP send returns one draft, not two, when the draft it
   was sent from could not be removed at the time. A cancel that cannot remove it
-  either reports `Unconfirmed`, and `scheduled_sends_list` finishes later.
+  either reports `Unconfirmed`, and `settle_sends` finishes later.
 - A JMAP draft returned by a cancel can be scheduled and cancelled again without
   getting stuck in Drafts.
 - `reschedule_send` leaves a JMAP schedule as it was when the server will not
@@ -148,11 +148,18 @@ runtime. Internal work stays in the git history.
 - Cancelling an immediate JMAP send that declined its Sent copy returns the
   message to Drafts. It was deleted as soon as the server accepted it, even
   while the server could still stop it. Until the server reports it sent, the
-  message stays in Drafts and the receipt says `Held`. Call
-  `scheduled_sends_list` later to have it removed.
+  message stays in Drafts and the receipt says `Held`. bifrost-sync removes it
+  soon after it was sent. Without the engine, call the new
+  `Account::settle_sends` after a send and from time to time.
 - A scheduled JMAP message without a Sent copy that is cancelled in another
-  mail client comes back as a draft with the next `scheduled_sends_list`. It
-  was stuck in Drafts.
+  mail client comes back as a draft with the next `settle_sends`. It was stuck
+  in Drafts.
+- Scheduled sends work on Stalwart servers that count a waiting message as sent
+  in their lists (0.14.0 and 0.15.5 do). `scheduled_sends_list` shows them, a
+  move or delete of such a message is refused, and one without a Sent copy is
+  no longer deleted before it goes out.
+- `scheduled_sends_list` can return sends of an account and list the same
+  account as skipped, when it could not find out whether there are more.
 - A JMAP cancel that could not read the schedule first still returns the
   message to Drafts.
 - `abandon_scheduled_send_claim` turns a stuck JMAP message without a Sent copy

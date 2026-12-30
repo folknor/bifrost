@@ -3345,9 +3345,16 @@ struct SendTransport {
     /// read, and `pending` once they run out.
     row_statuses: Arc<std::sync::Mutex<std::collections::VecDeque<&'static str>>>,
     claim_reply: &'static str,
-    /// The `undoStatus` of every submission naming a held Email, answered
-    /// to a single-status `EmailSubmission/query` (the sweep's reads).
+    /// The `undoStatus` of every submission naming a held Email. `"queued"`
+    /// is one the server stored as final and still has in its queue: queries
+    /// call it final and its row reads pending.
     held_statuses: Vec<&'static str>,
+    /// Another client submits the held Email once its rows were read.
+    submitted_behind: bool,
+    /// The Email the last submission query was about.
+    asked_email: Arc<std::sync::Mutex<serde_json::Value>>,
+    /// Read every row of a held Email with an unknown `undoStatus`.
+    unreadable_rows: bool,
     /// Guarded Email updates (a held restore) answered `stateMismatch`
     /// before one lands: unrelated mail moving the account's Email state.
     restore_mismatches: Arc<std::sync::atomic::AtomicUsize>,
@@ -3359,8 +3366,12 @@ struct SendTransport {
     placements: HashMap<&'static str, serde_json::Value>,
     /// The `keywords` of an Email, over `draft_keywords` and a hold.
     keyword_rows: HashMap<&'static str, serde_json::Value>,
-    /// The Emails whose guarded `Email/set` is refused `forbidden`.
+    /// The Emails whose guarded `Email/set` is refused, `forbidden` unless
+    /// `write_refusal` says otherwise.
     write_refused: Vec<&'static str>,
+    write_refusal: &'static str,
+    /// Refuse `Email/query` with this method error.
+    email_query_error: Option<&'static str>,
     /// Drop the answer of this many Email destroys that landed.
     destroys_lost: Arc<std::sync::atomic::AtomicUsize>,
     /// The `undoStatus` a submission this double accepted reads back as, or
@@ -3441,12 +3452,17 @@ impl SendTransport {
             row_statuses: Arc::default(),
             claim_reply: "applied",
             held_statuses: Vec::new(),
+            submitted_behind: false,
+            asked_email: Arc::default(),
+            unreadable_rows: false,
             restore_mismatches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             held_links: Vec::new(),
             mailbox_rows: None,
             placements: HashMap::new(),
             keyword_rows: HashMap::new(),
             write_refused: Vec::new(),
+            write_refusal: "forbidden",
+            email_query_error: None,
             destroys_lost: Arc::default(),
             accepted_status: "final",
             destroyed: Arc::default(),
@@ -3618,6 +3634,12 @@ impl crate::test_wire::ServerDouble for SendTransport {
             }
 
             let account_id = args["accountId"].clone();
+            if method == "Email/query"
+                && let Some(error) = self.email_query_error
+            {
+                responses.push(serde_json::json!(["error", {"type": error}, call_id]));
+                continue;
+            }
             if method == "Email/set"
                 && let Some(state) = self.strict_email_state()
                 && args["ifInState"].as_str().is_some_and(|at| at != state)
@@ -3700,7 +3722,8 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         "oldState": args["ifInState"],
                         "newState": args["ifInState"],
                     });
-                    result[lane] = Self::keyed(target, serde_json::json!({"type": "forbidden"}));
+                    result[lane] =
+                        Self::keyed(target, serde_json::json!({"type": self.write_refusal}));
                     responses.push(serde_json::json!(["Email/set", result, call_id]));
                     continue;
                 }
@@ -3885,6 +3908,65 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     })
                 }
                 "EmailSubmission/query"
+                    if args["filter"]["conditions"][1]["operator"] == "OR"
+                        && self
+                            .held_statuses
+                            .iter()
+                            .any(|status| *status != "canceled") =>
+                {
+                    *self.asked_email.lock().unwrap() =
+                        args["filter"]["conditions"][0]["emailIds"][0].clone();
+                    let mut ids: Vec<_> = self
+                        .held_statuses
+                        .iter()
+                        .filter(|status| **status != "canceled")
+                        .map(|status| format!("held-{status}"))
+                        .collect();
+                    if self.submitted_behind
+                        && self.calls("EmailSubmission/get").iter().any(|get| {
+                            get["ids"][0]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("held-"))
+                        })
+                    {
+                        ids.push("held-pending".into());
+                    }
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "queryState": "submission-query",
+                        "canCalculateChanges": false,
+                        "position": 0,
+                        "total": ids.len(),
+                        "ids": ids,
+                    })
+                }
+                "EmailSubmission/get"
+                    if args["ids"][0]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("held-")) =>
+                {
+                    let email = self.asked_email.lock().unwrap().clone();
+                    let rows: Vec<_> = args["ids"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|id| {
+                            let status = match id.as_str().unwrap() {
+                                _ if self.unreadable_rows => "someday",
+                                "held-queued" => "pending",
+                                id => id.strip_prefix("held-").unwrap(),
+                            };
+                            serde_json::json!({"id": id, "emailId": email, "undoStatus": status})
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "state": "submission-state",
+                        "list": rows,
+                        "notFound": []
+                    })
+                }
+                "EmailSubmission/query"
                     if args["filter"]["emailIds"].is_array() && !self.original_ids.is_empty() =>
                 {
                     serde_json::json!({
@@ -3901,12 +3983,15 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         args["filter"]["conditions"][0]["emailIds"][0] == serde_json::json!(id)
                     }) =>
                 {
+                    *self.asked_email.lock().unwrap() =
+                        args["filter"]["conditions"][0]["emailIds"][0].clone();
                     serde_json::json!({
                         "accountId": account_id,
                         "queryState": "submission-query",
                         "canCalculateChanges": false,
                         "position": 0,
-                        "ids": if self.staging_sent { vec!["staged-submission"] } else { Vec::new() }
+                        "ids": if self.staging_sent { vec!["staged-submission"] } else { Vec::new() },
+                        "total": usize::from(self.staging_sent),
                     })
                 }
                 "EmailSubmission/query" => {
@@ -3939,6 +4024,7 @@ impl crate::test_wire::ServerDouble for SendTransport {
                     let unstored = self.accepted_status == "unstored";
                     let row = serde_json::json!({
                         "id": args["ids"][0],
+                        "emailId": *self.asked_email.lock().unwrap(),
                         "undoStatus": self.accepted_status,
                     });
                     serde_json::json!({
@@ -5893,7 +5979,13 @@ async fn sweep_schedules(
     let owner = send_account(transport.clone())
         .view::<crate::core::capability::Submission>()
         .unwrap();
-    super::schedule_claim::sweep(&owner, kind, position).await;
+    let _ = super::schedule_claim::sweep(
+        &owner,
+        kind,
+        position,
+        super::schedule_claim::Extent::Window,
+    )
+    .await;
 }
 
 /// The sweep retires the draft behind a payload before it removes the
@@ -6557,14 +6649,9 @@ async fn a_rescheduled_send_is_not_reported_as_cancelled() {
 /// whatever the status said.
 #[tokio::test]
 async fn a_final_send_never_removes_an_email_something_else_needs() {
-    let mut transport = declining_transport();
-    transport.held_statuses = vec!["pending"];
-    let receipt = draft_send_declined(&transport, false, None).await.unwrap();
-    assert!(transport.writes_to("email-old").is_empty());
-    assert_eq!(
-        leftover(receipt.staging.as_ref()),
-        Some((pq("email-old"), StagingOutcome::Held))
-    );
+    // Another submission waits in the queue, whatever a query calls it.
+    let mut waiting = declining_transport();
+    waiting.held_statuses = vec!["final", "queued"];
 
     let mut transport = declining_transport();
     transport.keyword_rows.insert(
@@ -6574,20 +6661,27 @@ async fn a_final_send_never_removes_an_email_something_else_needs() {
             "$bifrost-rescheduling": true,
         }),
     );
-    super::declined::Accepted {
-        mail: &send_account(transport.clone()),
-        owner: &send_account(transport.clone()).view().unwrap(),
-        email: &EmailId::new("email-old"),
-        drafts: &crate::mailbox::MailboxId::new("drafts"),
-        submission: None,
-        status: Some(crate::email_submission::UndoStatus::Final),
-        created_at: None,
-        may_be_unheld: true,
-        held_at: None,
+    for (transport, held) in [(waiting, true), (transport, false)] {
+        let left = super::declined::Accepted {
+            mail: &send_account(transport.clone()),
+            owner: &send_account(transport.clone()).view().unwrap(),
+            email: &EmailId::new("email-old"),
+            drafts: &crate::mailbox::MailboxId::new("drafts"),
+            submission: None,
+            status: Some(crate::email_submission::UndoStatus::Final),
+            created_at: None,
+            may_be_unheld: true,
+            held_at: None,
+        }
+        .settle()
+        .await;
+        assert_eq!(
+            matches!(left, super::declined::Disposed::Held),
+            held,
+            "{left:?}"
+        );
+        assert!(transport.calls("Email/set").is_empty());
     }
-    .settle()
-    .await;
-    assert!(transport.calls("Email/set").is_empty());
 }
 
 /// The hold a stored draft gets from its submission names no carrier, since
@@ -10141,6 +10235,78 @@ async fn held_intent_sweep_advances_past_an_unresolved_prefix() {
     assert_eq!(transport.calls("Email/query").len(), 2);
 }
 
+/// The engine's pass walks to the end of the list, once, from where the last
+/// one stopped. A server that does not answer ends it, and the next one goes on
+/// after the Email it stopped at.
+#[tokio::test]
+async fn a_settling_pass_walks_everything_and_goes_on_where_it_stopped() {
+    use super::schedule_claim::{Walks, settle_sends};
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.held_message_id = Some("held@example.test");
+    transport.stagings = (0..150).map(|i| format!("unresolved-{i}")).collect();
+    let owners = || vec![send_account(transport.clone()).view().unwrap()];
+    let visited = || {
+        let mut ids: Vec<_> = transport
+            .calls("EmailSubmission/query")
+            .iter()
+            .map(|call| call["filter"]["conditions"][0]["emailIds"][0].to_string())
+            .collect();
+        ids.dedup();
+        ids
+    };
+    let walks = Arc::<tokio::sync::Mutex<Walks>>::default();
+    settle_sends(owners(), Arc::clone(&walks)).await.unwrap();
+    assert_eq!(visited().len(), 150);
+
+    transport.requests.lock().unwrap().clear();
+    transport
+        .queries_lost
+        .store(1, std::sync::atomic::Ordering::Relaxed);
+    settle_sends(owners(), Arc::clone(&walks))
+        .await
+        .expect_err("the server did not answer");
+    assert_eq!(visited().len(), 1);
+    settle_sends(owners(), Arc::clone(&walks)).await.unwrap();
+    let visited = visited();
+    assert_ne!(visited[0], visited[1]);
+    assert_eq!(visited.len(), 151, "the rest, and then the first again");
+}
+
+/// A server that asks to wait, even in a step that only reports an outcome,
+/// gets no further request. A refusal of one Email does not stop the others,
+/// and an owner that cannot be asked does not speak for the account.
+#[tokio::test]
+async fn a_settling_pass_stops_when_the_server_asks_to_wait() {
+    use super::schedule_claim::settle_sends;
+    let settle = |transport: &SendTransport| {
+        settle_sends(
+            vec![send_account(transport.clone()).view().unwrap()],
+            Arc::default(),
+        )
+    };
+    for (refusal, visited) in [("rateLimit", 1), ("forbidden", 3)] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport.held_links = source_links();
+        transport.held_statuses = vec!["final"];
+        transport.stagings = vec!["email-old".into(); 3];
+        transport.write_refused = vec!["source-draft"];
+        transport.write_refusal = refusal;
+        let waits = settle(&transport).await.is_err();
+        assert_eq!(waits, visited == 1, "{refusal}");
+        assert_eq!(
+            transport.writes_to("source-draft").len(),
+            visited,
+            "{refusal}"
+        );
+        let after = transport.method_sequence();
+        assert_eq!(after.last().unwrap() == "Email/set", waits, "{refusal}");
+    }
+    let mut transport = SendTransport::new(false, false, false, false);
+    transport.email_query_error = Some("unsupportedFilter");
+    settle(&transport).await.expect("nothing to settle there");
+}
+
 #[tokio::test]
 async fn the_sweep_leaves_fresh_and_conflicting_claims_and_never_restores_a_submitted_hold() {
     let old = "$bifrost-withdrawn-0000000000000001-1";
@@ -10176,12 +10342,17 @@ async fn the_sweep_leaves_fresh_and_conflicting_claims_and_never_restores_a_subm
 
 /// The sweep removes a held Email only once a final submission names it and
 /// no pending one does, under the state of the read that verified the hold;
-/// a pending or unsubmitted held Email is left alone.
+/// a pending or unsubmitted held Email is left alone. The rows say which it
+/// is: a server can call one that waits in its queue final when it is asked
+/// for a list.
 #[tokio::test]
 async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
     for (statuses, destroyed) in [
         (vec!["final"], true),
+        (vec!["final", "final"], false),
         (vec!["final", "pending"], false),
+        (vec!["final", "queued"], false),
+        (vec!["queued"], false),
         (vec!["pending"], false),
         (vec![], false),
     ] {
@@ -10200,6 +10371,19 @@ async fn the_sweep_removes_a_held_email_only_once_its_send_went_out() {
                 serde_json::json!({"hasKeyword": super::held_send::HOLD_KEYWORD})
             );
         }
+    }
+
+    // Submitted again by another client while the rows were read, or rows
+    // that say nothing.
+    for (behind, unreadable) in [(true, false), (false, true)] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.held_message_id = Some("held@example.test");
+        transport.stagings = vec!["email-old".into()];
+        transport.held_statuses = vec!["final"];
+        transport.submitted_behind = behind;
+        transport.unreadable_rows = unreadable;
+        sweep_held(&transport, &mut 0).await;
+        assert!(transport.calls("Email/set").is_empty());
     }
 
     // An Email carrying the hold keyword that does not verify is never
@@ -10245,6 +10429,7 @@ async fn the_sweep_returns_a_hold_whose_own_carrier_was_canceled() {
             let mut transport = held_cancel_transport();
             transport.stagings = vec!["email-old".into()];
             transport.staging_sent = live;
+            transport.accepted_status = "pending";
             transport.held_statuses = if listed { vec!["canceled"] } else { vec![] };
             transport.original_ids = vec!["old-submission"];
             transport.row_statuses = Arc::new(std::sync::Mutex::new(["canceled"].into()));

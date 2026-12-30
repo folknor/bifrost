@@ -36,7 +36,7 @@
 //! read at, and nothing moved the state since. Otherwise a reschedule may
 //! already have replaced it, and the hold keeps an unknown carrier.
 
-use super::held_send::{Carrier, named_by, remove_sent};
+use super::held_send::{Carrier, Standing, remove_sent, standing};
 use super::retire::{NotRetired, Retired};
 use super::schedule_claim::{Scheduled, read};
 use super::submission::write_leg_error;
@@ -213,9 +213,10 @@ impl Accepted<'_> {
                     if !seen.has_mailboxes() {
                         return left(StagingOutcome::NotAttempted, "Email/get gave no mailboxIds");
                     }
-                    match named_by(self.owner, self.email, UndoStatus::Pending).await {
-                        Ok(false) => {}
-                        Ok(true) => return Disposed::Held,
+                    // None listed: a relay that keeps no record.
+                    match standing(self.owner, self.email).await {
+                        Ok(Standing::Final | Standing::Unlisted) => {}
+                        Ok(Standing::Waiting) => return Disposed::Held,
                         Err(error) => return left(StagingOutcome::NotAttempted, error),
                     }
                     remove_sent(self.mail, &seen, self.drafts)

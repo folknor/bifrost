@@ -184,6 +184,7 @@ impl Harness {
             writer: Mutex::new(Some(WriterHandle::new(writer_tx))),
             coverage,
             subscriber_notify: Arc::new(Notify::new()),
+            sends_changed: Arc::default(),
             scheduler,
             delivery,
             backfill_capacity: 64,

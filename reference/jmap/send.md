@@ -389,8 +389,9 @@ EmailSubmission state its create produced: that is a relay which keeps no
 record. Under any other state another client may have cancelled it and
 destroyed the record.
 
-The Email is removed only while no pending submission names it and no claim is
-on it, under `ifInState` of the read that preceded that evidence:
+The Email is removed only while no [queued](#pending-or-final) submission names
+it and no claim is on it, under `ifInState` of the read that preceded that
+evidence:
 
 | Mailboxes of the Email | Write |
 |---|---|
@@ -410,10 +411,11 @@ The receipt id is `Correlation` once the Email is gone and `Message` while it
 exists. An Email that was not removed is reported in `SendReceipt::staging`
 with `StagingAction::RemoveFromDrafts` and never fails the send. The record is
 a message id: `draft_discard` refuses the Email, and a consumer cleaning up
-takes it out of Drafts rather than deleting it. `Held` asks for no cleanup: a
-later `scheduled_sends_list` removes the Email once the send is final. The
-send doors do not sweep, because that would delay the receipt of an accepted
-send, or lose it with a dropped call.
+takes it out of Drafts rather than deleting it. `Held` asks for no cleanup: the
+[sweep](#recovery-sweep) removes the Email once the send is final, and
+bifrost-sync runs it soon after the send. The send doors do not sweep, because
+that would delay the receipt of an accepted send, or lose it with a dropped
+call.
 
 A repeated call after a finished immediate declined send never sends again: it
 answers
@@ -1040,6 +1042,29 @@ the Email until that send is cancelled. The
 nothing proves that this Email was submitted. An extra draft costs the user
 less than a lost one.
 
+## Pending or final
+
+The status a server filters `EmailSubmission/query` by need not be the one
+`EmailSubmission/get` answers. Stalwart 0.14.0 and 0.15.5 store `final` when
+they accept a message, a scheduled one included. Their query compares that,
+while their get says `pending` for as long as the message is in the queue.
+Both are right about `canceled`. So a query for pending submissions can miss a
+waiting schedule, and a query for final ones can find it. One for either of the
+two is reliable, and the rows tell them apart:
+
+| Decision | Evidence |
+|---|---|
+| Removing the Email of a declined send (`held_send::standing`) | Every pending or final submission naming it reads `final` in its row |
+| A generic move, membership change or destroy (`mail_set`) | No such submission reads `pending`; none may be unreadable |
+| Whether any live submission names an Email (draft doors, claims, rivals) | The query for either, without rows |
+
+Another client can submit the Email again while the rows are read. The first
+two decisions therefore ask the query again afterwards, and act only when it
+lists the same submissions, completely. The generic doors ask by `emailIds`
+alone on a server that answers `unsupportedFilter`, and ask about half as many
+Emails at a time when one page cannot list all submissions. A single Email
+with more pending and final submissions than one page holds is refused.
+
 ## Listing scheduled sends
 
 `scheduled_sends_list` (`pim/scheduled.rs`) walks every session account with
@@ -1053,6 +1078,13 @@ Submission, by the handle doors' owner rule. The door is unflagged (no
 - `EmailSubmission/get` follows in `maxObjectsInGet` chunks. A row read back
   `final`, `canceled` or `notFound` left the queue between the calls and is
   not listed; a row with no readable status stays.
+- A second walk, over submissions with a `sendAt` from five days ago on, finds
+  the queued ones a [stored status](#pending-or-final) hides from the first.
+  Only a row that reads `pending` adds one. Where it fails, the sends of the
+  first walk are listed and the owner is a skipped scope as well. A server that
+  answers `unsupportedFilter` to it has none. On a server that stores `final`,
+  a message its relay still retries more than five days after it was due is
+  not listed. Protection and removal do not read the listing.
 - `pending` is RFC 8621's "may be possible to cancel", so an immediate send
   still being handed off can be listed and its cancel refused; `send_at`
   tells it apart.
@@ -1061,16 +1093,39 @@ Submission, by the handle doors' owner rule. The door is unflagged (no
   `sendAt` in whole seconds.
 - An owner whose queue cannot be read is a `skipped_scopes` entry scoped
   `ErrorScope::Owner`, so an unreachable delegate never hides the user's own
-  queue nor reads as empty. Only a call where no owner could be read is
+  queue nor reads as empty. It can stand beside sends of the same owner, when
+  more may be queued. Only a call where no owner could be read is
   `Err`, and a session with no Submission account refuses
   `Unsupported(SubmissionUnavailable)`.
 
 ### Recovery sweep
 
-Each readable owner is then swept best effort; sweep failures never reach the
-listing. Each call visits one window of 64 held Emails and one of 64 claimed
-filed ones, and keeps an in-memory position in each per owner, advancing over unresolved rows and wrapping at the end;
-concurrent changes can shift rows across a window.
+`Account::settle_sends` sweeps the held Emails and the claimed filed ones of
+every owner. bifrost-sync calls it soon after attach and after each send,
+cancel or reschedule, and on a timer
+([Settling accepted sends](../sync/lifecycle.md#settling-accepted-sends)): an
+Outlook user expects a sent message to leave Drafts without opening the
+outbox. A push would not do, since Stalwart works out that a message left its
+queue only when asked. No owner with Submission is `Ok`, because the session
+can gain one.
+
+- A pass visits as many Emails of each walk as there are when it starts,
+  wrapping at the end. Concurrent changes can shift rows past it until the next
+  pass.
+- Positions are kept per owner and walk for the life of the connection and
+  moved before the work on an Email starts, so a pass that is dropped is
+  followed by the rest and not by the same Emails. The next pass starts with
+  the walk after the one that was cut short.
+- A transport, server or authentication failure ends the walk it hits and is
+  returned. One that asks to wait ends the pass, also when the step it hit
+  reports only an outcome such as `Unconfirmed` (`schedule_claim::Lost`). A
+  refusal about one Email is skipped, and so is an owner whose server cannot
+  run the query.
+
+`scheduled_sends_list` sweeps too, for a consumer without the engine: one
+window of 64 Emails of each walk of each readable owner, never waiting for a
+pass that is running, and none after the server asked to wait. Its failures
+never reach the listing.
 
 | Email state | Sweep action |
 |---|---|
@@ -1078,7 +1133,7 @@ concurrent changes can shift rows across a window.
 | Cancelling claim, or a withdrawing one older than an hour (client clock), whose submission is found by its hint in the complete list of those naming the Email | Finished when canceled, released when final |
 | Dispatching claim beside a pending or final submission | Released |
 | Unclaimed verified hold whose [carrier](#held-schedules) is canceled, and no pending or final submission | Claimed as withdrawn, then finished. For `first`, any canceled submission naming the Email is the carrier |
-| Unclaimed verified hold without `$draft`, a final submission and no pending one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released. The draft behind it is retired first, and when it cannot be the hold stays |
+| Unclaimed verified hold without `$draft`, a final submission and no [queued](#pending-or-final) one | Destroyed under the exact Email state (final read first) when Drafts alone contains it, else taken out of Drafts and released. The draft behind it is retired first, and when it cannot be the hold stays |
 | Any other claim, or conflicting markers | Left |
 | Unclaimed hold with an unknown carrier, or whose carrier the server no longer lists | Left in Drafts for [the user](#abandoning-a-claim). After a reschedule whose replacement went out and was purged, that is what remains |
 | Sent Email whose final submission was purged first, or still pending | Left |
@@ -1088,7 +1143,11 @@ can purge evidence of a dispatched submission, so the sweep cannot assume
 absence in the cases it leaves. A non-bifrost client submitting between the
 last submission read and the guarded Email write is outside the fence, since
 JMAP has no guard spanning both types. Automatic recovery depends on the
-server retaining the canceled submission until it can be observed. The
+server retaining the final or canceled submission until it can be observed.
+Stalwart 0.15.5 by default purges one three days after its send time, and
+0.16.27 no longer lists it. An app that is not running between the send and
+then leaves the Email in Drafts for [the user](#abandoning-a-claim), since
+nothing says any more whether it went out. The
 `SendRequest::scheduled` contract in bifrost-types states this for JMAP.
 
 ## Reserved keywords

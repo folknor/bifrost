@@ -1133,6 +1133,7 @@ impl SyncEngine {
             writer: std::sync::Mutex::new(Some(writer.clone())),
             coverage: Arc::clone(&pending_coverage),
             subscriber_notify: Arc::clone(&subscriber_notify),
+            sends_changed: Arc::default(),
             scheduler: self.scheduler.clone(),
             delivery: Arc::clone(&delivery),
             backfill_capacity: self.config.backfill.lane_capacity,
@@ -1254,6 +1255,16 @@ impl SyncEngine {
                 &account_span,
                 crate::engine::context::WorkerRole::Rebaseline,
                 super::rebaseline::run(rebaseline_ctx),
+            )),
+        );
+
+        let settlement_ctx = Arc::clone(&ctx);
+        spawn(
+            crate::engine::context::WorkerRole::SendSettlement,
+            tokio::spawn(crate::telemetry::worker(
+                &account_span,
+                crate::engine::context::WorkerRole::SendSettlement,
+                super::settlement::run_send_settlement(settlement_ctx),
             )),
         );
 

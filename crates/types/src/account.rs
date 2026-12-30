@@ -1516,6 +1516,30 @@ pub trait Account: Send + Sync {
         Box::pin(async move { Err(error) })
     }
 
+    /// Settle what accepted sends left on the server, where the provider
+    /// could not do that at acceptance. On JMAP that is the message of a send
+    /// that declined its Sent copy: it stays in Drafts until the send is
+    /// final and is then removed, and one whose send another client cancelled
+    /// comes back as a draft. A cancel or reschedule that was cut short is
+    /// finished too.
+    ///
+    /// bifrost-sync calls it on its own: soon after attach and after every
+    /// send, and on a timer. A consumer without the engine calls it the same
+    /// way. `Ok` says that a pass ended, not that nothing is left: a message
+    /// may still be queued. The implementation must allow its future to be
+    /// dropped at any point, and must then go on where it was instead of
+    /// starting over. Errors are advice for the pace of the next call, and a
+    /// server that asks to wait must end the pass. The default is
+    /// `Unsupported(ScheduledSendsList)`, for a provider that leaves nothing.
+    /// It speaks for the whole account and stops the timer, so one mailbox
+    /// that cannot be settled is no reason for it.
+    #[admission(ScheduledSendsList)]
+    fn settle_sends(&self) -> AccountFuture<Result<(), AccountError>> {
+        let error =
+            AccountError::unsupported(AccountOperation::ScheduledSendsList, self.protocol());
+        Box::pin(async move { Err(error) })
+    }
+
     // ------------------------------------------------------------
     // Search primitives (S1-W1)
     // ------------------------------------------------------------

@@ -405,9 +405,12 @@ pub struct SendRequest {
     /// the message on the server, held in Drafts as a non-draft, until the
     /// send resolves, so the schedule can be cancelled and rescheduled like
     /// any other. A cancel returns it to Drafts as an editable draft; once
-    /// the send is seen to have gone out (`scheduled_sends_list` checks), it
+    /// the send is seen to have gone out (`settle_sends` checks), it
     /// is removed, so no Sent copy remains; one also filed in another
-    /// mailbox leaves Drafts and stays there. A schedule whose message another
+    /// mailbox leaves Drafts and stays there. That takes a server that still
+    /// says what became of the send. If it has dropped that record by the time
+    /// anyone asks, the message stays held until the user takes it back
+    /// (`abandon_scheduled_send_claim`). A schedule whose message another
     /// client removed is still cancellable but not reschedulable
     /// (`Unsupported(RescheduleSend)`).
     ///
@@ -1107,10 +1110,12 @@ pub enum StagingOutcome {
     Deferred,
     /// It was not tried on purpose. The message was accepted, but the server
     /// has not reported it sent, so a cancel may still stop it and give the
-    /// Email back. Leave it in place: `Account::scheduled_sends_list` lists
-    /// the send while it is pending, and in passing removes the Email once it
-    /// went out, or returns it to Drafts once it was cancelled. A server may report a send as pending long after it can
-    /// no longer be stopped.
+    /// Email back. Leave it in place: `Account::settle_sends`, which
+    /// bifrost-sync runs on its own, removes the Email once the message went
+    /// out, or returns it to Drafts once it was cancelled.
+    /// `Account::scheduled_sends_list` lists the send while it is pending. A
+    /// server may report a send as pending long after it can no longer be
+    /// stopped.
     Held,
 }
 

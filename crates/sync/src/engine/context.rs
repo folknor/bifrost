@@ -113,6 +113,8 @@ pub(crate) struct AccountSlot {
     /// `changes_tx`. Lets deferred-inventory workers park on `notified`
     /// instead of hot-polling `receiver_count`.
     pub subscriber_notify: Arc<Notify>,
+    /// Asks the settlement worker for a pass soon.
+    pub sends_changed: Arc<Notify>,
     /// Per-account reopen queue, carrying the public workers' requests and
     /// the engine's parked obligations in one FIFO. The bulk-mutation
     /// campaign routes `EngineDirective::*` raised mid-stream through here
@@ -181,6 +183,8 @@ pub(crate) enum WorkerRole {
     ClockAdvisory,
     /// Retries the teardown of orphaned push subscriptions on a timer.
     OrphanTeardownRetrier,
+    /// Settles what accepted sends left on the server.
+    SendSettlement,
     /// Runs rebaseline repair attempts and re-evaluates the account demand.
     Rebaseline,
 }

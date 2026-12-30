@@ -1384,10 +1384,12 @@ mod tests {
         serde_json::json!({
             "sessionState": "session-1",
             "methodResponses": [
-                ["EmailSubmission/query", {
+                if total == usize::MAX {
+                    serde_json::json!(["error", {"type": "unsupportedFilter"}, "s0"])
+                } else { serde_json::json!(["EmailSubmission/query", {
                     "accountId": "primary", "queryState": "queue", "canCalculateChanges": false,
                     "position": 0, "ids": ids, "total": total,
-                }, "s0"],
+                }, "s0"]) },
                 ["EmailSubmission/get", {
                     "accountId": "primary", "state": "submission-state",
                     "list": list, "notFound": not_found,
@@ -1421,8 +1423,19 @@ mod tests {
                 }),
             )
         };
-        let pending = json!([{"id": "submission", "emailId": "held"}]);
+        // Stored as final by the server and still in its queue: the row says.
+        let pending = json!([{"id": "submission", "emailId": "held", "undoStatus": "pending"}]);
         let empty = || submission_lookup_reply(0, json!([]), false);
+        // The same submissions are all there are once the rows were read.
+        let closing = |ids: Value| {
+            reply(
+                "EmailSubmission/query",
+                json!({
+                    "accountId": "primary", "queryState": "queue", "canCalculateChanges": false,
+                    "position": 0, "total": ids.as_array().unwrap().len(), "ids": ids,
+                }),
+            )
+        };
         let flags = matches!(kind, MutationKind::Flags(_));
         let mut replies = vec![get("initial")];
         if conflict {
@@ -1441,7 +1454,10 @@ mod tests {
                 empty(),
             ]);
         } else if !flags {
-            replies.push(submission_lookup_reply(1, pending, false));
+            replies.extend([
+                submission_lookup_reply(1, pending, false),
+                closing(json!(["submission"])),
+            ]);
         }
         if !vanished {
             replies.push(reply("Email/set", json!({
@@ -1492,7 +1508,10 @@ mod tests {
             assert_eq!(
                 calls[0][1]["filter"],
                 json!({"operator": "AND", "conditions": [
-                    {"emailIds": ["held", "sibling"]}, {"undoStatus": "pending"}
+                    {"emailIds": ["held", "sibling"]},
+                    {"operator": "OR", "conditions": [
+                        {"undoStatus": "pending"}, {"undoStatus": "final"}
+                    ]}
                 ]})
             );
             assert_eq!(calls[0][1]["limit"], 256);
@@ -1504,12 +1523,12 @@ mod tests {
                     "resultOf": calls[0][2], "name": "EmailSubmission/query", "path": "/ids",
                 })
             );
-            assert_eq!(calls[1][1]["properties"], json!(["emailId"]));
+            assert_eq!(calls[1][1]["properties"], json!(["emailId", "undoStatus"]));
         }
         if overflow {
             for (request, id) in requests[2..4].iter().zip(["held", "sibling"]) {
                 let query = &request["methodCalls"][0][1];
-                assert_eq!(query["limit"], 1);
+                assert_eq!(query["limit"], 256);
                 assert_eq!(query["filter"]["conditions"][0]["emailIds"], json!([id]));
             }
         }
@@ -1637,6 +1656,81 @@ mod tests {
     #[tokio::test]
     async fn filed_schedule_overflow_falls_back_by_email() {
         filed_schedule_case(MutationKind::Destroy, false, true, false).await;
+    }
+
+    /// An Email whose submission went out can be destroyed, unless another one
+    /// turned up while the row was read, or the row does not say. A server
+    /// that cannot filter by status is asked for every submission instead.
+    #[tokio::test]
+    async fn a_sent_message_is_destroyed_only_on_the_word_of_its_rows() {
+        use bifrost_net::test_support::canned_owned;
+        use serde_json::{Value, json};
+        let reply = |name: &str, args: Value| {
+            json!({"sessionState": "session-1", "methodResponses": [[name, args, "s0"]]})
+                .to_string()
+        };
+        let row = |status: &str| {
+            submission_lookup_reply(
+                1,
+                json!([{"id": "submission", "emailId": "sent", "undoStatus": status}]),
+                false,
+            )
+        };
+        let closing = |ids: Value| {
+            reply(
+                "EmailSubmission/query",
+                json!({"accountId": "primary", "queryState": "q", "canCalculateChanges": false,
+                       "position": 0, "total": ids.as_array().unwrap().len(), "ids": ids}),
+            )
+        };
+        let settled = || closing(json!(["submission"]));
+        let grown = || closing(json!(["submission", "another"]));
+        for (lookups, destroyed) in [
+            (vec![row("final"), settled()], true),
+            (vec![row("canceled"), settled()], true),
+            (vec![row("final"), grown(), row("final"), settled()], true),
+            (vec![row("final"), grown(), row("final"), grown()], false),
+            (vec![row("someday")], false),
+            (
+                vec![
+                    submission_lookup_reply(usize::MAX, json!([]), false),
+                    row("final"),
+                    settled(),
+                ],
+                true,
+            ),
+        ] {
+            let mut replies = vec![reply(
+                "Email/get",
+                json!({"accountId": "primary", "state": "initial",
+                       "list": [{"id": "sent", "keywords": {}}]}),
+            )];
+            replies.extend(lookups);
+            if destroyed {
+                replies.push(reply(
+                    "Email/set",
+                    json!({"accountId": "primary", "oldState": "initial", "newState": "next",
+                           "destroyed": ["sent"]}),
+                ));
+            }
+            let (transport, script) = replay_transport(
+                replies
+                    .iter()
+                    .map(|body| canned_owned(http::StatusCode::OK, body.clone()))
+                    .collect(),
+            );
+            let (mail, _) = mutation_accounts_with_submission(transport, true);
+            let outcome = apply_batch(&mail, &MutationKind::Destroy, vec![ObjectId(pq("sent"))])
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(outcome.items[..], [ItemOutcome::Succeeded(_)]),
+                destroyed,
+                "{:?}",
+                outcome.items
+            );
+            assert_eq!(script.requests().len(), replies.len());
+        }
     }
 
     #[tokio::test]

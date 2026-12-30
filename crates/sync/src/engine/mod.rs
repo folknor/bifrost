@@ -133,6 +133,7 @@ mod passthrough;
 mod reattach;
 mod rebaseline;
 mod recovery;
+mod settlement;
 pub(crate) mod supervisor;
 mod teardown;
 pub mod writer;

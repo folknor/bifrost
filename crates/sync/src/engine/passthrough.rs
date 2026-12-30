@@ -88,6 +88,20 @@ impl SyncEngine {
         call_on_slot(&slot, operation_name, call).await
     }
 
+    /// [`Self::direct_call`] for a door that sends a message, or changes a
+    /// send already queued: what it leaves on the server is settled soon after
+    /// it ends, even if the caller drops it.
+    async fn sending_call<T>(
+        &self,
+        account_id: &AccountId,
+        operation_name: &'static str,
+        call: impl FnOnce(Arc<crate::types::Incarnation>) -> AccountFuture<Result<T, AccountError>>,
+    ) -> Result<T, Error> {
+        let slot = self.slot(account_id)?;
+        let _settle = slot.sends_changed();
+        call_on_slot(&slot, operation_name, call).await
+    }
+
     /// A forwarded call that answers with a [`bifrost_types::Page`]: run it
     /// like [`Self::direct_call`] and announce a non-exhaustive page on the
     /// change stream of the attachment that SERVED the call.
@@ -868,7 +882,7 @@ impl SyncEngine {
         account_id: &AccountId,
         request: bifrost_types::SendRequest,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, "send_message", |account| {
+        self.sending_call(account_id, "send_message", |account| {
             account.send_message(request)
         })
         .await
@@ -882,7 +896,7 @@ impl SyncEngine {
         raw: bytes::Bytes,
         save_to_sent: Option<bool>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, "send_raw_message", |account| {
+        self.sending_call(account_id, "send_raw_message", |account| {
             account.send_raw_message(raw, save_to_sent)
         })
         .await
@@ -937,7 +951,7 @@ impl SyncEngine {
         scheduled: Option<std::time::SystemTime>,
         origination_date: Option<std::time::SystemTime>,
     ) -> Result<bifrost_types::SendReceipt, Error> {
-        self.direct_call(account_id, "draft_send", |account| {
+        self.sending_call(account_id, "draft_send", |account| {
             account.draft_send(draft, save_to_sent, scheduled, origination_date)
         })
         .await
@@ -951,7 +965,7 @@ impl SyncEngine {
         account_id: &AccountId,
         handle: bifrost_types::ScheduledSendHandle,
     ) -> Result<bifrost_types::CancelSendReceipt, Error> {
-        self.direct_call(account_id, "cancel_scheduled_send", |account| {
+        self.sending_call(account_id, "cancel_scheduled_send", |account| {
             account.cancel_scheduled_send(handle)
         })
         .await
@@ -979,7 +993,7 @@ impl SyncEngine {
         handle: bifrost_types::ScheduledSendHandle,
         scheduled: std::time::SystemTime,
     ) -> Result<bifrost_types::ScheduledSendHandle, Error> {
-        self.direct_call(account_id, "reschedule_send", |account| {
+        self.sending_call(account_id, "reschedule_send", |account| {
             account.reschedule_send(handle, scheduled)
         })
         .await

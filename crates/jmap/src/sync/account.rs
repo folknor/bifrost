@@ -89,7 +89,7 @@ pub(crate) struct JmapAccount {
     // Mailbox observations are not mutation guards. Only the lifecycle walk
     // owns sidebar progress; a local write must never fast-forward it.
     pub(crate) lifecycle_topology: Arc<Mutex<discover::LifecycleTopology>>,
-    held_sweep_positions: Arc<Mutex<HashMap<String, u64>>>,
+    schedule_walks: Arc<Mutex<pim::schedule_claim::Walks>>,
     /// The states open probed for each seeded scope, each spendable once as
     /// that scope's fresh establishment (see [`OpenSeeds`]).
     open_seeds: Arc<OpenSeeds>,
@@ -200,7 +200,7 @@ impl JmapAccount {
             bulk_gate: Arc::default(),
             close_completion: Arc::new(std::sync::OnceLock::new()),
             lifecycle_topology: Arc::new(Mutex::new(lifecycle_topology)),
-            held_sweep_positions: Arc::default(),
+            schedule_walks: Arc::default(),
             open_seeds: Arc::new(OpenSeeds::none()),
         }
     }
@@ -1561,10 +1561,15 @@ impl Account for JmapAccount {
         // Every owner a handle could route to, by the same rule: a send
         // queued from a shared account's draft, or under a primary that has
         // since changed, is listed with the handle that reaches it.
-        pim::scheduled_sends_list(
+        pim::scheduled_sends_list(self.submission_owners(), Arc::clone(&self.schedule_walks))
+    }
+
+    fn settle_sends(&self) -> AccountFuture<Result<(), AccountError>> {
+        // No owner now is nothing to settle now: the session can gain one.
+        Box::pin(pim::schedule_claim::settle_sends(
             self.submission_owners(),
-            Arc::clone(&self.held_sweep_positions),
-        )
+            Arc::clone(&self.schedule_walks),
+        ))
     }
 
     fn search(
