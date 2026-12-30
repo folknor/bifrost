@@ -923,3 +923,21 @@ back. The draft is left because "nothing proves that this Email was submitted"
 (`reference/jmap/send.md`, "Abandoning a claim"). The accepted marker does prove
 that now, so where it is present and `source_of` proves the draft, the door could
 retire the draft first, as a cancel does.
+
+## BUG-1297 - A claimed bifrost 0.2 staging Email copied to another account blocks the draft with the same id
+
+**Reported by:** the work on what a JMAP staging Email identifies (scout
+lateral). Read from code.
+
+A staging Email of bifrost 0.2 states no check of its draft. When it also has a
+claim keyword and no submission here names it, `judge`
+(`crates/jmap/src/sync/pim/staged_send.rs`) answers `Unsettled` without comparing
+the two messages, and `draft_send`, `draft_update` and `draft_discard` of a draft
+with that id answer a retryable conflict that no retry clears. An Email that states a check is
+compared before its claim is looked at, so it does not do this. Nothing is lost,
+and the draft can still be read. The whole-message comparison `judge` already
+makes for its other cases without a check would close it.
+
+It takes a schedule of bifrost 0.2 whose cancel or reschedule was interrupted, a
+copy or a move of that Email to another account or server with its keywords, and
+a draft there with the id of the old one.
