@@ -606,8 +606,8 @@ a reattach.
 Scheduled-send cancellation forwards the provider's `CancelSendReceipt`
 unchanged. A confirmed withdrawal can reach the caller with restoration
 unconfirmed, so the caller can report that the send stopped while the draft
-is still being reconciled. `abandon_scheduled_send_claim` forwards a
-user-authorized release of an unresolved provider claim.
+is still being reconciled. `abandon_scheduled_send_claim` forwards the user's
+decision to take a message back from a send the provider lost track of.
 
 ### Attachment teardown ownership
 

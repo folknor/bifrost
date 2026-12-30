@@ -2,6 +2,7 @@
 
 mod body;
 mod containers;
+mod declined;
 mod draft_edit;
 mod draft_update;
 mod drafts;

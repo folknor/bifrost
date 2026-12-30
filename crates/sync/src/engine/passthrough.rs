@@ -963,7 +963,7 @@ impl SyncEngine {
         &self,
         account_id: &AccountId,
         message: bifrost_types::ObjectId,
-    ) -> Result<bool, Error> {
+    ) -> Result<bifrost_types::AbandonedClaim, Error> {
         self.direct_call(account_id, "abandon_scheduled_send_claim", |account| {
             account.abandon_scheduled_send_claim(message)
         })

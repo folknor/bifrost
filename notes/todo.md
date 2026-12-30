@@ -337,6 +337,12 @@ Narrow edge cases, audits with no known defect, and design work.
   run together, both opening "The digest a `contact_search` page cursor is bound
   to". The first omits the candidate plan; merge them.
 
+- **Stale doc on `SendRequest::origination_date`.** It says that JMAP
+  `draft_send` "cannot restamp a stored draft and leaves its Date as stored"
+  (`crates/types/src/compose.rs`). It sends a restamped copy, except for a
+  DKIM-signed draft or one whose schedule cannot name it, as
+  `Account::draft_send` documents.
+
 - **Stale citation in the CardDAV reference.** `reference/carddav.md` "Contact
   doors" names `partition_hydrated_vcards` as what sends an unreadable card to
   `failed_ids`. That function is test-only; the listing goes through dav-core's

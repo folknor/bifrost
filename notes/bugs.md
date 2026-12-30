@@ -717,3 +717,171 @@ that answered, since a tag belongs to that resource. The CalDAV update reads
 through `get` and writes to the requested URL under that tag. A redirected PUT
 follows too, so harm takes a server that redirects the GET of an item and not
 its PUT; none is known.
+
+## BUG-1276 - A JMAP reschedule can cancel a resend it then refuses to replace
+
+**Reported by:** the JMAP filed and held sends work (spar finding). Read from
+code.
+
+`reschedule_send` (`crates/jmap/src/sync/pim/submission.rs`) looks for another
+pending or final submission of the same Email only after its cancel. When
+another client schedules an already sent Email to go out again, the final
+submission of the first send is there from the start. The reschedule then
+cancels the resend and refuses the replacement as a rival. `finish` leaves the
+message in Sent, no longer scheduled, and the error reads as if another send
+carries it. Checking before the cancel would keep the schedule; not counting a
+final submission older than it would let it move. It takes a client that resends
+a sent Email on a schedule, which bifrost does not do, and a server that keeps
+final submissions.
+
+## BUG-1277 - A staging link copied from another JMAP account can delete an unrelated draft
+
+**Reported by:** the JMAP filed and held sends work (spar finding). Read from
+code.
+
+`$bifrost-sent-for-<sha256 of the draft id>` does not say which account it was
+made in (`staging_keyword` in `crates/jmap/src/sync/pim/staged_send.rs`), ids
+may coincide between accounts (RFC 8620 section 1.2), and a copied Email keeps
+its keywords. If a client copies account A's staging Email of draft `D` into
+account B and it is submitted there, `draft_send` of B's own draft `D` takes the
+copy for its earlier send, retires the draft unsent and reports success.
+`draft_update` and `draft_discard` read the same link. Hashing the account id
+into the keyword closes it, with the old form still looked up for existing
+Emails. It takes a server with small per-account ids, such an Email copied
+between accounts and sent again there, and the same draft id in both.
+
+## BUG-1278 - A repeated JMAP `draft_send` can report a scheduled message as sent, or the reverse
+
+**Reported by:** the JMAP filed and held sends work (spar finding). Read from
+code.
+
+`complete_staged_send` (`crates/jmap/src/sync/pim/submission.rs`) finishes an
+earlier send of the draft. It asks the submission whether it still waits for
+its time only when the payload declined its Sent copy. Otherwise it answers scheduled or sent by the
+arguments of the new call, although its doc says that is never done. Sending a
+draft at once while its earlier schedule is pending gives a message receipt for
+something still queued, and the reverse gives a schedule handle for a message
+already sent. Nothing goes out twice. It takes a restamped send whose draft was
+not removed, and a second call in the other mode.
+
+## BUG-1280 - IMAP moves, copies and deletes ignore the markers of a JMAP schedule
+
+**Reported by:** the IMAP marker work (scout and lateral). Read from code.
+
+The JMAP doors refuse to move or destroy a held or claimed Email, and IMAP
+`draft_discard` refuses it too. IMAP `bulk_move`, `bulk_destroy`,
+`add_to_container`, `remove_from_container`, `move_thread` and `delete_thread`
+(`crates/imap/src/account/mutate.rs`, `mail_actions.rs`) check no `$bifrost-`
+marker:
+
+- **Delete.** The message leaves the folder and still goes out, since deleting
+  it does not cancel its submission. A later cancel has nothing to give back.
+- **Move.** A held message taken out of Drafts no longer verifies, because its
+  digest names that mailbox. A cancel then leaves it held, no sweep visits it,
+  and the JMAP doors refuse it.
+- **Copy.** `UID COPY` keeps the flags, so the copy has a hold or sent marker
+  that is about the other message. Draft doors refuse it for good, and no flag
+  write can clear the marker. The comment at `created_digest`
+  (`crates/jmap/src/sync/pim/held_send.rs`) asks to be revisited if a client
+  copies such keywords.
+
+It takes one mailbox open as a JMAP and an IMAP account and a scheduled send.
+
+## BUG-1281 - A refused folder open leaves later targets of an IMAP bulk call unanswered
+
+**Reported by:** the IMAP marker work (spar finding). Read from code.
+
+`flush_mutation_groups` (`crates/imap/src/account/mutate.rs`) takes the whole
+window. When a personal folder cannot be opened for an authentication or
+authorization error, it answers that folder's targets, sends `Terminated` and
+returns. Targets of the later folders, and of later retained generations of the
+same folder, get no outcome, and neither does a guarded repeat of a message that
+triggered the flush in `produce_mutations`. The `bulk_set_flags` contract
+promises every pulled item one. `bifrost-sync` counts them as unanswered and
+reads them back, so the user sees unconfirmed changes that were never sent. They
+are known to be unsent and could be answered so. It takes a bulk write over
+several folders of which the server refuses to open one.
+
+## BUG-1282 - An IMAP STORE answered NO with MODIFIED is read as if nothing was written
+
+**Reported by:** the IMAP marker work (spar finding). Read from code and RFC
+7162.
+
+`mutation_verdict` (`crates/imap/src/account/mutate.rs`) fails every UID outside
+the MODIFIED set of a tagged NO, and its comment says the whole STORE was
+rejected. RFC 7162 section 3.1.3 has an example where the server changed some
+messages, refused one and ended with NO because others no longer exist. The
+changed ones are then reported failed. A two-sided patch never sends their
+remove half and records no partial commit, and a delete leaves them marked
+`\Deleted`. It takes a CONDSTORE server that answers a guarded `UID STORE` this
+way when a UID was expunged; most ignore such a UID.
+
+## BUG-1283 - An IMAP flag patch can add and remove the same flag
+
+**Reported by:** the IMAP marker work (spar finding). Read from code.
+
+`FlagOp::validate` (`crates/types/src/mutation.rs`) compares names as given,
+before IMAP turns `$seen`, `$answered` and `$flagged` into `\Seen`, `\Answered`
+and `\Flagged`. A patch that adds `$seen` and removes `\Seen` passes, goes out
+as `+FLAGS (\Seen)` then `-FLAGS (\Seen)`, and reports success with the message
+unread. `imap_flag_target` already calls such a patch undecidable. `admit`
+(`crates/imap/src/account/mutate/flag_plan.rs`) could refuse it. It takes a
+caller that mixes both spellings in one patch.
+
+## BUG-1284 - The IMAP flag judge cannot confirm two replacements the write performs
+
+**Reported by:** the IMAP marker work (lateral). Read from code.
+
+`imap_flag_target` (`crates/imap/src/account/inventory.rs`) decides after a
+write of unknown outcome whether the flags are as asked. A `Set` naming
+`\Recent` is `Indeterminate`, although the write accepts it and drops that flag,
+and `FlagsOnly` shows `\recent`, so a client that writes back what it read names
+it. On a mailbox without MODSEQs a flag no STORE can spell, such as a server's
+own `\` extension, stays on the message, and the judge then finds the `Set`
+unsatisfied. The cost is a repeated write or a change reported unconfirmed.
+`reference/imap/mail.md` "Reassertion and the flag judge" states the `\Recent`
+answer.
+
+## BUG-1285 - CardDAV takes a display name sent with CRLF for a rename
+
+**Reported by:** the blank CardDAV name work (spar finding). Read from code.
+
+`vcard_from_patch` (`crates/carddav/src/vcard.rs`) compares the patched name
+with the shown one as text. A read gives LF for a line break, so a form that
+sends CRLF renames a contact the user did not rename: translated FN lines and
+the sort keys go. Repeating the update can write again, since FN moves behind
+the other lines it wrote. `edit_note` (`vcard/note.rs`) already compares line
+breaks as LF. It takes a contact with a line break in its display name.
+
+## BUG-1286 - A blank part of a structured name shows as extra spaces
+
+**Reported by:** the blank CardDAV name work (scout and spar finding). Read from
+code.
+
+`join` (`crates/types/src/contact/name.rs`), behind `compose` for CardDAV, JMAP
+and Google, skips empty parts but not parts of only spaces. `N:Doe;Jane; ;;`
+without an FN shows "Jane", three spaces, "Doe", and the CardDAV contact search
+compares literally, so "Jane Doe" does not find the contact by name. The rename
+rule uses the same join, so the fix belongs there. It takes a server or client
+that writes such a part and no display name.
+
+## BUG-1287 - CardDAV shows text fields of only spaces, and a blank note hides a real one
+
+**Reported by:** the blank CardDAV name work (scout and lateral). Read from code.
+
+NOTE, EMAIL, TEL, TITLE, ORG and the ADR parts are tested for empty only
+(`crates/carddav/src/vcard.rs`, `vcard/entries.rs`, `vcard/jobs.rs`,
+`vcard/note.rs`), while a name of only spaces counts as none. A blank NOTE after
+a real one is the note shown, and a blank email or phone is an empty row. An
+edit touches the shown note alone, so the hidden one is not lost. It takes a
+server or client that writes such a line.
+
+## BUG-1288 - Graph writes a contact name of only spaces instead of clearing it
+
+**Reported by:** the blank CardDAV name work (scout lateral). Read from code.
+
+`ContactPatch::display_name` promises that a blank name clears the name, and
+CardDAV, JMAP and Google do that. `graph_contact_from_patch` and the create
+builder (`crates/graph/src/account/contacts.rs`) send the spaces as given, and
+the reader shows them back; the EWS public folder reader filters them. What
+Exchange makes of such a name was not checked. It takes a form that sends one.

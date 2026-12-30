@@ -18,23 +18,21 @@
 //! the user put there, with its stored Date. It does inherit the draft's own
 //! keywords, as the guarded import found them ([`import_keywords`]).
 //!
-//! An immediate send that declined its Sent copy marks the staging Email with
-//! [`DECLINED_KEYWORD`] on acceptance. That moves the Email state, as the
-//! Sent move does for a filed send, so a door that read the staging Email
-//! before the acceptance loses its guard; and it records what the send asked
-//! for, so a later call completes it by that and never by its own argument.
-//! The staging Email is removed only after the draft was retired: until then
-//! it is the only proof the message went out. A scheduled declined send
-//! imports the staging Email held (`held_send`). When it inherits keywords of
-//! the draft, [`DECLINED_KEYWORD`] is imported and acceptance takes it off
-//! (the hold already says the copy was declined): the Email state moves as
-//! before, even on a server that limits the keywords of an Email. With none
-//! inherited the import asks for no more keywords than the send needs, and
-//! acceptance adds the marker.
+//! A send that declined its Sent copy imports the staging Email held
+//! (`held_send`). The hold records what the send asked for, so a later call
+//! completes it by that and never by its own argument, and it is removed only
+//! once the send is final and the draft was retired: until then it is the
+//! only proof the message went out. Acceptance flips [`DECLINED_KEYWORD`] on
+//! it. That moves the Email state, as the Sent move does for a filed send, so
+//! a door that read the staging Email before the acceptance loses its guard.
+//! When the import inherits keywords of the draft the marker is imported and
+//! acceptance takes it off, so it works even on a server that limits the
+//! keywords of an Email. With none inherited the import asks for no more
+//! keywords than the send needs, and acceptance adds the marker.
 //!
-//! A schedule can stand beside a draft whose retirement failed. So the
-//! staging Email of a scheduled send also names its draft
-//! ([`source_keyword`]), and the doors that return such a payload to Drafts,
+//! A queued send can stand beside a draft whose retirement failed. So a
+//! staging Email a cancel may return to Drafts, a scheduled or a held one,
+//! also names its draft ([`source_keyword`]), and the doors that return such a payload to Drafts,
 //! or remove a sent one, retire the draft first ([`settle_source`]). The
 //! linkage keyword cannot serve: it is one-way, and hashing the ids of the
 //! account's drafts misses a draft another device moved away and unflagged,
@@ -62,6 +60,15 @@
 //!   door destroys it, nor one a cancelled schedule returned as a draft. One
 //!   under a reschedule or cancel claim refuses the door: the draft must not
 //!   go out, or its payload disappear, while that claim is being settled.
+//! - **A withdrawn payload and its draft are one message.** A held staging
+//!   Email whose send was cancelled without a claim waits for the queue sweep
+//!   to return it. If the draft is still there and the user sends, edits or
+//!   discards it first, the payload must go before: every draft door removes
+//!   it, or refuses. Otherwise the sweep would later offer a message that
+//!   meanwhile went out, was changed or was thrown away.
+//! - **A payload is removed only while its draft is a live draft**, both read
+//!   at the state the removal is guarded by. The draft is retired only while
+//!   its payload stands (`retire`), so the two cannot both disappear.
 //! - **Every door reconciles linked staging Emails.** `draft_send` reads them
 //!   before the draft itself: a pending or final submission naming one means
 //!   the message already went out (or is scheduled), and the call completes
@@ -70,9 +77,10 @@
 //!   died before recording it, finish on the outbox's next replay.
 //!   `draft_update` refuses a draft with a submitted staging Email;
 //!   `draft_discard` treats the draft as the leftover of a real send and
-//!   removes it. Both remove unsubmitted staging Emails first. That moves the
-//!   Email state they read the draft at, so their own guarded write fails and
-//!   their checks run again; an import their lookup missed does the same.
+//!   removes it. Both remove unsubmitted staging Emails first, once their
+//!   request can no longer be running. That moves the Email state they read
+//!   the draft at, so their own guarded write fails and their checks run
+//!   again; an import their lookup missed does the same.
 //! - All `draft_send` paths serialize on EmailSubmission state, as the direct
 //!   path always has: whoever submits first moves it, and the loser's re-read
 //!   finds the winner's submission on the draft or on a linked staging Email.
@@ -87,15 +95,14 @@
 //! `discard_created_send_email` documents for every send cleanup.
 
 use super::draft_update::{email_submitted, message_scope};
-use super::submission::{SendCleanup, discard_created_send_email};
 use super::{MailAccount, SubmissionAccount, to_acct_err};
 use crate::core::id::ObjectState;
 use crate::email::keyword::Keyword;
-use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, Property};
+use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
 use crate::mailbox::MailboxId;
-use bifrost_types::{
-    AccountError, AccountOperation, CompensationOutcome, FolderRole, UnsupportedReason,
-};
+use crate::sync::error::is_state_mismatch;
+use crate::sync::mail_set::{Guard, execute};
+use bifrost_types::{AccountError, AccountOperation, FolderRole, UnsupportedReason};
 
 /// The prefix of a draft's linkage keyword. Its suffix is the lowercase hex
 /// SHA-256 of the draft's native id: RFC 8621 keywords are case-insensitive
@@ -104,13 +111,13 @@ use bifrost_types::{
 const STAGING_KEYWORD_PREFIX: &str = "$bifrost-sent-for-";
 
 /// The prefix of the keyword naming the draft the staging Email of a scheduled
-/// send replaced: 16 hex digits binding the account, then the lowercase hex of
+/// or held send replaced: 16 hex digits binding the account, then the lowercase hex of
 /// the draft's native id, which survives the case folding of keywords and can
 /// be decoded again.
 const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
 
-/// Set on a staging Email whose caller declined a Sent copy: by acceptance
-/// of the send, or until acceptance on a held one that inherited keywords (module doc).
+/// Flipped by acceptance on a staging Email whose caller declined a Sent copy
+/// (module doc). bifrost 0.2 left it on such an Email in place of a hold.
 const DECLINED_KEYWORD: &str = "$bifrost-copy-declined";
 
 /// Staging Emails one draft may have before the lookup fails closed. A
@@ -131,10 +138,10 @@ pub(super) fn staging_keyword(source: &EmailId) -> Keyword {
     Keyword::parse(&keyword).expect("a prefix and lowercase hex form a valid keyword")
 }
 
-/// The keyword naming the draft of a scheduled staging Email in `mail`, or
-/// `None` when the id does not fit in a keyword (over 111 octets). Without it
-/// no door could find a draft left beside its schedule, so such a draft is
-/// scheduled itself and keeps its stored Date, as a DKIM-signed one does.
+/// The keyword naming the draft of a scheduled or held staging Email in
+/// `mail`, or `None` when the id does not fit in a keyword (over 111 octets).
+/// Without it no door could find a draft left beside its payload, so such a
+/// draft goes out itself and keeps its stored Date, as a DKIM-signed one does.
 pub(super) fn source_keyword(mail: &MailAccount, source: &EmailId) -> Option<Keyword> {
     use sha2::Digest;
     use std::fmt::Write;
@@ -157,7 +164,7 @@ pub(super) fn declined_keyword() -> Keyword {
     Keyword::parse(DECLINED_KEYWORD).expect("valid staging keyword")
 }
 
-/// The hold of a scheduled send that declined its Sent copy.
+/// The hold of a send that declined its Sent copy.
 pub(super) struct HeldImport<'a> {
     pub(super) message_id: &'a str,
     pub(super) drafts: &'a MailboxId,
@@ -168,7 +175,7 @@ pub(super) struct HeldImport<'a> {
 /// flags the user set, as a draft sent as stored has; `$seen`; and the
 /// markers of this send. `inherit` off leaves the draft's own out, for a
 /// server that refused them ([`refused_for_keywords`]).
-/// `source` is [`source_keyword`], for a scheduled send.
+/// `source` is [`source_keyword`], for a scheduled or held send.
 pub(super) fn import_keywords(
     draft: &Email,
     draft_id: &EmailId,
@@ -289,9 +296,9 @@ fn decode_id(hex: &str) -> Option<EmailId> {
     String::from_utf8(bytes).ok().map(EmailId::new)
 }
 
-/// Whether `links` are those of a schedule's staging Email, the only kind
-/// that names its draft. The working copy of an immediate send is not: that
-/// send may still be about to remove it.
+/// Whether `links` are those of a staging Email that names its draft. That of
+/// an immediate send which keeps a Sent copy does not: its move to Sent may
+/// still be running.
 pub(super) fn is_schedules(links: &[Keyword]) -> bool {
     links
         .iter()
@@ -341,58 +348,52 @@ pub(super) async fn settle_source(
     }
 }
 
-/// A linked staging Email no pending or final submission names.
-pub(super) enum Unsubmitted {
+/// A linked staging Email, read together with its draft.
+struct Staged {
+    /// The Email state of the read.
+    state: ObjectState<Email>,
     /// A reschedule or cancel claim is on it: its send is not settled.
-    Busy,
-    Gone,
-    /// The user's: in another mailbox than Drafts alone, or a draft again
-    /// (a cancelled schedule returned it). Never destroyed. `in_flight`:
-    /// imported so recently that its request may still submit it, which
-    /// nothing but destroying it could prevent.
-    Kept {
-        in_flight: bool,
-    },
-    /// Its request ended without submitting it. `state` is the Email state
-    /// that shows it in Drafts and nowhere else.
-    Leftover {
-        state: ObjectState<Email>,
-    },
+    claimed: bool,
+    held: bool,
+    /// The user's: a draft again, because a cancelled schedule returned it or
+    /// another client said so.
+    draft: bool,
+    /// The mailboxes it is in.
+    mailboxes: Vec<MailboxId>,
+    /// Imported so recently that its request may still submit it. An import
+    /// and its submission travel in one request, so one older than
+    /// [`IN_FLIGHT`] will never be submitted; its import stamped `receivedAt`.
+    in_flight: bool,
+    /// Whether the draft behind it is an editable draft at `state`.
+    source_live: bool,
+    /// Whether that draft no longer exists.
+    source_gone: bool,
 }
 
-/// Classify a staging Email the caller found no submission for. `drafts` is
-/// the Drafts mailbox, when known; without it nothing is a leftover. An
-/// import and its submission travel in one request, so one older than
-/// [`IN_FLIGHT`] will never be submitted; its import stamped `receivedAt`.
-pub(super) async fn unsubmitted(
+/// Read a staging Email and its draft at one state. `None`: it is gone.
+async fn read_staged(
     mail: &MailAccount,
     staging: &EmailId,
-    drafts: Option<&MailboxId>,
-) -> Result<Unsubmitted, crate::Error> {
+    source: &EmailId,
+) -> Result<Option<Staged>, crate::Error> {
     let read = mail
-        .call(EmailGet::new().ids([staging.clone()]).properties([
-            Property::Id,
-            Property::Keywords,
-            Property::MailboxIds,
-            Property::ReceivedAt,
-        ]))
+        .call(
+            EmailGet::new()
+                .ids([staging.clone(), source.clone()])
+                .properties([
+                    Property::Id,
+                    Property::Keywords,
+                    Property::MailboxIds,
+                    Property::ReceivedAt,
+                ]),
+        )
         .await?;
-    let state = read.state().clone();
     let email = match read.answer(staging, |email| email.id() == Some(staging)) {
-        crate::core::answer::IdAnswer::NotFound(_) => return Ok(Unsubmitted::Gone),
+        crate::core::answer::IdAnswer::NotFound(_) => return Ok(None),
         answer => answer.into_result(staging.as_str(), read.answer_context)?,
     };
     if !email.has_keywords() {
         return Err(crate::Error::MissingResponseField("Email/get.keywords"));
-    }
-    if !super::held_send::operation_markers(email).is_empty() {
-        return Ok(Unsubmitted::Busy);
-    }
-    if !state.as_str().is_empty()
-        && !email.keywords().contains(&DRAFT_KEYWORD)
-        && drafts.is_some_and(|drafts| super::retire::only_in(email, drafts))
-    {
-        return Ok(Unsubmitted::Leftover { state });
     }
     let age = email.received_at().and_then(|imported| {
         jiff::Timestamp::now()
@@ -400,10 +401,26 @@ pub(super) async fn unsubmitted(
             .checked_sub(imported)
             .and_then(|age| u64::try_from(age).ok())
     });
-    Ok(Unsubmitted::Kept {
+    Ok(Some(Staged {
+        state: read.state().clone(),
+        claimed: !super::held_send::operation_markers(email).is_empty(),
+        held: super::held_send::carries_hold(email),
+        draft: email.keywords().contains(&DRAFT_KEYWORD),
+        mailboxes: email.mailbox_ids().into_iter().cloned().collect(),
+        source_gone: matches!(
+            read.answer(source, |email| email.id() == Some(source)),
+            crate::core::answer::IdAnswer::NotFound(_)
+        ),
         // An unreadable or future import time proves nothing has ended.
         in_flight: age.is_none_or(|age| age < IN_FLIGHT.as_secs()),
-    })
+        source_live: matches!(
+            read.answer(source, |email| email.id() == Some(source)),
+            crate::core::answer::IdAnswer::Ok(source)
+                if source.keywords().contains(&DRAFT_KEYWORD)
+                    && !super::retire::is_consumed(source)
+                    && !super::retire::backs_schedule(source)
+        ),
+    }))
 }
 
 /// How long after its import a staging Email may still be submitted by the
@@ -416,6 +433,29 @@ pub(super) fn unsettled(op: AccountOperation) -> AccountError {
         op,
         "a send of this draft is still being settled; try again".to_owned(),
     )
+}
+
+/// Whether `payload` is all that is left of the draft it was sent in place
+/// of: that draft no longer exists, nor does another staging Email of it. No
+/// send of it can then be running, since one either imports a staging Email
+/// or submits the draft itself. A draft kept for another mailbox proves
+/// nothing: a send that read it before it was retired can still submit it.
+pub(super) async fn sole_copy(
+    mail: &MailAccount,
+    links: &[Keyword],
+    payload: &EmailId,
+) -> Result<bool, crate::Error> {
+    let Source::Draft(draft) = source_of(mail, links, payload) else {
+        return Ok(false);
+    };
+    let Some(seen) = read_staged(mail, payload, &draft).await? else {
+        return Ok(false);
+    };
+    Ok(seen.source_gone
+        && linked_stagings(mail, &draft)
+            .await?
+            .iter()
+            .all(|other| other == payload))
 }
 
 /// Every Email carrying the draft's linkage keyword, other than the draft.
@@ -494,14 +534,10 @@ pub(super) enum StampRefusal {
 /// A staging Email with a pending or final submission means the message went
 /// out from this draft: `draft_update` refuses (an Outlook user does not edit
 /// a message that was sent), `draft_discard` proceeds, since the draft is
-/// the leftover a failed post-send retirement reported. One under a claim
-/// refuses the door with a retryable conflict. A leftover is removed through
-/// the send cleanup, guarded by the state of the read that classified it, so
-/// a filing made since keeps it; one the cleanup keeps refuses the door the
-/// same way. Anything else is the user's own and stays, though one filed
-/// elsewhere refuses the door while its request may still submit it. A staging Email
-/// imported or removed after the door read the draft moved the Email state,
-/// so the door's own guarded write fails rather than slipping past it.
+/// the leftover a failed post-send retirement reported. Any other is
+/// [`settle_unsubmitted`]'s. A staging Email imported or removed after the
+/// door read the draft moved the Email state, so the door's own guarded write
+/// fails rather than slipping past it.
 pub(super) async fn settle_stagings(
     mail: &MailAccount,
     submission: Option<&SubmissionAccount>,
@@ -511,20 +547,10 @@ pub(super) async fn settle_stagings(
     let Some(submission) = submission else {
         return Ok(());
     };
-    // Reads before any write: retrying them cannot send or save anything.
-    let read_error = |error: crate::Error| {
-        to_acct_err(op)(error)
-            .into_builder()
-            .idempotency_override(true)
-            .try_build()
-            .expect("valid staging read error")
-    };
-    // Resolved once, and only when a staging Email is left to classify.
-    let mut drafts: Option<Option<MailboxId>> = None;
-    for staging in linked_stagings(mail, source).await.map_err(read_error)? {
+    for staging in linked_stagings(mail, source).await.map_err(unwritten(op))? {
         if email_submitted(submission, &staging)
             .await
-            .map_err(read_error)?
+            .map_err(unwritten(op))?
         {
             if op == AccountOperation::DraftDiscard {
                 continue;
@@ -536,6 +562,74 @@ pub(super) async fn settle_stagings(
                 "the message was already sent from this draft",
             ));
         }
+        settle_unsubmitted(mail, submission, &staging, source, op).await?;
+    }
+    Ok(())
+}
+
+/// The error of a read made before any write: retrying it cannot send or
+/// save anything.
+fn unwritten(op: AccountOperation) -> impl Fn(crate::Error) -> AccountError {
+    move |error| {
+        to_acct_err(op)(error)
+            .into_builder()
+            .idempotency_override(true)
+            .try_build()
+            .expect("valid staging read error")
+    }
+}
+
+/// Reads and guarded removals of one staging Email before the door gives up.
+const SETTLE_ATTEMPTS: u32 = 3;
+
+/// Settle a staging Email that no pending or final submission names, for a
+/// door about to send, edit or discard the draft `source`:
+///
+/// - Under a claim, the door is refused with a retryable conflict.
+/// - Withdrawn (held, and a canceled submission names it), it is removed, or
+///   the door is refused when it cannot be, whatever its age: the queue sweep
+///   would return it beside what the door made of the draft.
+/// - With nothing to show that it was ever submitted, `draft_send` ignores
+///   it: its own submission is guarded by a state read before this one. The
+///   other doors are refused while its request may still submit it (an edit
+///   saved now must not be followed by the old text going out), and then
+///   remove it when Drafts alone contains it. The user's own stays.
+///
+/// A removal is guarded by the one state at which the staging Email, its
+/// draft and the absence of a live submission were read, and a moved state
+/// reads all of them again: what made it safe is that the draft was still
+/// there.
+pub(super) async fn settle_unsubmitted(
+    mail: &MailAccount,
+    submission: &SubmissionAccount,
+    staging: &EmailId,
+    source: &EmailId,
+    op: AccountOperation,
+) -> Result<(), AccountError> {
+    use crate::email_submission::UndoStatus;
+    let mut drafts: Option<Option<MailboxId>> = None;
+    for _ in 0..SETTLE_ATTEMPTS {
+        let Some(seen) = read_staged(mail, staging, source)
+            .await
+            .map_err(unwritten(op))?
+        else {
+            return Ok(());
+        };
+        if seen.claimed {
+            return Err(unsettled(op));
+        }
+        let withdrawn = seen.held
+            && super::held_send::named_by(submission, staging, UndoStatus::Canceled)
+                .await
+                .map_err(unwritten(op))?;
+        if !withdrawn {
+            if op == AccountOperation::DraftSend {
+                return Ok(());
+            }
+            if seen.in_flight {
+                return Err(unsettled(op));
+            }
+        }
         let drafts = match &drafts {
             Some(drafts) => drafts,
             None => drafts.insert(
@@ -544,27 +638,40 @@ pub(super) async fn settle_stagings(
                     .remove(&FolderRole::Drafts),
             ),
         };
-        let state = match unsubmitted(mail, &staging, drafts.as_ref())
+        let removable = !seen.state.as_str().is_empty()
+            && !seen.draft
+            && seen.source_live
+            && drafts
+                .as_ref()
+                .is_some_and(|drafts| seen.mailboxes == [drafts.clone()]);
+        if !removable {
+            return if withdrawn {
+                Err(unsettled(op))
+            } else {
+                Ok(())
+            };
+        }
+        if email_submitted(submission, staging)
             .await
-            .map_err(read_error)?
+            .map_err(unwritten(op))?
         {
-            // An edit saved now must not be followed by the old text going out.
-            Unsubmitted::Busy | Unsubmitted::Kept { in_flight: true } => {
-                return Err(unsettled(op));
-            }
-            Unsubmitted::Gone | Unsubmitted::Kept { in_flight: false } => continue,
-            Unsubmitted::Leftover { state } => state,
-        };
-        match discard_created_send_email(mail, submission, &staging, Some(&state)).await {
-            SendCleanup::Ran(CompensationOutcome::Succeeded) => {}
-            SendCleanup::Kept {
-                submitted_elsewhere: true,
-                ..
-            } if op == AccountOperation::DraftDiscard => {}
-            _ => return Err(unsettled(op)),
+            return Err(unsettled(op));
+        }
+        let removed = async {
+            execute(mail, Guard::Exact(&seen.state), || {
+                Ok(EmailSet::new().destroy([staging.clone()]))
+            })
+            .await?
+            .destroyed(staging)
+        }
+        .await;
+        match removed {
+            Ok(()) => return Ok(()),
+            Err(error) if is_state_mismatch(&error) => {}
+            Err(_) => return Err(unsettled(op)),
         }
     }
-    Ok(())
+    Err(unsettled(op))
 }
 
 #[cfg(test)]

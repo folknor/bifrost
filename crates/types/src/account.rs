@@ -1458,16 +1458,20 @@ pub trait Account: Send + Sync {
         handle: crate::ScheduledSendHandle,
     ) -> AccountFuture<Result<crate::CancelSendReceipt, AccountError>>;
 
-    /// Release an unresolved scheduled-send claim for this message after
-    /// the user accepts the unknown send outcome. A pending or in-flight
-    /// send can still take effect. Abandoning a cancellation claim also
-    /// gives up automatic draft restoration. Returns whether the provider
-    /// removed a claim. The call shares the reschedule admission policy.
+    /// Give the user back a message that a queued send still claims after the
+    /// provider lost track of that send. The caller offers it once the user
+    /// accepts that the message may already have gone out, or still may, so
+    /// that sending it again can deliver it twice. A message kept only for
+    /// its send becomes an editable draft; one filed in Sent loses its claim
+    /// and stays there, which also gives up its automatic return to Drafts.
+    /// The [`crate::AbandonedClaim`] says which. While the provider still
+    /// lists the send, cancel it instead. The call shares the reschedule
+    /// admission policy.
     #[admission(RescheduleSend)]
     fn abandon_scheduled_send_claim(
         &self,
         _message: ObjectId,
-    ) -> AccountFuture<Result<bool, AccountError>> {
+    ) -> AccountFuture<Result<crate::AbandonedClaim, AccountError>> {
         let error = AccountError::unsupported(AccountOperation::RescheduleSend, self.protocol());
         Box::pin(async move { Err(error) })
     }

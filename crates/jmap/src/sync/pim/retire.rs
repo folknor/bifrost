@@ -1,11 +1,11 @@
 //! Taking an Email out of Drafts once a send was accepted.
 //!
 //! `draft_send` leaves an Email behind that must stop being a draft: the
-//! caller's own draft when the Sent copy was declined, the draft a restamped
-//! staging Email replaced (`staged_send`), or that staging Email itself. An
-//! Outlook user expects a sent message never to linger in Drafts, and never
-//! to lose a message they filed in another folder. JMAP keeps one Email in
-//! several mailboxes, so destroying it would take every filing with it.
+//! draft a restamped staging Email replaced (`staged_send`), or the Email of
+//! a send that declined its Sent copy (`declined`, `held_send`). An Outlook
+//! user expects a sent message never to linger in Drafts, and never to lose
+//! a message they filed in another folder. JMAP keeps one Email in several
+//! mailboxes, so destroying it would take every filing with it.
 //!
 //! The rule, one place for all of them: an Email whose ONLY mailbox is the
 //! Drafts-role mailbox is destroyed; any other one leaves Drafts, loses
@@ -19,7 +19,14 @@
 //! write is retried the same way: the next read shows whether it landed.
 //!
 //! Callers retire an Email only on evidence that its message was accepted
-//! for submission.
+//! for submission. For a draft behind a payload that evidence is the payload
+//! itself, and it can go: another client cancels the send, and the next door
+//! to touch the draft removes the payload as a leftover. Retiring the draft
+//! after that would destroy the last copy of a message that was never sent.
+//! So the draft is retired only at an Email state at which the payload still
+//! stands for it. The doors that remove a payload do that only at a state at
+//! which the draft is still one (`staged_send::settle_stagings`), and of the
+//! two only one can win.
 
 use super::MailAccount;
 use super::submission::write_leg_error;
@@ -87,7 +94,7 @@ pub(super) struct NotRetired {
 }
 
 impl NotRetired {
-    fn new(outcome: StagingOutcome, detail: impl std::fmt::Display) -> Self {
+    pub(super) fn new(outcome: StagingOutcome, detail: impl std::fmt::Display) -> Self {
         Self {
             outcome,
             detail: detail.to_string(),
@@ -95,12 +102,10 @@ impl NotRetired {
     }
 }
 
-fn retirement_read(id: &EmailId) -> EmailGet {
-    EmailGet::new().ids([id.clone()]).properties([
-        Property::Id,
-        Property::Keywords,
-        Property::MailboxIds,
-    ])
+fn retirement_read(ids: impl IntoIterator<Item = EmailId>) -> EmailGet {
+    EmailGet::new()
+        .ids(ids)
+        .properties([Property::Id, Property::Keywords, Property::MailboxIds])
 }
 
 /// The one write that takes a read Email out of Drafts (module doc).
@@ -136,8 +141,8 @@ fn is_retired(email: &Email, drafts: Option<&MailboxId>) -> bool {
         && !has_keyword(email, DRAFT_KEYWORD)
 }
 
-/// Whether a scheduled send still needs the Email.
-fn backs_schedule(email: &Email) -> bool {
+/// Whether a send still needs the Email.
+pub(super) fn backs_schedule(email: &Email) -> bool {
     super::held_send::carries_hold(email) || !super::held_send::operation_markers(email).is_empty()
 }
 
@@ -163,7 +168,7 @@ pub(super) async fn retire_at(
     drafts: Option<&MailboxId>,
     at: &ObjectState<Email>,
 ) -> RetiredAt {
-    let Ok(read) = mail.call(retirement_read(id)).await else {
+    let Ok(read) = mail.call(retirement_read([id.clone()])).await else {
         return RetiredAt::Stays;
     };
     if read.state() != at {
@@ -199,17 +204,22 @@ pub(super) async fn retire_at(
     }
 }
 
-/// Take `id` out of Drafts (module doc). `drafts` is the Drafts-role mailbox.
-/// A held Email, or one a scheduled-send operation has marked, is left
-/// alone: a schedule may still need it.
+/// Take the draft `id` out of Drafts, sent as `payload` (module doc).
+/// `drafts` is the Drafts-role mailbox. A held Email, or one a scheduled-send
+/// operation has marked, is left alone: a send may still need it.
 pub(super) async fn retire(
     mail: &MailAccount,
     id: &EmailId,
+    payload: &EmailId,
     drafts: Option<&MailboxId>,
 ) -> Result<Retired, NotRetired> {
+    let link = super::staged_send::staging_keyword(id);
     let mut last = None;
     for _ in 0..ATTEMPTS {
-        let read = match mail.call(retirement_read(id)).await {
+        let read = match mail
+            .call(retirement_read([id.clone(), payload.clone()]))
+            .await
+        {
             Ok(read) => read,
             // Behind an unanswered write the outcome is still that write's.
             Err(error) => {
@@ -245,6 +255,15 @@ pub(super) async fn retire(
         }
         if is_retired(email, drafts) {
             return Ok(Retired::Kept);
+        }
+        if !matches!(
+            read.answer(payload, |email| email.id() == Some(payload)),
+            crate::core::answer::IdAnswer::Ok(payload) if has_keyword(payload, link.as_str())
+        ) {
+            return Err(NotRetired::new(
+                StagingOutcome::NotAttempted,
+                "the Email sent in place of the draft no longer stands for it",
+            ));
         }
         match write(mail, id, email, &state, drafts).await {
             Ok(retired) => return Ok(retired),

@@ -50,6 +50,10 @@ struct DraftServer {
     staging_row: (serde_json::Value, serde_json::Value),
     /// When they were imported.
     staging_received: String,
+    /// Whether a canceled submission names them.
+    staging_canceled: bool,
+    /// The keywords of the draft as read beside them.
+    staging_source: serde_json::Value,
 }
 
 impl DraftServer {
@@ -74,6 +78,8 @@ impl DraftServer {
             staging_destroyed: Arc::default(),
             staging_row: (json!({"$seen": true}), json!({"drafts": true})),
             staging_received: "2001-01-01T00:00:00Z".into(),
+            staging_canceled: false,
+            staging_source: json!({"$draft": true}),
         }
     }
 
@@ -81,7 +87,7 @@ impl DraftServer {
     fn draft_reads(&self) -> usize {
         self.args("Email/get")
             .iter()
-            .filter(|args| args["ids"] == json!(["d1"]))
+            .filter(|args| args["ids"][0] == "d1")
             .count()
     }
 
@@ -190,7 +196,10 @@ impl crate::test_wire::ServerDouble for DraftServer {
                 "EmailSubmission/query" => {
                     let named = &args["filter"]["conditions"][0]["emailIds"][0];
                     let staged = self.stagings.iter().any(|id| named == &json!(id));
-                    let found = if staged {
+                    let canceled = args["filter"]["conditions"][1]["undoStatus"] == "canceled";
+                    let found = if staged && canceled {
+                        self.staging_canceled
+                    } else if staged {
                         self.staging_sent
                     } else {
                         self.pending
@@ -248,12 +257,13 @@ impl crate::test_wire::ServerDouble for DraftServer {
                     "accountId": "primary", "state": "m1", "notFound": [],
                     "list": [{"id": "drafts", "name": "Drafts", "role": "drafts"}]
                 }, call[2]]),
-                "Email/get" if args["ids"] == json!(["st1"]) => {
+                "Email/get" if args["ids"] == json!(["st1", "d1"]) => {
                     let (keywords, mailboxes) = &self.staging_row;
+                    let source = json!({"id": "d1", "keywords": self.staging_source});
                     json!([method, {
                         "accountId": "primary", "state": self.read_state(), "notFound": [],
                         "list": [{"id": "st1", "keywords": keywords, "mailboxIds": mailboxes,
-                            "receivedAt": self.staging_received}]
+                            "receivedAt": self.staging_received}, source]
                     }, call[2]])
                 }
                 "Email/get" if args["properties"] == json!(["id"]) => {
@@ -713,6 +723,47 @@ async fn a_draft_door_never_removes_a_staging_email_that_is_not_a_leftover() {
     }
     assert!(server.args("Email/set").is_empty());
     assert!(server.args("Email/import").is_empty());
+}
+
+/// A held staging Email whose send was cancelled waits for the sweep to give
+/// it back. An edit or a discard of the draft beside it takes it away first,
+/// however fresh it is, or is refused: the sweep would bring back the old
+/// text, or a message the user threw away. It is never taken once the draft
+/// is no longer one, since it is then the last copy.
+#[tokio::test]
+async fn a_draft_door_takes_a_withdrawn_payload_with_the_draft_or_refuses() {
+    let withdrawn = |mailboxes| {
+        let mut server = DraftServer::new(stored_header_only());
+        server.stagings = vec!["st1"];
+        server.staging_canceled = true;
+        server.staging_received = jiff::Timestamp::now().to_string();
+        server.staging_row = (json!({"$bifrost-held": true}), mailboxes);
+        server
+    };
+    let server = withdrawn(json!({"drafts": true}));
+    discard(&server).await.unwrap();
+    assert_eq!(server.args("Email/set")[0]["destroy"], json!(["st1"]));
+    assert_eq!(server.args("Email/set")[0]["ifInState"], "s1");
+
+    let elsewhere = withdrawn(json!({"drafts": true, "projects": true}));
+    let mut retired = withdrawn(json!({"drafts": true}));
+    retired.staging_source = json!({"$bifrost-consumed": true});
+    // Not known to have been submitted, its request may still be running.
+    let mut fresh = withdrawn(json!({"drafts": true}));
+    fresh.staging_canceled = false;
+    for server in [elsewhere, retired, fresh] {
+        for error in [
+            discard(&server).await.unwrap_err(),
+            update(&server, subject_only()).await.unwrap_err(),
+        ] {
+            assert_eq!(
+                error.kind(),
+                &bifrost_types::AccountErrorKind::ConcurrencyConflict
+            );
+        }
+        assert!(server.args("Email/set").is_empty());
+        assert!(server.args("Email/import").is_empty());
+    }
 }
 
 /// A state that moved between the read and the destroy re-runs the whole

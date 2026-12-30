@@ -121,8 +121,8 @@ runtime. Internal work stays in the git history.
 ### bifrost-jmap and bifrost-types
 
 - `draft_send` honours `save_to_sent = Some(false)` on JMAP. The draft leaves
-  Drafts once the send is accepted, and stays in any other mailbox it is filed
-  in. The receipt reports `SentCopy::NotRequested`. An account with no Drafts
+  Drafts once it was sent, and stays in any other mailbox it is filed in. The
+  receipt reports `SentCopy::NotRequested`. An account with no Drafts
   mailbox refuses the decline before sending.
 - A JMAP `draft_send` with an origination date no longer deletes a draft that
   is also filed outside Drafts.
@@ -141,9 +141,26 @@ runtime. Internal work stays in the git history.
 - Read `SendReceipt::source_draft` instead of `draft_discard` for a JMAP draft
   that could not be removed after a send. It is a message id. Take the message
   out of Drafts, and don't pass it to `draft_discard`.
-- `StagingAction` gains `RemoveFromDrafts`. `StagingOutcome` gains
-  `NotAttempted` and `Deferred`. Leave a `Deferred` message in place until the
-  draft in `source_draft` no longer exists.
+- `StagingAction` gains `RemoveFromDrafts` and loses `Destroy`, which nothing
+  reports any more. `StagingOutcome` gains `NotAttempted`, `Deferred` and
+  `Held`. Leave a `Deferred` message in place until the draft in
+  `source_draft` no longer exists.
+- Cancelling an immediate JMAP send that declined its Sent copy returns the
+  message to Drafts. It was deleted as soon as the server accepted it, even
+  while the server could still stop it. Until the server reports it sent, the
+  message stays in Drafts and the receipt says `Held`. Call
+  `scheduled_sends_list` later to have it removed.
+- A scheduled JMAP message without a Sent copy that is cancelled in another
+  mail client comes back as a draft with the next `scheduled_sends_list`. It
+  was stuck in Drafts.
+- A JMAP cancel that could not read the schedule first still returns the
+  message to Drafts.
+- `abandon_scheduled_send_claim` turns a stuck JMAP message without a Sent copy
+  into an ordinary draft, and returns an `AbandonedClaim` instead of a `bool`.
+  Offer it when a message refuses every change and its send is no longer
+  listed. Warn that the message may already have gone out.
+- `SendRequest::message_id` is kept on a JMAP send without a Sent copy. A
+  scheduled one got another id.
 
 ### bifrost-graph and bifrost-types
 

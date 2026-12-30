@@ -1,35 +1,43 @@
-//! The held Email of a scheduled send that declined its Sent copy.
+//! The held Email of a send that declined its Sent copy.
 //!
 //! RFC 8621 s7.5 runs `onSuccessDestroyEmail` when the submission is
-//! created, not when the message leaves, so a scheduled send that destroyed
-//! its Email on acceptance has nothing left to resubmit and cannot be moved.
-//! An Outlook user expects to move a scheduled send's time whether or not
-//! they keep a Sent copy, so `send_message` instead creates the Email HELD:
-//! in Drafts, without `$draft` (no door offers it for editing or sending),
-//! carrying two bifrost keywords, and submits it with no `onSuccess*` action.
-//! The schedule's Email therefore survives until the send resolves, and a
-//! reschedule resubmits it like any other.
+//! created, not when the message leaves. A schedule would then have nothing
+//! left to resubmit, and a send the server is still handing off, which it may
+//! list as pending and let the user cancel, nothing to give back. An Outlook
+//! user expects to move a scheduled send, and to find a message they stopped
+//! in the Outbox, whether or not they keep a Sent copy. So the Email of a
+//! declined send is HELD: in Drafts, without `$draft` (no door offers it for
+//! editing or sending), carrying two bifrost keywords, until its submission
+//! is final. `declined` removes it at once when it already is.
 //!
 //! The keywords: [`HOLD_KEYWORD`], fixed, so a sweep can find held Emails
 //! (`hasKeyword` matches one exact keyword); and a digest keyword binding the
-//! hold to the Email's own Message-ID and the Drafts mailbox it was created
-//! in ([`created_digest`]). Only an Email whose CURRENT single Message-ID and
-//! one of its mailboxes reproduce its digest can be restored or swept. A
-//! marker copied by another client onto an Email with another Message-ID or
-//! outside that mailbox cannot authorize either operation; a same-message
-//! copy can (see [`created_digest`]).
+//! hold to something immutable of the Email and to the Drafts mailbox it is
+//! held in: its Message-ID ([`created_digest`]), the blob it was imported
+//! from ([`imported_digest`]) or its id ([`stored_digest`]). Only an Email
+//! that reproduces its digest with one of its mailboxes can be restored or
+//! swept. A marker copied by another client onto another message or outside
+//! that mailbox cannot authorize either operation; a same-message copy can
+//! (see [`created_digest`]).
 //!
-//! A scheduled `draft_send` that declined its Sent copy holds its Email too.
+//! The digest keyword also names the [`Carrier`]: the last submission that
+//! can carry the message. A cancel in another client leaves an unclaimed hold
+//! beside a canceled submission, and so does a reschedule whose replacement
+//! went out and was purged by the server. Restoring the second would offer a
+//! sent message as unsent. The carrier tells them apart: only a hold whose
+//! own carrier was canceled is restored. It is positive evidence, so a hold
+//! without one (bifrost 0.2 wrote none, and a server may leave a replacement
+//! unnamed) is never restored on its own.
+//!
 //! A stored draft is submitted as it stands, and the submission's
-//! `onSuccessUpdateEmail` turns it into a hold ([`hold_stored`]): its id is
-//! known, so its digest binds that id ([`stored_digest`]) and a draft with no
-//! Message-ID, or several, can be held. That patch is not part of the
-//! submission: refused, it leaves an ordinary draft behind a live schedule,
-//! which the receipt reports and no sweep finds. A restamped draft
-//! (`staged_send`) goes out as a staging Email imported held, naming the
-//! draft it replaced. Whoever restores or removes that payload first retires
-//! the draft, on evidence that the payload was submitted, so a cancelled
-//! schedule never leaves two drafts of one message.
+//! `onSuccessUpdateEmail` turns it into a hold ([`hold_stored`]) with no
+//! carrier: the submission is not known yet, and an earlier, canceled one may
+//! name the same Email. `declined` adds it. That patch is not part of the
+//! submission: refused, it leaves an ordinary draft behind a live send. A
+//! restamped draft (`staged_send`) goes out as a staging Email imported held,
+//! naming the draft it replaced. Whoever restores or removes that payload
+//! first retires the draft, on evidence that the payload was submitted, so a
+//! cancelled send never leaves two drafts of one message.
 //!
 //! A held Email may also be filed in other mailboxes. An Outlook user never
 //! expects to lose a message they filed, so the sweep destroys only a hold
@@ -38,11 +46,9 @@
 //! A cancel or a reschedule works on a held Email under a claim, which takes
 //! the place of the digest keyword and carries the digest; `schedule_claim`
 //! has the protocol, for held and filed Emails alike. The queue sweep settles
-//! abandoned claims there and removes, here, an unclaimed hold once a final
-//! submission and no pending one names it ([`settle_sent`]). An unclaimed
-//! hold with only a canceled submission is left alone. After a reschedule
-//! whose replacement went out and was purged by the server, that is what
-//! remains, and restoring it would offer a sent message as unsent.
+//! abandoned claims and canceled carriers there and removes, here, an
+//! unclaimed hold once a final submission and no pending one names it
+//! ([`settle_sent`]).
 //!
 //! What protects the hold from other doors: the `$bifrost-` keyword
 //! namespace is reserved (`mail_set::is_reserved_keyword`), so no caller
@@ -55,11 +61,14 @@
 //! other reserved markers. A claim on any schedule's Email is refused by the
 //! same doors.
 
-use super::schedule_claim::{Claim, Scheduled};
+use super::retire::Retired;
+use super::schedule_claim::{Claim, Scheduled, submission_hint};
 use super::staged_send::{Settled, settle_source};
 use super::{MailAccount, SubmissionAccount};
+use crate::core::id::BlobId;
 use crate::email::keyword::Keyword;
 use crate::email::{DRAFT_KEYWORD, Email, EmailId, EmailPatch, EmailSet, Property};
+use crate::email_submission::EmailSubmissionId;
 use crate::mailbox::MailboxId;
 use crate::sync::error::is_state_mismatch;
 use crate::sync::mail_set::{Guard, execute};
@@ -101,6 +110,14 @@ fn stored_digest(id: &EmailId, mailbox: &MailboxId) -> String {
     digest_of(&["email", id.as_str(), mailbox.as_str()])
 }
 
+/// The digest of an Email imported held: over the blob it was imported from,
+/// which RFC 8621 makes an immutable property, so a message whose bytes name
+/// no Message-ID can be held. A server that repairs the import answers
+/// another blob, and the hold does not verify until `declined` binds the id.
+fn imported_digest(blob: &BlobId, mailbox: &MailboxId) -> String {
+    digest_of(&["blob", blob.as_str(), mailbox.as_str()])
+}
+
 fn digest_of(parts: &[&str]) -> String {
     use sha2::Digest;
     use std::fmt::Write;
@@ -118,10 +135,65 @@ fn digest_of(parts: &[&str]) -> String {
     digest
 }
 
+/// Which submission carries the message of a hold nothing claims. If it was
+/// canceled, no bifrost door sent the message since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Carrier {
+    /// The one submitted by the request that created the Email. Only written
+    /// on such an Email: one that existed before may already be named by a
+    /// canceled submission of an earlier send.
+    First,
+    /// The one whose id hashes to this [`submission_hint`].
+    Named(String),
+    Unknown,
+}
+
+const FIRST_CARRIER: &str = "first";
+
+impl Carrier {
+    pub(super) fn named(submission: &EmailSubmissionId) -> Self {
+        Self::Named(submission_hint(submission))
+    }
+
+    /// Whether the hold can be that of `submission`.
+    pub(super) fn admits(&self, submission: &EmailSubmissionId) -> bool {
+        !matches!(self, Self::Named(_)) || *self == Self::named(submission)
+    }
+}
+
 /// The keyword a hold's digest is stored as while nothing claims the Email.
-pub(super) fn digest_keyword(digest: &str) -> Keyword {
-    Keyword::parse(format!("{DIGEST_PREFIX}{digest}"))
-        .expect("a prefix and lowercase hex form a valid keyword")
+pub(super) fn digest_keyword(digest: &str, carrier: &Carrier) -> Keyword {
+    let mut text = format!("{DIGEST_PREFIX}{digest}");
+    match carrier {
+        Carrier::First => text.push_str(&format!("-{FIRST_CARRIER}")),
+        Carrier::Named(hint) => text.push_str(&format!("-{hint}")),
+        Carrier::Unknown => {}
+    }
+    Keyword::parse(text).expect("a prefix, lowercase hex and a carrier form a valid keyword")
+}
+
+/// The digest and the carrier a digest keyword states.
+fn parse_digest(keyword: &str) -> Option<(&str, Carrier)> {
+    let text = keyword.strip_prefix(DIGEST_PREFIX)?;
+    let hex =
+        |text: &str, len| text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let (digest, carrier) = match text.split_once('-') {
+        None => (text, Carrier::Unknown),
+        Some((digest, FIRST_CARRIER)) => (digest, Carrier::First),
+        Some((digest, hint)) if hex(hint, 16) => (digest, Carrier::Named(hint.to_owned())),
+        Some(_) => return None,
+    };
+    hex(digest, 64).then_some((digest, carrier))
+}
+
+/// `mark` with its carrier taken off. A hold that does not verify where the
+/// Email is now may verify again after a move, and must not name a submission
+/// that was replaced meanwhile.
+pub(super) fn without_carrier(mark: &Keyword) -> Keyword {
+    match parse_digest(mark.as_str()) {
+        Some((digest, _)) => digest_keyword(digest, &Carrier::Unknown),
+        None => mark.clone(),
+    }
 }
 
 pub(super) fn is_digest(keyword: &Keyword) -> bool {
@@ -145,19 +217,32 @@ fn hold_keyword() -> Keyword {
 pub(super) fn hold_keywords(message_id: &str, mailbox: &MailboxId) -> [Keyword; 2] {
     [
         hold_keyword(),
-        digest_keyword(&created_digest(message_id, mailbox)),
+        digest_keyword(&created_digest(message_id, mailbox), &Carrier::First),
+    ]
+}
+
+/// The keywords an Email is imported held with, from the message in `blob`.
+pub(super) fn imported_hold_keywords(blob: &BlobId, mailbox: &MailboxId) -> [Keyword; 2] {
+    [
+        hold_keyword(),
+        digest_keyword(&imported_digest(blob, mailbox), &Carrier::First),
     ]
 }
 
 /// Turn the stored draft `id` into a held Email. Drafts is set rather than
 /// assumed, so a draft filed elsewhere, or moved since it was read, still
 /// verifies as held and leaves Drafts again when the send resolves.
-pub(super) fn hold_stored(patch: &mut EmailPatch, id: &EmailId, drafts: &MailboxId) {
+pub(super) fn hold_stored(
+    patch: &mut EmailPatch,
+    id: &EmailId,
+    drafts: &MailboxId,
+    carrier: &Carrier,
+) {
     patch
         .mailbox_id(drafts, true)
         .keyword(&draft_keyword(), false)
         .keyword(&hold_keyword(), true)
-        .keyword(&digest_keyword(&stored_digest(id, drafts)), true);
+        .keyword(&digest_keyword(&stored_digest(id, drafts), carrier), true);
 }
 
 fn draft_keyword() -> Keyword {
@@ -177,9 +262,10 @@ pub(in crate::sync) fn operation_markers(email: &Email) -> Vec<Keyword> {
 }
 
 /// The properties a hold is verified from.
-pub(super) fn hold_properties() -> [Property; 4] {
+pub(super) fn hold_properties() -> [Property; 5] {
     [
         Property::Id,
+        Property::BlobId,
         Property::Keywords,
         Property::MailboxIds,
         Property::MessageId,
@@ -187,8 +273,8 @@ pub(super) fn hold_properties() -> [Property; 4] {
 }
 
 /// Whether an Email carries the fixed hold keyword, verified or not. Every
-/// draft door refuses such an Email: it is a scheduled send, edited through
-/// cancel or reschedule, never as a draft.
+/// draft door refuses such an Email: it backs a send, edited through cancel
+/// or reschedule, never as a draft.
 pub(in crate::sync) fn carries_hold(email: &Email) -> bool {
     email
         .keywords()
@@ -202,23 +288,36 @@ pub(super) struct Hold {
     pub(super) digest: String,
     /// The mailbox the hold is kept in.
     pub(super) drafts: MailboxId,
-    /// Whether that mailbox alone contains the Email.
-    sole: bool,
+    /// [`Carrier::Unknown`] under a claim, which has its own evidence.
+    pub(super) carrier: Carrier,
 }
 
 /// Verify an Email's hold: the hold keyword present, and a digest, in a
-/// keyword of its own or in a claim, that the Email's id, or its one
-/// Message-ID, reproduces with one of the mailboxes it is in now.
+/// keyword of its own or in a claim, that the Email's id, its blob or its one
+/// Message-ID reproduces with one of the mailboxes it is in now.
 pub(super) fn verified(email: &Email) -> Option<Hold> {
     let keywords = email.keywords();
     if !keywords.contains(&HOLD_KEYWORD) {
         return None;
     }
-    let states = |digest: &String| {
-        keywords.iter().any(|keyword| {
-            keyword.strip_prefix(DIGEST_PREFIX) == Some(digest)
-                || Claim::parse(keyword).is_some_and(|claim| claim.digest.as_ref() == Some(digest))
-        })
+    // The carrier `digest` is stated with. Two that differ name none.
+    let states = |digest: &str| {
+        let mut stated = keywords.iter().filter_map(|keyword| {
+            parse_digest(keyword)
+                .filter(|(stated, _)| *stated == digest)
+                .map(|(_, carrier)| carrier)
+        });
+        match (stated.next(), stated.next()) {
+            (Some(carrier), None) => Some(carrier),
+            (None, _) => keywords
+                .iter()
+                .any(|keyword| {
+                    Claim::parse(keyword)
+                        .is_some_and(|claim| claim.digest.as_deref() == Some(digest))
+                })
+                .then_some(Carrier::Unknown),
+            _ => Some(Carrier::Unknown),
+        }
     };
     let message_id = match email.message_id() {
         Some([message_id]) => Some(message_id),
@@ -227,14 +326,16 @@ pub(super) fn verified(email: &Email) -> Option<Hold> {
     email.mailbox_ids().into_iter().find_map(|mailbox| {
         let created = message_id.map(|message_id| created_digest(message_id, mailbox));
         let stored = email.id().map(|id| stored_digest(id, mailbox));
-        created
+        let imported = email.blob_id().map(|blob| imported_digest(blob, mailbox));
+        [created, stored, imported]
             .into_iter()
-            .chain(stored)
-            .find(states)
-            .map(|digest| Hold {
-                digest,
-                drafts: mailbox.clone(),
-                sole: super::retire::only_in(email, mailbox),
+            .flatten()
+            .find_map(|digest| {
+                states(&digest).map(|carrier| Hold {
+                    digest,
+                    drafts: mailbox.clone(),
+                    carrier,
+                })
             })
     })
 }
@@ -267,41 +368,44 @@ pub(super) async fn settle_sent(
             Settled::Moved => continue,
             Settled::Stays | Settled::Unproven => return Ok(false),
         }
-        match remove_sent(mail, id, &seen, hold).await {
+        match remove_sent(mail, &seen, &hold.drafts).await {
             Err(error) if is_state_mismatch(&error) => {}
-            written => return written.map(|()| true),
+            written => return written.map(|_| true),
         }
     }
     Ok(false)
 }
 
-/// Remove the payload of a send that went out: destroyed when Drafts alone
-/// contains it, else released into the other mailboxes it was filed in.
-async fn remove_sent(
+/// Remove the payload of a send that went out, under the state it was read
+/// at: destroyed when `drafts` alone contains it, else released into the
+/// other mailboxes it was filed in.
+pub(super) async fn remove_sent(
     mail: &MailAccount,
-    id: &EmailId,
     seen: &Scheduled,
-    hold: &Hold,
-) -> Result<(), crate::Error> {
-    if !hold.sole {
+    drafts: &MailboxId,
+) -> Result<Retired, crate::Error> {
+    if !seen.only_in(drafts) {
+        let member = seen.is_in(drafts).then_some(drafts);
         return seen
             .write(mail, |patch| {
-                super::retire::unfile(patch, Some(&hold.drafts));
+                super::retire::unfile(patch, member);
                 seen.forget(patch);
             })
-            .await;
+            .await
+            .map(|()| Retired::Kept);
     }
     execute(mail, Guard::Exact(&seen.state), || {
-        Ok(EmailSet::new().destroy([id.clone()]))
+        Ok(EmailSet::new().destroy([seen.id.clone()]))
     })
     .await?
-    .destroyed(id)
+    .destroyed(&seen.id)
+    .map(|()| Retired::Gone)
 }
 
 /// Whether a submission in `status` names `id`. An empty answer proves
 /// absence only as the complete first page; anything else fails closed,
-/// which for both callers means "leave the Email alone".
-async fn named_by(
+/// which for every caller means "leave the Email alone".
+pub(super) async fn named_by(
     owner: &SubmissionAccount,
     id: &EmailId,
     status: crate::email_submission::UndoStatus,
@@ -354,7 +458,12 @@ mod tests {
     #[test]
     fn a_stored_draft_is_held_under_its_own_id() {
         let mut patch = EmailPatch::default();
-        hold_stored(&mut patch, &EmailId::new("e1"), &MailboxId::new("drafts"));
+        hold_stored(
+            &mut patch,
+            &EmailId::new("e1"),
+            &MailboxId::new("drafts"),
+            &Carrier::Unknown,
+        );
         let patch = serde_json::to_value(&patch).unwrap();
         assert_eq!(patch["mailboxIds/drafts"], true);
         assert_eq!(patch["keywords/$draft"], serde_json::Value::Null);
@@ -401,6 +510,68 @@ mod tests {
             .unwrap()
             .remove(HOLD_KEYWORD);
         assert!(verified(&email(stripped)).is_none());
+    }
+
+    /// An imported message is bound to its blob, whatever its Message-IDs. A
+    /// server that repaired it answers another blob, and nothing is proven.
+    #[test]
+    fn an_imported_email_is_held_under_its_blob() {
+        let [hold, digest] =
+            imported_hold_keywords(&BlobId::new("Blob-1"), &MailboxId::new("drafts"));
+        for (blob, held) in [("Blob-1", true), ("blob-1", false)] {
+            let row = email(serde_json::json!({
+                "id": "e1",
+                "blobId": blob,
+                "keywords": {hold.as_str(): true, digest.as_str(): true},
+                "mailboxIds": {"drafts": true},
+            }));
+            let verified = verified(&row);
+            assert_eq!(verified.is_some(), held, "{blob}");
+            if let Some(hold) = verified {
+                assert_eq!(hold.carrier, Carrier::First);
+            }
+        }
+    }
+
+    /// The carrier reads back from the keyword, a hold of bifrost 0.2 states
+    /// none, and two that disagree state none either.
+    #[test]
+    fn a_hold_names_its_carrier() {
+        let submission = EmailSubmissionId::new("Sub-1");
+        let digest = created_digest("m@example.test", &MailboxId::new("drafts"));
+        let marked = |marks: &[Keyword]| {
+            let mut row = held_row("m@example.test", "drafts");
+            let mut keywords = serde_json::json!({HOLD_KEYWORD: true});
+            for mark in marks {
+                keywords[mark.as_str()] = true.into();
+            }
+            row["keywords"] = keywords;
+            verified(&email(row)).expect("held").carrier
+        };
+        let carriers = [
+            Carrier::First,
+            Carrier::named(&submission),
+            Carrier::Unknown,
+        ];
+        for carrier in &carriers {
+            let mark = digest_keyword(&digest, carrier);
+            assert_eq!(marked(std::slice::from_ref(&mark)), *carrier);
+            assert_eq!(
+                without_carrier(&mark),
+                digest_keyword(&digest, &Carrier::Unknown)
+            );
+        }
+        assert_eq!(
+            marked(
+                &carriers
+                    .clone()
+                    .map(|carrier| digest_keyword(&digest, &carrier))
+            ),
+            Carrier::Unknown
+        );
+        assert!(carriers.iter().all(|carrier| carrier.admits(&submission)));
+        let other = EmailSubmissionId::new("sub-1");
+        assert!(!Carrier::named(&submission).admits(&other));
     }
 
     #[test]

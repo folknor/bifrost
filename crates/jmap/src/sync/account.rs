@@ -1508,7 +1508,7 @@ impl Account for JmapAccount {
     fn abandon_scheduled_send_claim(
         &self,
         message: ObjectId,
-    ) -> AccountFuture<Result<bool, AccountError>> {
+    ) -> AccountFuture<Result<bifrost_types::AbandonedClaim, AccountError>> {
         let operation = AccountOperation::RescheduleSend;
         let mail = match self
             .mail_for_mutation_target(&MutationTarget::Message(message.clone()), operation)
@@ -1518,14 +1518,13 @@ impl Account for JmapAccount {
         };
         Box::pin(async move {
             let native = mail.family_wire(&message.0, operation)?;
-            pim::schedule_claim::abandon(&mail, &crate::email::EmailId::new(native))
-                .await
-                .map_err(|error| {
-                    super::error::into_account_error(
-                        error,
-                        super::error::JmapErrorContext::new(operation),
-                    )
-                })
+            let submission = mail.view::<crate::core::capability::Submission>().ok();
+            pim::schedule_claim::abandon(
+                submission.as_ref(),
+                &mail,
+                &crate::email::EmailId::new(native),
+            )
+            .await
         })
     }
 

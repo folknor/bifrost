@@ -159,6 +159,19 @@ pub enum DraftRestoration {
     NotAttempted,
 }
 
+/// What `Account::abandon_scheduled_send_claim` did to the message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AbandonedClaim {
+    /// Nothing claimed it, or a send the provider still lists does.
+    Nothing,
+    /// A claim was removed. The message keeps its place.
+    Released,
+    /// The message was put in Drafts as an ordinary draft. A send still in
+    /// flight can land after that, and the draft doors then refuse it.
+    ReturnedToDrafts,
+}
+
 /// What a send's [`SendReceipt::id`] identifies. Each identity has its own
 /// type and nothing converts between them, so a scheduled-send handle cannot
 /// be handed to a message door, nor a correlation token decoded as a message.
@@ -182,8 +195,8 @@ pub enum SubmissionRef {
     /// `scheduled_sends_list` may surface the pending send with a handle.
     ScheduledUnidentified(CorrelationToken),
     /// No addressable object: IMAP without an APPENDUID-identified Sent copy,
-    /// Graph's immediate sends, JMAP's Email once its `save_to_sent = false`
-    /// destroy applied or the server answered it `notFound`, JMAP's
+    /// Graph's immediate sends, JMAP's Email once a `save_to_sent = false`
+    /// send removed it or the server answered it `notFound`, JMAP's
     /// acknowledged immediate sends whose Email the server never named, and Gmail's
     /// acknowledged sends with an empty message id.
     Correlation(CorrelationToken),
@@ -369,10 +382,11 @@ pub struct SendRequest {
     pub references: Vec<String>,
     /// Whether the server should append the sent message to the
     /// Sent folder. `None` leaves the choice to the protocol's
-    /// default. JMAP uses the on-success update or destroy on
-    /// `EmailSubmission/set`; its `draft_send` takes a declined draft out of
-    /// Drafts after the send and never out of another mailbox it is filed in
-    /// (see `Account::draft_send`). IMAP uses the configured `bifrost-smtp`
+    /// default. JMAP files with the on-success update of
+    /// `EmailSubmission/set`. A declined message leaves Drafts once the
+    /// server reports it sent, and never another mailbox a draft is filed in
+    /// (see `Account::draft_send`); until then it can be cancelled, and
+    /// [`StagingOutcome::Held`] names it. IMAP uses the configured `bifrost-smtp`
     /// transport plus an APPEND when filing a copy.
     ///
     /// Provider limit: Gmail and Graph file the copy on the server even when
@@ -1069,8 +1083,6 @@ impl StagingEmail {
 pub enum StagingAction {
     /// Move the submitted Email into Sent and clear its draft flag.
     FileToSent,
-    /// Remove the Email, because the caller declined a Sent copy.
-    Destroy,
     /// Take the Email out of Drafts, because its message was sent. It may be
     /// filed in other mailboxes, and those keep it: a consumer cleaning up
     /// removes it from Drafts and never deletes it outright.
@@ -1093,6 +1105,13 @@ pub enum StagingOutcome {
     /// draft. Leave it in place until that draft no longer exists; the draft
     /// being out of Drafts is not enough.
     Deferred,
+    /// It was not tried on purpose. The message was accepted, but the server
+    /// has not reported it sent, so a cancel may still stop it and give the
+    /// Email back. Leave it in place: `Account::scheduled_sends_list` lists
+    /// the send while it is pending, and in passing removes the Email once it
+    /// went out, or returns it to Drafts once it was cancelled. A server may report a send as pending long after it can
+    /// no longer be stopped.
+    Held,
 }
 
 /// A draft whose post-send discard failed. The message itself was sent.

@@ -266,7 +266,9 @@ draft a `draft_send` was given when the message went out as another Email.
 `RemoveFromDrafts` means the Email may be filed elsewhere, so a consumer takes
 it out of Drafts and does not delete it. `Deferred` means it is the proof of
 the send while `source_draft` survives, and stays until that draft no longer
-exists. Only JMAP sets either, including for a scheduled send, whose receipt
+exists. `Held` means the server has not reported the send as gone out, so a
+cancel may still give the Email back. It needs no cleanup: a later
+`scheduled_sends_list` removes it. Only JMAP sets either, including for a scheduled send, whose receipt
 id is the schedule handle. `email` is `None` when the server
 acknowledged the send without naming its Email: the warning still tells the
 user a working copy may remain in Drafts, with no target to clean up by id.
@@ -299,9 +301,10 @@ can see that a send stopped while the return to Drafts is still
 unconfirmed. `WithdrawalUnconfirmed` records an acknowledged provider
 operation that did not prove withdrawal, so the message may still go out. It
 carries the same `DraftRestoration`. The optional
-`abandon_scheduled_send_claim` method lets the user release a provider's
-unresolved message claim after accepting that a pending or in-flight send
-could still take effect.
+`abandon_scheduled_send_claim` method gives the user back a message whose
+send the provider lost track of, after they accept that it may have gone out
+or still may. `AbandonedClaim` says whether the message became a draft again
+or only lost its claim.
 
 ## Draft edits
 

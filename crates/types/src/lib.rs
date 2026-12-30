@@ -104,9 +104,9 @@ pub use filter::{
 
 // Mail composition types.
 pub use compose::{
-    Address, AttachmentHandle, AttachmentInline, CancelSendReceipt, CorrelationToken,
-    DraftDiscardFailure, DraftEdit, DraftHandle, DraftPatch, DraftRestoration, DraftUpdated,
-    IdentityId, OriginalDraft, RecipientNotAccepted, RecipientOutcome, ScheduledSend,
+    AbandonedClaim, Address, AttachmentHandle, AttachmentInline, CancelSendReceipt,
+    CorrelationToken, DraftDiscardFailure, DraftEdit, DraftHandle, DraftPatch, DraftRestoration,
+    DraftUpdated, IdentityId, OriginalDraft, RecipientNotAccepted, RecipientOutcome, ScheduledSend,
     ScheduledSendHandle, SendAs, SendReceipt, SendRequest, SentCopy, SentCopyNotFiled,
     StagingAction, StagingEmail, StagingOutcome, SubmissionRef, validate_scheduled,
 };

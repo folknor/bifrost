@@ -311,10 +311,10 @@ pub(super) async fn check_editable(
 ) -> Result<(), AccountError> {
     let refused =
         |reason, message| unsupported_error(op, Some(message_scope(mail, id)), reason, message);
-    // A held Email is a scheduled send that declined its Sent copy
-    // (`held_send`). It is refused even when some writer added `$draft` to
-    // it: an Outlook user edits or sends a scheduled message by cancelling
-    // or rescheduling it, never as a draft beside the live schedule.
+    // A held Email backs a send that declined its Sent copy (`held_send`).
+    // It is refused even when some writer added `$draft` to it: an Outlook
+    // user edits or sends a scheduled message by cancelling or rescheduling
+    // it, never as a draft beside the live schedule.
     // A reschedule claim (either kind) marks a scheduled send whose
     // submission is being replaced: no pending row may name it right now.
     if super::held_send::carries_hold(email)
@@ -322,7 +322,8 @@ pub(super) async fn check_editable(
     {
         return Err(refused(
             UnsupportedReason::RequestShape,
-            "the message is a scheduled send; cancel or reschedule it instead",
+            "the message is a scheduled send; cancel or reschedule it instead, or abandon its \
+             claim when the send is no longer listed",
         ));
     }
     // The message went out and this Email was kept for another mailbox it is
@@ -387,6 +388,18 @@ pub(super) async fn submission_naming(
     submission: &SubmissionAccount,
     id: &EmailId,
 ) -> Result<Option<crate::email_submission::EmailSubmissionId>, crate::Error> {
+    let found = live_submissions(submission, id, 1).await?;
+    Ok(found.ids().first().cloned())
+}
+
+/// Up to `limit` of the pending and final submissions naming `id`. An answer
+/// without one proves that there is none.
+pub(super) async fn live_submissions(
+    submission: &SubmissionAccount,
+    id: &EmailId,
+    limit: usize,
+) -> Result<crate::core::query::QueryResponse<crate::email_submission::EmailSubmission>, crate::Error>
+{
     use crate::email_submission::{UndoStatus, query::Filter};
     let found = submission
         .call(
@@ -398,11 +411,12 @@ pub(super) async fn submission_naming(
                         Filter::undo_status(UndoStatus::Final),
                     ]),
                 ]))
-                .limit(1),
+                .limit(limit)
+                .calculate_total(limit > 1),
         )
         .await?;
-    if let Some(first) = found.ids().first() {
-        return Ok(Some(first.clone()));
+    if !found.ids().is_empty() {
+        return Ok(found);
     }
     // An empty page proves no match only when it is the first page and the
     // server allowed it a row (RFC 8620 s5.5 lets it lower `limit`, even to
@@ -416,7 +430,7 @@ pub(super) async fn submission_naming(
             "an EmailSubmission/query page that can prove no submission names the Email",
         ));
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// A draft save preserves the user's From fields, including ambiguous ones.
