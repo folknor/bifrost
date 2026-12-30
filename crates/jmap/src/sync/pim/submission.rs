@@ -1977,9 +1977,9 @@ pub(crate) fn draft_send_at(
         // An Outlook user's message goes out even when the server will not
         // take its flags: an import refused for its keywords is tried once
         // more without the draft's own, and if that is still too many without
-        // the placeholder of the accepted marker.
+        // `$seen`.
         let mut inherit = true;
-        let mut placeholder = true;
+        let mut mark_seen = true;
         let declined = save_to_sent == Some(false);
         let (
             submission,
@@ -2026,6 +2026,7 @@ pub(crate) fn draft_send_at(
                     &submission,
                     &draft_id,
                     staged.id(),
+                    staged.check.as_ref(),
                     live(staged).as_ref(),
                     scheduled.is_some(),
                 )
@@ -2101,13 +2102,10 @@ pub(crate) fn draft_send_at(
             // name the draft it replaces; a draft whose id does not fit in a
             // keyword goes out as stored.
             let returnable = declined || scheduled.is_some();
-            let source_name = returnable
-                .then(|| super::staged_send::source_keyword(&mail, &draft_id))
-                .flatten();
             let inherits = inherit
                 && crate::sync::mail_set::inherited_keywords(&draft)
                     .any(|keyword| !matches!(keyword.as_str(), DRAFT_KEYWORD | "$seen"));
-            if returnable && source_name.is_none() {
+            if returnable && !super::staged_send::can_name(&draft_id) {
                 staged = Some(None);
             }
             if let (Some(at), None) = (origination, &staged) {
@@ -2183,8 +2181,8 @@ pub(crate) fn draft_send_at(
                     );
                 }
             }
-            if restamped.is_some() {
-                super::staged_send::accept(on_success, &mail, &draft_id, placeholder);
+            if let Some(restamped) = &restamped {
+                super::staged_send::accept(on_success, &restamped.check);
             }
             // The staging Email: outside the draft lifecycle (no `$draft`, so
             // no door offers it for editing or sending), in Drafts (or where
@@ -2193,7 +2191,12 @@ pub(crate) fn draft_send_at(
             // submission, guarded by the state the draft was proved live at:
             // a draft edited or discarded since fails the import, and the
             // submission's creation reference then sends nothing.
-            let import = restamped.map(|Restamped { blob, message_id }| {
+            let import = restamped.map(|restamped| {
+                let Restamped {
+                    blob,
+                    message_id,
+                    check,
+                } = restamped;
                 let mut import = crate::email::import::EmailImportRequest::new()
                     .if_in_state(draft_state.clone());
                 let create_id = {
@@ -2210,10 +2213,13 @@ pub(crate) fn draft_send_at(
                     });
                     entry.keywords(super::staged_send::import_keywords(
                         &draft,
-                        &draft_id,
+                        super::staged_send::staging_keyword(&mail, &draft_id),
+                        &check,
                         inherits,
-                        placeholder,
-                        source_name,
+                        mark_seen,
+                        returnable
+                            .then(|| super::staged_send::source_keyword(&check, &draft_id))
+                            .flatten(),
                         hold,
                     ));
                     entry.received_at(jiff::Timestamp::now());
@@ -2332,7 +2338,7 @@ pub(crate) fn draft_send_at(
                     let (error, rejected) =
                         submission_create_error(error, &listed, AccountOperation::DraftSend);
                     if rejected
-                        && (inherits || placeholder)
+                        && (inherits || mark_seen)
                         && import_failure
                             .as_ref()
                             .is_some_and(super::staged_send::refused_for_keywords)
@@ -2343,7 +2349,7 @@ pub(crate) fn draft_send_at(
                         if inherits {
                             inherit = false;
                         } else {
-                            placeholder = false;
+                            mark_seen = false;
                         }
                         attempts_left += 1;
                         continue;
@@ -2409,12 +2415,13 @@ pub(crate) fn draft_send_at(
         }
         // The send was accepted: a staged one retires the draft it replaced.
         // A failed retirement rides the receipt.
+        let check = staged.flatten().map(|restamped| restamped.check);
         let source_draft = if import.is_some() {
             let payload = match &submitted {
                 SubmittedEmail::Identified(email_id) => Some(email_id),
                 _ => None,
             };
-            retire_source(&mail, &draft_id, payload, drafts.as_ref()).await
+            retire_source(&mail, &draft_id, payload, check.as_ref(), drafts.as_ref()).await
         } else {
             None
         };
@@ -2479,8 +2486,8 @@ pub(crate) fn draft_send_at(
         });
         // While the draft may still be sendable, the staging Email is what a
         // repeated send recognizes the message by.
-        if !source_retired && let Some(accepted) = &accepted {
-            accepted.record(&draft_id).await;
+        if !source_retired && let (Some(accepted), Some(check)) = (&accepted, &check) {
+            accepted.record(&draft_id, check).await;
         }
         if declined {
             use bifrost_types::{SentCopy, SubmissionRef};
@@ -2545,6 +2552,7 @@ async fn retire_source(
     mail: &MailAccount,
     draft: &EmailId,
     payload: Option<&EmailId>,
+    check: Option<&super::staged_send::DraftCheck>,
     drafts: Option<&crate::mailbox::MailboxId>,
 ) -> Option<bifrost_types::StagingEmail> {
     let Some(payload) = payload else {
@@ -2555,7 +2563,7 @@ async fn retire_source(
             "the server did not name the submitted Email",
         ));
     };
-    let failure = super::retire::retire(mail, draft, payload, drafts)
+    let failure = super::retire::retire(mail, draft, payload, check, drafts)
         .await
         .err()?;
     Some(source_left(mail, draft, failure.outcome, &failure.detail))
@@ -2668,11 +2676,13 @@ fn unlisted_since(email: ObjectId) -> bifrost_types::StagingEmail {
     )
 }
 
-/// A restamped draft's uploaded message and the Message-ID minted for it.
+/// A restamped draft's uploaded message, the Message-ID minted for it and the
+/// check of the draft it was made from.
 #[derive(Clone)]
 struct Restamped {
     blob: crate::core::id::BlobId,
     message_id: String,
+    check: super::staged_send::DraftCheck,
 }
 
 /// Restamp the draft for a staged send: download it, set `Date` to `at` and
@@ -2721,6 +2731,7 @@ async fn restamp_draft(
     Ok(Some(Restamped {
         blob: upload.blob_id,
         message_id,
+        check: super::staged_send::DraftCheck::of(&raw),
     }))
 }
 
@@ -2761,6 +2772,7 @@ async fn complete_staged_send(
     submission_account: &SubmissionAccount,
     draft_id: &EmailId,
     staging: &EmailId,
+    check: Option<&super::staged_send::DraftCheck>,
     submission: Option<&crate::email_submission::EmailSubmissionId>,
     scheduled: bool,
 ) -> bifrost_types::SendReceipt {
@@ -2804,7 +2816,7 @@ async fn complete_staged_send(
     let (roles, source_draft) = match roles {
         Ok(roles) => {
             let drafts = roles.get(&FolderRole::Drafts);
-            let source = retire_source(mail, draft_id, Some(staging), drafts).await;
+            let source = retire_source(mail, draft_id, Some(staging), check, drafts).await;
             (roles, source)
         }
         Err(error) => {
@@ -3246,7 +3258,7 @@ async fn source_settled(
         match source_of(mail, &seen.links, &seen.id) {
             // No door links an existing Email to a draft.
             Source::Itself => return true,
-            Source::Draft(_) => {}
+            Source::Draft(..) => {}
             // There is a draft and nothing says which: it cannot be ruled out.
             Source::Unproven => return false,
         }

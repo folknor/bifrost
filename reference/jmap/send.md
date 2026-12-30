@@ -436,7 +436,8 @@ an origination instant sends a staging Email in the draft's place
 1. The draft is downloaded, its `Date` set to the instant and its
    `Message-ID` minted fresh.
 2. The result is imported without `$draft`, in Drafts, with the linkage
-   keyword `$bifrost-sent-for-<sha256 of the draft id>`, `$seen` and the
+   keyword and the draft check of
+   [Proof of an earlier send](#proof-of-an-earlier-send), `$seen` and the
    draft's own keywords (see below), held when the Sent copy was declined, and
    submitted in the same request. The
    import is guarded by the Email state that proved the draft live, the
@@ -468,8 +469,8 @@ keywords of the draft over its keywords
 (`tooManyKeywords`, or `invalidProperties` naming only `keywords`) and the
 submission is proven refused with it, the preflight and the import run once
 more without the draft's keywords, and the receipt does not mention the loss.
-A second such refusal drops the placeholder of the
-[accepted marker](#proof-of-an-earlier-send) as well.
+A second such refusal drops `$seen` as well, never a marker of the send: an
+unread copy in Sent costs the user less than a message sent twice.
 
 The staging Email of a scheduled or a declined send also
 [names the draft](#the-draft-behind-a-payload). A DKIM-signed draft, a call
@@ -497,14 +498,30 @@ that it was accepted, in a keyword the submission's own patch puts on:
 
 | Keyword | Meaning |
 |---|---|
-| `$bifrost-sent-for-<sha256 of the draft id>` | The Email stands for that draft, submitted or not |
-| `$bifrost-staged` | A placeholder of the import, which acceptance replaces. The patch adds no keyword to those the server took with the import |
+| `$bifrost-sent-for-<sha256 of the account id, a NUL and the draft id>` | The Email stands for the draft with that id, submitted or not |
+| `$bifrost-staged-<draft check>` | A placeholder of the import, which acceptance replaces. The patch adds no keyword to those the server took with the import |
 | `$bifrost-accepted-<draft check>[-<hint>]` | A submission of it was accepted, `hint` being its [carrier](#held-schedules) |
 
-The draft check is the one of the
-[source name](#the-draft-behind-a-payload), so a copy in another account of the
-server proves nothing about a draft there with the same id. Where the Email lies is no proof
-either way: the user files, archives and deletes mail, sent or not.
+Where the Email lies is no proof either way: the user files, archives and
+deletes mail, sent or not.
+
+Ids may coincide between accounts and between servers, and a copied Email keeps
+its keywords. After a mailbox moved to another server, any new draft can have
+the id of one sent before the move. So the link names the account, and the
+draft check is the first 16 hex digits of the SHA-256 of the draft's message as
+stored. Every staging Email states it from its import on, there or in the
+[source name](#the-draft-behind-a-payload). A door that finds a draft under the
+id downloads it and compares. An Email made from another message is not this
+draft's: no door counts, changes or waits for it, whoever submitted or claimed
+it. With the draft gone there is nothing to compare or to lose, and the link
+decides. If several Emails claim the send then, the receipt names one whose
+submission is still listed before any other, and then the one with the newest
+`receivedAt`.
+
+The check is over the message because a mismatch lets the draft go out. What is
+compared must therefore never change on the server of the send, and a stored
+message cannot. A keyword on the draft can be stripped by another client, and a
+blob id may be derived from the Email id.
 
 Accepted is not sent, since another client can cancel the send. The carrier says
 which submission to look at. A held staging Email has it in its digest keyword,
@@ -512,14 +529,15 @@ and a filed one in the accepted marker. It is known only from the create's
 answer, so on a filed Email it is written when the draft could not be retired
 and when a reschedule ends.
 
-No pending or final submission naming it, a linked staging Email is judged by
-what it records (`staged_send::judge`):
+A linked staging Email a pending or final submission names is the send of the
+draft, and any other one is judged by what it records (`staged_send::judge`):
 
 | Staging Email | Draft doors |
 |---|---|
 | Under a reschedule or cancel claim | Refuse with `ConcurrencyConflict`; the message may be about to go out again |
 | Its carrier is canceled | Withdrawn. In Drafts alone all three doors remove it first. Elsewhere a held one refuses them with `ConcurrencyConflict`, since the [sweep](#recovery-sweep) would return it beside what the door made of the draft. A filed one stays where it is and loses every keyword that ties it to the draft |
 | Accepted, and its carrier is not listed, or it names none and no canceled submission names the Email | The send went out as far as anyone can tell. `draft_send` completes it like a listed one, `draft_update` refuses and `draft_discard` goes on |
+| A submission names it, it states no check, and its message is not the draft's (`Date` and `Message-ID` aside); or it states two checks | It may be the send of another draft. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`; `draft_discard` goes on |
 | It names no carrier, and a canceled submission names the Email | Nothing says whether that cancel stopped the message. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`, so no outbox repeats the call. `draft_discard` goes on |
 | Not accepted, for an hour after its import | `draft_update` and `draft_discard` refuse with `ConcurrencyConflict`, since its request may still submit it; `draft_send` ignores it |
 | Not accepted, later, filed anywhere but Drafts alone, or not held and carrying `$draft` | The user's own. Never destroyed, and it blocks nothing |
@@ -541,7 +559,18 @@ staging Email that is proof of a send; and a server that forgets an accepted
 submission whose acceptance patch was refused or has not run yet. That staging
 Email cannot be told from one whose submission was refused. Holding the draft
 back for it would block every resend after a failed cleanup. Staging Emails of
-bifrost 0.2 have no marker and are in the same position.
+bifrost 0.2 have no marker and are in the same position. Their link hashes the
+draft id alone and is still looked up, and no check counts beside it. One that
+no submission names is a leftover only while its message is the draft's. Where the server repaired such an import,
+its message no longer compares equal, and the draft is refused while the
+submission is listed. Two drafts that differ only in `Date` and `Message-ID`
+cannot be told apart by it.
+
+The proof holds across a move that keeps the account id and the octets of
+messages. If the move
+rewrites a draft and keeps its id while the answer of its send is outstanding,
+the replay sends it again. A draft with the very octets of one sent before the
+move, under the same id, passes for that one.
 
 ## Drafts
 
@@ -1020,12 +1049,14 @@ submitted, under the Email state that proof was read at. An import whose
 submission never landed says nothing about its draft and never touches it.
 
 The payload of a schedule names its draft in
-`$bifrost-source-<account check>-<hex of the draft id>`, the check being the
-first 16 hex digits of the SHA-256 of the account id, a NUL and the draft id.
-The name counts only when it is the single one, was made in this account, does
-not name the payload itself and reproduces the single linkage keyword: ids may
-coincide between accounts, and a copied Email keeps its keywords. A named draft
-is retired wherever it is filed by then. One that cannot be retired leaves the
+`$bifrost-source-<draft check>-<hex of the draft id>`, with the check of
+[Proof of an earlier send](#proof-of-an-earlier-send).
+The name counts only when it is the single one, does not name the payload
+itself, reproduces the single linkage keyword, which binds it to the account,
+and no other marker states another check. Whoever finds an Email under the id
+compares its message with the check. If it is another message, the draft is not
+in this account any more: that Email is left alone, and nothing is behind the
+payload. A named draft is retired wherever it is filed by then. One that cannot be retired leaves the
 payload claimed, and until the sweep succeeds both Emails refuse to be sent.
 
 A link that proves no draft (a payload of bifrost 0.2, a copy, contradicting
@@ -1051,7 +1082,7 @@ carrier can be the canceled submission. A
 [restamped payload](#the-draft-behind-a-payload) is returned only when its
 draft cannot have been sent again since. The EmailSubmission state must still
 be the one the cancel produced, and neither the draft nor another staging Email
-of it may exist. If the draft survives, the user has the message there,
+linked to its id may exist. If the draft survives, the user has the message there,
 and a filed payload stays in Sent. Where that claim is refused, the Email
 is returned if no draft is behind it. One accepted gap: a filed Email that
 other clients returned, sent again and saw purged between the cancel and that

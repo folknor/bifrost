@@ -45,6 +45,7 @@
 use super::held_send::{Carrier, Standing, remove_sent, standing};
 use super::retire::{NotRetired, Retired};
 use super::schedule_claim::{Scheduled, read};
+use super::staged_send::DraftCheck;
 use super::submission::write_leg_error;
 use super::{MailAccount, SubmissionAccount};
 use crate::core::id::ObjectState;
@@ -261,10 +262,10 @@ impl Accepted<'_> {
     }
 
     /// Make the staging Email say for good that it was sent in place of
-    /// `draft`, which could not be retired, and name the submission where that
+    /// `draft`, which could not be retired and has `check`, and name the submission where that
     /// is proven. Best effort: without it the submission says so for as long
     /// as the server lists it, and the marker of its own patch after that.
-    pub(super) async fn record(&self, draft: &EmailId) {
+    pub(super) async fn record(&self, draft: &EmailId, check: &DraftCheck) {
         for _ in 0..ATTEMPTS {
             let Ok(Some(seen)) = read(self.mail, self.email).await else {
                 return;
@@ -291,8 +292,10 @@ impl Accepted<'_> {
             }
             let written = if seen.hold.is_some() {
                 seen.release(self.mail, &carrier).await
-            } else if !seen.carries_hold && super::staged_send::stands_for(&seen.links, draft) {
-                let marker = super::staged_send::accepted_keyword(self.mail, draft, &carrier);
+            } else if !seen.carries_hold
+                && super::staged_send::stands_for(self.mail, &seen.links, draft, Some(check))
+            {
+                let marker = super::staged_send::accepted_keyword(check, &carrier);
                 seen.write(self.mail, |patch| seen.put_marker(patch, &marker))
                     .await
             } else {

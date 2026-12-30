@@ -48,6 +48,8 @@ struct DraftServer {
     staging_destroyed: Arc<AtomicBool>,
     /// The keywords and mailboxes of those staging Emails.
     staging_row: (serde_json::Value, serde_json::Value),
+    /// Their message, over that of the draft.
+    staging_raw: Option<&'static str>,
     /// When they were imported.
     staging_received: String,
     /// Whether a canceled submission names them.
@@ -77,6 +79,7 @@ impl DraftServer {
             staging_sent: false,
             staging_destroyed: Arc::default(),
             staging_row: (json!({"$seen": true}), json!({"drafts": true})),
+            staging_raw: None,
             staging_received: "2001-01-01T00:00:00Z".into(),
             staging_canceled: false,
             staging_source: json!({"$draft": true}),
@@ -274,10 +277,11 @@ impl crate::test_wire::ServerDouble for DraftServer {
                 }, call[2]]),
                 "Email/get" if args["ids"] == json!(["st1", "d1"]) => {
                     let (keywords, mailboxes) = &self.staging_row;
-                    let source = json!({"id": "d1", "keywords": self.staging_source});
+                    let source = json!({"id": "d1", "blobId": "b1",
+                        "keywords": self.staging_source});
                     json!([method, {
                         "accountId": "primary", "state": self.read_state(), "notFound": [],
-                        "list": [{"id": "st1", "keywords": keywords, "mailboxIds": mailboxes,
+                        "list": [{"id": "st1", "blobId": "b-st1", "keywords": keywords, "mailboxIds": mailboxes,
                             "receivedAt": self.staging_received}, source]
                     }, call[2]])
                 }
@@ -343,7 +347,11 @@ impl crate::test_wire::ServerDouble for DraftServer {
         ))
     }
 
-    fn download(&self, _url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+    fn download(&self, url: &str) -> Result<bytes::Bytes, crate::test_wire::Refused> {
+        if url.contains("/b-st1/") {
+            let raw = self.staging_raw.unwrap_or(&self.raw);
+            return Ok(bytes::Bytes::copy_from_slice(raw.as_bytes()));
+        }
         self.downloads.fetch_add(1, Ordering::SeqCst);
         Ok(bytes::Bytes::copy_from_slice(self.raw.as_bytes()))
     }
@@ -760,6 +768,55 @@ fn held_for(submission: &str) -> serde_json::Value {
         .into()
 }
 
+/// The keywords of an accepted staging Email linked to `d1` and made from the
+/// draft `raw`.
+fn accepted_from(server: &DraftServer, raw: &str) -> serde_json::Value {
+    use super::super::staged_send::{DraftCheck, accepted_keyword, staging_keyword};
+    let marker = accepted_keyword(
+        &DraftCheck::of(raw.as_bytes()),
+        &super::super::held_send::Carrier::Accepted,
+    );
+    let link = staging_keyword(&test_mail(server), &EmailId::new("d1"));
+    json!({marker.as_str(): true, link.as_str(): true})
+}
+
+/// A sent message moved here from another server says nothing about a draft
+/// that got the id of its own: the draft is edited and thrown away as if the
+/// copy were not there, which stays, under a claim or in Drafts too.
+#[tokio::test]
+async fn a_copy_of_another_drafts_send_neither_blocks_nor_is_touched() {
+    for (claimed, submitted) in [(false, false), (false, true), (true, false)] {
+        let mut server = DraftServer::new(stored_header_only());
+        let mut keywords = accepted_from(&server, "Subject: sent before the move\r\n\r\n");
+        if claimed {
+            keywords["$bifrost-rescheduling"] = json!(true);
+            keywords["$bifrost-dispatching-0000000000000001"] = json!(true);
+        }
+        server.stagings = vec!["st1"];
+        server.staging_sent = submitted;
+        server.staging_row = (keywords, json!({"drafts": true}));
+        let updated = update(&server, subject_only()).await.unwrap();
+        assert!(matches!(updated.original, OriginalDraft::Replaced));
+        discard(&server).await.unwrap();
+        for write in server.args("Email/set") {
+            assert_eq!(write["destroy"], json!(["d1"]));
+        }
+    }
+}
+
+/// A copy of a staging Email of bifrost 0.2 states no check. It is a leftover
+/// of this draft only if its message is the draft's.
+#[tokio::test]
+async fn an_unsubmitted_copy_of_another_draft_is_no_leftover() {
+    let mut server = DraftServer::new(stored_header_only());
+    server.stagings = vec!["st1"];
+    server.staging_raw = Some("Subject: of another account\r\n\r\n");
+    discard(&server).await.unwrap();
+    let writes = server.args("Email/set");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["destroy"], json!(["d1"]));
+}
+
 /// A staging Email that records its acceptance proves the send when no
 /// submission is listed any more, in Drafts as in Sent. The draft is a leftover
 /// then: it can be thrown away and not edited, and the proof stays.
@@ -767,17 +824,8 @@ fn held_for(submission: &str) -> serde_json::Value {
 async fn a_staging_email_that_records_its_send_is_never_a_leftover() {
     for mailbox in ["drafts", "sent"] {
         let mut server = DraftServer::new(stored_header_only());
-        let marker = super::super::staged_send::accepted_keyword(
-            &test_mail(&server),
-            &EmailId::new("d1"),
-            &super::super::held_send::Carrier::Accepted,
-        );
-        let link = super::super::staged_send::staging_keyword(&EmailId::new("d1"));
         server.stagings = vec!["st1"];
-        server.staging_row = (
-            json!({marker.as_str(): true, link.as_str(): true}),
-            json!({mailbox: true}),
-        );
+        server.staging_row = (accepted_from(&server, RAW), json!({mailbox: true}));
         let error = update(&server, subject_only()).await.unwrap_err();
         assert_eq!(
             error.unsupported_reason(),
@@ -812,6 +860,14 @@ async fn a_draft_door_takes_a_withdrawn_payload_with_the_draft_or_refuses() {
     discard(&server).await.unwrap();
     assert_eq!(server.args("Email/set")[0]["destroy"], json!(["st1"]));
     assert_eq!(server.args("Email/set")[0]["ifInState"], "s1");
+
+    // Another draft's payload is the only copy of that message.
+    let mut foreign = withdrawn(json!({"drafts": true}));
+    foreign.staging_raw = Some("Subject: of another account\r\n\r\n");
+    discard(&foreign).await.unwrap();
+    let writes = foreign.args("Email/set");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["destroy"], json!(["d1"]));
 
     let elsewhere = withdrawn(json!({"drafts": true, "projects": true}));
     let mut retired = withdrawn(json!({"drafts": true}));
@@ -969,7 +1025,8 @@ async fn a_moved_state_rereads_and_rechecks_before_writing_again() {
         entries[1]["keywords"],
         json!({"$draft": true, marker: true})
     );
-    assert_eq!(server.downloads.load(Ordering::SeqCst), 1);
+    // Once to compare the staging Email with it, once to splice it.
+    assert_eq!(server.downloads.load(Ordering::SeqCst), 2);
     assert_eq!(server.uploads.lock().unwrap().len(), 1);
 
     let server = DraftServer::new(stored_header_only());

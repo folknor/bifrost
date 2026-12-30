@@ -223,7 +223,6 @@ post.
 
 [FindItem operation](https://learn.microsoft.com/en-us/exchange/client-developer/web-service-reference/finditem-operation)
 
-
 ## BUG-1148 - Exchange import may read an information-only CalDAV line as a resource
 
 **Reported by:** informational attendee role work (spar finding, unverified live).
@@ -734,36 +733,6 @@ final submission older than it would let it move. It takes a client that resends
 a sent Email on a schedule, which bifrost does not do, and a server that keeps
 final submissions.
 
-## BUG-1277 - A staging link copied from another JMAP account can delete an unrelated draft
-
-**Reported by:** the JMAP filed and held sends work (spar finding). Read from
-code.
-
-`$bifrost-sent-for-<sha256 of the draft id>` does not say which account it was
-made in (`staging_keyword` in `crates/jmap/src/sync/pim/staged_send.rs`), ids
-may coincide between accounts (RFC 8620 section 1.2), and a copied Email keeps
-its keywords. If a client copies account A's staging Email of draft `D` into
-account B and it is submitted there, `draft_send` of B's own draft `D` takes the
-copy for its earlier send (`linked_stagings`, `complete_staged_send`), retires
-the draft unsent and reports success. `retire` (`retire.rs`) checks the same
-keyword, so it does not stop this. The queue sweep and the cancel do, because
-`source_of` requires `$bifrost-source-`, which names the account.
-`draft_update` and `draft_discard` read the open link too. Hashing the account
-id into the keyword closes it, with the old form still looked up for existing
-Emails.
-
-The harm is a lost, unsent draft shown as sent. It takes all of these: a copy
-that keeps its keywords, a pending or final submission in B naming that very
-copy, and a draft in B with the id of the draft in A. A copy to another account
-of the same server does nothing on its own, because submissions do not come
-along and the accepted marker (`$bifrost-accepted-`) names the account. A
-mailbox moved to another server needs no submission; that is BUG-1295. bifrost
-copies no Email between accounts and `draft_send` refuses the copy, which has no
-`$draft`, so another client must submit it again as it is. Stalwart counts ids
-per account from a low number, so equal ids are possible there, but its Email
-id joins a thread number and a message number and both must match. The versions
-read (0.14.0 and 1.4.0) hand out no number twice in one account.
-
 ## BUG-1278 - A repeated JMAP `draft_send` can report a scheduled message as sent, or the reverse
 
 **Reported by:** the JMAP filed and held sends work (spar finding). Read from
@@ -933,39 +902,6 @@ message in Sent. It was never sent and looks sent, and the cancel had reported
 `Restored`. The send door reads the implicit answer but not whether its
 submission was cancelled meanwhile. It takes a server that lets another client's
 requests in between the two steps, and a whole cancel within that moment.
-
-## BUG-1295 - After a move to another JMAP server, an old sent message can delete an unsent draft
-
-**Reported by:** the work on JMAP sends the server no longer lists (cold
-review), widened by the accounting. Read from code.
-
-`draft_check` (`crates/jmap/src/sync/pim/staged_send.rs`) hashes the native
-account id and the draft id, and nothing about the server. It is what binds
-`$bifrost-accepted-` and `$bifrost-source-` to a draft. Every restamped
-`draft_send` that keeps its Sent copy leaves the message in Sent with
-`$bifrost-sent-for-` and the accepted marker, for good. When the mailbox is
-copied to another server with its keywords, those messages come along. If the
-account has the same id there and a new draft gets the id of a draft sent on the
-old server, `judge` reads the old message as the accepted send of the new draft
-(`Fate::Accepted`; no submission is needed). `draft_send` then destroys the new
-draft without sending it and answers with a receipt that names the old message.
-`draft_update` refuses the draft as already sent.
-
-The harm is a lost message that looks sent. It takes a move between two JMAP
-servers with short ids given out in order, a copy tool and a target that keep
-the `$bifrost-` keywords, the same account id, and equal draft ids. Stalwart
-counts accounts, threads and messages with numbers, and its Email id joins a
-thread number and a message number that must both match. One such match is
-unlikely, but every message sent before the move adds a candidate and every
-draft after it can hit one, until the new numbers pass the old ones. How often
-that happens was not worked out, nor whether a given copy tool keeps the
-keywords.
-
-A fix could add something of the draft itself to the hash, such as its `blobId`,
-which RFC 8621 makes immutable, or refuse a staging Email whose `receivedAt` is
-older than the draft. Neither `$bifrost-accepted-` nor `$bifrost-source-` was in
-v0.2.0, so before the next release their form can change without a reader for the
-old one. BUG-1277 is the same gap in `$bifrost-sent-for-`.
 
 ## BUG-1296 - Abandoning a held JMAP message lets a queued replay send its draft
 

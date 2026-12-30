@@ -26,9 +26,11 @@
 //! So the draft is retired only at an Email state at which the payload still
 //! stands for it. The doors that remove a payload do that only at a state at
 //! which the draft is still one (`staged_send::settle_stagings`), and of the
-//! two only one can win.
+//! two only one can win. And the draft must be the one the payload was made
+//! from, which its id alone does not say (`staged_send::DraftCheck`).
 
 use super::MailAccount;
+use super::staged_send::DraftCheck;
 use super::submission::write_leg_error;
 use crate::core::id::ObjectState;
 use crate::email::keyword::Keyword;
@@ -103,9 +105,12 @@ impl NotRetired {
 }
 
 fn retirement_read(ids: impl IntoIterator<Item = EmailId>) -> EmailGet {
-    EmailGet::new()
-        .ids(ids)
-        .properties([Property::Id, Property::Keywords, Property::MailboxIds])
+    EmailGet::new().ids(ids).properties([
+        Property::Id,
+        Property::BlobId,
+        Property::Keywords,
+        Property::MailboxIds,
+    ])
 }
 
 /// The one write that takes a read Email out of Drafts (module doc).
@@ -149,7 +154,8 @@ pub(super) fn backs_schedule(email: &Email) -> bool {
 /// How one attempt at one Email state left a draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RetiredAt {
-    /// It was no draft any more at that state.
+    /// It was no draft any more at that state, or its id belongs to another
+    /// message.
     Already,
     /// It was retired, or the state had moved, or the write went unanswered:
     /// the caller reads its evidence again.
@@ -158,13 +164,14 @@ pub(super) enum RetiredAt {
     Stays,
 }
 
-/// Retire `id` in one attempt, only while the account is still at the Email
+/// Retire the draft with `id` and `check` in one attempt, only while the account is still at the Email
 /// state `at`: the state at which the caller read what entitles it to. Any
 /// change since may have ended that, so the retries of [`retire`] are not for
 /// it.
 pub(super) async fn retire_at(
     mail: &MailAccount,
     id: &EmailId,
+    check: &DraftCheck,
     drafts: Option<&MailboxId>,
     at: &ObjectState<Email>,
     lost: &mut super::schedule_claim::Lost,
@@ -186,11 +193,23 @@ pub(super) async fn retire_at(
             Err(_) => return RetiredAt::Stays,
         },
     };
-    if !email.has_keywords() || email.mailbox_ids().is_empty() || backs_schedule(email) {
+    if !email.has_keywords() || email.mailbox_ids().is_empty() {
         return RetiredAt::Stays;
     }
-    if is_retired(email, drafts) {
+    if is_retired(email, drafts) && !backs_schedule(email) {
         return RetiredAt::Already;
+    }
+    match super::staged_send::stored_message(mail, email.blob_id()).await {
+        Ok(message) if DraftCheck::of(&message) == *check => {}
+        // After a move to another server the id can be anyone's.
+        Ok(_) => return RetiredAt::Already,
+        Err(error) => {
+            lost.note(error);
+            return RetiredAt::Stays;
+        }
+    }
+    if backs_schedule(email) {
+        return RetiredAt::Stays;
     }
     let applied = match write(mail, id, email, at, drafts).await {
         Ok(_) => true,
@@ -218,15 +237,18 @@ pub(super) async fn retire_at(
 }
 
 /// Take the draft `id` out of Drafts, sent as `payload` (module doc).
-/// `drafts` is the Drafts-role mailbox. A held Email, or one a scheduled-send
+/// The caller made `payload` from the draft or proved that it was, and `check`
+/// is what the payload states about it. Neither changes, so only the payload's
+/// markers are read again. `drafts` is the Drafts-role mailbox. A held Email, or one a scheduled-send
 /// operation has marked, is left alone: a send may still need it.
 pub(super) async fn retire(
     mail: &MailAccount,
     id: &EmailId,
     payload: &EmailId,
+    check: Option<&DraftCheck>,
     drafts: Option<&MailboxId>,
 ) -> Result<Retired, NotRetired> {
-    let link = super::staged_send::staging_keyword(id);
+    use super::staged_send::{link_keywords, stands_for};
     let mut last = None;
     for _ in 0..ATTEMPTS {
         let read = match mail
@@ -271,7 +293,8 @@ pub(super) async fn retire(
         }
         if !matches!(
             read.answer(payload, |email| email.id() == Some(payload)),
-            crate::core::answer::IdAnswer::Ok(payload) if has_keyword(payload, link.as_str())
+            crate::core::answer::IdAnswer::Ok(payload)
+                if stands_for(mail, &link_keywords(payload), id, check)
         ) {
             return Err(NotRetired::new(
                 StagingOutcome::NotAttempted,

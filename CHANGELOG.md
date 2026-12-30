@@ -172,6 +172,10 @@ runtime. Internal work stays in the git history.
   message twice when the server has dropped its record of the first send. If a
   cancelled send of the draft is listed and nothing says whether it stopped the
   message, `draft_send` and `draft_update` refuse with `Unsupported`.
+- A JMAP `draft_send` no longer deletes an unsent draft and reports it sent when
+  a sent message copied from another account or server is linked to the same
+  draft id. For a message bifrost 0.2 sent that cannot be told from such a copy,
+  `draft_send` and `draft_update` refuse with `Unsupported`.
 
 ### bifrost-graph and bifrost-types
 

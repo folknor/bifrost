@@ -28,12 +28,12 @@
 //! after its send time), and a draft that outlived its send must not go out
 //! again then. So the acceptance is written on the staging Email itself, by
 //! the submission's own `onSuccessUpdateEmail`: it puts [`accepted_keyword`]
-//! in place of [`PLACEHOLDER_KEYWORD`], which the import carries for that, so
-//! a server that limits the keywords of an Email and took the import takes the
-//! patch. Only a server that refuses the import with the placeholder gets one
-//! without. The patch also moves the Email state, so a door that read the
-//! staging Email before the acceptance loses its guard. Where the Email lies
-//! is no such evidence: the user files, archives and deletes mail, sent or not.
+//! in place of the placeholder ([`placeholder_keyword`]), which the import
+//! carries for that, so a server that limits the keywords of an Email and took
+//! the import takes the patch. The patch also moves the Email state, so a door
+//! that read the staging Email before the acceptance loses its guard. Where
+//! the Email lies is no such evidence: the user files, archives and deletes
+//! mail, sent or not.
 //!
 //! Accepted is not sent: another client may have cancelled the send. The
 //! staging Email therefore names its submission as well (`held_send::Carrier`),
@@ -49,9 +49,28 @@
 //! linkage keyword cannot serve: it is one-way, and hashing the ids of the
 //! account's drafts misses a draft another device moved away and unflagged,
 //! which a stale flag write can make sendable again once the payload that
-//! proves its send is gone. Nor does it say which account it was made in,
-//! while ids may coincide between accounts and a copied Email keeps its
-//! keywords.
+//! proves its send is gone.
+//!
+//! An id is not enough to say which draft an Email was sent in place of. Ids
+//! may coincide between accounts and servers, and a copied Email keeps its
+//! keywords: after a mailbox moved to another server, everything ever sent
+//! lies in Sent with markers that name old ids, and any later draft can get
+//! one of them. Taking such an Email for the send of that draft destroys a
+//! message nobody has sent. So the link hashes the account with the id, and
+//! every staging Email also states a check of the draft's own bytes
+//! ([`DraftCheck`]) from its import on: in the placeholder, the accepted marker
+//! and the name of its draft. A door that finds a draft under the id compares
+//! the check with it. If they differ, the Email is nothing to that draft, and
+//! the draft the Email was made from is not in this account any more.
+//!
+//! The bytes, because a mismatch lets the draft go out, so whatever is compared
+//! must never change where the send happened. A stored message cannot (RFC 8621
+//! section 4.6). An identifier put on the draft as a keyword can be stripped by
+//! any client that stores a list of flags, and the message would go out twice.
+//! A blob id says nothing on a server that derives it from the Email id, and a
+//! server upgrade may spell it differently. A `receivedAt` compared with that
+//! of the staging Email compares two clocks. Naming the server fails too: a
+//! mailbox usually moves with its host name.
 //!
 //! Why this shape and not a claim on the draft: a claim (keyword plus
 //! `$draft` cleared) that exists before the staging Email does cannot be told
@@ -109,12 +128,26 @@
 //! after a failed cleanup. The other doors take it for a leftover too, and
 //! destroy it. A staging Email of bifrost 0.2 has no marker and is in the same
 //! position. A non-bifrost client sending the draft is not fenced.
+//!
+//! A staging Email of bifrost 0.2, or one somebody stripped, states no check.
+//! When a submission names it and the draft is there, the two messages are
+//! compared whole, without the two fields a restamp replaces. Where they
+//! differ (another draft's send, or an import the server repaired) nothing
+//! tells which, and the doors refuse rather than lose the draft or send it
+//! twice ([`Fate::Unproven`]), for as long as that submission is listed. One no
+//! submission names is removed as a leftover only if it compares equal.
+//!
+//! The proof holds across a move that keeps the account id and the octets of
+//! messages. A move that
+//! rewrites a draft under the same id, between its send and the replay of a lost
+//! answer, sends it again. And a draft with the very bytes of one sent before
+//! the move, under the same id, passes for it.
 
 use super::draft_update::{email_submitted, message_scope};
 use super::held_send::Carrier;
 use super::schedule_claim::{Listed, Scheduled, listed_status};
 use super::{MailAccount, SubmissionAccount, to_acct_err};
-use crate::core::id::ObjectState;
+use crate::core::id::{BlobId, ObjectState};
 use crate::email::keyword::Keyword;
 use crate::email::{DRAFT_KEYWORD, Email, EmailGet, EmailId, EmailSet, Property};
 use crate::email_submission::{EmailSubmissionId, UndoStatus};
@@ -124,13 +157,14 @@ use crate::sync::mail_set::{Guard, execute};
 use bifrost_types::{AccountError, AccountOperation, FolderRole, UnsupportedReason};
 
 /// The prefix of a draft's linkage keyword. Its suffix is the lowercase hex
-/// SHA-256 of the draft's native id: RFC 8621 keywords are case-insensitive
-/// and servers return them lowercased, while Email ids are case-sensitive,
-/// so the id cannot be embedded as written.
+/// SHA-256 of the native account id, a NUL and the draft's native id: RFC 8621
+/// keywords are case-insensitive and servers return them lowercased, while ids
+/// are case-sensitive, so they cannot be embedded as written. bifrost 0.2
+/// hashed the draft's id alone ([`unbound_keyword`]).
 const STAGING_KEYWORD_PREFIX: &str = "$bifrost-sent-for-";
 
 /// The prefix of the keyword naming the draft the staging Email of a scheduled
-/// or held send replaced: the [`draft_check`], then the lowercase hex of
+/// or held send replaced: the [`DraftCheck`], then the lowercase hex of
 /// the draft's native id, which survives the case folding of keywords and can
 /// be decoded again.
 const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
@@ -138,89 +172,158 @@ const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
 /// The prefix of the accepted marker ([`accepted_keyword`]).
 const ACCEPTED_KEYWORD_PREFIX: &str = "$bifrost-accepted-";
 
-/// Imported for the accepted marker to replace (module doc). It states nothing.
-const PLACEHOLDER_KEYWORD: &str = "$bifrost-staged";
+/// The prefix of the placeholder ([`placeholder_keyword`]).
+const PLACEHOLDER_KEYWORD_PREFIX: &str = "$bifrost-staged-";
 
 /// Staging Emails one draft may have before the lookup fails closed. A
 /// draft normally has none or one; more mean repeated crashes or refusals,
 /// and a list the server truncated cannot prove absence.
 const STAGING_QUERY_LIMIT: usize = 16;
 
-/// The keyword linking every staging Email to the draft it was made from.
-pub(super) fn staging_keyword(source: &EmailId) -> Keyword {
+/// The lowercase hex of the first `bytes` bytes of the SHA-256 of `parts`, a
+/// NUL between them.
+fn digest_hex(parts: &[&[u8]], bytes: usize) -> String {
     use sha2::Digest;
     use std::fmt::Write;
-    let digest = sha2::Sha256::digest(source.as_str().as_bytes());
-    let mut keyword = String::with_capacity(STAGING_KEYWORD_PREFIX.len() + 64);
-    keyword.push_str(STAGING_KEYWORD_PREFIX);
-    for byte in digest {
-        let _ = write!(keyword, "{byte:02x}");
+    let mut hasher = sha2::Sha256::new();
+    for (index, part) in parts.iter().enumerate() {
+        if index > 0 {
+            hasher.update([0]);
+        }
+        hasher.update(part);
     }
-    Keyword::parse(&keyword).expect("a prefix and lowercase hex form a valid keyword")
+    let mut hex = String::with_capacity(bytes * 2);
+    for byte in &hasher.finalize()[..bytes] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
-/// The keyword naming the draft of a scheduled or held staging Email in
-/// `mail`, or `None` when the id does not fit in a keyword (over 111 octets).
+fn marker(text: &str) -> Keyword {
+    Keyword::parse(text).expect("a prefix and lowercase hex form a valid keyword")
+}
+
+/// The keyword linking every staging Email to the draft of `mail` it was made
+/// from.
+pub(super) fn staging_keyword(mail: &MailAccount, source: &EmailId) -> Keyword {
+    let parts = [mail.id_str().as_bytes(), source.as_str().as_bytes()];
+    marker(&format!(
+        "{STAGING_KEYWORD_PREFIX}{}",
+        digest_hex(&parts, 32)
+    ))
+}
+
+/// The link as bifrost 0.2 wrote it, which does not name the account.
+pub(super) fn unbound_keyword(source: &EmailId) -> Keyword {
+    marker(&format!(
+        "{STAGING_KEYWORD_PREFIX}{}",
+        digest_hex(&[source.as_str().as_bytes()], 32)
+    ))
+}
+
+/// 16 hex digits of the SHA-256 of a draft's message as it is stored: which
+/// message a staging Email was made from, whatever ids are in use where it is
+/// read (module doc).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DraftCheck(String);
+
+impl DraftCheck {
+    pub(super) fn of(raw: &[u8]) -> Self {
+        Self(digest_hex(&[raw], 8))
+    }
+
+    /// Read the check of a keyword, which any client can have written.
+    fn parse(text: &str) -> Option<Self> {
+        hex16(text).then(|| Self(text.to_owned()))
+    }
+}
+
+/// The keyword naming the draft of a scheduled or held staging Email, or
+/// `None` when the id does not fit in a keyword (over 111 octets).
 /// Without it no door could find a draft left beside its payload, so such a
 /// draft goes out itself and keeps its stored Date, as a DKIM-signed one does.
-pub(super) fn source_keyword(mail: &MailAccount, source: &EmailId) -> Option<Keyword> {
+pub(super) fn source_keyword(check: &DraftCheck, source: &EmailId) -> Option<Keyword> {
     use std::fmt::Write;
-    let mut keyword = format!("{SOURCE_KEYWORD_PREFIX}{}-", draft_check(mail, source));
+    let mut keyword = format!("{SOURCE_KEYWORD_PREFIX}{}-", check.0);
     for byte in source.as_str().bytes() {
         let _ = write!(keyword, "{byte:02x}");
     }
     Keyword::parse(&keyword).ok()
 }
 
-/// 16 hex digits binding a draft and its account. Ids may coincide between
-/// accounts and a copied Email keeps its keywords, so a keyword that gives
-/// authority over the draft has to say both.
-fn draft_check(mail: &MailAccount, draft: &EmailId) -> String {
-    use sha2::Digest;
-    use std::fmt::Write;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(mail.id_str().as_bytes());
-    hasher.update([0]);
-    hasher.update(draft.as_str().as_bytes());
-    let mut check = String::with_capacity(16);
-    for byte in &hasher.finalize()[..8] {
-        let _ = write!(check, "{byte:02x}");
-    }
-    check
+/// Whether [`source_keyword`] can name `source`.
+pub(super) fn can_name(source: &EmailId) -> bool {
+    source_keyword(&DraftCheck::of(b""), source).is_some()
 }
 
-/// The keyword saying that a submission of the staging Email of `draft` was
-/// accepted: `$bifrost-accepted-<draft check>[-<hint>]`, with the carrier when
-/// it is named.
-pub(super) fn accepted_keyword(mail: &MailAccount, draft: &EmailId, carrier: &Carrier) -> Keyword {
-    accepted_marker(&draft_check(mail, draft), carrier)
-}
-
-fn accepted_marker(check: &str, carrier: &Carrier) -> Keyword {
-    let mut text = format!("{ACCEPTED_KEYWORD_PREFIX}{check}");
+/// The keyword saying that a submission of the staging Email of the draft with
+/// `check` was accepted: `$bifrost-accepted-<check>[-<hint>]`, with the carrier
+/// when it is named.
+pub(super) fn accepted_keyword(check: &DraftCheck, carrier: &Carrier) -> Keyword {
+    let mut text = format!("{ACCEPTED_KEYWORD_PREFIX}{}", check.0);
     if let Carrier::Named(hint) = carrier {
         text.push_str(&format!("-{hint}"));
     }
-    Keyword::parse(&text).expect("a prefix and lowercase hex form a valid keyword")
+    marker(&text)
+}
+
+/// Imported for the accepted marker to replace, and until then what states the
+/// check of a staging Email that does not name its draft.
+pub(super) fn placeholder_keyword(check: &DraftCheck) -> Keyword {
+    marker(&format!("{PLACEHOLDER_KEYWORD_PREFIX}{}", check.0))
 }
 
 /// The check and the carrier an accepted marker states.
-fn parse_accepted(keyword: &Keyword) -> Option<(&str, Carrier)> {
+fn parse_accepted(keyword: &Keyword) -> Option<(DraftCheck, Carrier)> {
     let text = keyword.as_str().strip_prefix(ACCEPTED_KEYWORD_PREFIX)?;
     let (check, carrier) = match text.split_once('-') {
         None => (text, Carrier::Accepted),
         Some((check, hint)) if hex16(hint) => (check, Carrier::Named(hint.to_owned())),
         Some(_) => return None,
     };
-    hex16(check).then_some((check, carrier))
+    Some((DraftCheck::parse(check)?, carrier))
 }
 
 fn hex16(text: &str) -> bool {
     text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+/// What the keywords of a staging Email say about the draft it was made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stated {
+    /// Nothing: an Email of bifrost 0.2, or a stripped one.
+    Nothing,
+    Check(DraftCheck),
+    /// Two different checks, or a marker nobody can read.
+    Contradiction,
+}
+
+/// The check `links` state, in whichever markers they have.
+fn stated(links: &[Keyword]) -> Stated {
+    let mut found = Stated::Nothing;
+    for link in links {
+        let text = link.as_str();
+        let check = if let Some(check) = text.strip_prefix(PLACEHOLDER_KEYWORD_PREFIX) {
+            DraftCheck::parse(check)
+        } else if let Some(name) = text.strip_prefix(SOURCE_KEYWORD_PREFIX) {
+            name.split_once('-')
+                .and_then(|(check, _)| DraftCheck::parse(check))
+        } else if text.starts_with(ACCEPTED_KEYWORD_PREFIX) {
+            parse_accepted(link).map(|(check, _)| check)
+        } else {
+            continue;
+        };
+        found = match (found, check) {
+            (Stated::Nothing, Some(check)) => Stated::Check(check),
+            (Stated::Check(one), Some(other)) if one == other => Stated::Check(one),
+            _ => return Stated::Contradiction,
+        };
+    }
+    found
+}
+
 /// The one accepted marker among `links`. Two that differ state none.
-fn accepted_in(links: &[Keyword]) -> Option<(&str, Carrier)> {
+fn accepted_in(links: &[Keyword]) -> Option<(DraftCheck, Carrier)> {
     let mut stated = links.iter().filter_map(parse_accepted);
     match (stated.next(), stated.next()) {
         (Some(one), None) => Some(one),
@@ -233,55 +336,60 @@ pub(super) fn filed_carrier(links: &[Keyword]) -> Carrier {
     accepted_in(links).map_or(Carrier::Unknown, |(_, carrier)| carrier)
 }
 
-/// The accepted marker of an Email with `links`, stating `carrier`. The check
-/// is the one its marker or its source name has. `None` for an Email that is
-/// no staging Email, or has neither.
+/// The accepted marker of an Email with `links`, stating `carrier` and the
+/// check the Email has. `None` for an Email that is no staging Email, or whose
+/// markers state no one check.
 pub(super) fn restated_marker(links: &[Keyword], carrier: &Carrier) -> Option<Keyword> {
     links
         .iter()
         .find(|link| link.as_str().starts_with(STAGING_KEYWORD_PREFIX))?;
-    let check = match accepted_in(links) {
-        Some((check, _)) => check,
-        None => {
-            let mut named = links
-                .iter()
-                .filter_map(|link| link.as_str().strip_prefix(SOURCE_KEYWORD_PREFIX));
-            let (Some(name), None) = (named.next(), named.next()) else {
-                return None;
-            };
-            name.split_once('-')?.0
-        }
-    };
-    // Any client can write a source name.
-    hex16(check).then(|| accepted_marker(check, carrier))
+    match stated(links) {
+        Stated::Check(check) => Some(accepted_keyword(&check, carrier)),
+        Stated::Nothing | Stated::Contradiction => None,
+    }
 }
 
 /// Whether `link` is an accepted marker or its placeholder.
 pub(super) fn is_acceptance(link: &Keyword) -> bool {
-    link.as_str().starts_with(ACCEPTED_KEYWORD_PREFIX) || link.as_str() == PLACEHOLDER_KEYWORD
+    link.as_str().starts_with(ACCEPTED_KEYWORD_PREFIX)
+        || link.as_str().starts_with(PLACEHOLDER_KEYWORD_PREFIX)
 }
 
-/// Whether an Email with `links` is linked to `draft`.
-pub(super) fn stands_for(links: &[Keyword], draft: &EmailId) -> bool {
-    links.contains(&staging_keyword(draft))
+/// [`stated`], for an Email found by a link to `draft`. A check counts only
+/// beside the link that names the account: bifrost wrote no other pair in a
+/// release, and builds in between hashed ids into the same markers.
+fn stated_beside(mail: &MailAccount, links: &[Keyword], draft: &EmailId) -> Stated {
+    if links.contains(&unbound_keyword(draft)) && !links.contains(&staging_keyword(mail, draft)) {
+        return Stated::Nothing;
+    }
+    stated(links)
 }
 
-fn placeholder_keyword() -> Keyword {
-    Keyword::parse(PLACEHOLDER_KEYWORD).expect("valid staging keyword")
+/// Whether an Email with `links` still is the staging Email of `draft` its
+/// caller made, or took it for, with this `check`. One that lost its check since
+/// is no other Email for it.
+pub(super) fn stands_for(
+    mail: &MailAccount,
+    links: &[Keyword],
+    draft: &EmailId,
+    check: Option<&DraftCheck>,
+) -> bool {
+    let linked =
+        links.contains(&staging_keyword(mail, draft)) || links.contains(&unbound_keyword(draft));
+    linked
+        && match (stated_beside(mail, links, draft), check) {
+            (Stated::Check(now), Some(check)) => now == *check,
+            (Stated::Nothing, _) => true,
+            _ => false,
+        }
 }
 
 /// The part of the submission's patch that records its acceptance on the
-/// staging Email of `draft` (module doc).
-pub(super) fn accept(
-    patch: &mut crate::email::EmailPatch,
-    mail: &MailAccount,
-    draft: &EmailId,
-    placeholder: bool,
-) {
-    if placeholder {
-        patch.keyword(&placeholder_keyword(), false);
-    }
-    patch.keyword(&accepted_keyword(mail, draft, &Carrier::Accepted), true);
+/// staging Email of the draft with `check` (module doc).
+pub(super) fn accept(patch: &mut crate::email::EmailPatch, check: &DraftCheck) {
+    patch
+        .keyword(&placeholder_keyword(check), false)
+        .keyword(&accepted_keyword(check, &Carrier::Accepted), true);
 }
 
 /// The hold of a send that declined its Sent copy.
@@ -293,31 +401,31 @@ pub(super) struct HeldImport<'a> {
 /// The keywords the staging Email of `draft` is imported with: the draft's
 /// own, so the Sent copy, or a payload a cancel returns to Drafts, has the
 /// flags the user set, as a draft sent as stored has; `$seen`; and the
-/// markers of this send. `inherit` off leaves the draft's own out, and then
-/// `placeholder` off the placeholder, for a server that refused them
-/// ([`refused_for_keywords`]).
+/// markers of this send, `link` first. `inherit` off leaves the draft's own
+/// out, and `seen` off `$seen`, for a server that refused them
+/// ([`refused_for_keywords`]). The markers are never left out: an unread copy
+/// in Sent costs the user less than a message sent twice, or a draft lost to
+/// a copy that cannot say what it was made from.
 /// `source` is [`source_keyword`], for a scheduled or held send.
 pub(super) fn import_keywords(
     draft: &Email,
-    draft_id: &EmailId,
+    link: Keyword,
+    check: &DraftCheck,
     inherit: bool,
-    placeholder: bool,
+    seen: bool,
     source: Option<Keyword>,
     held: Option<HeldImport<'_>>,
 ) -> Vec<Keyword> {
-    let mut keywords = vec![
-        staging_keyword(draft_id),
-        Keyword::parse("$seen").expect("valid standard keyword"),
-    ];
+    let mut keywords = vec![link, placeholder_keyword(check)];
+    if seen {
+        keywords.push(Keyword::parse("$seen").expect("valid standard keyword"));
+    }
     keywords.extend(source);
     if let Some(held) = held {
         keywords.extend(super::held_send::hold_keywords(
             held.message_id,
             held.drafts,
         ));
-    }
-    if placeholder {
-        keywords.push(placeholder_keyword());
     }
     if inherit {
         keywords.extend(
@@ -357,7 +465,7 @@ pub(super) fn link_keywords(email: &Email) -> Vec<Keyword> {
             keyword.starts_with(STAGING_KEYWORD_PREFIX)
                 || keyword.starts_with(SOURCE_KEYWORD_PREFIX)
                 || keyword.starts_with(ACCEPTED_KEYWORD_PREFIX)
-                || *keyword == PLACEHOLDER_KEYWORD
+                || keyword.starts_with(PLACEHOLDER_KEYWORD_PREFIX)
         })
         .map(|keyword| Keyword::parse(keyword).expect("decoded Email keyword"))
         .collect()
@@ -368,15 +476,17 @@ pub(super) fn link_keywords(email: &Email) -> Vec<Keyword> {
 pub(super) enum Source {
     /// The Email is its own message: no staged send made it.
     Itself,
-    Draft(EmailId),
+    /// The one with this id, if the message under it has this check.
+    Draft(EmailId, DraftCheck),
     /// Linked to a draft its keywords do not name provably.
     Unproven,
 }
 
 /// Read the draft `links`, the keywords of `payload`, name. The name gives
 /// authority over another Email, so it counts only when it is the single one,
-/// was made in this account, is not the payload itself, and reproduces the
-/// single linkage keyword.
+/// is not the payload itself, reproduces the single linkage keyword, which
+/// names the account, and no other marker states another check. Whether that
+/// draft is the message found under the id is for whoever reads it to compare.
 pub(super) fn source_of(mail: &MailAccount, links: &[Keyword], payload: &EmailId) -> Source {
     let with = |prefix: &str| {
         links
@@ -393,9 +503,15 @@ pub(super) fn source_of(mail: &MailAccount, links: &[Keyword], payload: &EmailId
             .rsplit_once('-')
             .and_then(|(_, hex)| decode_id(hex))
             .filter(|source| source != payload)
-            .filter(|source| source_keyword(mail, source).as_ref() == Some(*name))
-            .filter(|source| staging_keyword(source) == **link)
-            .map_or(Source::Unproven, Source::Draft),
+            .filter(|source| staging_keyword(mail, source) == **link)
+            .and_then(|source| match stated(links) {
+                Stated::Check(check) => Some((source, check)),
+                _ => None,
+            })
+            .filter(|(source, check)| source_keyword(check, source).as_ref() == Some(*name))
+            .map_or(Source::Unproven, |(source, check)| {
+                Source::Draft(source, check)
+            }),
         _ => Source::Unproven,
     }
 }
@@ -441,6 +557,9 @@ pub(super) enum Settled {
 /// `state` that the payload is its to settle and that it was submitted: a
 /// payload's existence alone does not say its draft was ever sent.
 ///
+/// Another message under the draft's id is not that draft, which is then not in
+/// this account: nothing is left behind the payload.
+///
 /// A link that proves no draft (a payload of bifrost 0.2, a copy from another
 /// account, contradicting keywords) retires none. A withdrawn payload is
 /// returned all the same: an extra draft costs the user less than a lost or a
@@ -455,12 +574,12 @@ pub(super) async fn settle_source(
     lost: &mut super::schedule_claim::Lost,
 ) -> Settled {
     use super::retire::{RetiredAt, retire_at};
-    let draft = match source_of(mail, links, payload) {
+    let (draft, check) = match source_of(mail, links, payload) {
         Source::Itself => return Settled::Clear,
         Source::Unproven => return Settled::Unproven,
-        Source::Draft(draft) => draft,
+        Source::Draft(draft, check) => (draft, check),
     };
-    match retire_at(mail, &draft, drafts, state, lost).await {
+    match retire_at(mail, &draft, &check, drafts, state, lost).await {
         RetiredAt::Already => Settled::Clear,
         RetiredAt::Moved => Settled::Moved,
         RetiredAt::Stays => Settled::Stays,
@@ -474,11 +593,55 @@ struct Staged {
     /// and its submission travel in one request, so one older than
     /// [`IN_FLIGHT`] will never be submitted; its import stamped `receivedAt`.
     in_flight: bool,
-    /// Whether the draft behind it is an editable draft at the state of the
-    /// read.
-    source_live: bool,
-    /// Whether that draft no longer exists.
-    source_gone: bool,
+    /// `receivedAt`, in seconds.
+    received: Option<i64>,
+    blob: Option<BlobId>,
+    /// The Email under the id of its draft. `None`: there is none.
+    source: Option<SourceRow>,
+}
+
+/// What the joint read says of the Email under the id of the draft.
+struct SourceRow {
+    /// Whether it is an editable draft at the state of the read.
+    live: bool,
+    blob: Option<BlobId>,
+}
+
+/// The message in `blob`, as it is stored.
+pub(super) async fn stored_message(
+    mail: &MailAccount,
+    blob: Option<&BlobId>,
+) -> Result<bytes::Bytes, crate::Error> {
+    let blob = blob.ok_or(crate::Error::MissingResponseField("Email/get.blobId"))?;
+    mail.client()
+        .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
+        .await
+}
+
+/// A draft whose staging Emails are judged, with its message once one of them
+/// asked for it.
+pub(super) struct Origin<'a> {
+    id: &'a EmailId,
+    message: Option<bytes::Bytes>,
+}
+
+impl<'a> Origin<'a> {
+    pub(super) fn new(id: &'a EmailId) -> Self {
+        Self { id, message: None }
+    }
+
+    /// The message never changes under one id, so it is read once.
+    async fn message(
+        &mut self,
+        mail: &MailAccount,
+        row: &SourceRow,
+    ) -> Result<bytes::Bytes, crate::Error> {
+        if let Some(message) = &self.message {
+            return Ok(message.clone());
+        }
+        let message = stored_message(mail, row.blob.as_ref()).await?;
+        Ok(self.message.insert(message).clone())
+    }
 }
 
 /// Read a staging Email and its draft at one state. `None`: it is gone.
@@ -505,27 +668,33 @@ async fn read_staged(
     if !email.has_keywords() {
         return Err(crate::Error::MissingResponseField("Email/get.keywords"));
     }
-    let age = email.received_at().and_then(|imported| {
+    let received = email.received_at();
+    let age = received.and_then(|imported| {
         jiff::Timestamp::now()
             .as_second()
             .checked_sub(imported)
             .and_then(|age| u64::try_from(age).ok())
     });
+    let source = match read.answer(source, |email| email.id() == Some(source)) {
+        crate::core::answer::IdAnswer::NotFound(_) => None,
+        // One that cannot be read is not one that is gone.
+        answer => {
+            let source = answer.into_result(source.as_str(), read.answer_context)?;
+            Some(SourceRow {
+                live: source.keywords().contains(&DRAFT_KEYWORD)
+                    && !super::retire::is_consumed(source)
+                    && !super::retire::backs_schedule(source),
+                blob: source.blob_id().cloned(),
+            })
+        }
+    };
     Ok(Some(Staged {
         seen: Scheduled::of(email, staging, read.state().clone()),
-        source_gone: matches!(
-            read.answer(source, |email| email.id() == Some(source)),
-            crate::core::answer::IdAnswer::NotFound(_)
-        ),
+        received,
+        blob: email.blob_id().cloned(),
+        source,
         // An unreadable or future import time proves nothing has ended.
         in_flight: age.is_none_or(|age| age < IN_FLIGHT.as_secs()),
-        source_live: matches!(
-            read.answer(source, |email| email.id() == Some(source)),
-            crate::core::answer::IdAnswer::Ok(source)
-                if source.keywords().contains(&DRAFT_KEYWORD)
-                    && !super::retire::is_consumed(source)
-                    && !super::retire::backs_schedule(source)
-        ),
     }))
 }
 
@@ -544,6 +713,10 @@ pub(super) enum Fate {
     /// A canceled submission names it, and nothing says whether that is the
     /// one that carried the message.
     Untold,
+    /// Its keywords contradict each other about the draft it was made from, or
+    /// they state none, a submission names it and its message is not that of
+    /// the draft. It may be a copy of another draft's send.
+    Unproven,
     /// Nothing shows that it was ever submitted, or the user made it a draft.
     Unsubmitted,
 }
@@ -552,6 +725,8 @@ pub(super) enum Fate {
 pub(super) struct Judged {
     staged: Staged,
     pub(super) fate: Fate,
+    /// The check of its draft it states.
+    pub(super) check: Option<DraftCheck>,
 }
 
 impl Judged {
@@ -565,29 +740,45 @@ impl Judged {
     }
 }
 
-/// Judge the staging Email `staging` of `source`. It is read before its
-/// submissions, so a submission or a claim that comes later moves a state the
-/// door still guards its own write by. `None`: it is gone.
+/// Judge the staging Email `staging` found by the link of `origin`. It is read
+/// before its submissions, so a submission or a claim that comes later moves a
+/// state the door still guards its own write by. `None`: it is gone, or it was
+/// made from another message than the one under that id (module doc), and then
+/// nothing about it, a submission or a claim included, concerns the draft.
 ///
-/// What it records about an acceptance counts for `source` only where that is
-/// bound to this account ([`draft_check`]): in the accepted marker, or for the
-/// carrier of a hold in the name of its draft. A hold keeps its meaning under
-/// a `$draft` some writer added, as every other door has it.
+/// Without a draft there is nothing to compare, nor to lose: the link alone
+/// says that this was its send. A hold keeps its meaning under a `$draft` some
+/// writer added, as every other door has it.
 pub(super) async fn judge(
     mail: &MailAccount,
     submission: &SubmissionAccount,
     staging: &EmailId,
-    source: &EmailId,
+    origin: &mut Origin<'_>,
 ) -> Result<Option<Judged>, crate::Error> {
-    let Some(staged) = read_staged(mail, staging, source).await? else {
+    let Some(staged) = read_staged(mail, staging, origin.id).await? else {
         return Ok(None);
     };
     let seen = &staged.seen;
+    let said = stated_beside(mail, &seen.links, origin.id);
+    if let (Stated::Check(check), Some(row)) = (&said, &staged.source)
+        && DraftCheck::of(&origin.message(mail, row).await?) != *check
+    {
+        return Ok(None);
+    }
     let live = super::draft_update::submission_naming(submission, staging).await?;
-    let marked =
-        accepted_in(&seen.links).is_some_and(|(check, _)| check == draft_check(mail, source));
-    let named = source_of(mail, &seen.links, staging) == Source::Draft(source.clone());
-    let fate = if let Some(live) = live {
+    let unproven = match (&said, &staged.source) {
+        (Stated::Contradiction, _) => true,
+        (Stated::Nothing, Some(row)) if live.is_some() => !restamps(
+            &origin.message(mail, row).await?,
+            &stored_message(mail, staged.blob.as_ref()).await?,
+        ),
+        _ => false,
+    };
+    let marked = said != Stated::Nothing && accepted_in(&seen.links).is_some();
+    let named = matches!(source_of(mail, &seen.links, staging), Source::Draft(..));
+    let fate = if unproven {
+        Fate::Unproven
+    } else if let Some(live) = live {
         Fate::Live(live)
     } else if !seen.is_free() {
         Fate::Unsettled
@@ -610,19 +801,55 @@ pub(super) async fn judge(
             _ => Fate::Unsubmitted,
         }
     };
-    Ok(Some(Judged { staged, fate }))
+    // A door may remove it as a leftover of the draft, so it has to be one.
+    let removable = match fate {
+        Fate::Unsubmitted => !seen.draft && !staged.in_flight,
+        Fate::Withdrawn => true,
+        _ => false,
+    };
+    if removable
+        && said == Stated::Nothing
+        && let Some(row) = &staged.source
+        && !restamps(
+            &origin.message(mail, row).await?,
+            &stored_message(mail, staged.blob.as_ref()).await?,
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(Judged {
+        staged,
+        fate,
+        check: match said {
+            Stated::Check(check) => Some(check),
+            Stated::Nothing | Stated::Contradiction => None,
+        },
+    }))
 }
 
-/// Judge every staging Email of `source`.
+/// Whether `staging` is `draft` but for the two fields [`restamped`] replaces.
+fn restamps(draft: &[u8], staging: &[u8]) -> bool {
+    let rest = |raw| super::draft_edit::splice_headers(raw, &RESTAMPED, &[]);
+    matches!((rest(draft), rest(staging)), (Ok(draft), Ok(staging)) if draft == staging)
+}
+
+/// Judge every staging Email of `source`, the newest first. Where the draft is
+/// gone and an old copy is linked to its id beside its own send, that is the
+/// likelier one of the two.
 pub(super) async fn judge_all(
     mail: &MailAccount,
     submission: &SubmissionAccount,
     source: &EmailId,
 ) -> Result<Vec<Judged>, crate::Error> {
+    let mut origin = Origin::new(source);
     let mut judged = Vec::new();
     for staging in linked_stagings(mail, source).await? {
-        judged.extend(judge(mail, submission, &staging, source).await?);
+        judged.extend(judge(mail, submission, &staging, &mut origin).await?);
     }
+    judged.sort_by(|one, other| {
+        let key = |judged: &Judged| (judged.staged.received, judged.id().as_str().to_owned());
+        key(other).cmp(&key(one))
+    });
     Ok(judged)
 }
 
@@ -639,7 +866,8 @@ pub(super) fn unsettled(op: AccountOperation) -> AccountError {
 }
 
 /// Whether `payload` is all that is left of the draft it was sent in place
-/// of: that draft no longer exists, nor does another staging Email of it. No
+/// of: that draft no longer exists, though another message may have its id,
+/// nor does another staging Email linked to that id. No
 /// send of it can then be running, since one either imports a staging Email
 /// or submits the draft itself. A draft kept for another mailbox proves
 /// nothing: a send that read it before it was retired can still submit it.
@@ -648,20 +876,25 @@ pub(super) async fn sole_copy(
     links: &[Keyword],
     payload: &EmailId,
 ) -> Result<bool, crate::Error> {
-    let Source::Draft(draft) = source_of(mail, links, payload) else {
+    let Source::Draft(draft, check) = source_of(mail, links, payload) else {
         return Ok(false);
     };
     let Some(seen) = read_staged(mail, payload, &draft).await? else {
         return Ok(false);
     };
-    Ok(seen.source_gone
-        && linked_stagings(mail, &draft)
-            .await?
-            .iter()
-            .all(|other| other == payload))
+    if let Some(row) = &seen.source
+        && DraftCheck::of(&stored_message(mail, row.blob.as_ref()).await?) == check
+    {
+        return Ok(false);
+    }
+    Ok(linked_stagings(mail, &draft)
+        .await?
+        .iter()
+        .all(|other| other == payload))
 }
 
-/// Every Email carrying the draft's linkage keyword, other than the draft.
+/// Every Email linked to the draft, in the form of bifrost 0.2 too, other than
+/// the draft.
 /// Fails closed unless the answer is the complete first page: a capped or
 /// offset page cannot prove that no other staging Email exists.
 pub(super) async fn linked_stagings(
@@ -671,9 +904,13 @@ pub(super) async fn linked_stagings(
     let found = mail
         .call(
             crate::email::EmailQuery::new()
-                .filter(crate::email::query::Filter::has_keyword(staging_keyword(
-                    source,
-                )))
+                .filter(crate::core::query::Filter::or(
+                    [staging_keyword(mail, source), unbound_keyword(source)].map(|link| {
+                        crate::core::query::Filter::from(crate::email::query::Filter::has_keyword(
+                            link,
+                        ))
+                    }),
+                ))
                 .limit(STAGING_QUERY_LIMIT)
                 .calculate_total(true),
         )
@@ -694,6 +931,9 @@ pub(super) async fn linked_stagings(
         .filter(|id| id != source)
         .collect())
 }
+
+/// The fields a restamp replaces.
+const RESTAMPED: [&str; 2] = ["Date", "Message-ID"];
 
 /// The draft's raw message with its `Date` set to `date` and a fresh
 /// `Message-ID`, or `None` when the draft must go out byte for byte: a
@@ -717,7 +957,7 @@ pub(super) fn restamped(
         &date,
     )
     .map_err(StampRefusal::Render)?;
-    super::draft_edit::splice_headers(raw, &["Date", "Message-ID"], &fields)
+    super::draft_edit::splice_headers(raw, &RESTAMPED, &fields)
         .map(Some)
         .map_err(StampRefusal::Malformed)
 }
@@ -793,6 +1033,9 @@ const SETTLE_ATTEMPTS: u32 = 3;
 /// - Canceled, and not known whether that was all: a send or an edit is refused
 ///   for good, so no outbox repeats it. The user looks, and takes the staging
 ///   Email back (`schedule_claim::abandon`) or deletes it. A discard goes on.
+/// - Not provably made from this draft, a send or an edit is refused for good
+///   too. An Outlook user can look whether the message went out, and cannot
+///   get back a draft that was removed for another one's send.
 /// - Withdrawn, whatever its age, it is removed when Drafts alone contains it.
 ///   Elsewhere a held one refuses the door: the queue sweep would return it
 ///   beside what the door made of the draft. A filed one is let go
@@ -816,6 +1059,7 @@ async fn settle(
 ) -> Result<(), AccountError> {
     let mut drafts: Option<Option<MailboxId>> = None;
     let staging = judged.id().clone();
+    let mut origin = Origin::new(source);
     let refused = |detail| {
         Err(crate::sync::error::unsupported_error(
             op,
@@ -828,11 +1072,11 @@ async fn settle(
         let Staged {
             seen,
             in_flight,
-            source_live,
+            source: row,
             ..
         } = &judged.staged;
         let withdrawn = match judged.fate {
-            Fate::Live(_) | Fate::Accepted | Fate::Untold
+            Fate::Live(_) | Fate::Accepted | Fate::Untold | Fate::Unproven
                 if op == AccountOperation::DraftDiscard =>
             {
                 return Ok(());
@@ -849,6 +1093,12 @@ async fn settle(
                 return refused(
                     "an earlier send of this draft was accepted and a cancel of it is listed, but \
                      not whether the message went out; look for its copy in Sent or Drafts",
+                );
+            }
+            Fate::Unproven => {
+                return refused(
+                    "a message is linked to this draft as its earlier send, but is not provably \
+                     made from it; look in Sent whether this message went out",
                 );
             }
             Fate::Withdrawn => true,
@@ -870,7 +1120,7 @@ async fn settle(
                     .remove(&FolderRole::Drafts),
             ),
         };
-        let guarded = !seen.state.as_str().is_empty() && *source_live;
+        let guarded = !seen.state.as_str().is_empty() && row.as_ref().is_some_and(|row| row.live);
         let removable = guarded
             && !seen.draft
             && (!withdrawn || !seen.carries_hold || seen.hold.is_some())
@@ -908,7 +1158,7 @@ async fn settle(
             Err(error) if is_state_mismatch(&error) => {}
             Err(_) => return Err(unsettled(op)),
         }
-        match judge(mail, submission, &staging, source)
+        match judge(mail, submission, &staging, &mut origin)
             .await
             .map_err(unwritten(op))?
         {
@@ -924,13 +1174,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_linkage_keyword_is_lowercase_and_distinguishes_ids_by_case() {
-        let lower = staging_keyword(&EmailId::new("abc"));
-        let upper = staging_keyword(&EmailId::new("ABC"));
-        assert_ne!(lower.as_str(), upper.as_str());
-        assert!(lower.as_str().starts_with(STAGING_KEYWORD_PREFIX));
-        assert_eq!(lower.as_str(), lower.as_str().to_ascii_lowercase());
-        assert!(lower.as_str().len() <= 255);
+    fn a_marker_that_cannot_be_read_or_agree_proves_no_draft() {
+        let (one, other) = (DraftCheck::of(b"one"), DraftCheck::of(b"other"));
+        let link = unbound_keyword(&EmailId::new("abc"));
+        // What bifrost 0.2 left on the server: the SHA-256 of the id.
+        assert_eq!(
+            link.as_str(),
+            "$bifrost-sent-for-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let carrier = Carrier::Accepted;
+        let name = source_keyword(&one, &EmailId::new("abc")).unwrap();
+        for (links, said) in [
+            (vec![link.clone()], Stated::Nothing),
+            (vec![link.clone(), name.clone()], Stated::Check(one.clone())),
+            (
+                vec![name.clone(), accepted_keyword(&one, &carrier)],
+                Stated::Check(one.clone()),
+            ),
+            (
+                vec![name, accepted_keyword(&other, &carrier)],
+                Stated::Contradiction,
+            ),
+            (
+                vec![placeholder_keyword(&one), placeholder_keyword(&other)],
+                Stated::Contradiction,
+            ),
+            (
+                vec![marker(&format!("{ACCEPTED_KEYWORD_PREFIX}someone"))],
+                Stated::Contradiction,
+            ),
+        ] {
+            assert_eq!(stated(&links), said, "{links:?}");
+        }
+        for keyword in [link, placeholder_keyword(&one)] {
+            assert_eq!(keyword.as_str(), keyword.as_str().to_ascii_lowercase());
+        }
+    }
+
+    /// Only the two fields a restamp replaces may differ, and header line
+    /// endings, which it writes anew.
+    #[test]
+    fn a_restamped_message_is_recognized_and_another_is_not() {
+        let raw =
+            b"From: a@example.test\nDate: Mon, 1 Jan 2001 00:00:00 +0000\nSubject: hi\n\nbody\n";
+        let at = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let sent = restamped(raw, at, "new@example.test").unwrap().unwrap();
+        assert!(restamps(raw, &sent));
+        for (from, to) in [("hi", "ho"), ("body", "text")] {
+            let other = String::from_utf8(sent.clone()).unwrap().replace(from, to);
+            assert!(!restamps(raw, other.as_bytes()), "{to}");
+        }
+        assert!(!restamps(b"", b""), "nothing is read from no message");
     }
 
     #[test]
