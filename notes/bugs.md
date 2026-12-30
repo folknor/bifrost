@@ -273,18 +273,6 @@ tests resume with a changed or empty query and expect the old walk
 (`directory_search_resumed_header_comes_from_cursor_even_with_empty_query`,
 `directory_search_only_unsupported_initial_query_falls_back_once`).
 
-## BUG-1202 - Cancelling a filed JMAP schedule can leave two sendable drafts of one message
-
-**Reported by:** the JMAP declined Sent copy work (lateral). Read from code.
-
-A scheduled `draft_send` with an origination instant that keeps its Sent copy
-submits a staging Email in the draft's place. If retiring the draft failed at
-send time, `cancel_scheduled_send` returns the staging Email to Drafts with
-`$draft` (`restore_cancel` and `settle_inner` in
-`crates/jmap/src/sync/pim/filed_send.rs`) while the original is still there.
-The held path retires the original first; the filed path does not, and a filed
-staging Email has no keyword naming its draft.
-
 ## BUG-1205 - A TLS alert at the WebSocket upgrade is reported as a network failure
 
 **Reported by:** the net proxy work (spar finding). Not reproduced.
@@ -364,26 +352,6 @@ removes the key instead of keeping the null, so the map differs from the stored
 one. Guests can get an update nobody made, or a series with edited occurrences
 refuses the save. It takes a server that sends an explicit null name.
 
-## BUG-1215 - A JMAP reschedule of a held schedule can withdraw it and then neither replace nor restore it
-
-**Reported by:** the restamped draft keywords work (spar lateral). Read from
-code, not reproduced.
-
-The guarded cancel in `reschedule_send`
-(`crates/jmap/src/sync/pim/submission.rs`) adds `$bifrost-withdrawn-*` through
-`onSuccessUpdateEmail`. If the server refuses that patch for a keyword limit,
-the cancel still stands, `claim` (`held_send.rs`) fails to add
-`$bifrost-dispatching-*` for the same reason, and `settle` restores only a hold
-with an expired withdrawal marker or removes one with a final submission. The
-message stays held in Drafts, where every draft door refuses it. A restamped
-payload that inherited keywords of the draft has room for one marker; one sent
-as stored does not, and neither does under a per-mailbox limit on distinct
-keywords. The cancel path has the same hole when it cannot retire the draft
-behind the payload (`attach_withdrawn`). A filed reschedule is safe because it
-claims the Email before it cancels (`filed_send.rs`); doing the same for held
-schedules is one fix. It takes a scheduled `draft_send` that declined its Sent
-copy and a server that limits keywords.
-
 ## BUG-1216 - A refused restamped import beside an accepted submission is read as unanswered
 
 **Reported by:** the restamped draft keywords work (spar lateral). Read from
@@ -393,20 +361,6 @@ code.
 was not created to `CreateEvidence::Unknown`, while the other send doors treat
 a refused create beside an accepted submission as a contradiction
 (`submitted_email_id`). It takes a server that contradicts itself.
-
-## BUG-1217 - A draft returned by a cancelled filed schedule keeps its staging link
-
-**Reported by:** the restamped draft keywords work (scout and lateral). Read
-from code.
-
-`restore_cancel` and `settle_inner`
-(`crates/jmap/src/sync/pim/filed_send.rs`) strip only operation markers, so the
-restored staging Email keeps `$bifrost-sent-for-<digest>`. If the user sends
-that draft as stored, scheduled and with the Sent copy declined, it is held in
-place and `source_of` (`staged_send.rs`) sees a link without a source keyword
-and answers `Unknown`, so a cancel cannot restore it and no sweep settles it.
-The held restore strips the link. Stripping it in the filed restore bears on
-BUG-1202, where the link is what connects the two drafts.
 
 ## BUG-1219 - `HoldDeadline::new` panics on a wall time far in the future
 
@@ -561,35 +515,6 @@ nothing, so bifrost cannot detect it after the fact. Settle whether to refuse,
 if the server version can be told apart, or to record the limit beside "RSVP"
 in `reference/jmap/calendar-contacts.md`, which today says only that dispatch
 is the server's decision.
-
-## BUG-1239 - IMAP flag writes can strip the markers that stop a second send
-
-**Reported by:** the IMAP held draft refusal work (lateral). Read from code.
-
-IMAP `draft_send` and `draft_discard` refuse a message carrying a hold,
-consumed or scheduling marker, but IMAP flag writes do not protect the marker.
-`FlagOp::Set` sends the caller's flags as a replacing STORE
-(`crates/imap/src/account/mutate.rs`), dropping every `$bifrost-` keyword the
-caller did not list, and `Remove`, `Patch` and `set_keyword`
-(`crates/imap/src/account/mail_actions.rs`) accept one by name. JMAP refuses to
-write reserved keywords by name and keeps them across a flag replacement. After
-such a write an IMAP draft send finds nothing to refuse and the message goes out
-twice, and JMAP loses its own record of the hold. It takes one mailbox on a
-JMAP and an IMAP account, a scheduled send declining its Sent copy, and a
-client replacing flags from a view without the marker.
-
-## BUG-1242 - A CardDAV card whose FN is only spaces reads as named by those spaces
-
-**Reported by:** the contact name work (spar lateral). Read from code.
-
-`parse_vcard_for` (`crates/carddav/src/vcard.rs`) accepts an FN that is not
-empty, without trimming, while the writer, JMAP and Google count a name of only
-spaces as no name. A card with a blank FN and `N:Doe;Jane;;;` shows a blank name
-instead of "Jane Doe", and a form that sends the blank name back clears N, so
-the stored name is lost: `vcard_from_patch` reads an all-space name as a clear,
-not as the name the card shows, so this save writes although the user edited
-nothing. Reading such an FN as absent fixes both. It takes a server or client
-that writes a blank FN beside a filled N.
 
 ## BUG-1247 - A Google contact list may hide emails and phones past the hundredth
 
@@ -792,16 +717,3 @@ that answered, since a tag belongs to that resource. The CalDAV update reads
 through `get` and writes to the requested URL under that tag. A redirected PUT
 follows too, so harm takes a server that redirects the GET of an item and not
 its PUT; none is known.
-
-## BUG-1273 - An SMTP header test can fail when the second turns
-
-**Reported by:** the closing gate of the CalDAV and CardDAV contact work. Seen
-once, then passed unchanged.
-
-`post_build_edits_keep_addresses_and_originators_consistent`
-(`crates/smtp/src/message/mod.rs`) takes `before` from one `built()` message,
-then builds a second one and compares its headers with that text. A build
-without a date stamps the current second, so the two differ when the second
-turns between them. It reads the wall clock, which the testing rules rule out.
-Taking `before` from the second message, or giving the builder a fixed date,
-fixes it.

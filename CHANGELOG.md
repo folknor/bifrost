@@ -128,6 +128,16 @@ runtime. Internal work stays in the git history.
   is also filed outside Drafts.
 - A JMAP `draft_send` with an origination date keeps the draft's flags and
   labels on the sent message, unless the server refuses them there.
+- Cancelling a scheduled JMAP send returns one draft, not two, when the draft it
+  was sent from could not be removed at the time. A cancel that cannot remove it
+  either reports `Unconfirmed`, and `scheduled_sends_list` finishes later.
+- A JMAP draft returned by a cancel can be scheduled and cancelled again without
+  getting stuck in Drafts.
+- `reschedule_send` leaves a JMAP schedule as it was when the server will not
+  let the message be marked for it. It could cancel the send and leave the
+  message stuck.
+- `reschedule_send` no longer panics on JMAP when the connection drops after the
+  old schedule was cancelled. The message goes back to Drafts.
 - Read `SendReceipt::source_draft` instead of `draft_discard` for a JMAP draft
   that could not be removed after a send. It is a message id. Take the message
   out of Drafts, and don't pass it to `draft_discard`.
@@ -186,6 +196,14 @@ runtime. Internal work stays in the git history.
   unless the server refuses them there.
 - `draft_send` and `draft_discard` refuse a message that a JMAP account on the
   same mailbox holds for a scheduled send. Sending one made it go out twice.
+- Changing flags no longer removes the `$bifrost-` keywords that mark such a
+  message. A flag write that names one is refused, and `Message::flags` and
+  `FlagsOnly` leave them out.
+- Replacing a message's flags reads them first. If another client changes them
+  in between, a server with CONDSTORE refuses the write as a
+  `ConcurrencyConflict`. Without CONDSTORE the change goes out as an add and a
+  remove, so two clients replacing flags at once can leave a mixture. A message
+  the read finds gone reports `Skipped`.
 
 ### bifrost-google, bifrost-jmap and bifrost-types
 

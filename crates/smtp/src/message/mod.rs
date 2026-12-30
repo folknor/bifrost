@@ -1218,7 +1218,6 @@ mod test {
                 .unwrap()
         };
         let mut message = built();
-        let before = message.headers().to_string();
 
         message
             .edit_headers(|h| h.set(header::To("Renamed <a@example.org>".parse().unwrap())))
@@ -1228,6 +1227,7 @@ mod test {
             .unwrap();
 
         let mut message = built();
+        let before = message.headers().to_string();
         type Edit = fn(&mut Headers) -> Result<(), EmailError>;
         let refused: [Edit; 5] = [
             |h| h.set(header::To("b@example.org".parse().unwrap())),
