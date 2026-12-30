@@ -274,9 +274,12 @@ by the yardstick, then build.
   folder, as every Graph contact read and write already does, where Graph
   documents folder-qualified routes for non-default folders.
 - **No door lists the JMAP messages that need `abandon_scheduled_send_claim`.**
-  A held or claimed Email whose submission the server no longer lists, after an
-  unanswered replacement create or a purged submission, shows up only by
-  refusing changes. The public flags hide the `$bifrost-` keywords and
+  A held or claimed Email whose submission the server no longer lists shows up
+  only by refusing changes. The likeliest route is a send without a Sent copy
+  after which the app closes before the settlement pass and stays closed for
+  more than three days: Stalwart 0.15.5 and 0.16.27 no longer list the
+  submission then, and the sent message stays in Drafts. An unanswered
+  replacement create is the other. The public flags hide the `$bifrost-` keywords and
   `scheduled_sends_list` returns pending submissions alone. An app can offer the
   release only once the user runs into the message, and one that another client
   moved out of Drafts is hard to find. The sweep
