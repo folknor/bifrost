@@ -20,6 +20,7 @@ description = "Every sweep, test binaries concurrent within each"
 sweeps = [
     "workspace",
     "smtp-dkim",
+    "smtp-serde",
     "smtp-tracing",
     "smtp-tracing-raw",
     "metrics",
@@ -56,6 +57,14 @@ parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 features = ["dkim"]
 resolve = "group"
+
+# smtp's serde support for addresses and envelopes, enabled by no member either.
+[[check]]
+name = "smtp-serde"
+parallel = { budget = "cores" }
+packages = ["bifrost-smtp"]
+features = ["serde"]
+resolve = "alone"
 
 # Exercise tracing on both runtimes, with and without the account API.
 [[check]]

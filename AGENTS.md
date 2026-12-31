@@ -94,6 +94,7 @@ Every sweep states `resolve`, which packages' features are resolved together:
   via dav-core's dev-dependency).
 - `smtp-dkim` - `bifrost-smtp` with `dkim`, an optional feature no member
   enables.
+- `smtp-serde` - `bifrost-smtp` with `serde`, likewise enabled by no member.
 - `smtp-tracing` and `smtp-tracing-raw` - `bifrost-smtp` with `tracing`
   and `tokio`, with and without the default `account-error` feature. The
   raw sweep also enables `test-support` for socket-free tracing transcripts.
