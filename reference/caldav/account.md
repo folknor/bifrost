@@ -237,6 +237,11 @@ body that is replaced.
 
 ### Scheduling replies
 
+`event_rsvp` answers for a series or a standalone meeting. If a bare URL
+resolves to a lone override, the client returns `Unsupported` after the GET.
+An Outlook user answering one occurrence expects the rest of the series to
+stay unchanged.
+
 `event_rsvp` selects the one invited attendee whose address matches the
 principal's `calendar-user-address-set`. An email-like Basic username
 supplies the address when discovery yields no usable identities. See

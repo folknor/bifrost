@@ -190,8 +190,14 @@ each override or CANCEL), carrying RECURRENCE-ID and STATUS, for the listing
 lanes. Both mint ids through `event_id_for`, so a direct read gives the id
 the listing gave, and the patch writer and reply use the same selection.
 
-A bare resource id is the master: the first VEVENT without a top-level
-`RECURRENCE-ID`, wherever it sits. A resource with only overrides has no
+A bare resource id names the master, the VEVENT without a top-level
+`RECURRENCE-ID`. Two masters would share that id, so an edit could change
+the wrong meeting. A nested or unfinished VEVENT could hide a cancellation
+and put the meeting back on the calendar. In each case the client reports
+the resource in `failed_ids` on a listing or returns `Protocol(ParseFailed)`
+on a direct read.
+
+A resource with only overrides has no
 master: a lone override is the event of the bare id, and several are
 `AmbiguousResource`, a local `Request(Malformed)` naming the qualified ids,
 because the first would be a VEVENT the id does not name.

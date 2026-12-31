@@ -37,6 +37,11 @@ runtime. Internal work stays in the git history.
   where that was `Unsupported`.
 - Answering an invitation with the answer it already holds writes nothing to
   the event. A reply the client sends itself is still sent.
+- An RSVP to a URL that identifies only one edited occurrence returns
+  `Unsupported` before sending an answer for the entire series.
+- A resource with multiple master events or a nested or unfinished VEVENT
+  fails to read. This prevents edits to the wrong meeting and keeps a
+  truncated cancellation from restoring a meeting.
 
 ### bifrost-carddav
 

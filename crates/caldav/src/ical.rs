@@ -2245,10 +2245,14 @@ fn block_keys(
     blocks: &[VeventBlock],
     zones: &vtimezone::Zones,
 ) -> Result<Vec<Option<OccurrenceKey>>, EventProjectionError> {
-    let master = blocks
-        .iter()
-        .find(|block| !is_override_block(block))
-        .map(|block| series_clock(&block_start(block, zones), zones));
+    // Every master gets the bare resource id. A user editing the second
+    // meeting would overwrite the first if both shared that id.
+    let mut masters = blocks.iter().filter(|block| !is_override_block(block));
+    let master = masters.next();
+    if masters.next().is_some() {
+        return Err(IcalParseError("multiple master VEVENTs in one resource".into()).into());
+    }
+    let master = master.map(|block| series_clock(&block_start(block, zones), zones));
     // With no master, the series clock is known only through the overrides,
     // which RFC 5545 has all spelled in the master `DTSTART`'s basis: one clock
     // and one value type. Overrides that disagree (one `TZID=Europe/Oslo`,
@@ -2411,6 +2415,9 @@ fn parse_vevents(data: &str) -> Result<Vec<VeventBlock>, IcalParseError> {
             continue;
         }
         if name == "BEGIN" && line.value.eq_ignore_ascii_case("VEVENT") {
+            if current.is_some() {
+                return Err(IcalParseError(format!("line {number}: nested VEVENT")));
+            }
             current = Some(VeventBlock::default());
             continue;
         }
@@ -2462,6 +2469,11 @@ fn parse_vevents(data: &str) -> Result<Vec<VeventBlock>, IcalParseError> {
                 block.span.prop_lines.push(number);
             }
         }
+    }
+    // Losing an unfinished cancellation would put the meeting back on
+    // the calendar. Reject the whole resource even if the master parsed.
+    if current.is_some() {
+        return Err(IcalParseError("unterminated VEVENT".into()));
     }
     Ok(blocks)
 }
@@ -9082,6 +9094,44 @@ mod tests {
             body,
             instance,
         )
+    }
+
+    #[test]
+    fn bare_id_never_selects_a_partial_series() {
+        let master = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260601T120000Z\r\n\
+                      RRULE:FREQ=DAILY\r\n";
+        let exception = "BEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID:20260602T120000Z\r\n\
+                         STATUS:CANCELLED\r\n";
+        for body in [
+            format!("{master}END:VEVENT\r\n{exception}"),
+            format!("{master}{exception}END:VEVENT\r\nEND:VCALENDAR\r\n"),
+        ] {
+            assert!(matches!(
+                project_instance(&body, None),
+                Err(EventProjectionError::Parse(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn bare_id_cannot_distinguish_two_masters() {
+        let body = "BEGIN:VCALENDAR\r\n\
+                    BEGIN:VEVENT\r\nUID:a\r\nSUMMARY:First\r\nEND:VEVENT\r\n\
+                    BEGIN:VEVENT\r\nUID:b\r\nSUMMARY:Second\r\nEND:VEVENT\r\n\
+                    END:VCALENDAR\r\n";
+        assert!(matches!(
+            events_from_ical(
+                "/cal/one.ics".into(),
+                CalendarId("/cal/".into()),
+                None,
+                body
+            ),
+            Err(EventProjectionError::Parse(_))
+        ));
+        assert!(matches!(
+            project_instance(body, None),
+            Err(EventProjectionError::Parse(_))
+        ));
     }
 
     /// A resource holding a single override and no master: the bare id is that

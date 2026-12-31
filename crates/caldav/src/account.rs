@@ -1063,6 +1063,12 @@ impl Account for CalDavAccount {
             )
             .await
             .map_err(read_error)?;
+            // A bare URL can resolve to a lone override. Our reply omits
+            // RECURRENCE-ID, so answering that invitation would tell the
+            // organizer the user answered for the entire series.
+            if current.recurrence.recurrence_id.is_some() {
+                return Err(unsupported_error(AccountOperation::EventRsvp));
+            }
             let attendee_index = rsvp_attendee(&current, &rsvp_addresses)
                 .map_err(|_| unsupported_error(AccountOperation::EventRsvp))?;
             let organizer = current
@@ -2289,6 +2295,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bare_id_rsvp_for_a_lone_override_stops_after_get() {
+        let url = "https://dav.example.test/cal/event.ics";
+        let response = |status, body: &str| DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body: body.to_owned(),
+            url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+        };
+        let script = dav_script([
+            response(
+                StatusCode::OK,
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                 UID:series\r\nRECURRENCE-ID:20260601T120000Z\r\nDTSTART:20260601T130000Z\r\n\
+                 ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:boss@example.test\r\n\
+                 ATTENDEE:mailto:me@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ),
+            response(StatusCode::ACCEPTED, ""),
+        ]);
+        let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
+        let mut account =
+            CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
+        account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+        let error = account
+            .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
+            .await
+            .unwrap_err();
+        let requests = transcripts(&script);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, http::Method::GET);
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
+        );
     }
 
     #[tokio::test]
