@@ -243,6 +243,11 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-imap
 
+- A flag edit that adds `\Deleted` checks for scheduled sends just as deletion
+  does. Other messages in the batch still proceed.
+- Invalid IMAP keywords fail before either half of a flag patch runs. Omit
+  `\Recent` and `\*` when writing back flags. Naming either now fails instead
+  of silently dropping it from the request.
 - An IMAP `draft_send` keeps the draft's flags and labels on the Sent copy,
   unless the server refuses them there.
 - `draft_send` and `draft_discard` refuse a message that a JMAP account on the

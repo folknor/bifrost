@@ -6,7 +6,8 @@
 //! Outlook user whose scheduled message is then sent as a draft has sent it
 //! twice. So no caller names one ([`admit`]), and a `FlagOp::Set`, the only
 //! operation that touches flags it does not name, reads each target's flags
-//! first. Membership changes share that read ([`blocks_membership`]).
+//! first. Membership changes and edits adding `\Deleted` share that read
+//! ([`blocks_membership`]).
 //!
 //! For a replacement, the read decides how each target is written:
 //!
@@ -42,11 +43,10 @@ pub(super) enum StorePlan {
 }
 
 impl StorePlan {
-    /// The plan of an operation that touches only the flags it names, the same
-    /// for every target. `None` for `FlagOp::Set`, which needs each target's
-    /// flags, and for a variant this crate has not learned.
-    pub(super) fn for_named_flags(op: &FlagOp) -> Option<Self> {
+    /// A replacement still needs the markers read from each target.
+    pub(super) fn requested(op: &FlagOp) -> Option<Self> {
         Some(match op {
+            FlagOp::Set(flags) => Self::Single(StoreOperation::ReplaceSilent, wire_flags(flags)),
             FlagOp::Add(flags) => Self::Single(StoreOperation::AddSilent, wire_flags(flags)),
             FlagOp::Remove(flags) => Self::Single(StoreOperation::RemoveSilent, wire_flags(flags)),
             FlagOp::Patch { add, remove } => {
@@ -54,6 +54,20 @@ impl StorePlan {
             }
             _ => return None,
         })
+    }
+
+    // A later EXPUNGE by any client can remove a message marked
+    // \Deleted. Users expect the same schedule protection as for delete.
+    fn marks_deleted(&self) -> bool {
+        match self {
+            Self::Single(StoreOperation::AddSilent | StoreOperation::ReplaceSilent, flags)
+            | Self::Patch { add: flags, .. } => flags.contains(&Flag::Deleted),
+            Self::Single(..) => false,
+        }
+    }
+
+    pub(super) fn needs_read(&self) -> bool {
+        matches!(self, Self::Single(StoreOperation::ReplaceSilent, _)) || self.marks_deleted()
     }
 
     /// `None` when there is nothing to add or remove.
@@ -93,7 +107,7 @@ pub(in crate::account) fn normalized_flags(flags: &FlagSet) -> FlagSet {
 
 /// Refuse a caller flag operation no target can be given: an invalid one, or
 /// one naming a marker. Both bulk doors run this before any target.
-pub(super) fn admit(op: &FlagOp) -> Result<(), AccountError> {
+pub(in crate::account) fn admit(op: &FlagOp) -> Result<(), AccountError> {
     // The two sides must be disjoint in the vocabulary STORE uses.
     if let FlagOp::Patch { add, remove } = op {
         FlagOp::Patch {
@@ -104,26 +118,51 @@ pub(super) fn admit(op: &FlagOp) -> Result<(), AccountError> {
     } else {
         op.validate_for_account(Protocol::Imap)?;
     }
-    let names_marker = match op {
-        FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => names_marker(flags),
-        FlagOp::Patch { add, remove } => names_marker(add) || names_marker(remove),
-        _ => false,
+    // Validate both halves before the first STORE. An Outlook user who
+    // mistypes a category expects the whole edit to fail, without adding
+    // the new category or clearing existing flags on a replacement.
+    let check = |flags: &FlagSet| {
+        flags.iter().try_for_each(|name| {
+            admit_flag(
+                &Flag::from_neutral_keyword(name),
+                AccountOperation::UpdateFlags,
+            )
+        })
     };
-    if names_marker {
-        return Err(marker_refusal(AccountOperation::UpdateFlags));
+    match op {
+        FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => check(flags),
+        FlagOp::Patch { add, remove } => {
+            check(add)?;
+            check(remove)
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-fn names_marker(flags: &FlagSet) -> bool {
-    flags
-        .iter()
-        .any(|flag| Flag::from_imap_str(flag).is_bifrost_marker())
+/// The encoder filters server-only observations. A caller naming one
+/// explicitly would otherwise get success for a different operation.
+pub(in crate::account) fn admit_flag(
+    flag: &Flag,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
+    match StoreFlag::from_observed(flag) {
+        Ok(Some(_)) if !flag.is_bifrost_marker() => Ok(()),
+        Ok(_) => Err(super::super::error::unsupported_with_reason(
+            operation,
+            UnsupportedReason::FlagOperation,
+        )),
+        Err(_) => Err(super::super::error::malformed(
+            "invalid IMAP flag keyword",
+            operation,
+        )),
+    }
 }
 
-/// The refusal of a caller write that names one of bifrost's markers.
-pub(in crate::account) fn marker_refusal(operation: AccountOperation) -> AccountError {
-    super::super::error::unsupported_with_reason(operation, UnsupportedReason::FlagOperation)
+fn read_guard(guard: Option<ModSeq>, observed: Option<ModSeq>) -> Option<ModSeq> {
+    match (guard, observed) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The guard and flags one target is replaced under, from the flags read.
@@ -142,7 +181,7 @@ fn replacement(
         let markers = observed.iter().filter(|flag| flag.is_bifrost_marker());
         let flags = canonical(requested.iter().chain(markers).cloned().collect());
         return (
-            Some(guard.map_or(observed_at, |guard| guard.min(observed_at))),
+            read_guard(guard, Some(observed_at)),
             Some(StorePlan::Single(StoreOperation::ReplaceSilent, flags)),
         );
     }
@@ -221,7 +260,7 @@ impl FlagReadScope<'_> {
     /// the next one, whose messages the user also asked to change.
     pub(super) async fn plan(
         &self,
-        requested: &[Flag],
+        requested: &StorePlan,
         submissions: Vec<DecodedSubmission>,
         output: &mut MutationOutput<'_>,
         results: &mut Vec<ItemOutcome<MutationSuccess>>,
@@ -231,6 +270,7 @@ impl FlagReadScope<'_> {
         };
         let mut answered = Vec::new();
         let mut groups: Vec<FlagGroup> = Vec::new();
+        let marks_deleted = requested.marks_deleted();
         submissions.sort_by_key(|(_, caller, _)| caller.is_some());
         for (id, caller, cached) in submissions {
             let row = self.target_flags(&read, &id, caller.is_some());
@@ -249,8 +289,19 @@ impl FlagReadScope<'_> {
                     continue;
                 }
             };
-            let (unchanged_since, plan) =
-                replacement(requested, observed, observed_at, caller.or(cached));
+            if marks_deleted
+                && blocks_membership(&super::MutationKind::Destroy, self.operation, observed)
+            {
+                answered.push(self.marker_failure(id.id));
+                continue;
+            }
+            let guard = caller.or(cached);
+            let (unchanged_since, plan) = match requested {
+                StorePlan::Single(StoreOperation::ReplaceSilent, flags) => {
+                    replacement(flags, observed, observed_at, guard)
+                }
+                _ => (read_guard(guard, observed_at), Some(requested.clone())),
+            };
             let Some(plan) = plan else {
                 answered.push(ItemOutcome::Succeeded(BatchSuccess::new(
                     id.id,
@@ -277,6 +328,19 @@ impl FlagReadScope<'_> {
         groups
     }
 
+    fn marker_failure(&self, id: bifrost_types::ObjectId) -> ItemOutcome<MutationSuccess> {
+        let error = AccountError::unsupported(self.operation, Protocol::Imap)
+            .into_builder()
+            .unsupported_reason(UnsupportedReason::RequestShape)
+            .text(bifrost_types::DiagnosticText::support_only(
+                "message carries a send hold, operation claim or consumed draft marker",
+            ))
+            .scope(bifrost_types::ErrorScope::Message { id: id.clone() })
+            .try_build()
+            .expect("message-scoped marker refusal");
+        ItemOutcome::Failed(BatchFailure::new(id, error))
+    }
+
     /// Check one window on the checkout that will issue the write. SELECT
     /// FLAGS describes the mailbox, not the keywords of each message.
     pub(super) async fn membership(
@@ -300,23 +364,11 @@ impl FlagReadScope<'_> {
                     // targets with different MODSEQs can share one STORE.
                     // A newer row (e.g. a retained selection) can guard
                     // itself. Never advance a cache guard for this write.
-                    let guard = match (cached, highest.max(observed)) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    let guard = read_guard(cached, highest.max(observed));
                     admitted.push((id, guard));
                 }
                 Ok(Some(_)) => {
-                    let error = AccountError::unsupported(self.operation, Protocol::Imap)
-                        .into_builder()
-                        .unsupported_reason(UnsupportedReason::RequestShape)
-                        .text(bifrost_types::DiagnosticText::support_only(
-                            "message carries a send hold, operation claim or consumed draft marker",
-                        ))
-                        .scope(bifrost_types::ErrorScope::Message { id: id.id.clone() })
-                        .try_build()
-                        .expect("message-scoped marker refusal");
-                    answered.push(ItemOutcome::Failed(BatchFailure::new(id.id, error)));
+                    answered.push(self.marker_failure(id.id));
                 }
                 Ok(None) => answered.push(ItemOutcome::Succeeded(BatchSuccess::new(
                     id.id,
@@ -537,6 +589,28 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn invalid_store_flags_fail_before_any_write() {
+        let plain = || FlagSet::from(["$seen".to_owned()]);
+        for name in [r"\Recent", r"\*", "bad keyword", r"\Vendor"] {
+            let invalid = || FlagSet::from([name.to_owned()]);
+            for op in [
+                FlagOp::Set(invalid()),
+                FlagOp::Patch {
+                    add: plain(),
+                    remove: invalid(),
+                },
+            ] {
+                assert!(admit(&op).is_err(), "{op:?}");
+                assert_eq!(
+                    crate::account::inventory::imap_flag_target(&plain(), &op),
+                    bifrost_types::FlagTargetState::Indeterminate
+                );
+            }
+        }
+        assert!(admit(&FlagOp::Set(FlagSet::default())).is_ok());
     }
 
     #[test]

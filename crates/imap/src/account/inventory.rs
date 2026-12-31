@@ -1700,18 +1700,7 @@ pub(crate) fn imap_flag_target(
     op: &bifrost_types::FlagOp,
 ) -> bifrost_types::FlagTargetState {
     use bifrost_types::{FlagOp, FlagTargetState};
-    let unwritable = |flags: &FlagSet| {
-        flags.iter().any(|f| {
-            let flag = crate::types::Flag::from_neutral_keyword(f);
-            !flag.is_writable() || flag.is_bifrost_marker()
-        })
-    };
-    let names_unwritable = match op {
-        FlagOp::Add(s) | FlagOp::Remove(s) | FlagOp::Set(s) => unwritable(s),
-        FlagOp::Patch { add, remove } => unwritable(add) || unwritable(remove),
-        _ => return FlagTargetState::Indeterminate,
-    };
-    if names_unwritable {
+    if super::mutate::admit(op).is_err() {
         return FlagTargetState::Indeterminate;
     }
     // Translate only the request: a literal server keyword `$seen` is not
@@ -1732,7 +1721,13 @@ pub(crate) fn imap_flag_target(
             .iter()
             .filter(|f| {
                 let flag = crate::types::Flag::from_imap_str(f);
-                flag.is_writable() && !flag.is_bifrost_marker()
+                // A delta replacement leaves unspellable server extensions
+                // alone. Repeating the write cannot remove them.
+                !flag.is_bifrost_marker()
+                    && matches!(
+                        crate::types::flag::StoreFlag::from_observed(&flag),
+                        Ok(Some(_))
+                    )
             })
             .cloned()
             .collect();
@@ -1793,7 +1788,7 @@ mod tests {
 
     #[test]
     fn imap_flag_target_ignores_server_only_flags_for_set() {
-        let observed = ["\\seen", "\\recent", "\\*"]
+        let observed = ["\\seen", "\\recent", "\\*", "\\Vendor"]
             .map(String::from)
             .into_iter()
             .collect();

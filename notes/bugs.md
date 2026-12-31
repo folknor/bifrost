@@ -694,20 +694,6 @@ through `get` and writes to the requested URL under that tag. A redirected PUT
 follows too, so harm takes a server that redirects the GET of an item and not
 its PUT; none is known.
 
-## BUG-1284 - The IMAP flag judge cannot confirm two replacements the write performs
-
-**Reported by:** the IMAP marker work (lateral). Read from code.
-
-`imap_flag_target` (`crates/imap/src/account/inventory.rs`) decides after a
-write of unknown outcome whether the flags are as asked. A `Set` naming
-`\Recent` is `Indeterminate`, although the write accepts it and drops that flag,
-and `FlagsOnly` shows `\recent`, so a client that writes back what it read names
-it. On a mailbox without MODSEQs a flag no STORE can spell, such as a server's
-own `\` extension, stays on the message, and the judge then finds the `Set`
-unsatisfied. The cost is a repeated write or a change reported unconfirmed.
-`reference/imap/mail.md` "Reassertion and the flag judge" states the `\Recent`
-answer.
-
 ## BUG-1285 - CardDAV takes a display name sent with CRLF for a rename
 
 **Reported by:** the blank CardDAV name work (spar finding). Read from code.
@@ -797,15 +783,6 @@ import that was never submitted cannot be told from an accepted send, so the
 draft stays, and the outbox of a device that lost the answer can still send it.
 It takes a lost answer, a server that has dropped the submission, and a second
 device used before the first one is back.
-
-## BUG-1298 - An IMAP flag write can mark a scheduled message as deleted
-
-**Reported by:** the IMAP marker work (lateral). Read from code.
-
-The flag doors (`admit` in `crates/imap/src/account/mutate/flag_plan.rs`, and
-`set_keyword`) let a caller add `\Deleted` to a message that a JMAP account
-holds for a scheduled send, where a delete of it is refused. A later EXPUNGE by
-any client removes the message, and it still goes out.
 
 ## BUG-1299 - A wait of over 30 years ends early where the timer takes a duration
 

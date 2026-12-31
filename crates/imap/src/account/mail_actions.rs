@@ -242,9 +242,7 @@ pub(crate) fn set_keyword(
             .pim_methods
             .gate(AccountOperation::SetKeyword, bifrost_types::Protocol::Imap)?;
         let flag = imap_flag_for_keyword(keyword.as_str());
-        if flag.is_bifrost_marker() {
-            return Err(super::mutate::marker_refusal(AccountOperation::SetKeyword));
-        }
+        super::mutate::admit_flag(&flag, AccountOperation::SetKeyword)?;
         let ids = resolved_targets(
             &account,
             &target,

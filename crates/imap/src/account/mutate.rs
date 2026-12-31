@@ -30,7 +30,7 @@ use super::{DecodedObjectId, ImapAccount, UidSet, batch, decode_object_id};
 mod flag_plan;
 
 use flag_plan::StorePlan;
-pub(super) use flag_plan::{marker_refusal, normalized_flags};
+pub(super) use flag_plan::{admit, admit_flag, normalized_flags};
 
 // IMAP has no request token that a server can use to deduplicate these
 // commands. Uncertain outcomes are reconciled through the per-UID result
@@ -1027,8 +1027,8 @@ async fn run_folder_mutation_with(
             ),
             &conn,
         );
-        let groups = match op {
-            FlagOp::Set(flags) => {
+        let groups = match StorePlan::requested(op) {
+            Some(plan) if plan.needs_read() => {
                 flag_plan::FlagReadScope {
                     account,
                     conn: &conn,
@@ -1037,26 +1037,16 @@ async fn run_folder_mutation_with(
                     has_modseq,
                     operation,
                 }
-                .plan(
-                    &flag_plan::wire_flags(flags),
-                    admitted,
-                    &mut output,
-                    &mut results,
-                )
+                .plan(&plan, admitted, &mut output, &mut results)
                 .await
             }
-            op => match StorePlan::for_named_flags(op) {
-                Some(plan) => named_flag_groups(&walk, uidvalidity, admitted, &plan),
-                // `FlagOp` is published and `#[non_exhaustive]`: a variant
-                // added upstream that this crate has not learned, not a
-                // server gap.
-                None => {
-                    let ids = admitted.into_iter().map(|(id, _)| id).collect();
-                    let error = AccountError::unsupported(operation, Protocol::Imap);
-                    output.wire_outcomes(&mut results, failed_all(ids, error), &conn);
-                    Vec::new()
-                }
-            },
+            Some(plan) => named_flag_groups(&walk, uidvalidity, admitted, &plan),
+            None => {
+                let ids = admitted.into_iter().map(|(id, _)| id).collect();
+                let error = AccountError::unsupported(operation, Protocol::Imap);
+                output.wire_outcomes(&mut results, failed_all(ids, error), &conn);
+                Vec::new()
+            }
         };
         results.extend(
             run_flag_mutation_groups(

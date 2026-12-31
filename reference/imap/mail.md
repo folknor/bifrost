@@ -324,6 +324,17 @@ because read-back cannot prove the precondition held.
 
 ### Flag operations
 
+Both bulk flag methods validate the whole edit before reading a target.
+An Outlook user expects a mistyped category to leave existing categories
+intact. Checking the remove list after the add STORE could leave half the
+edit in place. `set_keyword` checks the keyword before resolving the target.
+
+Malformed keyword atoms fail with `Request(Malformed)`. Remove server-only
+`\Recent` and `\*` from observed flags before submitting a replacement.
+Naming either fails with `Unsupported(FlagOperation)`, since filtering them
+out of a replacement could clear flags the caller meant to keep. An explicit
+`Set(empty)` still clears the writable flags outside the reserved namespace.
+
 Both flag doors validate patch overlap after converting neutral names to
 wire flags. Adding `$seen` and removing `\Seen`, in either direction or any
 ASCII case, terminates with `Request(Malformed)` before the first target.
@@ -366,7 +377,8 @@ would send it twice. `Flag::is_bifrost_marker` is the one predicate.
   can report the message as `Updated`.
 - **Replacement**: `FlagOp::Set` is the only operation that touches flags it
   does not name, so it first reads the flags of a folder group's targets with
-  one `UID FETCH` (`mutate/flag_plan.rs`). Named flag edits send no read.
+  one `UID FETCH` (`mutate/flag_plan.rs`). Named edits read flags
+  only when adding `\Deleted`.
 
 The read decides how each target of a replacement is written:
 
@@ -429,6 +441,13 @@ even when the server needs the COPY, STORE and EXPUNGE fallback. Both
 to Trash and removal in Trash. A failed copy stops the subsequent removal.
 Draft discard checks again at removal and refuses consumed too.
 
+Adding `\Deleted` through a flag edit follows the ordinary removal rule.
+A later EXPUNGE by any client can delete that message. This covers
+`set_keyword`, Add, Set and the add side of Patch. A replacement reuses
+its flag read. The first STORE uses the older of the observed MODSEQ and
+the caller or cache guard when both exist. Clearing `\Deleted` stays
+available even on a held message.
+
 One `UID FETCH` reads FLAGS per folder and selection generation in each
 mutation window. The read shares the flag replacement rules for stops,
 unreadable flags and vanished UIDs. A personal folder's `NO [NOPERM]` on
@@ -489,9 +508,10 @@ UIDVALIDITY and UID identities. The flag judge compares ASCII-case-
 insensitively and applies the neutral keyword conversion to requested Add,
 Remove, Set and Patch flags. Observations keep wire identity, so a literal
 server keyword `$seen` does not satisfy setting `\Seen`. `\Recent`, the
-wildcard and bifrost's markers are excluded from observed Set equality, and a
-request naming any of them, or a patch whose sets overlap after conversion, is
-`Indeterminate`.
+wildcard, bifrost's markers and flags that STORE cannot encode do not count
+toward observed Set equality. Repeating a delta replacement cannot remove a
+server extension that STORE cannot name. A request that fails flag validation
+is `Indeterminate`.
 
 A server can re-add maintained keywords, or accept but not keep a new keyword
 when PERMANENTFLAGS lacks the wildcard; after an uncertain write, an

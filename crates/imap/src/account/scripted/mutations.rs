@@ -1621,8 +1621,19 @@ async fn replace_flags(
     flags: &[&str],
     stop_at_read: bool,
 ) -> (Vec<String>, Vec<bifrost_types::BulkMutationOutcome>, u64) {
+    let op = bifrost_types::FlagOp::Set(flags.iter().map(|flag| (*flag).to_owned()).collect());
+    edit_flags(condstore, rows, guards, op, stop_at_read).await
+}
+
+async fn edit_flags(
+    condstore: bool,
+    rows: &'static str,
+    guards: &[(u32, Option<u64>)],
+    op: bifrost_types::FlagOp,
+    stop_at_read: bool,
+) -> (Vec<String>, Vec<bifrost_types::BulkMutationOutcome>, u64) {
     use bifrost_types::SyncEvent;
-    use bifrost_types::{Account, BulkStop, FlagOp, FlagSet, MailMutationTarget, ServerVersion};
+    use bifrost_types::{Account, BulkStop, MailMutationTarget, ServerVersion};
     use futures::StreamExt;
 
     let greeting = if condstore {
@@ -1672,12 +1683,6 @@ async fn replace_flags(
             expected_version: guard.map(ServerVersion::ModSeq),
         })
         .collect();
-    let op = FlagOp::Set(
-        flags
-            .iter()
-            .map(|flag| (*flag).to_owned())
-            .collect::<FlagSet>(),
-    );
     let events = Arc::new(account)
         .bulk_set_flags_if_version(Box::pin(futures::stream::iter(targets)), stop, op)
         .collect::<Vec<_>>()
@@ -1707,6 +1712,47 @@ fn applied(items: &[bifrost_types::BulkMutationOutcome]) -> usize {
             )
         })
         .count()
+}
+
+#[tokio::test]
+async fn marking_deleted_checks_send_holds_before_any_store() {
+    use bifrost_types::{
+        AccountErrorKind, AccountOperation, BulkMutationOutcome, FlagOp, FlagSet, ItemOutcome,
+    };
+
+    let deleted = || FlagSet::from([r"\DELETED".to_owned()]);
+    for op in [
+        FlagOp::Add(deleted()),
+        FlagOp::Set(deleted()),
+        FlagOp::Patch {
+            add: deleted(),
+            remove: FlagSet::from(["$seen".to_owned()]),
+        },
+    ] {
+        let (sent, items, _) = edit_flags(
+            true,
+            "* 1 FETCH (UID 1 FLAGS ($Bifrost-Held) MODSEQ (10))\r\n\
+             * 2 FETCH (UID 2 FLAGS () MODSEQ (10))\r\n",
+            &[(1, None), (2, None)],
+            op,
+            false,
+        )
+        .await;
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(applied(&items), 1, "{items:?}");
+        assert!(items.iter().any(|item| matches!(
+            item,
+            BulkMutationOutcome::Outcome(ItemOutcome::Failed(f))
+                if matches!(f.error.kind(), AccountErrorKind::Unsupported(AccountOperation::UpdateFlags))
+        )), "{items:?}");
+        assert!(sent[0].contains("UID FETCH"), "{sent:?}");
+        assert!(
+            sent[1].contains("UID STORE 2 (UNCHANGEDSINCE 10)"),
+            "{sent:?}"
+        );
+        assert!(sent[1].contains(r"\Deleted"), "{sent:?}");
+        assert!(sent[1..].iter().all(|line| line.contains("UID STORE 2 ")));
+    }
 }
 
 /// Replacing flags keeps the marker that stops an IMAP draft send from
