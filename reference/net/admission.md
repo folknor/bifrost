@@ -42,6 +42,8 @@ variants share one.
 
 `HoldDeadline` pairs a `tokio::time::Instant` for enforcement with a
 `SystemTime` for reporting, resolved together at response observation.
+Both constructors apply the [retry timer limit](../error-model.md#recoveryclass)
+to enforcement. `new` keeps the original wall date for reporting.
 `SharedHold::record(deadline, kind)` keeps the later deadline with its
 `HoldKind::{RateLimited, QuotaExhausted}`: quota wins a tie, and a shorter
 deadline of either kind cannot relabel or weaken a longer one. `HoldKind`

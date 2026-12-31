@@ -5,6 +5,7 @@
 
 use std::time::{Duration, SystemTime};
 
+use bifrost_types::RetryHint;
 use tokio::time::Instant;
 
 /// An absolute deadline resolved once from a provider response.
@@ -20,19 +21,20 @@ impl HoldDeadline {
     #[must_use]
     pub fn new(at: SystemTime, wall_now: SystemTime, now: Instant) -> Self {
         Self {
-            instant: now + at.duration_since(wall_now).unwrap_or_default(),
+            instant: RetryHint::At(at).deadline(wall_now, now),
             at,
         }
     }
 
     /// Pair an already-resolved monotonic deadline (a receipt-anchored
     /// `RetryHint::Until`) with its wall projection for reporting. The
-    /// monotonic instant is kept exactly, so the hold expires when the
+    /// in-range instant is kept exactly, so the hold expires when the
     /// server's wait does, whatever the wall clock does meanwhile; a
     /// projection past the wall clock's range saturates at `wall_now`'s
     /// furthest representable offset rather than failing.
     #[must_use]
     pub fn from_instant(instant: Instant, wall_now: SystemTime, now: Instant) -> Self {
+        let instant = instant.min(RetryHint::Until(instant).deadline(wall_now, now));
         let remaining = instant.saturating_duration_since(now);
         Self {
             instant,
@@ -101,5 +103,53 @@ impl Held {
     #[must_use]
     pub fn new(deadline: HoldDeadline, kind: HoldKind) -> Self {
         Self { deadline, kind }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn wall_hold_preserves_the_date_even_when_its_wait_overflows() {
+        let wall = SystemTime::UNIX_EPOCH;
+        let at = wall + Duration::from_secs(253_402_300_799); // End of year 9999.
+        let now = Instant::now();
+        let ordinary = HoldDeadline::new(at, wall, now);
+        assert_eq!(ordinary.instant - now, at.duration_since(wall).unwrap());
+
+        // Move the supplied monotonic sample so even this valid date
+        // overflows, independently of the platform's SystemTime range.
+        let late = crate::time_limit::clock_edge(now) - Duration::from_secs(60);
+        let held = HoldDeadline::new(at, wall, late);
+        assert_eq!(held.at, at);
+        assert!(held.instant > late);
+        assert!(
+            held.instant
+                .checked_add(Duration::from_millis(101))
+                .is_some()
+        );
+        assert!(futures::poll!(Box::pin(tokio::time::sleep_until(held.instant))).is_pending());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn even_a_representable_last_instant_needs_room_for_the_timer() {
+        let now = Instant::now();
+        let edge = crate::time_limit::clock_edge(now);
+        let wall = SystemTime::UNIX_EPOCH;
+        let held = HoldDeadline::from_instant(edge, wall, now);
+        assert_eq!(
+            RetryHint::until_from(now, edge - now),
+            RetryHint::Until(held.instant)
+        );
+        for hint in [
+            RetryHint::Until(edge),
+            RetryHint::After(edge - now),
+            RetryHint::After(Duration::MAX),
+        ] {
+            assert_eq!(hint.deadline(wall, now), held.instant);
+            assert_eq!(hint.remaining(wall, now), held.remaining());
+        }
+        assert!(held.instant.checked_add(Duration::from_secs(1)).is_some());
     }
 }

@@ -556,3 +556,59 @@ fn a_mailbox_throttle_naming_no_mailbox_never_widens_to_the_account() {
         None
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_retry_after_arms_both_receipt_and_throttle_timers() {
+    use bifrost_net_core::{Error, FinalResponse, NetErrorContext, into_account_error};
+
+    let account = AccountId("throttled".into());
+    let received = Instant::now();
+    for delta in ["18446744073709551615", "18446744073709551616"] {
+        let headers = [("retry-after".parse().unwrap(), delta.parse().unwrap())]
+            .into_iter()
+            .collect();
+        let final_response = FinalResponse::received(
+            "429".parse().unwrap(),
+            headers,
+            bytes::Bytes::new(),
+            received,
+        );
+        let Some(RetryHint::Until(until)) = final_response.retry_after else {
+            panic!("expected a receipt-anchored deadline");
+        };
+        assert!(until > received + Duration::from_secs(100 * 365 * 86_400));
+        assert!(futures::poll!(Box::pin(tokio::time::sleep_until(until))).is_pending());
+        let error = into_account_error(
+            Error::RateLimited { final_response },
+            NetErrorContext {
+                provider: None,
+                protocol: bifrost_types::Protocol::Gmail,
+                operation: AccountOperation::SyncChanges,
+                scope: None,
+            },
+            Some(ThrottleScope::Account),
+        );
+        let bucket = ThrottleBucket::new();
+        assert_eq!(bucket.observe(&account, &error), Some(until));
+        let wait = account_throttle_wait(&bucket, &account).unwrap();
+        // Admission can sample the clock again after reading the wait.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let wake = Instant::now() + wait;
+        assert!(futures::poll!(Box::pin(tokio::time::sleep_until(wake))).is_pending());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn direct_bucket_records_use_the_same_timer_range_as_hints() {
+    let bucket = ThrottleBucket::new();
+    let key = ThrottleKey::Account(AccountId("direct".into()));
+    let now = Instant::now();
+    let delay = Duration::from_secs(20_000 * 365 * 86_400);
+    bucket.record(key.clone(), now + delay);
+    let wait = bucket.wait_for(&key, now).unwrap();
+    assert!(wait < delay);
+    assert_eq!(
+        wait,
+        RetryHint::After(delay).remaining(SystemTime::UNIX_EPOCH, now)
+    );
+}

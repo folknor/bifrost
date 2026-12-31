@@ -105,7 +105,7 @@ impl ThrottleBucket {
                 // left of it; the relative forms anchor at this one sample.
                 let deadline = hint.deadline(wall, now);
                 if let Some(key) = hold_key(target, account) {
-                    self.record(key, deadline);
+                    self.record_resolved(key, deadline);
                 }
                 deadline
             })
@@ -116,6 +116,13 @@ impl ThrottleBucket {
     /// exists, the later of the two deadlines wins (a stricter throttle
     /// from a parallel response should not shorten an earlier one).
     pub fn record(&self, key: ThrottleKey, wait_until: Instant) {
+        // Direct callers can supply an instant that bypassed hint resolution.
+        let deadline =
+            bifrost_types::RetryHint::Until(wait_until).deadline(SystemTime::now(), Instant::now());
+        self.record_resolved(key, wait_until.min(deadline));
+    }
+
+    fn record_resolved(&self, key: ThrottleKey, wait_until: Instant) {
         let Ok(mut waits) = self.waits.lock() else {
             return;
         };

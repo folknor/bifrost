@@ -683,8 +683,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_huge_connect_timeout_is_a_very_late_one_for_an_upgrade() {
         let now = tokio::time::Instant::now();
-        let last = crate::RetryHint::until_from(now, std::time::Duration::MAX)
-            .min_delay(std::time::SystemTime::now());
+        // Retry hints deliberately leave room for timer rounding.
+        let mut edge = now;
+        let mut step = std::time::Duration::MAX;
+        while !step.is_zero() {
+            if let Some(next) = edge.checked_add(step) {
+                edge = next;
+            }
+            step /= 2;
+        }
+        assert!(
+            edge.checked_add(std::time::Duration::from_nanos(999_999))
+                .is_none()
+        );
+        let last = edge - now;
         // That one goes first: each dial moves the clock it was computed from.
         for timeout in [last, std::time::Duration::MAX] {
             let net = crate::Net::new(crate::NetConfig {

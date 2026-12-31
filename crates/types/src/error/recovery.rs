@@ -270,63 +270,61 @@ impl RetryHint {
     /// Resolve the hint against ONE sample of both clocks. A caller
     /// that compares or anchors several hints in one decision samples
     /// once and resolves every hint here, so two copies of one
-    /// `Until` never resolve to different waits.
+    /// `Until` never resolve to different waits. All forms use the same
+    /// timer range as [`Self::until_from`], including caller-built hints.
     #[must_use]
     pub fn remaining(&self, wall_now: SystemTime, now: tokio::time::Instant) -> Duration {
-        match self {
+        let delay = match self {
             Self::After(duration) => *duration,
-            Self::At(when) => when.duration_since(wall_now).unwrap_or(Duration::ZERO),
+            Self::At(when) => when.duration_since(wall_now).unwrap_or_default(),
             Self::Until(deadline) => deadline.saturating_duration_since(now),
-        }
+        };
+        retry_wait(now, delay)
     }
 
-    /// The monotonic deadline this hint names when anchored at `now`
-    /// (with `wall_now` sampled at the same moment). An `Until` is its
-    /// own deadline, floored at `now`; the relative forms anchor at the
-    /// sample. A deadline past the clock's range saturates to the
-    /// furthest representable instant.
+    /// Anchor at one sample of both clocks. An in-range `Until` keeps its
+    /// own deadline, floored at `now`.
     #[must_use]
     pub fn deadline(
         &self,
         wall_now: SystemTime,
         now: tokio::time::Instant,
     ) -> tokio::time::Instant {
-        match self {
-            Self::Until(deadline) => (*deadline).max(now),
-            Self::After(_) | Self::At(_) => {
-                saturating_instant_add(now, self.remaining(wall_now, now))
-            }
-        }
+        now + self.remaining(wall_now, now)
     }
 
-    /// Resolve a relative hint of `delay` to a deadline anchored at
-    /// `received`, the moment the response carrying it arrived. A delay
-    /// past the clock's range saturates rather than panicking or being
-    /// dropped: a server asking for "forever" still gets the longest
-    /// wait the clock can name.
+    /// Anchor a relative hint at receipt. Waits beyond 10,000 years
+    /// saturate there, or earlier if the platform runs out of clock.
     #[must_use]
     pub fn until_from(received: tokio::time::Instant, delay: Duration) -> Self {
-        Self::Until(saturating_instant_add(received, delay))
+        Self::Until(received + retry_wait(received, delay))
     }
 }
 
-/// `start + delay`, saturating at the furthest instant the platform can
-/// represent from `start` instead of panicking on overflow.
-fn saturating_instant_add(start: tokio::time::Instant, delay: Duration) -> tokio::time::Instant {
-    if let Some(deadline) = start.checked_add(delay) {
-        return deadline;
+// Cover even an HTTP date in year 9999. A consumer timeout limit would
+// retry early. Conversely, the last representable instant is unusable:
+// Tokio adds 999,999 ns before converting to ticks, scope pacing can add
+// 100 ms, and admission can add a remaining wait to a later clock sample.
+// Keep absurd waits far from that edge even when the first addition fits.
+fn retry_wait(start: tokio::time::Instant, delay: Duration) -> Duration {
+    const HORIZON: Duration = Duration::from_secs(10_000 * 366 * 86_400);
+    let delay = delay.min(HORIZON);
+    let fits = |wait: Duration| start.checked_add(wait + Duration::from_secs(1)).is_some();
+    if fits(delay) {
+        return delay;
     }
-    // Halve until the addition fits; at most ~64 steps.
-    let mut step = delay;
-    let mut deadline = start;
-    while !step.is_zero() {
-        if let Some(next) = deadline.checked_add(step) {
-            deadline = next;
+    // On a narrower clock find the longest safe wait without rounding
+    // an otherwise usable deadline down to a fraction of its length.
+    let (mut low, mut high) = (Duration::ZERO, delay);
+    while high - low > Duration::from_nanos(1) {
+        let mid = low + (high - low) / 2;
+        if fits(mid) {
+            low = mid;
         } else {
-            step /= 2;
+            high = mid;
         }
     }
-    deadline
+    low
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

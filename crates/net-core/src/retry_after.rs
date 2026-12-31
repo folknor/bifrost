@@ -22,9 +22,9 @@ pub fn retry_after_hint(
 /// the server's clock at every late reader (a 429 whose body drain stalled,
 /// a transport that slept the hint then gave up, a push subscribe whose
 /// other chunks ran first). HTTP-dates remain `RetryHint::At`, including
-/// elapsed dates, without reading the wall clock. A delta past the clock's
-/// range saturates to the furthest deadline it can name rather than being
-/// dropped. Invalid or absent values return `None`.
+/// elapsed dates, without reading the wall clock. Oversized deltas saturate
+/// at the timer limit in `RetryHint::until_from`. Invalid or absent values
+/// return `None`.
 /// The `retry_hint` fields on server causes and retry advice carry this value.
 /// Retry policy caps belong to the transport wait, not the server evidence.
 #[must_use]

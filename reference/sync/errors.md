@@ -465,6 +465,8 @@ engine, never serialized), so a monotonic instant never has to survive a
 process. The wall-clock-to-monotonic conversion happens at exactly one
 boundary, `ThrottleBucket::observe`: it samples `SystemTime::now()` and
 `Instant::now()` once and resolves every hold through `RetryHint::deadline`.
+Direct calls to `ThrottleBucket::record` apply the same
+[retry timer limit](../error-model.md#recoveryclass) to supplied instants.
 A relative server hint arrives already anchored at its response's receipt
 (`Until`, a tokio instant) and keeps that deadline, so an error the engine
 observes late waits only what is left of the server's ask; an absolute HTTP

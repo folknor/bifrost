@@ -118,9 +118,10 @@ producer decision on declared replayable requests.
 `retry_after_hint(headers, received)` are the one parser. Delta-seconds give
 `RetryHint::Until(received + delta)`, anchored at the instant headers
 arrived; HTTP-dates (RFC 9110) give `RetryHint::At`, elapsed ones included,
-without reading the wall clock. A delta past the clock's range saturates to
-the furthest deadline; a non-digit delta (`+5`, `1.5`) is invalid. The loop
-parses once per response in `FinalResponse::received`, before any drain.
+without reading the wall clock. Oversized deltas saturate at the
+[`RetryHint` timer limit](../error-model.md#recoveryclass). A non-digit
+delta (`+5`, `1.5`) is invalid. The loop parses once per response in
+`FinalResponse::received`, before any drain.
 
 `Error::Status::retry_after`, `Response::retry_after` and
 `StreamingResponse::retry_after` hold the hint from receipt, and every reader
@@ -131,7 +132,7 @@ was already slept, would hand the engine the whole wait again. The
 `retry_hint` fields on `ServerCause::{Unavailable, RateLimited,
 QuotaExhausted}` and `RetryAdvice` carry it.
 
-The transport caps only the wait it performs; stored hints stay uncapped.
+The transport wait cap never changes a stored hint.
 `RetryBudgetExhausted.retry_after_history` keeps every hint as diagnostics,
 but terminal advice comes from the final response alone, never
 `retry_after_history.last()`, which skips unhinted responses.

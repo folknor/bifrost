@@ -313,6 +313,15 @@ samples both clocks once and uses `remaining(wall, now)` /
 `deadline(wall, now)`, so two copies of one `Until` never resolve
 differently (the split `not_before` + `min_delay` fields the spec once
 carried produced the side-channel bug the convergence rewrite eliminated).
+
+`RetryHint::until_from` limits a wait at receipt to 3,660,000 days (about
+10,000 years). This preserves even a year 9999 HTTP date. On narrower
+clocks the wait must also leave a second for timer rounding and scope
+pacing. Tokio adds 999,999 ns before converting an instant to ticks.
+Admission can also add the remaining wait to a later clock sample.
+`remaining` and `deadline` apply the same limit to caller-built hints.
+The consumer timeout limit would allow early retries.
+
 A delta-seconds `Retry-After` is never stored as `After`: bifrost-net
 resolves it to `Until` at header receipt and carries it on its evidence
 (`FinalResponse::retry_after`, `Error::Status::retry_after`,

@@ -25,6 +25,22 @@ pub fn bounded(timeout: Duration) -> Duration {
     timeout.min(LONGEST)
 }
 
+// Build the clock edge independently of retry hints, which must never
+// produce it. Check that rounding really would overflow.
+#[cfg(test)]
+pub(crate) fn clock_edge(now: tokio::time::Instant) -> tokio::time::Instant {
+    let mut last = now;
+    let mut step = Duration::MAX;
+    while !step.is_zero() {
+        if let Some(next) = last.checked_add(step) {
+            last = next;
+        }
+        step /= 2;
+    }
+    assert!(last.checked_add(Duration::from_nanos(999_999)).is_none());
+    last
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,8 +50,8 @@ mod tests {
     async fn a_bounded_timeout_can_be_added_and_timed() {
         assert_eq!(LONGEST.as_secs() / (86_400 * 365), 30);
         // Representable, but too late for Tokio to round up.
-        let last = bifrost_types::RetryHint::until_from(Instant::now(), Duration::MAX)
-            .min_delay(std::time::SystemTime::now());
+        let now = Instant::now();
+        let last = clock_edge(now) - now;
         assert!(Instant::now().checked_add(last).is_some());
         for timeout in [LONGEST * 3, last, Duration::MAX] {
             let timeout = bounded(timeout);
