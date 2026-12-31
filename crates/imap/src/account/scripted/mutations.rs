@@ -2038,6 +2038,7 @@ async fn check_membership_window(eligible_flags: &str) {
     for kind in [
         MutationKind::Move(MembershipScope::Folder(FolderId("Archive".into()))),
         MutationKind::Copy(crate::types::MailboxName::new("Archive").unwrap()),
+        MutationKind::MoveCopy(crate::types::MailboxName::new("Archive").unwrap()),
         MutationKind::Destroy,
     ] {
         let (conn, mut server) =
@@ -2082,6 +2083,9 @@ async fn check_membership_window(eligible_flags: &str) {
             match kind {
                 MutationKind::Copy(_) => assert!(write.contains("UID COPY 6:7 "), "{write}"),
                 MutationKind::Move(_) => assert!(write.contains("UID MOVE 5:7 "), "{write}"),
+                MutationKind::MoveCopy(_) => {
+                    assert!(write.contains("UID COPY 5:7 "), "{write}");
+                }
                 MutationKind::Destroy => {
                     // A marker arrived on 6 after FETCH. The cold targets
                     // shared a guard and the refusal must survive EXPUNGE.

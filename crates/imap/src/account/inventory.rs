@@ -1690,7 +1690,8 @@ pub(crate) fn flags_set(flags: &[crate::types::Flag]) -> FlagSet {
 
 /// The IMAP flag judge behind `ImapAccount::flag_target`. `\Recent` is
 /// server-owned, and `\*` is only a permanent-keyword grant. Neither can be
-/// requested by STORE, so naming either is undecidable. A `$bifrost-` marker
+/// requested by STORE, so naming either is undecidable, except that a `Set`
+/// drops `\Recent` as its write does. A `$bifrost-` marker
 /// is hidden from the observation and refused by the flag doors, so naming one
 /// is undecidable too. Set comparison removes all three from the observation.
 /// Requests use the same neutral-keyword conversion as STORE, followed by
@@ -1709,7 +1710,7 @@ pub(crate) fn imap_flag_target(
     let op = match op {
         FlagOp::Add(flags) => FlagOp::Add(normalize(flags)),
         FlagOp::Remove(flags) => FlagOp::Remove(normalize(flags)),
-        FlagOp::Set(flags) => FlagOp::Set(normalize(flags)),
+        FlagOp::Set(flags) => FlagOp::Set(normalize(&super::mutate::settable(flags))),
         FlagOp::Patch { add, remove } => FlagOp::Patch {
             add: normalize(add),
             remove: normalize(remove),
@@ -1792,11 +1793,13 @@ mod tests {
             .map(String::from)
             .into_iter()
             .collect();
-        let op = bifrost_types::FlagOp::Set(["\\Seen"].map(String::from).into_iter().collect());
-        assert_eq!(
-            super::imap_flag_target(&observed, &op),
-            bifrost_types::FlagTargetState::Satisfied
-        );
+        for requested in [vec!["\\Seen"], vec!["\\seen", "\\recent"]] {
+            let op = bifrost_types::FlagOp::Set(requested.into_iter().map(str::to_owned).collect());
+            assert_eq!(
+                super::imap_flag_target(&observed, &op),
+                bifrost_types::FlagTargetState::Satisfied
+            );
+        }
     }
 
     /// A marker is no flag of the consumer's: it changes neither the flags nor
@@ -1834,13 +1837,12 @@ mod tests {
     }
 
     #[test]
-    fn imap_flag_target_refuses_ops_naming_recent() {
+    fn imap_flag_target_refuses_named_edits_of_recent() {
         use bifrost_types::{FlagOp, FlagTargetState};
         let recent = ["\\Recent"].map(String::from).into_iter().collect();
         for op in [
             FlagOp::Add(recent),
             FlagOp::Remove(["\\recent".to_owned()].into_iter().collect()),
-            FlagOp::Set(["\\RECENT".to_owned()].into_iter().collect()),
             FlagOp::Patch {
                 add: ["x".to_owned()].into_iter().collect(),
                 remove: ["\\recent".to_owned()].into_iter().collect(),

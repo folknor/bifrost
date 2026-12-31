@@ -30,7 +30,7 @@ use super::{DecodedObjectId, ImapAccount, UidSet, batch, decode_object_id};
 mod flag_plan;
 
 use flag_plan::StorePlan;
-pub(super) use flag_plan::{admit, admit_flag, normalized_flags};
+pub(super) use flag_plan::{admit, admit_flag, is_marker_refusal, normalized_flags, settable};
 
 // IMAP has no request token that a server can use to deduplicate these
 // commands. Uncertain outcomes are reconciled through the per-UID result
@@ -180,6 +180,8 @@ pub(super) enum MutationKind {
     Move(MembershipScope),
     Destroy,
     Copy(MailboxName),
+    /// The COPY leg of a composed move, checked like the MOVE it stands for.
+    MoveCopy(MailboxName),
 }
 
 /// True when a folder-level mutation failure must collapse the entire
@@ -207,7 +209,7 @@ fn mutation_operation(kind: &MutationKind) -> AccountOperation {
         MutationKind::Flags(_) => AccountOperation::UpdateFlags,
         MutationKind::Move(_) => AccountOperation::BulkMove,
         MutationKind::Destroy => AccountOperation::BulkDestroy,
-        MutationKind::Copy(_) => AccountOperation::AddToContainer,
+        MutationKind::Copy(_) | MutationKind::MoveCopy(_) => AccountOperation::AddToContainer,
     }
 }
 
@@ -568,6 +570,21 @@ impl BulkOutput {
     }
 }
 
+/// The answer for a target whose turn never came because an earlier folder
+/// ended the stream.
+///
+/// Sync never resubmits a stopped target. A token refresh that failed for the
+/// moment can pass on the next try, and a user moving mail out of several
+/// folders expects all of it to move, so the target then fails with the same
+/// retryable error. A refusal is about that folder and is not this target's.
+fn unreached(id: bifrost_types::ObjectId, error: &AccountError) -> BulkMutationOutcome {
+    if error.recovery().is_retryable() {
+        BulkMutationOutcome::Outcome(ItemOutcome::from_submission_error(id, error.clone()))
+    } else {
+        BulkMutationOutcome::StoppedBeforeDispatch(id)
+    }
+}
+
 async fn flush_mutation_groups(
     account: &ImapAccount,
     grouped: &mut HashMap<String, (MailboxName, Vec<DecodedSubmission>)>,
@@ -619,12 +636,12 @@ async fn flush_mutation_groups(
                     // that forced this flush. None of the remaining writes
                     // started. Answer before termination so sync has no
                     // missing handoff to reconcile.
-                    let stopped = groups
+                    let rest = groups
                         .flat_map(|(_, ids)| ids.into_iter().map(|(id, _)| id.id))
                         .chain(repeat)
-                        .map(BulkMutationOutcome::StoppedBeforeDispatch)
+                        .map(|id| unreached(id, &error))
                         .collect();
-                    output.publish(stopped, 0);
+                    output.publish(rest, 0);
                     let _ = output.tx.send(SyncEvent::Terminated(*error));
                     return Err(());
                 }
@@ -886,7 +903,7 @@ async fn run_folder_mutation_with(
 ) -> Result<Vec<ItemOutcome<MutationSuccess>>, FolderMutationFailure> {
     let mut walk = account.begin_walk(folder);
     let destination = match kind {
-        MutationKind::Copy(destination) => Some(destination),
+        MutationKind::Copy(destination) | MutationKind::MoveCopy(destination) => Some(destination),
         _ => move_destination,
     }
     .map(|folder| account.begin_walk(folder));
@@ -1109,7 +1126,7 @@ async fn run_folder_mutation_with(
             None => None,
             Some(uid_set) => Some(match kind {
                 MutationKind::Flags(_) => unreachable!("flags handled above"),
-                MutationKind::Copy(destination) => conn
+                MutationKind::Copy(destination) | MutationKind::MoveCopy(destination) => conn
                     .connection()
                     .uid_copy(
                         uid_set.as_sequence_set(),
@@ -1158,7 +1175,7 @@ async fn run_folder_mutation_with(
     let classified = match outcome {
         None => None,
         Some(Ok(outcome)) => {
-            if !matches!(kind, MutationKind::Copy(_)) {
+            if !matches!(kind, MutationKind::Copy(_) | MutationKind::MoveCopy(_)) {
                 walk.clear_modseqs(uidvalidity, &uids);
             }
             Some(Ok(outcome))
@@ -2570,6 +2587,27 @@ mod tests {
 
         let transient = crate::account::error::test_support::unavailable_update();
         assert!(!stream_terminating(&transient));
+    }
+
+    #[test]
+    fn a_passing_auth_failure_leaves_unreached_targets_retryable() {
+        let refresh = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Auth(
+            bifrost_types::AuthCause::RefreshTransient,
+        ))
+        .operation(AccountOperation::BulkMove)
+        .try_build()
+        .unwrap();
+        assert!(stream_terminating(&refresh));
+        let id = bifrost_types::ObjectId("later".into());
+        assert!(matches!(
+            unreached(id.clone(), &refresh),
+            BulkMutationOutcome::Outcome(ItemOutcome::Failed(f))
+                if f.item == id && f.error.recovery().is_retryable()
+        ));
+        assert!(matches!(
+            unreached(id, &crate::account::error::test_support::expired_auth()),
+            BulkMutationOutcome::StoppedBeforeDispatch(_)
+        ));
     }
 
     fn folder() -> MailboxName {

@@ -46,7 +46,9 @@ impl StorePlan {
     /// A replacement still needs the markers read from each target.
     pub(super) fn requested(op: &FlagOp) -> Option<Self> {
         Some(match op {
-            FlagOp::Set(flags) => Self::Single(StoreOperation::ReplaceSilent, wire_flags(flags)),
+            FlagOp::Set(flags) => {
+                Self::Single(StoreOperation::ReplaceSilent, wire_flags(&settable(flags)))
+            }
             FlagOp::Add(flags) => Self::Single(StoreOperation::AddSilent, wire_flags(flags)),
             FlagOp::Remove(flags) => Self::Single(StoreOperation::RemoveSilent, wire_flags(flags)),
             FlagOp::Patch { add, remove } => {
@@ -97,6 +99,19 @@ fn canonical(mut flags: Vec<Flag>) -> Vec<Flag> {
     flags
 }
 
+/// The flags a replacement asks for, without `\Recent`. The server sets that
+/// one on new mail and the flag views show it, so a client that reads a new
+/// message's flags, changes one and writes the set back names it. An Outlook
+/// user expects that edit to work on new mail too. No client can set or clear
+/// `\Recent`, so leaving it out gives the state that was asked for.
+pub(in crate::account) fn settable(flags: &FlagSet) -> FlagSet {
+    flags
+        .iter()
+        .filter(|name| Flag::from_neutral_keyword(name) != Flag::Recent)
+        .cloned()
+        .collect()
+}
+
 /// Admission and read-back compare requests in the same wire vocabulary.
 pub(in crate::account) fn normalized_flags(flags: &FlagSet) -> FlagSet {
     flags
@@ -130,7 +145,8 @@ pub(in crate::account) fn admit(op: &FlagOp) -> Result<(), AccountError> {
         })
     };
     match op {
-        FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => check(flags),
+        FlagOp::Add(flags) | FlagOp::Remove(flags) => check(flags),
+        FlagOp::Set(flags) => check(&settable(flags)),
         FlagOp::Patch { add, remove } => {
             check(add)?;
             check(remove)
@@ -156,6 +172,15 @@ pub(in crate::account) fn admit_flag(
             operation,
         )),
     }
+}
+
+/// Whether an item was refused for its markers alone, before any write to it.
+pub(in crate::account) fn is_marker_refusal(error: &AccountError) -> bool {
+    error.unsupported_reason() == Some(UnsupportedReason::RequestShape)
+        && matches!(
+            error.scope(),
+            Some(bifrost_types::ErrorScope::Message { .. })
+        )
 }
 
 fn read_guard(guard: Option<ModSeq>, observed: Option<ModSeq>) -> Option<ModSeq> {
@@ -212,7 +237,8 @@ type ReadFlags<'a> = (&'a [Flag], Option<ModSeq>);
 // draft, but neither enrolls the copy in recovery or locks it as a draft.
 // A digest alone, a staging placeholder and unknown keywords are also
 // no evidence of a hold or claim. Reserve them against flag edits only.
-// COPY must also avoid creating an unusable draft by cloning consumed.
+// COPY must also avoid creating an unusable draft by cloning consumed,
+// except as a leg of a conversation move, which files the retired draft.
 // Discard rechecks that same draft rule in case another client sent it.
 // COPY and MOVE have no UNCHANGEDSINCE, and even a guarded Deleted
 // STORE cannot lock the subsequent EXPUNGE.
@@ -594,7 +620,7 @@ mod tests {
     #[test]
     fn invalid_store_flags_fail_before_any_write() {
         let plain = || FlagSet::from(["$seen".to_owned()]);
-        for name in [r"\Recent", r"\*", "bad keyword", r"\Vendor"] {
+        for name in [r"\*", "bad keyword", r"\Vendor"] {
             let invalid = || FlagSet::from([name.to_owned()]);
             for op in [
                 FlagOp::Set(invalid()),
@@ -611,6 +637,22 @@ mod tests {
             }
         }
         assert!(admit(&FlagOp::Set(FlagSet::default())).is_ok());
+    }
+
+    #[test]
+    fn a_replacement_written_back_from_new_mail_ignores_recent() {
+        let read_back = FlagOp::Set(FlagSet::from([r"\recent".to_owned(), r"\seen".to_owned()]));
+        assert!(admit(&read_back).is_ok());
+        assert_eq!(
+            StorePlan::requested(&read_back),
+            Some(StorePlan::Single(
+                StoreOperation::ReplaceSilent,
+                flags(&[r"\Seen"])
+            ))
+        );
+        for op in [FlagOp::Add, FlagOp::Remove] {
+            assert!(admit(&op(FlagSet::from([r"\Recent".to_owned()]))).is_err());
+        }
     }
 
     #[test]

@@ -204,6 +204,7 @@ async fn result_copy_preserves_live_epoch_commit_beside_stale_target() {
             ),
         ],
         &MailboxName::new("Archive").unwrap(),
+        MutationKind::Copy,
         AccountOperation::AddToContainer,
     )
     .await;
@@ -301,6 +302,7 @@ async fn partial_commit_copy_messages_second_folder_failure_keeps_first() {
         &account,
         ids,
         &MailboxName::new("Archive").unwrap(),
+        MutationKind::Copy,
         AccountOperation::AddToContainer,
     )
     .await
@@ -508,6 +510,7 @@ fn partial_commit_lone_uncertain_write_leg_is_recorded() {
         stage,
         targets: super::super::mutate::folder_targets(&folder, TargetRole::Subject),
         siblings: Vec::new(),
+        withheld: Vec::new(),
     };
     let leaf = |attempt| {
         super::super::account_error_with(
@@ -538,7 +541,7 @@ fn partial_commit_lone_uncertain_write_leg_is_recorded() {
 }
 
 #[tokio::test]
-async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
+async fn a_thread_move_leaves_the_scheduled_member_and_finishes_the_rest() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
     let mut parts = scripted_account_parts(conn, 1);
     parts.capabilities.pim_methods.add_to_container = true;
@@ -547,17 +550,38 @@ async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
     let thread = encode_thread_id(
         &MailboxName::new("INBOX").unwrap(),
         crate::types::UidValidity::new(7).unwrap(),
-        &crate::types::set::UidSet::from_numbers([1, 2, 3]),
+        &crate::types::set::UidSet::from_numbers([1, 2, 3, 4]),
     );
     let script = async {
         let select = read_line(&mut server).await;
         respond(&mut server,&format!("* 2 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&select))).await;
         let fetch = read_line(&mut server).await;
-        assert!(fetch.contains("UID FETCH 1:3"), "{fetch}");
-        respond(&mut server, &format!("* 1 FETCH (UID 1 FLAGS ($bifrost-held))\r\n* 2 FETCH (UID 3 FLAGS ())\r\n{} OK flags\r\n", tag_of(&fetch))).await;
+        assert!(fetch.contains("UID FETCH 1:4"), "{fetch}");
+        respond(&mut server, &format!("* 1 FETCH (UID 1 FLAGS ($bifrost-held))\r\n* 2 FETCH (UID 3 FLAGS ())\r\n* 3 FETCH (UID 4 FLAGS ($bifrost-consumed))\r\n{} OK flags\r\n", tag_of(&fetch))).await;
         let copy = read_line(&mut server).await;
-        assert!(copy.contains("UID COPY 3 "), "{copy}");
+        assert!(copy.contains("UID COPY 3:4 "), "{copy}");
         respond(&mut server, &format!("{} OK copied\r\n", tag_of(&copy))).await;
+        // The hold on 1 can be gone by now. Removal must not even look at
+        // the message the copy left alone: it would delete the only copy.
+        loop {
+            let line = read_line(&mut server).await;
+            let tag = tag_of(&line);
+            if line.contains("SELECT") {
+                respond(&mut server,&format!("* 3 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{tag} OK selected\r\n")).await;
+            } else if line.contains("UID FETCH") {
+                assert!(line.contains("UID FETCH 2:4"), "{line}");
+                respond(&mut server, &format!("* 2 FETCH (UID 3 FLAGS ())\r\n* 3 FETCH (UID 4 FLAGS ($bifrost-consumed))\r\n{tag} OK flags\r\n")).await;
+            } else if line.contains("UID STORE") {
+                assert!(line.contains("UID STORE 3:4 "), "{line}");
+                respond(&mut server, &format!("{tag} OK stored\r\n")).await;
+            } else if line.contains("UID EXPUNGE") {
+                assert!(line.contains("UID EXPUNGE 3:4\r\n"), "{line}");
+                respond(&mut server, &format!("{tag} OK gone\r\n")).await;
+                break;
+            } else {
+                respond(&mut server, &format!("{tag} OK done\r\n")).await;
+            }
+        }
     };
     let change = move_thread(
         account,
@@ -565,7 +589,11 @@ async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
         ContainerId("Archive".into()),
         Some(ContainerId("INBOX".into())),
     );
-    let (result, ()) = tokio::join!(change, script);
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(change, script)
+    })
+    .await
+    .expect("the copied members must leave the source");
     let error = result.unwrap_err();
     assert_eq!(
         error.kind(),
@@ -573,10 +601,12 @@ async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
     );
     let record = error.partial_commit().unwrap();
     assert_eq!(record.primary().effect, None);
-    let [copy] = record.steps() else {
+    let [copy, removed] = record.steps() else {
         panic!("{record:?}");
     };
     assert_eq!(copy.effect(), Some(StepEffect::Copied));
+    assert_eq!(removed.effect(), Some(StepEffect::Deleted));
+    assert_eq!(removed.targets().refs.len(), 2);
     let skipped = ErrorScope::Message {
         id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:2".into()),
     };
@@ -586,7 +616,7 @@ async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
             .iter()
             .all(|target| target.scope != skipped)
     );
-    assert_eq!(copy.targets().refs.len(), 2);
+    assert_eq!(copy.targets().refs.len(), 3);
     assert_eq!(
         copy.targets().refs[0].scope,
         ErrorScope::Message {

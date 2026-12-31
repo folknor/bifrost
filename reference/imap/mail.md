@@ -293,8 +293,9 @@ nor keeps endpoint order, a `*` bound maps to the whole UID space.
 Each UID in `MODIFIED` gets `Failed(ConcurrencyConflict)`. The
 shared `AccountOperation::skips_absent_target` needs confirmed absence, which
 tagged OK on UID STORE, COPY or MOVE cannot give (nonexistent UIDs are
-ignored, and absence from MODIFIED proves nothing), so IMAP keeps
-command-level success rather than inventing per-UID skips. Missing folders,
+ignored, and absence from MODIFIED proves nothing), so a write's answer
+gives command-level success and never a per-UID skip. Only the FLAGS read
+before a write proves absence. Missing folders,
 missing destinations and UIDVALIDITY changes keep their errors; an Outlook
 user must still see a move refused because its destination disappeared.
 
@@ -329,10 +330,10 @@ An Outlook user expects a mistyped category to leave existing categories
 intact. Checking the remove list after the add STORE could leave half the
 edit in place. `set_keyword` checks the keyword before resolving the target.
 
-Malformed keyword atoms fail with `Request(Malformed)`. Remove server-only
-`\Recent` and `\*` from observed flags before submitting a replacement.
-Naming either fails with `Unsupported(FlagOperation)`, since filtering them
-out of a replacement could clear flags the caller meant to keep. An explicit
+Malformed keyword atoms fail with `Request(Malformed)`. Naming server-only
+`\Recent` or `\*` fails with `Unsupported(FlagOperation)`, except that a `Set`
+ignores `\Recent`. The flag views show it on new mail, and a user expects an
+edit that writes the flags back to work there too. An explicit
 `Set(empty)` still clears the writable flags outside the reserved namespace.
 
 Both flag doors validate patch overlap after converting neutral names to
@@ -438,8 +439,18 @@ editing or discarding the source while a linked import may still submit.
 even when the server needs the COPY, STORE and EXPUNGE fallback. Both
 `bulk_destroy` and `remove_from_container` use the removal rule.
 `move_thread` and `delete_thread` check each leg they use, including COPY
-to Trash and removal in Trash. A failed copy stops the subsequent removal.
+to Trash and removal in Trash. With a source folder, their COPY follows the
+MOVE rule, so a retired draft goes with its conversation.
 Draft discard checks again at removal and refuses consumed too.
+
+A refused member does not stop a conversation move. The other members are
+copied and removed, the refused one stays, and the call returns its refusal
+with the committed effects. A user who deletes a conversation with a scheduled
+reply expects the rest to go. Stopping after the copies would leave the
+conversation in place and add copies to Trash at every try. The removal leg
+never names a message the copy leg refused, even if its marker is gone by then,
+since that would delete the only copy. Any other copy failure stops the
+removal.
 
 Adding `\Deleted` through a flag edit follows the ordinary removal rule.
 A later EXPUNGE by any client can delete that message. This covers
@@ -614,7 +625,10 @@ IMAP answers the failed group with its error. Before `Terminated`, it reports
 `StoppedBeforeDispatch` for every other target already pulled but still
 waiting. This includes later retained generations, later folders and the
 guarded repeat that closed the window. Sync counts each answer and avoids
-read-back for work known to be unsent.
+read-back for work known to be unsent. When the error is retryable, as for a
+token refresh that failed for the moment, those targets fail with it instead.
+Sync never resubmits a stopped target, and a user moving mail out of several
+folders expects all of it to move once the refresh passes.
 
 ## PIM primitives
 
@@ -658,8 +672,8 @@ in `FolderProgress`, windows of `mutation_batch_size`. A stale-epoch target
 gets the shared `CursorInvalid` answer while valid targets in its window can
 commit. The first failure becomes the Result error, with more failures as
 sibling legs when a record is needed; the adapter keeps every settled answer
-in the failing window and stops before the next window or folder, since an
-Outlook user expects an applied change to stay visible when another member
+in the failing window and stops before the next window or folder (unless the
+window's only failures are send-marker refusals), since an Outlook user expects an applied change to stay visible when another member
 conflicts. Records follow these rules:
 
 - Preparation failures are effectless; effect-bearing failures use

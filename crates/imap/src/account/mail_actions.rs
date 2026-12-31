@@ -4,6 +4,7 @@ use super::containers::folder_from_container;
 use super::message_targets::{
     ThreadScope, group_by_folder, is_native_thread, resolve_thread_members, resolved_targets,
 };
+use super::mutate::MutationKind;
 use super::{DecodedObjectId, ImapAccount};
 use crate::types::{Flag, MailboxName};
 use bifrost_types::container::{ContainerId, FolderRole, MutationTarget};
@@ -35,6 +36,18 @@ pub(super) struct FolderProgress {
     stage: Option<StepEffect>,
     targets: StepTargets,
     siblings: Vec<(AccountError, StepTargets, Option<StepEffect>)>,
+    /// Filled only when every failure is a send-marker refusal: exactly these
+    /// messages were left alone and every other target was handled.
+    withheld: Vec<DecodedObjectId>,
+}
+
+impl FolderProgress {
+    /// Report the failures of another leg or window beside this one's.
+    fn absorb(&mut self, other: Self) {
+        self.siblings
+            .push((other.error, other.targets, other.stage));
+        self.siblings.extend(other.siblings);
+    }
 }
 
 impl From<AccountError> for FolderProgress {
@@ -45,6 +58,7 @@ impl From<AccountError> for FolderProgress {
             stage: None,
             targets: StepTargets::unknown(),
             siblings: Vec::new(),
+            withheld: Vec::new(),
         }
     }
 }
@@ -82,6 +96,7 @@ pub(super) fn folder_progress_error(progress: FolderProgress) -> AccountError {
         stage,
         targets,
         siblings,
+        withheld: _,
     } = progress;
     // Nothing committed: only an uncertain write leg is worth a record (it
     // may have applied); a refusal or an effectless preflight failure is the
@@ -146,7 +161,7 @@ pub(crate) fn add_to_container(
     container: ContainerId,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        add_to_container_inner(&account, target, container)
+        add_to_container_inner(&account, target, container, MutationKind::Copy)
             .await
             .map(|_| ())
             .map_err(folder_progress_error)
@@ -157,6 +172,7 @@ async fn add_to_container_inner(
     account: &ImapAccount,
     target: MutationTarget,
     container: ContainerId,
+    kind: fn(MailboxName) -> MutationKind,
 ) -> Result<Vec<FolderEffect>, FolderProgress> {
     account.capabilities.pim_methods.gate(
         AccountOperation::AddToContainer,
@@ -178,7 +194,14 @@ async fn add_to_container_inner(
     if ids.is_empty() && is_native_thread(&target) {
         return Ok(Vec::new());
     }
-    copy_messages(account, ids, &destination, AccountOperation::AddToContainer).await
+    copy_messages(
+        account,
+        ids,
+        &destination,
+        kind,
+        AccountOperation::AddToContainer,
+    )
+    .await
 }
 
 pub(crate) fn remove_from_container(
@@ -187,7 +210,7 @@ pub(crate) fn remove_from_container(
     container: ContainerId,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        remove_from_container_inner(&account, target, container)
+        remove_from_container_inner(&account, target, container, &[])
             .await
             .map(|_| ())
             .map_err(folder_progress_error)
@@ -198,6 +221,7 @@ async fn remove_from_container_inner(
     account: &ImapAccount,
     target: MutationTarget,
     container: ContainerId,
+    withheld: &[DecodedObjectId],
 ) -> Result<Vec<FolderEffect>, FolderProgress> {
     account.capabilities.pim_methods.gate(
         AccountOperation::RemoveFromContainer,
@@ -227,7 +251,68 @@ async fn remove_from_container_inner(
         }
         return Err(super::error::unsupported(AccountOperation::RemoveFromContainer).into());
     }
-    delete_messages(account, ids, AccountOperation::RemoveFromContainer).await
+    delete_messages(
+        account,
+        without(ids, withheld),
+        AccountOperation::RemoveFromContainer,
+    )
+    .await
+}
+
+/// What the removal leg of a move may take: never a message the copy leg left
+/// alone. Its marker can be gone by the time removal looks, and removing it
+/// then would delete the only copy.
+fn without(ids: Vec<DecodedObjectId>, withheld: &[DecodedObjectId]) -> Vec<DecodedObjectId> {
+    ids.into_iter()
+        .filter(|id| {
+            !withheld.iter().any(|kept| {
+                kept.folder == id.folder && kept.uidvalidity == id.uidvalidity && kept.uid == id.uid
+            })
+        })
+        .collect()
+}
+
+/// The copy leg of a move: its committed effects, and the refusals that do not
+/// stop the removal leg. A user who deletes a conversation with a scheduled
+/// reply expects the rest of it to go and to be told what stayed. Stopping
+/// instead leaves copies in Trash beside a conversation nobody can delete, and
+/// adds more copies at every try. JMAP finishes the other members too.
+fn copied_leg(
+    copied: Result<Vec<FolderEffect>, FolderProgress>,
+) -> Result<(Vec<FolderEffect>, Option<FolderProgress>), FolderProgress> {
+    match copied {
+        Ok(done) => Ok((done, None)),
+        Err(mut refused) if !refused.withheld.is_empty() => {
+            Ok((std::mem::take(&mut refused.done), Some(refused)))
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+fn finish_move(
+    mut done: Vec<FolderEffect>,
+    refused: Option<FolderProgress>,
+    removed: Result<Vec<FolderEffect>, FolderProgress>,
+) -> Result<Vec<FolderEffect>, FolderProgress> {
+    let mut failure = match (removed, refused) {
+        (Ok(next), None) => {
+            done.extend(next);
+            return Ok(done);
+        }
+        (Ok(next), Some(refused)) => {
+            done.extend(next);
+            refused
+        }
+        (Err(mut failure), refused) => {
+            done.append(&mut failure.done);
+            if let Some(refused) = refused {
+                failure.absorb(refused);
+            }
+            failure
+        }
+    };
+    failure.done = done;
+    Err(failure)
 }
 
 pub(crate) fn set_keyword(
@@ -352,19 +437,34 @@ async fn move_thread_inner(
     if is_native_thread(&MutationTarget::Thread(thread.clone())) {
         return move_native_thread(account, &thread, target, source).await;
     }
-    let mut done =
-        add_to_container_inner(account, MutationTarget::Thread(thread.clone()), target).await?;
-    if let Some(source) = source {
-        match remove_from_container_inner(account, MutationTarget::Thread(thread), source).await {
-            Ok(next) => done.extend(next),
-            Err(mut failure) => {
-                done.append(&mut failure.done);
-                failure.done = done;
-                return Err(failure);
-            }
+    let kind = copy_kind(source.is_some());
+    let copied = add_to_container_inner(
+        account,
+        MutationTarget::Thread(thread.clone()),
+        target,
+        kind,
+    )
+    .await;
+    let (done, refused) = copied_leg(copied)?;
+    let withheld = refused.as_ref().map_or(&[][..], |leg| &leg.withheld);
+    let removed = match source {
+        Some(source) => {
+            remove_from_container_inner(account, MutationTarget::Thread(thread), source, withheld)
+                .await
         }
+        None => Ok(Vec::new()),
+    };
+    finish_move(done, refused, removed)
+}
+
+/// Filing a retired draft with its conversation is allowed, as with MOVE.
+/// Without a source to leave, the action is a plain copy.
+fn copy_kind(moving: bool) -> fn(MailboxName) -> MutationKind {
+    if moving {
+        MutationKind::MoveCopy
+    } else {
+        MutationKind::Copy
     }
-    Ok(done)
 }
 
 /// Move an account-scoped native conversation. The removal set (members in
@@ -387,6 +487,7 @@ async fn move_native_thread(
         &target,
         AccountOperation::AddToContainer,
     )?;
+    let kind = copy_kind(source.is_some());
     let removal = match source {
         Some(source) => {
             account.capabilities.pim_methods.gate(
@@ -415,28 +516,24 @@ async fn move_native_thread(
         AccountOperation::AddToContainer,
     )
     .await?;
-    let mut done = if copies.is_empty() {
-        Vec::new()
-    } else {
-        copy_messages(
-            account,
-            copies,
-            &destination,
-            AccountOperation::AddToContainer,
-        )
-        .await?
-    };
-    if !removal.is_empty() {
-        match delete_messages(account, removal, AccountOperation::RemoveFromContainer).await {
-            Ok(next) => done.extend(next),
-            Err(mut failure) => {
-                done.append(&mut failure.done);
-                failure.done = done;
-                return Err(failure);
-            }
-        }
-    }
-    Ok(done)
+    // Either leg sends nothing for an empty set.
+    let copied = copy_messages(
+        account,
+        copies,
+        &destination,
+        kind,
+        AccountOperation::AddToContainer,
+    )
+    .await;
+    let (done, refused) = copied_leg(copied)?;
+    let withheld = refused.as_ref().map_or(&[][..], |leg| &leg.withheld);
+    let removed = delete_messages(
+        account,
+        without(removal, withheld),
+        AccountOperation::RemoveFromContainer,
+    )
+    .await;
+    finish_move(done, refused, removed)
 }
 
 pub(crate) fn delete_thread(
@@ -461,6 +558,7 @@ pub(crate) fn delete_thread(
                     &account,
                     MutationTarget::Thread(thread),
                     current,
+                    &[],
                 )
                 .await
                 .map(|_| ())
@@ -505,12 +603,13 @@ async fn copy_messages(
     account: &ImapAccount,
     ids: Vec<DecodedObjectId>,
     destination: &MailboxName,
+    kind: fn(MailboxName) -> MutationKind,
     op: AccountOperation,
 ) -> Result<Vec<FolderEffect>, FolderProgress> {
     result_mutation(
         account,
         ids,
-        super::mutate::MutationKind::Copy(destination.clone()),
+        kind(destination.clone()),
         StepEffect::Copied,
         Some(destination.clone()),
         op,
@@ -562,7 +661,8 @@ async fn set_flag(
 /// per-item answers into the PIM Result and the composed operation's record.
 /// Outlook users expect a partial change to remain visible even when another
 /// member conflicts. Keep every settled answer in the failing window, then
-/// stop before attempting another window or folder.
+/// stop before attempting another window or folder. A window whose only
+/// failures are send-marker refusals does not stop the rest.
 async fn result_mutation(
     account: &ImapAccount,
     ids: Vec<DecodedObjectId>,
@@ -574,6 +674,7 @@ async fn result_mutation(
     use bifrost_types::{ItemOutcome, TransmissionState};
 
     let mut done = Vec::new();
+    let mut refused: Option<FolderProgress> = None;
     for (folder, ids) in group_by_folder(ids) {
         for window in ids.chunks(account.config.mutation_batch_size.max(1)) {
             let (outcomes, marked_deleted) = match super::mutate::result_folder_mutation(
@@ -590,6 +691,9 @@ async fn result_mutation(
                     let mut failure = FolderProgress::from(error);
                     failure.done = done;
                     failure.targets = super::mutate::folder_targets(&folder, TargetRole::Subject);
+                    if let Some(refused) = refused {
+                        failure.absorb(refused);
+                    }
                     return Err(failure);
                 }
             };
@@ -618,6 +722,8 @@ async fn result_mutation(
                 });
             }
             let mut failure: Option<FolderProgress> = None;
+            // `None` once a failure is anything but a marker refusal.
+            let mut withheld = Some(Vec::new());
             let mut succeeded = Vec::new();
             for outcome in outcomes {
                 let (item, error) = match outcome {
@@ -636,6 +742,11 @@ async fn result_mutation(
                     .iter()
                     .find(|id| id.id.0 == item.0)
                     .expect("engine answers under submitted identity");
+                if !super::mutate::is_marker_refusal(&error) {
+                    withheld = None;
+                } else if let Some(withheld) = &mut withheld {
+                    withheld.push(id.clone());
+                }
                 let expunge_failed = marked_deleted
                     .iter()
                     .any(|(epoch, uids)| stored(id, epoch, uids));
@@ -671,6 +782,7 @@ async fn result_mutation(
                         stage,
                         targets,
                         siblings: Vec::new(),
+                        withheld: Vec::new(),
                     });
                 }
             }
@@ -694,13 +806,35 @@ async fn result_mutation(
                     destination: destination.clone(),
                 });
             }
-            if let Some(mut failure) = failure {
+            let Some(mut failure) = failure else {
+                continue;
+            };
+            let Some(withheld) = withheld else {
+                if let Some(earlier) = refused {
+                    failure.absorb(earlier);
+                }
                 failure.done = done;
                 return Err(failure);
+            };
+            match &mut refused {
+                Some(earlier) => {
+                    earlier.withheld.extend(withheld);
+                    earlier.absorb(failure);
+                }
+                None => {
+                    failure.withheld = withheld;
+                    refused = Some(failure);
+                }
             }
         }
     }
-    Ok(done)
+    match refused {
+        Some(mut refused) => {
+            refused.done = done;
+            Err(refused)
+        }
+        None => Ok(done),
+    }
 }
 
 fn imap_flag_for_keyword(keyword: &str) -> Flag {
