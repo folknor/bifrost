@@ -417,7 +417,7 @@ pub(crate) async fn update(
                 }
                 return Ok(ContactUpdated::identified(contact));
             }
-            read_etag(current)
+            read_etag(&current, &contact, AccountOperation::ContactUpdate)?
         }
     };
     patch_fields(&account, &contact, &body, etag.as_deref()).await?;
@@ -433,9 +433,42 @@ pub(crate) async fn update(
     .await
 }
 
-fn read_etag(card: ContactCard) -> Option<String> {
-    card.version
-        .and_then(|version| version.entity_tag().map(|tag| tag.as_str().to_owned()))
+fn read_etag(
+    card: &ContactCard,
+    contact: &ContactId,
+    operation: AccountOperation,
+) -> Result<Option<String>, AccountError> {
+    let tag = card
+        .version
+        .as_ref()
+        .and_then(|version| version.entity_tag());
+    checked_read_etag(tag, contact, operation)
+}
+
+// An Outlook user expects a concurrent edit to survive. An omitted tag
+// leaves an identity-only write possible, but never turn a broken version
+// into a wildcard or silently discard it and write unconditionally.
+fn checked_read_etag(
+    tag: Option<&bifrost_types::EntityTag>,
+    contact: &ContactId,
+    operation: AccountOperation,
+) -> Result<Option<String>, AccountError> {
+    let Some(tag) = tag.filter(|tag| !tag.as_str().is_empty()) else {
+        return Ok(None);
+    };
+    if tag.valid_http(false) {
+        Ok(Some(tag.as_str().to_owned()))
+    } else {
+        Err(graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::MissingField,
+            operation,
+            Some(bifrost_types::ErrorScope::Contact {
+                id: contact.clone(),
+            }),
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
+            "Graph contact read carried an @odata.etag that is not a usable entity tag",
+        ))
+    }
 }
 
 /// Whether the field leg would send anything: the encoded field PATCH body is
@@ -624,25 +657,6 @@ struct GraphMovedContact {
     parent_folder_id: Option<Value>,
 }
 
-/// A server-answered etag usable as `If-Match`: one entity tag, through the
-/// same validation a caller version gets, so a wildcard or a tag list can
-/// never stand in for the version the server just reported.
-fn single_etag(tag: Option<String>) -> Option<String> {
-    let tag = tag?;
-    bifrost_types::ServerVersion::etag(
-        bifrost_types::Protocol::Graph,
-        bifrost_types::ObjectType::Contact,
-        tag,
-    )
-    .expected_etag(
-        bifrost_types::error::Protocol::Graph,
-        AccountOperation::ContactUpdate,
-        false,
-    )
-    .ok()
-    .map(str::to_string)
-}
-
 /// A non-empty string, or nothing.
 fn usable_string(value: Option<Value>) -> Option<String> {
     match value {
@@ -735,7 +749,11 @@ async fn move_contact(
     } else {
         destination.0
     };
-    let read_etag = single_etag(source.etag);
+    let etag = match caller_etag {
+        Some(tag) => Some(tag),
+        None if source_parent == destination_id && !has_fields => None,
+        None => checked_read_etag(source.etag.map(Into::into).as_ref(), &contact, operation)?,
+    };
     if source_parent == destination_id {
         // Already there: an Outlook user sees the contact where they asked.
         // A photo that follows is a separate guarantee: the folder check
@@ -745,7 +763,7 @@ async fn move_contact(
             // The edit must be guarded by the version that showed the
             // contact in the requested folder; unguarded, it could land on a
             // contact moved away in between and still answer "done".
-            let Some(etag) = caller_etag.or(read_etag) else {
+            let Some(etag) = etag else {
                 return Err(graph_error::protocol_violation(
                     bifrost_types::ProtocolErrorKind::MissingField,
                     operation,
@@ -765,7 +783,7 @@ async fn move_contact(
         // one, the version must still reach a native precondition, so the
         // same-folder PATCH below is sent under it and a stale version is a
         // 412 rather than a "done" it never guarded.
-        if caller_etag.is_none() {
+        if etag.is_none() {
             return Ok(Applied {
                 id: AppliedId::Known(contact),
                 moved_from: None,
@@ -773,7 +791,6 @@ async fn move_contact(
             });
         }
     }
-    let etag = caller_etag.or(read_etag);
 
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
@@ -919,7 +936,10 @@ async fn move_contact(
             bifrost_types::StepTargets::at_least(refs)
         }
     };
-    let new_etag = single_etag(usable_string(moved.etag));
+    let new_etag = usable_string(moved.etag)
+        .map(bifrost_types::EntityTag::from)
+        .filter(|tag| tag.valid_http(false))
+        .map(bifrost_types::EntityTag::into_string);
     // Field edits need the answered id and etag; a photo alone needs only
     // the id, since its PUT carries no If-Match.
     let addressable = match (new_id.clone(), new_etag) {
@@ -1099,26 +1119,7 @@ pub(crate) async fn delete_if_version(
         // that came back but is no valid HTTP entity tag is a broken answer,
         // refused before the DELETE rather than wrapped into `If-Match`.
         let read = read_card(&account, &contact, AccountOperation::ContactDelete).await?;
-        match read
-            .version
-            .as_ref()
-            .and_then(|version| version.entity_tag())
-        {
-            None => None,
-            Some(tag) if tag.as_str().is_empty() => None,
-            Some(tag) if tag.valid_http(false) => Some(tag.as_str().to_owned()),
-            Some(_) => {
-                return Err(graph_error::protocol_violation(
-                    bifrost_types::ProtocolErrorKind::MissingField,
-                    AccountOperation::ContactDelete,
-                    Some(bifrost_types::ErrorScope::Contact {
-                        id: contact.clone(),
-                    }),
-                    bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
-                    "Graph contact read carried an @odata.etag that is not a usable entity tag",
-                ));
-            }
-        }
+        read_etag(&read, &contact, AccountOperation::ContactDelete)?
     };
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
@@ -4324,6 +4325,35 @@ mod tests {
             requests[3].if_match.as_deref(),
             Some("W/\"delete-version\"")
         );
+    }
+
+    #[tokio::test]
+    async fn contact_update_refuses_a_broken_read_etag_before_writing() {
+        for destination in [None, Some(AddressBookId("folder-2".into()))] {
+            for tag in ["*", r#""one", "two""#, "plain"] {
+                let (client, account) = test_account();
+                client.script_rest([
+                    crate::client::ScriptedRestResponse::json(
+                        http::StatusCode::OK,
+                        json!({"id": "contact-1", "parentFolderId": "folder-1", "@odata.etag": tag}),
+                    ),
+                    move_answer("folder-2"),
+                ]);
+                let patch = ContactPatch {
+                    address_book_id: destination.clone(),
+                    display_name: Some(Some("Ada".into())),
+                    ..ContactPatch::default()
+                };
+                let result = update(account, ContactId("contact-1".into()), patch).await;
+                assert_eq!(client.wire_attempts(), 1, "{tag}");
+                assert!(matches!(
+                    result.expect_err("invalid read etag").kind(),
+                    bifrost_types::AccountErrorKind::Protocol(
+                        bifrost_types::ProtocolErrorKind::MissingField
+                    )
+                ));
+            }
+        }
     }
 
     /// The versionless contact delete treats its read's etag as the event

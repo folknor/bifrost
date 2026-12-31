@@ -588,8 +588,13 @@ no contact move action, so the move is a PATCH of `parentFolderId` alone:
 4. Field edits follow as a second PATCH on the answered id under the answered
    etag.
 
-Server-answered etags pass caller-version validation first, so a wildcard or
-list never becomes `If-Match`. `ContactUpdated` carries the answered id after
+For field edits and moves without a caller version, Graph must return a
+single valid entity tag if it supplies a nonempty etag. A malformed tag
+stops the write with `Protocol(MissingField)`, `Unsent`. An Outlook user
+expects a concurrent edit to survive a broken version check. An absent or
+empty etag leaves the write unguarded except for the same-folder edit above.
+
+`ContactUpdated` reports the answered id after
 a move, else the input id. A move-only answer that verifies the destination
 without a usable id is an unidentified success
 (`WarningKind::UpdatedWithoutIdentity` with a `Protocol(MissingField)` leaf):
