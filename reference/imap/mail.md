@@ -447,10 +447,14 @@ A refused member does not stop a conversation move. The other members are
 copied and removed, the refused one stays, and the call returns its refusal
 with the committed effects. A user who deletes a conversation with a scheduled
 reply expects the rest to go. Stopping after the copies would leave the
-conversation in place and add copies to Trash at every try. The removal leg
-never names a message the copy leg refused, even if its marker is gone by then,
-since that would delete the only copy. Any other copy failure stops the
-removal.
+conversation in place and add copies to Trash at every try. Any other copy
+failure stops removal.
+
+A move to the current folder changes nothing. A snapshot thread that names
+a different source fails before copying. For both snapshot and
+[native threads](search.md#native-thread-handles), IMAP removes only source
+identities with a successful copy. Even if a hold expires between commands,
+the removal must leave the only copy intact.
 
 Adding `\Deleted` through a flag edit follows the ordinary removal rule.
 A later EXPUNGE by any client can delete that message. This covers
@@ -698,9 +702,9 @@ back only to ids of the account's own view or a retained selection; an id of
 another view was refused, never stored.
 
 Public add, remove, keyword, read, importance, `draft_discard`,
-`move_thread` and `delete_thread` attach a record once; the composed thread
-operations call the `_inner` forms, never the attaching ones. When a composed
-call fails on a stale leg after a sibling committed (a thread copy spanning
+`move_thread` and `delete_thread` attach a record once. The thread operations
+call the per-folder helpers directly. When a composed call fails on a
+stale leg after a sibling committed (a thread copy spanning
 two generations), operation recovery stays a reconcile with `ObserveOnly`,
 since the shared projection never lets a directive head an operation whose
 committed effect would repeat: an enterprise user expects no duplicate copy.

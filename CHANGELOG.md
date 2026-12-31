@@ -329,6 +329,11 @@ the company.
 
 ### bifrost-imap
 
+- Moving a conversation to its current folder leaves it in place. IMAP could
+  delete the originals when the server supplied the conversation ID.
+- A conversation move removes only messages it copied. On Gmail, IMAP
+  matches messages across labels so a scheduled reply stays in Inbox even
+  if its hold expires after IMAP skips the copy.
 - A flag edit that adds `\Deleted` checks for scheduled sends just as deletion
   does. Other messages in the batch still proceed.
 - Invalid IMAP keywords fail before either half of a flag patch runs. Adding or

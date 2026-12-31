@@ -9,10 +9,10 @@ use crate::types::{MailboxAttribute, MailboxName};
 use bifrost_types::container::MutationTarget;
 use bifrost_types::ids::ThreadId;
 use bifrost_types::{AccountError, AccountOperation};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Which folders an account-scoped native thread is resolved in for one
-/// action. Snapshot handles ignore it: their members are fixed.
+/// action. Snapshot handles have fixed members and check the move source.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ThreadScope<'a> {
     /// Every folder that can hold a member (hydration, flag changes).
@@ -21,18 +21,32 @@ pub(super) enum ThreadScope<'a> {
     Only(&'a MailboxName),
     /// Every member folder except this one (copy into it).
     Except(&'a MailboxName),
+    /// Search the source first and reuse its identities for both legs.
+    Move {
+        source: &'a MailboxName,
+        destination: &'a MailboxName,
+    },
 }
 
 pub(super) fn is_native_thread(target: &MutationTarget) -> bool {
     matches!(target, MutationTarget::Thread(thread) if thread.0.starts_with("imapnative2:"))
 }
 
+pub(super) fn same_folder(a: &MailboxName, b: &MailboxName) -> bool {
+    a == b
+        || (a.can_reencode()
+            && b.can_reencode()
+            && a.as_str().eq_ignore_ascii_case("INBOX")
+            && b.as_str().eq_ignore_ascii_case("INBOX"))
+}
+
 /// The folders a native thread's members are searched in. Gmail labels are
 /// views of one message store, so X-GM-THRID is searched once in the `\All`
 /// folder when the server lists one (searching every label would return the
 /// same message once per label); OBJECTID servers hold distinct messages per
-/// folder, so THREADID is searched in every selectable folder. The order is
-/// the deterministic account order the search pager uses.
+/// folder, so THREADID is searched in every selectable folder. Moves
+/// search the source first, including Gmail labels outside All Mail.
+/// Other folders follow the account order the search pager uses.
 fn native_thread_folders(
     entries: Vec<std::sync::Arc<super::folder_registry::FolderEntry>>,
     kind: super::envelope::NativeThreadKind,
@@ -60,9 +74,22 @@ fn native_thread_folders(
         None => selectable.iter().map(|entry| entry.name.clone()).collect(),
     };
     if let ThreadScope::Except(excluded) = scope {
-        folders.retain(|folder| folder != excluded);
+        folders.retain(|folder| !same_folder(folder, excluded));
     }
     folders.sort_by(MailboxName::cmp_account_order);
+    if let ThreadScope::Move {
+        source,
+        destination,
+    } = scope
+    {
+        // A user moving a conversation to its current folder expects no
+        // change. Excluding it from COPY alone would still delete the source.
+        if same_folder(source, destination) {
+            return Vec::new();
+        }
+        folders.retain(|folder| !same_folder(folder, destination) && !same_folder(folder, source));
+        folders.insert(0, source.clone());
+    }
     folders
 }
 
@@ -81,10 +108,34 @@ pub(super) async fn resolve_thread_members(
     op: AccountOperation,
 ) -> Result<Vec<DecodedObjectId>, AccountError> {
     let Some(native) = super::envelope::decode_server_thread_id(thread, op)? else {
-        return Ok(snapshot_members(&decode_thread_id(thread, op)?));
+        let snapshot = decode_thread_id(thread, op)?;
+        if let ThreadScope::Move {
+            source,
+            destination,
+        } = scope
+        {
+            // Reject a mismatched source before committing any copies.
+            if !same_folder(&snapshot.folder, source) {
+                return Err(super::error::unsupported(
+                    AccountOperation::RemoveFromContainer,
+                ));
+            }
+            if same_folder(source, destination) {
+                return Ok(Vec::new());
+            }
+        }
+        return Ok(snapshot_members(&snapshot));
     };
     let mut members = Vec::new();
-    for folder in native_thread_folders(account.folders.entries(), native.kind, scope) {
+    let folders = native_thread_folders(account.folders.entries(), native.kind, scope);
+    // Gmail gives the same message a different UID in each label. Keep
+    // the source identity for both legs so that a skipped copy in All Mail
+    // can never become a deletion in Inbox after a hold expires.
+    let across_labels = matches!(scope, ThreadScope::Move { .. })
+        && native.kind == super::envelope::NativeThreadKind::Gmail
+        && folders.len() > 1;
+    let mut seen = HashSet::new();
+    for folder in folders {
         let walk = account.begin_walk(&folder);
         let preflight = folder_preflight_err(&walk, op);
         // The members are ids the action redeems next, so a folder whose
@@ -106,6 +157,13 @@ pub(super) async fn resolve_thread_members(
             .await
             .and_then(crate::types::SearchResult::into_membership)
             .map_err(preflight)?;
+        let uids = if across_labels {
+            distinct_gmail_uids(account, conn.connection(), &folder, &uids, &mut seen)
+                .await
+                .map_err(preflight)?
+        } else {
+            uids
+        };
         members.extend(uids.into_iter().map(|uid| {
             DecodedObjectId::canonical_in(
                 folder.clone(),
@@ -117,6 +175,52 @@ pub(super) async fn resolve_thread_members(
         }));
     }
     Ok(members)
+}
+
+/// Fetch stable identities on the selection that answered SEARCH. A
+/// missing identity must stop the move before either write starts.
+async fn distinct_gmail_uids(
+    account: &ImapAccount,
+    conn: &crate::ImapConnection,
+    folder: &MailboxName,
+    uids: &[u32],
+    seen: &mut HashSet<crate::types::GmailMessageId>,
+) -> Result<Vec<u32>, crate::Error> {
+    use crate::types::FetchAttr;
+    let mut distinct = Vec::new();
+    for window in uids.chunks(account.config.mutation_batch_size.max(1)) {
+        let operand = UidOperand::build(window.iter().copied());
+        let rows = conn
+            .uid_fetch(
+                operand
+                    .uid_set()
+                    .expect("nonempty SEARCH window")
+                    .as_sequence_set(),
+                &[FetchAttr::Uid, FetchAttr::GmailMsgId],
+                account.command_timeout(),
+            )
+            .await?;
+        let read =
+            super::get::merge_requested_fetches(rows, window, |_, _| Ok::<(), crate::Error>(()))?;
+        read.observe_outside(account.observer(folder, conn));
+        for uid in window {
+            let Some(row) = read.rows.get(uid) else {
+                if read.unattributed {
+                    return Err(super::get::unattributed_answer(*uid));
+                }
+                continue;
+            };
+            let key = row.gmail_msg_id.filter(|id| id.get() != 0).ok_or_else(|| {
+                crate::Error::Provider(crate::error::ProviderFailure::Missing(format!(
+                    "FETCH response lacked X-GM-MSGID for UID {uid}"
+                )))
+            })?;
+            if seen.insert(key) {
+                distinct.push(*uid);
+            }
+        }
+    }
+    Ok(distinct)
 }
 
 /// The members a snapshot thread handle recorded, under the selection that

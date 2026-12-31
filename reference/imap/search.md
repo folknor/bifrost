@@ -280,11 +280,16 @@ THREADID every selectable folder.
 | removal | the source folder |
 | copy | every folder but the destination |
 
-A move resolves its removal set before its copy set, both before any write,
-so nothing is removed that was not also copied. An empty conversation
-hydrates empty and mutates nothing; a conversation with no member in the
-removal folder is already satisfied. An epoch change between resolution and
-the write is the shared stale-epoch refusal.
+A move searches the source first, then the remaining copy folders. Both
+legs use the same source UIDs. When the search spans Gmail labels, IMAP
+fetches `X-GM-MSGID` in mutation windows and keeps the first occurrence of
+each message. This gives the source priority over All Mail even when the
+two labels assign different UIDs. A missing message ID on a returned row
+stops the move before any write.
+
+An empty conversation hydrates empty and mutates nothing. A conversation
+with no member in the removal folder already satisfies removal. An epoch
+change between resolution and the write gets the shared stale-epoch refusal.
 
 Search snapshot handles (`imapthread4`, and the historical `imapthread1`
 and `imapthread2`) keep their explicit UID snapshot and are the fallback when

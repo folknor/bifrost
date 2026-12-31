@@ -510,7 +510,7 @@ fn partial_commit_lone_uncertain_write_leg_is_recorded() {
         stage,
         targets: super::super::mutate::folder_targets(&folder, TargetRole::Subject),
         siblings: Vec::new(),
-        withheld: Vec::new(),
+        markers_only: false,
     };
     let leaf = |attempt| {
         super::super::account_error_with(
@@ -569,7 +569,7 @@ async fn a_thread_move_leaves_the_scheduled_member_and_finishes_the_rest() {
             if line.contains("SELECT") {
                 respond(&mut server,&format!("* 3 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{tag} OK selected\r\n")).await;
             } else if line.contains("UID FETCH") {
-                assert!(line.contains("UID FETCH 2:4"), "{line}");
+                assert!(line.contains("UID FETCH 3:4"), "{line}");
                 respond(&mut server, &format!("* 2 FETCH (UID 3 FLAGS ())\r\n* 3 FETCH (UID 4 FLAGS ($bifrost-consumed))\r\n{tag} OK flags\r\n")).await;
             } else if line.contains("UID STORE") {
                 assert!(line.contains("UID STORE 3:4 "), "{line}");
@@ -622,5 +622,95 @@ async fn a_thread_move_leaves_the_scheduled_member_and_finishes_the_rest() {
         ErrorScope::Message {
             id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:3".into())
         }
+    );
+}
+
+#[tokio::test]
+async fn native_thread_move_to_current_folder_does_no_io() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS OBJECTID")).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.capabilities.pim_methods.add_to_container = true;
+    parts.capabilities.pim_methods.remove_from_container = true;
+    let account = ImapAccount::new(parts);
+    let thread = super::super::envelope::encode_server_thread_id(Some("abc"), None).unwrap();
+    let change = move_thread(
+        account.clone(),
+        thread,
+        ContainerId("INBOX".into()),
+        Some(ContainerId("INBOX".into())),
+    );
+    tokio::select! {
+        result = change => result.unwrap(),
+        line = read_line(&mut server) => panic!("unexpected command: {line}"),
+    }
+}
+
+#[tokio::test]
+async fn native_thread_move_matches_a_held_gmail_message_across_labels() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS X-GM-EXT-1")).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.capabilities.pim_methods.add_to_container = true;
+    parts.capabilities.pim_methods.remove_from_container = true;
+    parts.folders = std::sync::Arc::new(FolderRegistry::from_lists(
+        vec![
+            MailboxInfo {
+                name: MailboxName::new("INBOX").unwrap(),
+                ..Default::default()
+            },
+            MailboxInfo {
+                name: MailboxName::new("AllMail").unwrap(),
+                attributes: vec![crate::types::MailboxAttribute::All],
+                ..Default::default()
+            },
+        ],
+        Vec::new(),
+    ));
+    let account = ImapAccount::new(parts);
+    let thread = super::super::envelope::encode_server_thread_id(
+        None,
+        Some(crate::types::GmailThreadId::new(42)),
+    )
+    .unwrap();
+    let mut change = move_thread(
+        account.clone(),
+        thread,
+        ContainerId("Archive".into()),
+        Some(ContainerId("INBOX".into())),
+    );
+    let mut flags_read = false;
+    let mut identities = Vec::new();
+    let mut uid = 0;
+    let result = loop {
+        let line = tokio::select! {
+            result = &mut change => break result,
+            line = read_line(&mut server) => line,
+        };
+        let tag = tag_of(&line);
+        let data = if line.contains("SELECT") || line.contains("EXAMINE") {
+            uid = if line.contains("AllMail") { 91 } else { 3 };
+            "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n"
+                .to_owned()
+        } else if line.contains("UID SEARCH") {
+            format!("* SEARCH {uid}\r\n")
+        } else if line.contains("UID FETCH") && line.contains("X-GM-MSGID") {
+            identities.push(uid);
+            format!("* 1 FETCH (UID {uid} X-GM-MSGID 123)\r\n")
+        } else if line.contains("UID FETCH") {
+            // The hold may disappear after the copy check. Looking again
+            // under another label would let removal delete the only copy.
+            assert!(!flags_read, "second flags check: {line}");
+            flags_read = true;
+            format!("* 1 FETCH (UID {uid} FLAGS ($bifrost-held))\r\n")
+        } else {
+            assert!(!line.contains("UID "), "{line}");
+            String::new()
+        };
+        respond(&mut server, &format!("{data}{tag} OK done\r\n")).await;
+    };
+    assert!(flags_read);
+    assert_eq!(identities, [3, 91]);
+    assert_eq!(
+        result.unwrap_err().kind(),
+        &AccountErrorKind::Unsupported(AccountOperation::AddToContainer)
     );
 }
