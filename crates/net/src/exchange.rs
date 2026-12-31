@@ -130,17 +130,11 @@ impl RequestDeadline {
 
     /// Wait between attempts without extending the exchange deadline.
     pub async fn sleep(self, delay: Duration) -> Result<(), Error> {
-        match self.0 {
-            Some(deadline) => tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
-                .await
-                .map_err(|_| Error::Timeout {
-                    transmission_state: TransmissionState::Unsent,
-                }),
-            None => {
-                tokio::time::sleep(delay).await;
-                Ok(())
-            }
-        }
+        // Tokio caps sleep(Duration) at 30 years. Use the retry clock's
+        // range so even an unusually long Retry-After cannot fire early.
+        let wake = crate::RetryHint::After(delay)
+            .deadline(std::time::SystemTime::now(), tokio::time::Instant::now());
+        self.bound(tokio::time::sleep_until(wake)).await
     }
 }
 
@@ -396,6 +390,17 @@ mod tests {
     /// Representable, but longer than any budget counts. With `Duration::MAX`
     /// alone a fallback on overflow would pass too.
     const CENTURY: Duration = Duration::from_secs(86_400 * 365 * 100);
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_sleep_honors_waits_beyond_the_timeout_limit() {
+        let wait = time_limit::LONGEST + Duration::from_secs(60);
+        let start = tokio::time::Instant::now();
+        RequestDeadline::from_timeout(None)
+            .sleep(wait)
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= wait);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_huge_timeout_is_a_very_late_deadline() {
