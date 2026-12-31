@@ -154,6 +154,47 @@ pub(crate) fn property_namespace(property_name: &str) -> &'static str {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DavHrefKey(HrefIdentity);
 
+impl DavHrefKey {
+    /// The key as text, equal for every spelling of one resource. It is for
+    /// hashing into ids of what the resource holds, which consumers store, so
+    /// the form cannot change. It is not a URL to request.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        match &self.0 {
+            HrefIdentity::Url {
+                scheme,
+                host,
+                port,
+                segments,
+                query,
+            } => {
+                let mut text = format!("{scheme}://{}", host.as_deref().unwrap_or_default());
+                if let Some(port) = port {
+                    text.push_str(&format!(":{port}"));
+                }
+                for (index, segment) in segments.iter().enumerate() {
+                    if index > 0 {
+                        text.push('/');
+                    }
+                    for byte in segment {
+                        if byte.is_ascii_alphanumeric() || b"-._~".contains(byte) {
+                            text.push(char::from(*byte));
+                        } else {
+                            text.push_str(&format!("%{byte:02X}"));
+                        }
+                    }
+                }
+                if let Some(query) = query {
+                    text.push('?');
+                    text.push_str(query);
+                }
+                text
+            }
+            HrefIdentity::Raw(raw) => raw.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum HrefIdentity {
     Url {
@@ -357,6 +398,29 @@ pub fn append_path(base: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_of_a_key_is_one_for_every_spelling_and_never_shared() {
+        let text = |href: &str| dav_href_key(href).to_text();
+        for spelling in [
+            "https://DAV.test:443/c/a%40b.vcf",
+            "https://dav.test/c/a@b.vcf/",
+        ] {
+            // Consumers store ids hashed from it.
+            assert_eq!(text(spelling), "https://dav.test:443/c/a%40b.vcf");
+        }
+        for (left, right) in [
+            ("https://dav.test/c/a%2Fb", "https://dav.test/c/a/b"),
+            ("https://dav.test/c/a%3Bb", "https://dav.test/c/a;b"),
+            ("https://dav.test/c/%253B", "https://dav.test/c/%3B"),
+            ("https://dav.test/c/a%3Fq", "https://dav.test/c/a?q"),
+            ("https://dav.test/c/%FF", "https://dav.test/c/%FE"),
+            ("https://dav.test/c/1.vcf", "https://dav.test/d/1.vcf"),
+        ] {
+            assert_ne!(text(left), text(right), "{left} versus {right}");
+        }
+        assert_eq!(text("/c/1.vcf"), "/c/1.vcf");
+    }
 
     #[test]
     fn local_name_drops_any_namespace_prefix() {

@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::ContactOrganization;
-use bifrost_types::contact::entries::{ContactEntry, EntryIds, Likeness, pair, unchanged};
+use bifrost_types::contact::entries::{ContactEntry, EntryIds, Likeness, pair};
 
 use super::component::{Component, append as append_components, components};
-use super::entries::{ENCODING, Head, ListEdit, is_derived, rewrite_text};
+use super::entries::{ENCODING, Head, ListEdit, is_derived, restates, rewrite_text};
 use super::{
     ContentLine, LineGroup, LineWriter, VCardVersion, VCardWriteError, insertion_point,
     lf_line_breaks, line_group_prefix, logical_line_groups, property_is, read_line,
@@ -101,6 +101,17 @@ pub(super) struct Jobs {
     lines: Vec<JobLine>,
 }
 
+/// The units without the empty ones after the last. Apple's clients write
+/// `ORG:Acme;` for a company alone. A user expects no blank department there,
+/// nor a copy to a provider with one department refused for it. An empty unit
+/// ahead of another says which level that one is, so it stays.
+fn without_empty_end(mut units: Vec<String>) -> Vec<String> {
+    while units.last().is_some_and(String::is_empty) {
+        units.pop();
+    }
+    units
+}
+
 fn group_of(logical: &str) -> Option<String> {
     line_group_prefix(logical).map(str::to_ascii_lowercase)
 }
@@ -111,7 +122,8 @@ impl Jobs {
         let org = line.name == "ORG";
         let (text, units) = if org {
             let mut parts = split_components(line).into_iter();
-            (parts.next().unwrap_or_default(), parts.collect::<Vec<_>>())
+            let company = parts.next().unwrap_or_default();
+            (company, without_empty_end(parts.collect()))
         } else if line.name == "TITLE" {
             (line.text(&line.value), Vec::new())
         } else {
@@ -219,7 +231,7 @@ pub(super) fn edit_organizations(
         .iter()
         .map(|row| ContactOrganization {
             id: row.id.clone(),
-            units: row.units.iter().map(|unit| lf_line_breaks(unit)).collect(),
+            units: without_empty_end(row.units.iter().map(|unit| lf_line_breaks(unit)).collect()),
             company: lf_line_breaks(&row.company),
             title: row
                 .title
@@ -233,7 +245,7 @@ pub(super) fn edit_organizations(
                 || row.title.is_some()
         })
         .collect::<Vec<_>>();
-    if unchanged(&shown, &new, true) {
+    if restates(&shown, &new) {
         return Ok(None);
     }
 
@@ -761,6 +773,47 @@ mod tests {
                 assert_eq!(written, Ok(None), "{body}");
             }
         }
+    }
+
+    #[test]
+    fn an_empty_end_of_a_company_is_no_department() {
+        let source = card("4.0", "ORG:Acme;\r\nTITLE:A\r\nORG:Beta;;Lab;;");
+        let current = read(&source);
+        assert!(current.organizations[0].units.is_empty());
+        assert_eq!(current.organizations[1].units, ["", "Lab"]);
+        assert_eq!(
+            edit("4.0", "ORG:Acme;\r\nTITLE:A", |rows| rows[0].title =
+                Some("B".into())),
+            ["ORG:Acme;", "TITLE:B"],
+            "the line itself stays"
+        );
+        // A form with a box for the department sends it empty.
+        let mut rows = current.organizations.clone();
+        rows[0].units.push(String::new());
+        let patch = ContactPatch {
+            organizations: Some(rows),
+            ..ContactPatch::default()
+        };
+        assert_eq!(vcard_from_patch(&current, &source, &patch), Ok(None));
+    }
+
+    /// The first write moves the directors to a group of their own, so their
+    /// ids name nothing when it is made again.
+    #[test]
+    fn a_repeated_edit_keeps_what_equal_rows_do_not_show() {
+        let written = edit(
+            "4.0",
+            "ORG:Acme\r\nTITLE:Engineer\r\nTITLE;LANGUAGE=en:Director\r\nTITLE;LANGUAGE=fr:Director",
+            |rows| rows[0].title = None,
+        );
+        assert_eq!(
+            written,
+            [
+                "ORG:Acme",
+                "standalone.TITLE;LANGUAGE=en:Director",
+                "standalone.TITLE;LANGUAGE=fr:Director"
+            ]
+        );
     }
 
     #[test]

@@ -20,8 +20,9 @@ runtime. Internal work stays in the git history.
 ### bifrost-dav-core
 
 - When a saved cursor contains two URL spellings for one event or contact,
-  CalDAV and CardDAV polling now keeps the id the server still lists. A
-  refused read preserves both ids until a later poll can reconcile them.
+  CalDAV and CardDAV polling now reports one of the two ids deleted and keeps
+  the other. It could report the id it kept, or leave a copy that no later
+  poll removed.
 
 ### bifrost-caldav
 
@@ -37,8 +38,14 @@ runtime. Internal work stays in the git history.
   where that was `Unsupported`.
 - Answering an invitation with the answer it already holds writes nothing to
   the event. A reply the client sends itself is still sent.
-- An RSVP to a URL that identifies only one edited occurrence returns
-  `Unsupported` before sending an answer for the entire series.
+- An RSVP by a user invited to one occurrence of a series no longer answers for
+  the entire series. Where the server does not send the reply itself, it is
+  refused with `Unsupported`.
+- `is_default` stays on the calendar that calls without a calendar go to, even
+  when the server changes the listing order. If that calendar is gone, no other
+  gets the flag.
+- An empty privilege set marks a calendar read-only. Privileges for other users
+  no longer affect the calendar's write flags.
 - A resource with multiple master events or a nested or unfinished VEVENT
   fails to read. This prevents edits to the wrong meeting and keeps a
   truncated cancellation from restoring a meeting.
@@ -46,7 +53,10 @@ runtime. Internal work stays in the git history.
 ### bifrost-carddav
 
 - The default address book flag follows the destination for new contacts
-  even when the server changes the listing order.
+  even when the server changes the listing order. If that book is gone, no other
+  gets the flag.
+- A department left empty at the end of an organization, as Apple's clients
+  write it, no longer counts as one.
 - An empty privilege set marks an address book read-only. Privileges for
   other users no longer affect the book's write flags.
 - Old vCards that name an encoding without `ENCODING=` (`PHOTO;BASE64:`,

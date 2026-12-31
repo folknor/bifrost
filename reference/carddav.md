@@ -443,8 +443,10 @@ client.
     on when that name is taken.
   - **Components** follow the
     [shared organization fields](types/contact.md#companies-and-units).
-    The first ORG component is the company. Every later component is a unit,
-    including empty positions. Clearing the company keeps a leading separator
+    The first ORG component is the company. Every later component is a unit.
+    An empty one ahead of a unit counts, since it says which level that unit
+    is. Empty ones at the end don't: Apple's clients write `ORG:Acme;` for a
+    company alone. Clearing the company keeps a leading separator
     so a department stays a department. The writer escapes literal semicolons
     even in a company alone. Unchanged components keep their wire spelling
     where the encoding permits.
@@ -454,19 +456,24 @@ client.
     An edit that would make the lines of two such rows read as one job is
     refused, also where moving another of the user's jobs between them could
     prevent it: that could take a job the user did not touch off its label.
-- **NOTE** uses the last non-empty line for display. Its id comes from the
-  full resource URL, the unfolded line and its occurrence among identical
-  lines. All list ids also use the full URL. Two books can both contain
-  `1.vcf`, and clearing a note in one must leave the other alone. Read
-  the contact again after moving it.
+- **Entry ids** of lists and notes come from the full resource URL, the
+  unfolded line and its occurrence among identical lines. Two books can both
+  contain `1.vcf`, and clearing a note in one must leave the other alone. The
+  URL counts by its DAV identity, so another spelling of the href gives the
+  same ids. Read the contact again after moving it. A server can spell a line
+  one way in a listing and another in the GET an update makes. So a list whose
+  rows all show what the card shows, and whose ids name either those entries
+  or nothing, is unchanged, and a repeated update writes nothing more.
+- **NOTE** uses the last non-empty line for display.
   [Editing the shown note](types/contact.md#editing-the-shown-note) changes
   only that line, even if another now follows it. A correction keeps the
-  group and applicable parameters. A missing target conflicts on a correction
-  unless a note carries both the requested text and the correction's
-  `X-BIFROST-EDIT` parameter, a fingerprint of the old id and new text.
-  An Outlook user expects a retry to recognize their save even when a
-  different note has the same text. If the server strips the parameter,
-  a missing target conflicts on retry. A new identical copy of the original
+  group and applicable parameters. When the target is missing, a correction
+  writes nothing if the contact already shows the requested text, since the
+  user asked for no more. It conflicts otherwise, also when a note that isn't
+  shown has that text. The exception is a note which carries the correction's
+  `X-BIFROST-EDIT` parameter, a fingerprint of the old id and new text. It
+  identifies the retry after another client added a later note. If the server
+  strips the parameter, that retry conflicts. A new identical copy of the original
   makes the target ambiguous, so a change conflicts. Line breaks compare as LF.
   Empty text clears a named note. A `DERIVED` note has a read-only id.
   Clearing it fails. A change adds a separate note after it, unless a

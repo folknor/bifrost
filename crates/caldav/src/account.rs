@@ -10,15 +10,12 @@ use bifrost_dav_core::{encode_watermark_cursor, slice_after_watermark, sorted_ca
 #[cfg(test)]
 use std::collections::HashSet;
 type Kernel = DavCollectionAccount<CalDavDialect>;
-use bifrost_dav_core::{
-    DavHrefKey, SnapshotEntry, dav_href_key, object_change, preserve_unobserved_entries,
-    same_dav_url,
-};
+use bifrost_dav_core::{DavHrefKey, SnapshotEntry, dav_href_key, object_change, same_dav_url};
 use bifrost_types::{
     Application, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets, TargetRef,
     TargetRole,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use bifrost_types::*;
@@ -639,6 +636,7 @@ impl Account for CalDavAccount {
     fn calendars_list(&self) -> AccountFuture<Result<Vec<Calendar>, AccountError>> {
         let client = Arc::clone(&self.client);
         let home = self.calendar_home.clone();
+        let default = self.default_calendar_url.clone();
         Box::pin(async move {
             let collections = client.list_calendars(&home).await?;
             let mut calendars = collections
@@ -654,8 +652,17 @@ impl Account for CalDavAccount {
             // empty lets a consumer reap stale calendars rather than chase a
             // phantom home-calendar whose events_in_range REPORT a spec-correct
             // server 404s.
-            if let Some(first) = calendars.first_mut() {
-                first.is_default = true;
+            //
+            // A user searching without naming a calendar expects the one
+            // shown as default, so the flag stays on the calendar those calls
+            // go to, even if the listing reordered or omitted it. CardDAV
+            // does the same.
+            if let Some(url) = default
+                && let Some(calendar) = calendars
+                    .iter_mut()
+                    .find(|calendar| same_url(&calendar.native_id, &url))
+            {
+                calendar.is_default = true;
             }
             Ok(calendars)
         })
@@ -1063,12 +1070,6 @@ impl Account for CalDavAccount {
             )
             .await
             .map_err(read_error)?;
-            // A bare URL can resolve to a lone override. Our reply omits
-            // RECURRENCE-ID, so answering that invitation would tell the
-            // organizer the user answered for the entire series.
-            if current.recurrence.recurrence_id.is_some() {
-                return Err(unsupported_error(AccountOperation::EventRsvp));
-            }
             let attendee_index = rsvp_attendee(&current, &rsvp_addresses)
                 .map_err(|_| unsupported_error(AccountOperation::EventRsvp))?;
             let organizer = current
@@ -1096,6 +1097,14 @@ impl Account for CalDavAccount {
                 None => return Err(unsupported_error(AccountOperation::EventRsvp)),
             };
             if explicit {
+                // A user invited to one occurrence holds a lone override, the
+                // event of the bare URL. Our reply omits RECURRENCE-ID, so it
+                // would answer for the entire series. A server that schedules
+                // reads the occurrence off the stored event, and needs no
+                // refusal.
+                if current.recurrence.recurrence_id.is_some() {
+                    return Err(unsupported_error(AccountOperation::EventRsvp));
+                }
                 let reply = rsvp_reply_ical(&current, status, attendee_index, organizer).map_err(
                     |error| match error {
                         ReplyError::Missing(_) => unsupported_error(AccountOperation::EventRsvp),
@@ -1717,7 +1726,7 @@ async fn changes_from_cursor(
     if let Some(sync_token) = previous.token.as_deref() {
         let mut current = previous.clone();
         current.failed_hrefs.clear();
-        let mut changes = Vec::new();
+        let mut changes = retire_aliases(&mut current.entries);
         let mut token = sync_token.to_string();
         // RFC 6578 s3.6: a server may answer a sync REPORT with only part of
         // the change set, marking it with a 507 response for the collection
@@ -1750,9 +1759,7 @@ async fn changes_from_cursor(
                 );
                 break;
             };
-            let observation =
-                preserve_unobserved_entries(&[], &mut current.entries, &current.failed_hrefs);
-            if !observation.complete || (changed && next_token == token) {
+            if !current.failed_hrefs.is_empty() || (changed && next_token == token) {
                 break;
             }
             current.token = Some(next_token.clone());
@@ -1783,6 +1790,28 @@ async fn changes_from_cursor(
     let complete = current.preserve_unobserved(previous) && stable;
     let changes = current.changes_from(previous);
     Ok((current, changes, complete))
+}
+
+/// Leave one id per resource before a sync report is applied, and report the
+/// others deleted. An old cursor can hold two spellings of one event, and a
+/// report never lists what did not change, so no later poll would retire the
+/// second: a user would keep a copy of the meeting after it was cancelled. The
+/// copies can hold different versions, so the one that stays is read again.
+fn retire_aliases(entries: &mut Vec<EventSnapshotEntry>) -> Vec<Change> {
+    let mut kept: HashMap<DavHrefKey, String> = HashMap::new();
+    let mut changes = Vec::new();
+    entries.retain(|entry| match kept.entry(dav_href_key(&entry.uri)) {
+        Entry::Vacant(slot) => {
+            slot.insert(entry.uri.clone());
+            true
+        }
+        Entry::Occupied(id) => {
+            changes.push(object_change(&entry.uri, ObjectChangeKind::Destroyed));
+            changes.push(object_change(id.get(), ObjectChangeKind::Updated));
+            false
+        }
+    });
+    changes
 }
 
 fn apply_sync_report(
@@ -2333,6 +2362,79 @@ mod tests {
             error.kind(),
             &bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp)
         );
+    }
+
+    /// The server sends the answer for the occurrence the stored event names.
+    #[tokio::test]
+    async fn a_lone_override_is_answered_where_the_server_schedules() {
+        let url = "https://dav.example.test/cal/event.ics";
+        let response = |status, body: &str| DavResponse {
+            retry_after: None,
+            status,
+            headers: HeaderMap::new(),
+            body: body.to_owned(),
+            url: bifrost_dav_core::DavHref::parse(url).unwrap(),
+        };
+        let mut options = response(StatusCode::OK, "");
+        options.headers.insert(
+            "dav",
+            "1, calendar-access, calendar-auto-schedule"
+                .parse()
+                .unwrap(),
+        );
+        let script = dav_script([
+            response(
+                StatusCode::OK,
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                 UID:series\r\nRECURRENCE-ID:20260601T120000Z\r\nDTSTART:20260601T130000Z\r\n\
+                 ORGANIZER:mailto:boss@example.test\r\n\
+                 ATTENDEE:mailto:me@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ),
+            options,
+            response(StatusCode::NO_CONTENT, ""),
+        ]);
+        let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
+        let mut account =
+            CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+        account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
+        account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+        account
+            .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
+            .await
+            .expect("answered");
+        let requests = transcripts(&script);
+        let put = requests.last().unwrap();
+        assert_eq!(put.method, http::Method::PUT);
+        let body = put.body.replace("\r\n ", "");
+        assert!(body.contains("RECURRENCE-ID:20260601T120000Z"));
+        assert!(body.contains("PARTSTAT=ACCEPTED:mailto:me@example.test"));
+    }
+
+    #[tokio::test]
+    async fn the_default_calendar_follows_the_open_account_across_listing_changes() {
+        let calendar = |name: &str| {
+            format!(
+                "<D:response><D:href>/{name}/</D:href><D:propstat><D:prop>\
+<D:resourcetype><D:collection/><C:calendar/></D:resourcetype></D:prop>\
+<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            )
+        };
+        let script = dav_script([
+            cal_multistatus(wrap(&[calendar("shared"), calendar("cal")])),
+            cal_multistatus(wrap(&[calendar("shared")])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let default = "https://dav.example.test/cal/";
+        let account = CalDavAccount::for_tests(Arc::new(client), default);
+        let listed = account.calendars_list().await.expect("reordered");
+        assert_eq!(listed.len(), 2);
+        for calendar in listed {
+            assert_eq!(calendar.is_default, calendar.native_id == default);
+        }
+        let remaining = account.calendars_list().await.expect("default gone");
+        assert_eq!(remaining.len(), 1);
+        assert!(!remaining[0].is_default);
     }
 
     #[tokio::test]
@@ -5320,6 +5422,49 @@ mod tests {
         assert!(changes.is_empty());
         assert_eq!(current.token, previous.token);
         assert_eq!(current.entries, previous.entries);
+    }
+
+    /// A cancellation under either spelling leaves no copy behind.
+    #[tokio::test]
+    async fn a_sync_report_retires_the_aliases_of_an_old_cursor() {
+        let encoded = "https://dav.example.test/cal/%61.ics";
+        let listed = "https://dav.example.test/cal/a.ics";
+        let mut previous = event_snapshot_with(&[encoded, listed]);
+        previous.collection_url = "https://dav.example.test/cal/".to_string();
+        previous.token = Some("old".to_string());
+        let token = |value: &str| format!("<D:sync-token>{value}</D:sync-token>");
+        let gone = "<D:response><D:href>/cal/a.ics</D:href>\
+<D:status>HTTP/1.1 404 Not Found</D:status></D:response>";
+        let script = dav_script([
+            cal_multistatus(wrap(&[token("quiet")])),
+            cal_multistatus(wrap(&[gone.to_string(), token("new")])),
+        ]);
+        let client =
+            CalDavClient::with_account_net("https://dav.example.test", scripted_dav_net(&script));
+        let kinds = |changes: &[Change]| {
+            changes
+                .iter()
+                .map(|change| match change {
+                    Change::ObjectChange(change) => (change.id.0.clone(), change.kind),
+                    _ => panic!("unexpected scope change"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (current, changes, _) = changes_from_cursor(&client, &previous).await.unwrap();
+        assert_eq!(
+            kinds(&changes),
+            [
+                (listed.to_string(), ObjectChangeKind::Destroyed),
+                (encoded.to_string(), ObjectChangeKind::Updated),
+            ]
+        );
+        assert_eq!(current.token.as_deref(), Some("quiet"));
+        let (current, changes, _) = changes_from_cursor(&client, &current).await.unwrap();
+        assert_eq!(
+            kinds(&changes),
+            [(encoded.to_string(), ObjectChangeKind::Destroyed)]
+        );
+        assert!(current.entries.is_empty());
     }
 
     #[test]

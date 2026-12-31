@@ -28,7 +28,8 @@ by that same parse, so a home with no calendar collections yields an empty
 list, never a placeholder: a consumer can tell an empty backend (and reap stale
 calendars) from a single calendar, and no phantom calendar is offered whose
 REPORT a spec-correct server 404s. Write flags derive from
-`current-user-privilege-set`.
+`current-user-privilege-set`, and `is_default` marks only the calendar
+selected at open, both as [CardDAV](../carddav.md#address-books) does.
 
 A `CalendarId` is the resolved collection href. `Calendar.id`,
 `Calendar.native_id`, event `calendar_id`, routing and `ErrorScope::Calendar`
@@ -237,10 +238,11 @@ body that is replaced.
 
 ### Scheduling replies
 
-`event_rsvp` answers for a series or a standalone meeting. If a bare URL
-resolves to a lone override, the client returns `Unsupported` after the GET.
-An Outlook user answering one occurrence expects the rest of the series to
-stay unchanged.
+`event_rsvp` answers for a series or a standalone meeting, or for the one
+occurrence a user was invited to. That one is stored as a lone override, the
+event of the bare URL. A server that schedules answers for that occurrence. For
+explicit delivery the client returns `Unsupported` before the POST, because
+its reply carries no `RECURRENCE-ID` and would answer for the entire series.
 
 `event_rsvp` selects the one invited attendee whose address matches the
 principal's `calendar-user-address-set`. An email-like Basic username
@@ -381,6 +383,10 @@ created, updated and destroyed changes:
 - **Matching**: each report builds a hash index of `DavHrefKey`s from the
   snapshot once; an exact spelling wins, and an equivalent one reuses the
   first sorted existing native id without rewriting published ids.
+- **Historical aliases**: before the first report, a cursor holding several
+  spellings of one event keeps the first sorted one. The others are reported
+  destroyed and the kept one updated, since the copies can hold different
+  versions. A report lists only changes, so nothing later would retire them.
 
 The collection's own response is removed first (`take_collection_response`):
 the REPORT asks for `getetag` and `getcontenttype`, nothing that marks a

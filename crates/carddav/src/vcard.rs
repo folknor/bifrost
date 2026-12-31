@@ -57,7 +57,7 @@ pub(crate) fn contact_from_vcard(
     etag: Option<String>,
     data: &str,
 ) -> Result<ContactCard, VCardParseError> {
-    let parsed = parse_vcard_for(data, false, &uri)?;
+    let parsed = parse_vcard_for(data, false, &entries::owner(&uri))?;
     Ok(ContactCard {
         id: ContactId(uri.clone()),
         address_book_id: address_book_id.clone(),
@@ -319,8 +319,7 @@ pub(crate) fn vcard_from_patch(
         .as_ref()
         .filter(|photo| photo.is_none() || photo.as_ref() != current.photo.photo());
 
-    // A basename can recur in another book. Use the full resource id so a clear cannot cross books.
-    let owner = current.id.0.as_str();
+    let owner = &entries::owner(&current.id.0);
     let mut companions = Groups::new(&groups);
     // In the order the new lines are written.
     let edits = [

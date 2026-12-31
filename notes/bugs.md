@@ -504,29 +504,20 @@ that reads the value as a URI sees the backslash. An edited line that already
 has `VALUE=uri` is written right (`rewrite_text` in `vcard/entries.rs`). It
 takes copying a contact with such a number to CardDAV.
 
-## BUG-1258 - Repeating a Google or CardDAV contact update can rewrite entries without their hidden details
+## BUG-1258 - Repeating a Google contact update can rewrite entries without their hidden details
 
-**Reported by:** the Google contact reading work and the CardDAV job title work
-(spar findings). Read from code.
+**Reported by:** the Google contact reading work (spar finding). Read from code.
 
-Google and CardDAV make an entry's id from its stored text, so after a write the
-ids of the rows it changed name nothing. When the same patch is sent again,
+Google makes an entry's id from its stored text, so after a write the ids of the
+rows it changed name nothing. When the same patch is sent again,
 `pair` (`crates/types/src/contact/entries.rs`) falls back to the visible value,
 and where two stored entries show it, it declines to choose: both are written as
-new entries without what the row does not show.
-
-- **Google.** Two entries edited to the same visible row: two jobs both titled
-  Manager with no company and different departments, or two addresses moved to
-  one city, which lose `countryCode`. The repeat comes from a failed photo after
-  the fields were stored (`fields_then_photo_error`,
-  `crates/google/src/account/contacts.rs`, says the whole update can be repeated)
-  or from a lost answer.
-- **CardDAV.** The write itself can change the stored text of a row the user did
-  not touch, by moving its line to another vCard group
-  (`crates/carddav/src/vcard/jobs.rs`). Store `ORG:Acme`, `TITLE:Engineer`,
-  `TITLE;LANGUAGE=en:Director` and `TITLE;LANGUAGE=fr:Director`, clear Engineer
-  and send the update twice: the Directors move to `standalone` on the first
-  write and lose their language on the second.
+new entries without what the row does not show. Two entries edited to the same
+visible row do it: two jobs both titled Manager with no company and different
+departments, or two addresses moved to one city, which lose `countryCode`. The
+repeat comes from a failed photo after the fields were stored
+(`fields_then_photo_error`, `crates/google/src/account/contacts.rs`, says the
+whole update can be repeated) or from a lost answer.
 
 A Google repeat with a single corrected entry finds it by value, but `patch`
 (`crates/google/src/account/contacts/entries.rs`) then answers that the list

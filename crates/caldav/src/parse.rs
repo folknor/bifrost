@@ -323,7 +323,7 @@ impl CalDavSyncReport {
 struct CalendarCollectionProps {
     resource_type_seen: bool,
     is_calendar: bool,
-    privilege_seen: bool,
+    privilege_set_seen: bool,
     write_seen: bool,
     display_name: Option<String>,
     color: Option<String>,
@@ -334,7 +334,7 @@ impl PropSet for CalendarCollectionProps {
     fn commit_from(&mut self, staged: Self) {
         self.resource_type_seen |= staged.resource_type_seen;
         self.is_calendar |= staged.is_calendar;
-        self.privilege_seen |= staged.privilege_seen;
+        self.privilege_set_seen |= staged.privilege_set_seen;
         self.write_seen |= staged.write_seen;
         commit_if_present(&mut self.display_name, staged.display_name);
         commit_if_present(&mut self.color, staged.color);
@@ -410,13 +410,23 @@ impl MultiStatusSink for CalendarCollectionSink {
         {
             parts.marker_mut().is_calendar = true;
         }
-        if name.is(DAV_NAMESPACE, "privilege") {
-            parts.marker_mut().privilege_seen = true;
+        // Even an empty set answers the property. Privileges in an ACL can
+        // describe other principals and say nothing about this user. The
+        // CardDAV sink reads the property the same way.
+        if name.is(DAV_NAMESPACE, "current-user-privilege-set")
+            && stack
+                .last()
+                .is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
+        {
+            parts.marker_mut().privilege_set_seen = true;
         }
         if (name.is(DAV_NAMESPACE, "write")
             || name.is(DAV_NAMESPACE, "write-content")
             || name.is(DAV_NAMESPACE, "all"))
-            && stack.iter().any(|item| item.is(DAV_NAMESPACE, "privilege"))
+            && let [.., prop, set, privilege] = stack
+            && prop.is(DAV_NAMESPACE, "prop")
+            && set.is(DAV_NAMESPACE, "current-user-privilege-set")
+            && privilege.is(DAV_NAMESPACE, "privilege")
         {
             parts.marker_mut().write_seen = true;
         }
@@ -462,7 +472,7 @@ impl MultiStatusSink for CalendarCollectionSink {
             href: href.to_string(),
             display_name: props.display_name.clone(),
             color: props.color.clone(),
-            can_edit: props.privilege_seen.then_some(props.write_seen),
+            can_edit: props.privilege_set_seen.then_some(props.write_seen),
             sync_token: props.sync_token.clone(),
         });
     }
@@ -796,6 +806,31 @@ mod tests {
             resolve_href("https://dav.example.test/dav/users/ada/calendar/", href),
             previous
         );
+    }
+
+    #[test]
+    fn only_the_current_users_privileges_decide_writability() {
+        let calendar = |set: &str| {
+            let xml = format!(
+                r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response><D:href>/cal/shared/</D:href><D:propstat><D:prop>
+    <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+    <D:acl><D:ace><D:grant><D:privilege><D:all/></D:privilege></D:grant></D:ace></D:acl>
+    {set}
+  </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>"#
+            );
+            parse_calendar_collections(&xml).expect("valid XML")[0].can_edit
+        };
+        let set = |privileges: &str| {
+            calendar(&format!(
+                "<D:current-user-privilege-set>{privileges}</D:current-user-privilege-set>"
+            ))
+        };
+        assert_eq!(calendar(""), None, "the property was not answered");
+        assert_eq!(calendar("<D:current-user-privilege-set/>"), Some(false));
+        assert_eq!(set("<D:privilege><D:read/></D:privilege>"), Some(false));
+        assert_eq!(set("<D:privilege><D:write/></D:privilege>"), Some(true));
     }
 
     #[test]

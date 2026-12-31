@@ -13,9 +13,10 @@ use super::{
     line_group_prefix, property_is, read_line,
 };
 
-// A changed vCard line gets a different id. Only our own correction
-// marker and the requested text together identify a retry. A hidden note
-// with equal text must never stand in for the user's missing note.
+// A changed vCard line gets a different id. Where another client has added a
+// note since, only our own correction marker and the requested text together
+// identify a retry. A hidden note with equal text must never stand in for the
+// user's missing note.
 const EDIT: &str = "X-BIFROST-EDIT";
 
 fn marker(id: &ContactEntryId, text: &str) -> String {
@@ -49,6 +50,11 @@ pub(super) fn edit_note(
     let mut shown = None;
     let token = edit.id().map(|id| marker(id, &new));
     let mut already_written = false;
+    // Whether the note the contact shows, its last one, has the text already.
+    // The user asked for no more, whichever line holds it: a server can spell
+    // the line otherwise in a listing, and saving an unedited form has to
+    // change nothing. A note that isn't shown does not count.
+    let mut displays_new = false;
     let mut matched_line: Option<&str> = None;
     // Mint in read order, including duplicate lines. A clear of the last
     // duplicate must not select the preceding one on a retry.
@@ -64,6 +70,7 @@ pub(super) fn edit_note(
             continue;
         }
         let id = ids.mint(&group.logical, &line);
+        displays_new = lf_line_breaks(&text) == new;
         if edit.id().is_none_or(|target| target == &id) {
             matched_line = Some(group.logical.as_ref());
             shown = Some((index, group, line, text));
@@ -82,7 +89,7 @@ pub(super) fn edit_note(
         if lf_line_breaks(text) == new {
             return Ok(None);
         }
-    } else if new.is_empty() || already_written {
+    } else if new.is_empty() || already_written || displays_new {
         return Ok(None);
     } else if edit.id().is_some() {
         // Never put a correction on a different note after a concurrent edit.
@@ -97,7 +104,7 @@ pub(super) fn edit_note(
         Some((index, _, line, _)) if is_derived(&line) => {
             // The line has to stay. A new note is shown in its place only
             // when it can go after it, which a cut-off line prevents.
-            if already_written {
+            if already_written || displays_new {
                 return Ok(None);
             }
             if new.is_empty() || index >= insertion_point(groups) {
@@ -272,10 +279,23 @@ mod tests {
             notes: Some(ContactNoteEdit::Set(note)),
             ..Default::default()
         };
+        // The user's note became another text, and the equal one is not shown.
+        let other = source.replace("NOTE:old\r\n", "NOTE:other\r\n");
+        assert_eq!(
+            vcard_from_patch(&read("/a/1", &other), &other, &change),
+            Err(super::NOTE_GONE)
+        );
+        // The contact shows what the user asked for.
         let gone = source.replace("NOTE:old\r\n", "");
         assert_eq!(
             vcard_from_patch(&read("/a/1", &gone), &gone, &change),
-            Err(super::NOTE_GONE)
+            Ok(None)
+        );
+        // So does a retry of our correction where the server drops the marker.
+        let stripped = source.replace("NOTE:old\r\n", "NOTE:new\r\n");
+        assert_eq!(
+            vcard_from_patch(&read("/a/1", &stripped), &stripped, &change),
+            Ok(None)
         );
     }
 
