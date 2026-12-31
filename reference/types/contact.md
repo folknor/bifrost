@@ -53,11 +53,10 @@ the name is written undivided. Text of an unknown kind is never edited.
 ## Editing a list
 
 An email, phone, address or organization row shows less than the server holds:
-one label where there can be several, and nothing of a client's own label, a
-country code. An Outlook user who corrects a number expects the
-rest of it to stay. One who deletes a number and adds another expects nothing
-of the old one on the new. Both send the same visible rows, so a read gives
-each row an `id`.
+one label where there can be several, and nothing of a client's own label or a
+country code. An Outlook user who corrects a number expects the rest of it to
+stay. One who deletes a number and adds another expects nothing of the old one
+on the new. Both send the same visible rows, so a read gives each row an `id`.
 
 | Row in the patch | Meaning |
 |---|---|
@@ -78,7 +77,9 @@ JMAP, Google and CardDAV use these rules for list ids:
 - **An unchanged list writes nothing.** JMAP and Google keep no order, so the
   order alone is no change there. Equal rows whose ids changed places are an
   edit. A list without a single id that equals the one shown is unchanged too,
-  so a caller that drops the ids doesn't lose details by echoing a form.
+  so a caller that drops the ids doesn't lose details by echoing a form. So is
+  one whose outdated ids stand on rows the contact shows already, which is what
+  the same update made twice looks like.
 - **An id that names nothing** belongs to an entry whose text changed since the
   read, by another client or by this update made before. The row takes the
   entry that shows the same value, if exactly one does and no id claims it.
@@ -118,7 +119,8 @@ Keep the empty company of a job with just a department or title. An Outlook
 user who deletes the company expects the department to stay a department.
 
 CardDAV and JMAP store an ordered list. Graph and Google each store one
-`department` per organization. More than one unit fails the whole create or
+`department` per organization, the unit that isn't empty. More than one such
+unit fails the whole create or
 update before I/O. `Organizations` with `MaxItems` of 1 and
 `slot: Some(ContactSlot::Department)` names the offending rows by index.
 Graph also limits the contact to one organization. That violation has
@@ -136,12 +138,20 @@ a `ContactEntryId`. Lock the field when `id.is_read_only()`. A create takes
 | `Some(ContactNoteEdit::Set(note))` | Edit the note by id |
 | `Some(ContactNoteEdit::Clear(id))` | Clear only the note with that id |
 
-Keep the id while you edit `note.text`. A set without an id writes the
-provider's currently shown note or creates one if absent. Use it for a new
-note. Use `Clear` for deletion because providers differ on empty text.
+Keep the id while you edit `note.text`. A `Set` with an id and an empty text
+clears that note, since a user who empties the box expects it gone, so a form
+can send back what it holds. `ContactNoteEdit::text` answers `None` for it, and
+a provider that reads the edit through `id` and `text` needs no rule of its own.
+
+A `Set` without an id writes the note the contact shows now, or creates one. Use
+it for a new note, and send no edit if that is empty: without an id there is
+nothing to say which note to remove, and providers differ on what they do.
 
 On CardDAV and JMAP, clearing a missing note does nothing. An Outlook user
 retrying a save expects any other note to survive, even if it now appears
-first. Google and Graph have one slot each. Its id names the slot on that
-contact, so use `expected_version` to detect a change of text in it. A
-different contact's slot id gives `ConcurrencyConflict`.
+first. Google and Graph have one slot each. The id names the slot on that
+contact and records the text shown, so a note sent back as read is left alone
+even if it was rewritten since, and clearing a rewritten note gives
+`ConcurrencyConflict`. A changed note replaces what is there: use
+`expected_version` to detect that. A different contact's slot id gives
+`ConcurrencyConflict`.

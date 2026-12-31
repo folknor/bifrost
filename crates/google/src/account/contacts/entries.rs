@@ -413,7 +413,7 @@ impl Entry for Organization {
     fn new(row: &ContactOrganization) -> Self {
         Self {
             name: filled(Some(&row.company)),
-            department: filled(row.units.first().map(String::as_str)),
+            department: department(row),
             title: filled(row.title.as_deref()),
             ..Self::default()
         }
@@ -421,7 +421,7 @@ impl Entry for Organization {
 
     fn edit(&mut self, old: &ContactOrganization, new: &ContactOrganization) {
         self.name = filled(Some(&new.company));
-        self.department = filled(new.units.first().map(String::as_str));
+        self.department = department(new);
         if old.company != new.company {
             // They say which company it is, as the name does.
             for member in ["phoneticName", "symbol", "domain"] {
@@ -454,6 +454,12 @@ impl Entry for Organization {
             && row.units.iter().all(String::is_empty)
             && row.title.as_deref().is_none_or(str::is_empty)
     }
+}
+
+/// The one unit with a name. An empty one ahead of it only gives its level, as
+/// in a contact copied from CardDAV.
+fn department(row: &ContactOrganization) -> Option<String> {
+    row.units.iter().find(|unit| !unit.is_empty()).cloned()
 }
 
 fn filled(text: Option<&str>) -> Option<String> {
@@ -734,6 +740,45 @@ mod tests {
             edited::<Organization>(&stored, |rows| rows[0].company = "Acme Ltd".into()),
             Some(expected)
         );
+    }
+
+    /// The first write gives both entries new ids and the same visible row, and
+    /// People composes the address text again.
+    #[test]
+    fn an_update_made_twice_writes_once() {
+        let mut jobs: Option<Vec<Organization>> = serde_json::from_value(json!([
+            {"title": "Clerk", "jobDescription": "Pays"}, {"title": "Buyer", "location": "2"}
+        ]))
+        .expect("entries");
+        let mut rows = shown("people/c1", jobs.as_deref());
+        rows.iter_mut()
+            .for_each(|row| row.title = Some("Manager".into()));
+        assert!(patch("people/c1", &mut jobs, Some(&rows)));
+        assert!(!patch("people/c1", &mut jobs, Some(&rows)));
+
+        let mut addresses: Option<Vec<PeopleAddress>> = serde_json::from_value(json!([
+            {"formattedValue": "Oslo", "city": "Oslo", "countryCode": "NO"},
+            {"formattedValue": "Moss", "city": "Moss", "countryCode": "NO"}
+        ]))
+        .expect("entries");
+        let mut rows = shown("people/c1", addresses.as_deref());
+        rows.iter_mut()
+            .for_each(|row| row.locality = Some("Bergen".into()));
+        assert!(patch("people/c1", &mut addresses, Some(&rows)));
+        for entry in addresses.iter_mut().flatten() {
+            entry.formatted_value = Some("Bergen".into());
+        }
+        assert!(!patch("people/c1", &mut addresses, Some(&rows)));
+    }
+
+    #[test]
+    fn a_department_below_an_unnamed_level_is_copied() {
+        let row = ContactOrganization {
+            units: vec![String::new(), "Lab".into()],
+            ..ContactOrganization::default()
+        };
+        let copy: Vec<Organization> = created(&[row]).expect("rows");
+        assert_eq!(copy[0].department.as_deref(), Some("Lab"));
     }
 
     #[test]

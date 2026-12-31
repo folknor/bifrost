@@ -10,8 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::contact::entries::{
-    AddressChange, ContactEntry, ContactEntryId, EntryIds, Likeness, pair, pair_lines, rerank,
-    unchanged,
+    AddressChange, ContactEntry, ContactEntryId, EntryIds, pair, pair_lines, rerank, unchanged,
 };
 use bifrost_types::{ContactAddress, ContactEmail, ContactPhone};
 
@@ -29,31 +28,6 @@ use super::{
 /// has to name its entry under the other, so it is the shared identity.
 pub(super) fn owner(uri: &str) -> String {
     bifrost_dav_core::dav_href_key(uri).to_text()
-}
-
-/// Whether the submitted rows say what the card shows, so that nothing is
-/// written.
-///
-/// An id is made from the stored line, and a server can spell that line one
-/// way in a listing and another when the contact is fetched for the update.
-/// This same update made before changes lines too. An id that names nothing
-/// here can't ask for more than its row says, and a user who saves an unedited
-/// form expects no write.
-pub(super) fn restates<T: ContactEntry>(shown: &[T], new: &[T]) -> bool {
-    let known = |id: &ContactEntryId| {
-        shown
-            .iter()
-            .filter_map(ContactEntry::id)
-            .any(|stored| stored.same_entry(id))
-    };
-    unchanged(shown, new, true)
-        || (shown.len() == new.len()
-            && shown.iter().zip(new).all(|(shown, new)| {
-                shown.likeness(new) == Some(Likeness::Exact)
-                    && new.id().is_some_and(|id| {
-                        !known(id) || shown.id().is_some_and(|stored| stored.same_entry(id))
-                    })
-            }))
 }
 
 /// Mints the ids of one property's lines.
@@ -591,7 +565,7 @@ pub(super) fn edit_list<'a, T: Listed>(
     for (row, primary) in shown.iter_mut().zip(read_primary(&stored)) {
         *row.primary_mut() = primary;
     }
-    if restates(&shown, new) {
+    if unchanged(&shown, new, true) {
         return Ok(None);
     }
     let read_only = |index: usize| shown[index].id().is_some_and(ContactEntryId::is_read_only);

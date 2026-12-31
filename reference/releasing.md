@@ -16,10 +16,13 @@ Run these steps in order on `main`:
    publish.
 2. Update `#![doc(html_root_url = "https://docs.rs/bifrost-smtp/<version>")]`
    in `crates/smtp/src/lib.rs` to the new version.
-3. In `CHANGELOG.md`, rename the `Unreleased` heading to the new version and
+3. In the root `README.md`, update the versions in the dependency example under
+   "Getting started", and remove what it says about earlier releases.
+4. In `CHANGELOG.md`, rename the `Unreleased` heading to the new version and
    add a fresh empty `Unreleased` section above it.
-4. Run `brokkr check` and commit the version bump on `main`.
-5. Publish the 15 crates to crates.io in dependency order, waiting for each
+5. Run `brokkr check`, and commit the version bump on `main` together with the
+   `Cargo.lock` it changed.
+6. Publish the 15 crates to crates.io in dependency order, waiting for each
    layer to appear on the registry before publishing crates that depend on
    it:
    - Layer 1: `bifrost-types-macros`, `bifrost-sasl`
@@ -30,7 +33,7 @@ Run these steps in order on `main`:
      `bifrost-graph`
    - Layer 6: `bifrost-caldav`, `bifrost-carddav`
    - Layer 7: `bifrost-imap`
-6. Create an annotated tag named `v<version>` on the exact commit that was
+7. Create an annotated tag named `v<version>` on the exact commit that was
    published and push it:
 
    ```sh
@@ -38,14 +41,14 @@ Run these steps in order on `main`:
    git push origin v<version>
    ```
 
-7. Create the GitHub release from that tag, using the new version's section
+8. Create the GitHub release from that tag, using the new version's section
    from `CHANGELOG.md` as the release notes:
 
    ```sh
    gh release create v<version> --title "bifrost <version>" --notes "..."
    ```
 
-Steps 6 and 7 are not optional. A consumer pinning a reference checkout
+Steps 7 and 8 are not optional. A consumer pinning a reference checkout
 finds the source of a published version by its tag; without one, the commit
 can only be recovered from `.cargo_vcs_info.json` inside the packaged crate.
 

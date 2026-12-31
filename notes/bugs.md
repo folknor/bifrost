@@ -504,28 +504,6 @@ that reads the value as a URI sees the backslash. An edited line that already
 has `VALUE=uri` is written right (`rewrite_text` in `vcard/entries.rs`). It
 takes copying a contact with such a number to CardDAV.
 
-## BUG-1258 - Repeating a Google contact update can rewrite entries without their hidden details
-
-**Reported by:** the Google contact reading work (spar finding). Read from code.
-
-Google makes an entry's id from its stored text, so after a write the ids of the
-rows it changed name nothing. When the same patch is sent again,
-`pair` (`crates/types/src/contact/entries.rs`) falls back to the visible value,
-and where two stored entries show it, it declines to choose: both are written as
-new entries without what the row does not show. Two entries edited to the same
-visible row do it: two jobs both titled Manager with no company and different
-departments, or two addresses moved to one city, which lose `countryCode`. The
-repeat comes from a failed photo after the fields were stored
-(`fields_then_photo_error`, `crates/google/src/account/contacts.rs`, says the
-whole update can be repeated) or from a lost answer.
-
-A Google repeat with a single corrected entry finds it by value, but `patch`
-(`crates/google/src/account/contacts/entries.rs`) then answers that the list
-changed without comparing it with the stored one, so the same contents are
-written again. It takes a repeat without `expected_version`, and for the loss
-two entries of equal visible value. Matching by position would undo the shared
-rule that an ambiguous stale id takes nothing.
-
 ## BUG-1259 - A Google linked-profile row can be copied into the contact, or make an unchanged list write
 
 **Reported by:** the Google contact reading work (spar findings). Read from code.
@@ -714,11 +692,3 @@ device used before the first one is back.
 spaces and a line break as a malformed escape, where a transport added the
 spaces to a soft break. It also keeps literal spaces at the very end of the
 body, which RFC 2045 section 6.7 rule 3 has a reader delete.
-
-## BUG-1302 - Contact entry ids differ between 32-bit and 64-bit clients
-
-**Reported by:** the contact shape work (lateral). Read from code.
-
-The id hash in `crates/types/src/contact/entries.rs` takes lengths as
-`usize::to_le_bytes`. An id stored by a 64-bit client names nothing on a 32-bit
-one, so rows sent back with it count as new entries.

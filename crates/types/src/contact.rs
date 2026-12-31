@@ -97,7 +97,7 @@ pub struct AddressBook {
 }
 
 /// A typed email address on a contact card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactEmail {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
@@ -109,7 +109,7 @@ pub struct ContactEmail {
 }
 
 /// A typed phone number on a contact card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactPhone {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
@@ -121,29 +121,31 @@ pub struct ContactPhone {
 }
 
 /// Organization data on a contact card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactOrganization {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
     pub id: Option<ContactEntryId>,
     /// Empty for a department or job title without a company.
     pub company: String,
-    /// Ordered departments or divisions. A semicolon is literal in every
-    /// field. Google and Graph accept at most one department.
+    /// Departments or divisions, outermost first. Google and Graph store one
+    /// and refuse more. No field is split at a semicolon or any other sign.
     pub units: Vec<String>,
     pub title: Option<String>,
 }
 
-/// The note shown by a contact form. A provider can store other notes
-/// which the form never saw. Keep the id when editing this one.
+/// The one note a contact shows. A CardDAV or JMAP card can hold others that
+/// the form never sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactNote {
-    /// None on a new note. A create ignores this field.
+    /// The stored note this was read from, `None` on a new one. Keep it when
+    /// the user edits the text. A create ignores it.
     pub id: Option<ContactEntryId>,
     pub text: String,
 }
 
 impl ContactNote {
+    /// A new note, without an id.
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
         Self {
@@ -153,22 +155,25 @@ impl ContactNote {
     }
 }
 
-/// Only the addressed note can be cleared. An Outlook user retrying a
-/// deletion expects any other note on the card to survive.
+/// A change of the contact's note. A removal always names the note it means:
+/// an Outlook user whose deletion is sent twice expects any other note on the
+/// card to survive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContactNoteEdit {
-    /// Keep the read id to target that exact entry. Without an id, set
-    /// the currently shown note or create one if the card has none.
-    /// Use Clear for deletion because providers differ on empty text.
+    /// Store this text. With the id it was read with, the edit reaches that
+    /// note alone, and an empty text removes it, so a form can send back what
+    /// its box holds. Without an id it replaces whichever note the contact
+    /// shows now, or creates one; send no edit for an empty new note.
     Set(ContactNote),
-    /// Remove the entry by its read id. A missing entry is already gone.
-    /// On Google and Graph the id names a single slot. Use expected_version
-    /// to protect a newer value in the same slot.
+    /// Remove the note with this id. One that is gone already is no error.
+    /// Google and Graph keep a single note, and refuse this with a
+    /// `ConcurrencyConflict` if its text was rewritten since the read.
     Clear(ContactEntryId),
 }
 
 impl ContactNoteEdit {
+    /// The stored note the edit names, if any.
     #[must_use]
     pub fn id(&self) -> Option<&ContactEntryId> {
         match self {
@@ -177,17 +182,21 @@ impl ContactNoteEdit {
         }
     }
 
+    /// The text to store. `None` removes the note that [`id`](Self::id)
+    /// names, which is what emptying the text of a stored note asks for.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
         match self {
-            Self::Set(note) => Some(&note.text),
+            Self::Set(note) => {
+                (note.id.is_none() || !note.text.is_empty()).then_some(note.text.as_str())
+            }
             Self::Clear(_) => None,
         }
     }
 }
 
 /// Postal address on a contact card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContactAddress {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
@@ -271,6 +280,7 @@ pub struct ContactCard {
     pub phones: Vec<ContactPhone>,
     pub organizations: Vec<ContactOrganization>,
     pub addresses: Vec<ContactAddress>,
+    /// The note a form shows. The contact can hold others.
     pub notes: Option<ContactNote>,
     pub photo_url: Option<String>,
     /// The inline photo as this read saw it; see [`ContactPhotoState`].
@@ -360,6 +370,7 @@ pub struct ContactPatch {
     pub phones: Option<Vec<ContactPhone>>,
     pub organizations: Option<Vec<ContactOrganization>>,
     pub addresses: Option<Vec<ContactAddress>>,
+    /// `None` leaves every note alone. See [`ContactNoteEdit`].
     pub notes: Option<ContactNoteEdit>,
     /// Set (`Some(Some)`) or clear (`Some(None)`) the photo URL. A provider
     /// that cannot write it refuses either action with `Unsupported` rather
@@ -405,5 +416,22 @@ mod tests {
         // so the consumer's provider-agnostic routing lands them in the
         // primary store.
         assert_eq!(ContactCorpus::default(), ContactCorpus::Main);
+    }
+
+    #[test]
+    fn an_emptied_note_is_a_removal_only_with_its_id() {
+        let set = |id: Option<&str>, text: &str| {
+            ContactNoteEdit::Set(ContactNote {
+                id: id.map(|id| ContactEntryId::new(&[id])),
+                text: text.into(),
+            })
+        };
+        assert_eq!(set(Some("a"), "").text(), None);
+        assert_eq!(set(Some("a"), "x").text(), Some("x"));
+        assert_eq!(set(None, "").text(), Some(""));
+        assert_eq!(
+            ContactNoteEdit::Clear(ContactEntryId::new(&["a"])).text(),
+            None
+        );
     }
 }

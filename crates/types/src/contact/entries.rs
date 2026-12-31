@@ -85,7 +85,7 @@ impl ContactEntryId {
 }
 
 /// FNV-1a. Consumers store ids, so the hash cannot depend on the process or
-/// the compiler. Encode lengths as eight bytes on both 32-bit and 64-bit targets.
+/// the compiler, nor on the size of a `usize`. The lengths keep the parts apart.
 fn hash(parts: &[&str]) -> u64 {
     let mut state = 0xcbf2_9ce4_8422_2325_u64;
     let mut write = |bytes: &[u8]| {
@@ -155,6 +155,11 @@ pub trait ContactEntry {
     fn id(&self) -> Option<&ContactEntryId>;
     /// `None` when the two rows hold different values.
     fn likeness(&self, other: &Self) -> Option<Likeness>;
+    /// Whether `sent` asks for nothing this stored row doesn't show already,
+    /// when its id is one the server's text has moved on from.
+    fn restated_by(&self, sent: &Self) -> bool {
+        self.likeness(sent) == Some(Likeness::Exact)
+    }
 }
 
 impl ContactEntry for ContactEmail {
@@ -200,6 +205,17 @@ impl ContactEntry for ContactAddress {
         // A server can compose the text again from the same parts.
         same.or_else(|| (parts && has_parts(self)).then_some(Likeness::Value))
     }
+
+    /// An edit of the parts drops the text composed of the old ones, and People
+    /// composes a new one, which the same update made again does not hold.
+    fn restated_by(&self, sent: &Self) -> bool {
+        self.likeness(sent) == Some(Likeness::Exact)
+            || (sent.formatted.is_none()
+                && has_parts(self)
+                && parts(self) == parts(sent)
+                && self.kind == sent.kind
+                && self.is_primary == sent.is_primary)
+    }
 }
 
 impl ContactEntry for ContactOrganization {
@@ -216,8 +232,10 @@ impl ContactEntry for ContactOrganization {
     }
 }
 
-/// People and Graph each store a single department. Refuse every row
-/// that exceeds it together, since a copy must never lose a division.
+/// Adds a violation naming every row with more than one unit, for a provider
+/// that stores a single department, as Google and Graph do. Refusing beats
+/// dropping one: a user who copies a contact expects every division to arrive.
+/// An empty unit names none and doesn't count, so store the first filled one.
 pub fn check_departments(
     rows: &[ContactOrganization],
     violations: &mut Vec<crate::FieldViolation>,
@@ -225,7 +243,9 @@ pub fn check_departments(
     let indices: Vec<_> = rows
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| (row.units.len() > 1).then_some(index))
+        .filter_map(|(index, row)| {
+            (row.units.iter().filter(|unit| !unit.is_empty()).count() > 1).then_some(index)
+        })
         .collect();
     if indices.is_empty() {
         return;
@@ -246,13 +266,26 @@ pub fn check_departments(
 /// Rows equal but for their ids are an edit: the user can have exchanged two
 /// values. In a list without a single id they are not. Its sender knows no ids,
 /// and what it did not know of is better kept than lost.
+///
+/// An id that names nothing here can't ask for more than its row says. The
+/// server's text moves on when this same update was made before, and between a
+/// listing and the read an update makes, so a list whose every row is shown
+/// already is unchanged then too. Without that, two rows edited to the same
+/// value would be written again as new entries, without their hidden details.
 #[must_use]
 pub fn unchanged<T: ContactEntry>(stored: &[T], new: &[T], ordered: bool) -> bool {
     if stored.len() != new.len() {
         return false;
     }
     let without_ids = new.iter().all(|row| row.id().is_none());
+    let unknown = |row: &T| {
+        row.id()
+            .is_some_and(|id| !stored.iter().any(|entry| same_id(entry.id(), Some(id))))
+    };
     let same = |stored: &T, new: &T| {
+        if unknown(new) {
+            return stored.restated_by(new);
+        }
         stored.likeness(new) == Some(Likeness::Exact)
             && (without_ids || same_id(stored.id(), new.id()))
     };
@@ -263,7 +296,9 @@ pub fn unchanged<T: ContactEntry>(stored: &[T], new: &[T], ordered: bool) -> boo
             .all(|(stored, new)| same(stored, new));
     }
     let mut left = stored.iter().collect::<Vec<_>>();
-    new.iter().all(|new| {
+    // A row that names its entry takes it before one that fits any.
+    let (loose, named): (Vec<_>, Vec<_>) = new.iter().partition(|row| unknown(row));
+    named.into_iter().chain(loose).all(|new| {
         left.iter()
             .position(|stored| same(stored, new))
             .map(|at| left.swap_remove(at))
@@ -632,6 +667,50 @@ mod tests {
             assert!(!unchanged(&stored, &reordered, true));
         }
         assert!(!unchanged(&[a.clone(), a.clone()], &[a, b], false));
+    }
+
+    #[test]
+    fn a_list_shown_already_is_unchanged_under_outdated_ids() {
+        let row = |id: &str, value: &str| email(Some(id), value, "work", false);
+        // Two rows edited to one value, and the same update made again.
+        let twins = [row("a", "x"), row("b", "x")];
+        for ordered in [true, false] {
+            assert!(unchanged(
+                &twins,
+                &[row("old", "x"), row("older", "x")],
+                ordered
+            ));
+            assert!(!unchanged(
+                &twins,
+                &[row("old", "x"), row("older", "y")],
+                ordered
+            ));
+            assert!(!unchanged(&twins, &[row("old", "x")], ordered));
+            // A copy of a row that is still there is a new entry.
+            assert!(!unchanged(&twins, &[row("a", "x"), row("a", "x")], ordered));
+        }
+        assert!(unchanged(&twins, &[row("old", "x"), row("a", "x")], false));
+
+        let stored = address(&["Main"], Some("Oslo"), Some("Main, Oslo"));
+        let mut sent = address(&["Main"], Some("Oslo"), None);
+        assert!(!unchanged(&[stored.clone()], &[sent.clone()], false));
+        sent.id = Some(ContactEntryId::new(&["old"]));
+        assert!(unchanged(&[stored.clone()], &[sent.clone()], false));
+        sent.formatted = Some("Reception".into());
+        assert!(!unchanged(&[stored], &[sent], false));
+    }
+
+    #[test]
+    fn an_empty_unit_is_no_second_department() {
+        let mut violations = Vec::new();
+        let row = |units: &[&str]| ContactOrganization {
+            units: units.iter().map(ToString::to_string).collect(),
+            ..ContactOrganization::default()
+        };
+        check_departments(&[row(&["", "Lab"]), row(&["Lab", ""])], &mut violations);
+        assert!(violations.is_empty());
+        check_departments(&[row(&["Lab"]), row(&["A", "", "B"])], &mut violations);
+        assert_eq!(violations[0].indices, [1]);
     }
 
     #[test]

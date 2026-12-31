@@ -10,10 +10,10 @@
 use std::collections::{HashMap, HashSet};
 
 use bifrost_types::ContactOrganization;
-use bifrost_types::contact::entries::{ContactEntry, EntryIds, Likeness, pair};
+use bifrost_types::contact::entries::{ContactEntry, EntryIds, Likeness, pair, unchanged};
 
 use super::component::{Component, append as append_components, components};
-use super::entries::{ENCODING, Head, ListEdit, is_derived, restates, rewrite_text};
+use super::entries::{ENCODING, Head, ListEdit, is_derived, rewrite_text};
 use super::{
     ContentLine, LineGroup, LineWriter, VCardVersion, VCardWriteError, insertion_point,
     lf_line_breaks, line_group_prefix, logical_line_groups, property_is, read_line,
@@ -245,7 +245,7 @@ pub(super) fn edit_organizations(
                 || row.title.is_some()
         })
         .collect::<Vec<_>>();
-    if restates(&shown, &new) {
+    if unchanged(&shown, &new, true) {
         return Ok(None);
     }
 

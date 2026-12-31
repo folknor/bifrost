@@ -413,8 +413,10 @@ the company.
 - A contact's `notes` is the note you saved, not text from the person's Google
   profile. An unchanged note is left alone, and correcting a word in a formatted
   (HTML) note keeps the formatting.
-- A job title without a company shows as an organization with an empty name.
-  An organization sent with neither is removed.
+- A job title without a company shows as an organization with an empty
+  `company`. An organization sent with nothing in it is removed.
+- Repeating a contact update, such as after a failed photo, writes a list that is
+  already stored no second time.
 - A PO box and an extended address, such as a suite, show as lines of an
   address's `street` before the street itself, and an edit keeps each in its
   place. An address sent with nothing in it is removed.
