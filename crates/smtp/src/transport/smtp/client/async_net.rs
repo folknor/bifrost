@@ -741,15 +741,26 @@ mod tokio_test {
     /// whole millisecond.
     #[tokio::test(start_paused = true)]
     async fn a_send_ceiling_at_the_end_of_the_clock_still_arms_a_timer() {
-        let bifrost_net_core::RetryHint::Until(last) =
-            bifrost_net_core::RetryHint::until_from(Instant::now(), Duration::MAX)
-        else {
-            panic!("a relative hint resolves to an instant");
-        };
-        let work = tokio::time::sleep(Duration::from_secs(1));
-        within_send_ceiling(Some(last), untimed_within_send_ceiling("late", work))
-            .await
-            .unwrap();
+        // Retry hints already cap large waits. Build the caller's instant
+        // directly so only the SMTP ceiling can make it safe to time.
+        let mut last = Instant::now();
+        let mut step = Duration::MAX;
+        while !step.is_zero() {
+            if let Some(next) = last.checked_add(step) {
+                last = next;
+            }
+            step /= 2;
+        }
+        assert!(last.checked_add(Duration::from_nanos(999_999)).is_none());
+        within_send_ceiling(Some(last), async {
+            assert_eq!(
+                clamp_to_send_ceiling(None, "late").unwrap(),
+                Some(time_limit::LONGEST)
+            );
+            let work = tokio::time::sleep(Duration::from_secs(1));
+            untimed_within_send_ceiling("late", work).await.unwrap();
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

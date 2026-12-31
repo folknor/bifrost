@@ -1,6 +1,3 @@
-//! The stub transport logs message envelopes as well as contents. It can be useful for testing
-//! purposes.
-//!
 //! # Stub Transport
 //!
 //! The stub transport logs message envelopes as well as contents. It can be useful for testing
@@ -9,13 +6,12 @@
 //! # Examples
 //!
 //! ```rust
-//! # //! # {
 //! use bifrost_smtp::{
 //!     Message, Transport, message::header::ContentType, transport::stub::StubTransport,
 //! };
 //!
 //! # use std::error::Error;
-//! # fn try_main() -> Result<(), Box<dyn Error>> {
+//! # fn main() -> Result<(), Box<dyn Error>> {
 //! let email = Message::builder()
 //!     .from("NoBody <nobody@domain.tld>".parse()?)
 //!     .reply_to("Yuin <yuin@domain.tld>".parse()?)
@@ -24,7 +20,7 @@
 //!     .header(ContentType::TEXT_PLAIN)
 //!     .body(String::from("Be happy!"))?;
 //!
-//! let mut sender = StubTransport::new_ok();
+//! let sender = StubTransport::new_ok();
 //! sender.send(&email)?;
 //! assert_eq!(
 //!     sender.messages(),
@@ -34,8 +30,6 @@
 //!     )],
 //! );
 //! # Ok(())
-//! # }
-//! # try_main().unwrap();
 //! # }
 //! ```
 

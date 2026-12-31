@@ -136,14 +136,14 @@
 //!                             )))
 //!                             .singlepart(
 //!                                 Attachment::new_inline(String::from("123"))
-//!                                     .body(image_body, "image/png".parse().unwrap()),
+//!                                     .body(image_body, "image/png".parse()?)?,
 //!                             ),
 //!                     ),
 //!             )
 //!             .singlepart(Attachment::new(String::from("example.rs")).body(
 //!                 String::from("fn main() { println!(\"Hello, World!\") }"),
-//!                 "text/plain".parse().unwrap(),
-//!             )),
+//!                 "text/plain".parse()?,
+//!             )?),
 //!     )?;
 //! # Ok(())
 //! # }

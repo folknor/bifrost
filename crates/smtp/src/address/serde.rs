@@ -87,26 +87,34 @@ impl<'de> Deserialize<'de> for Address {
                             if user.is_some() {
                                 return Err(DeError::duplicate_field("user"));
                             }
-                            let val = map.next_value()?;
-                            Address::check_user(val).map_err(DeError::custom)?;
-                            user = Some(val);
+                            user = Some(map.next_value::<String>()?);
                         }
                         Field::Domain => {
                             if domain.is_some() {
                                 return Err(DeError::duplicate_field("domain"));
                             }
-                            let val = map.next_value()?;
-                            Address::check_domain(val).map_err(DeError::custom)?;
-                            domain = Some(val);
+                            domain = Some(map.next_value::<String>()?);
                         }
                     }
                 }
-                let user: &str = user.ok_or_else(|| DeError::missing_field("user"))?;
-                let domain: &str = domain.ok_or_else(|| DeError::missing_field("domain"))?;
+                let user = user.ok_or_else(|| DeError::missing_field("user"))?;
+                let domain = domain.ok_or_else(|| DeError::missing_field("domain"))?;
                 Address::new(user, domain).map_err(DeError::custom)
             }
         }
 
         deserializer.deserialize_any(AddressVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Address;
+
+    #[test]
+    fn address_from_owned_object() {
+        let object = serde_json::json!({"user": "kayo", "domain": "example.com"});
+        let address: Address = serde_json::from_value(object).unwrap();
+        assert_eq!(address, "kayo@example.com".parse().unwrap());
     }
 }

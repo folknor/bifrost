@@ -264,6 +264,8 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-smtp
 
+- With `serde`, an `Address` object with `user` and `domain` fields now
+  loads from an owned JSON value or a reader.
 - Ask `Error::phase` which step of the session failed, to tell a refused
   login from a refused message whatever code the server used.
 

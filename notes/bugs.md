@@ -725,15 +725,6 @@ the lifecycle and push retry sleeps of `bifrost-sync`, pass a duration. Paths
 that check a retained hold again after waking are safe. It takes a server that
 asks for such a wait.
 
-## BUG-1300 - An SMTP test no longer reaches the end of the clock
-
-**Reported by:** the clock overflow work (lateral).
-
-`a_send_ceiling_at_the_end_of_the_clock_still_arms_a_timer`
-(`crates/smtp/src/transport/smtp/client/async_net.rs`) gets its last instant from
-`RetryHint::until_from`, which now stops well before it. Build the instant in the
-test, as `clock_edge` in `crates/net-core/src/time_limit.rs` does.
-
 ## BUG-1301 - Two edge cases of quoted-printable decoding
 
 **Reported by:** the soft line break work (lateral). Read from code.

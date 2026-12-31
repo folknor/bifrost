@@ -3,9 +3,6 @@
 //! plumbing, and wire metering. This module is private; consumers drive
 //! sends through the transports in `crate::transport`.
 
-#[cfg(feature = "serde")]
-use std::fmt::Debug;
-
 use crate::transport::smtp::{Error, error, error::SmtpCommandPhase};
 
 #[cfg(feature = "tokio")]
