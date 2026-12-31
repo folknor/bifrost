@@ -3,19 +3,19 @@
 //! The token source is a trait so different OAuth flows (refresh
 //! token, device code, service-account JWT) can share one bearer
 //! pipeline. `OAuthRefresher` coordinates concurrent refresh
-//! attempts behind one `tokio::sync::Mutex` so N in-flight requests
+//! attempts behind one `std::sync::Mutex` so N in-flight requests
 //! do not trigger N independent refreshes.
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 #[cfg(test)]
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use bifrost_types::{AccountFuture, ClaimsChallenge, RetryHint};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, FinalResponse};
@@ -400,7 +400,54 @@ pub struct OAuthRefresher {
     generation: Arc<AtomicU64>,
 }
 
+// The cache owns the reply channels, so losing the driver alone would
+// leave every waiter parked forever. Arm this before spawning, even for
+// shutdown before the first poll. Cleanup cannot rely on a live executor.
+struct RefreshDriver {
+    cache: OAuthRefresher,
+    generation: u64,
+    armed: bool,
+}
+
+impl RefreshDriver {
+    async fn run(mut self, request: Option<(AccessToken, Arc<ClaimsChallenge>)>) {
+        let source = &self.cache.source;
+        let result = match request {
+            Some((used, challenge)) => source.refresh_with_claims(used, &challenge).await,
+            None => source.refresh().await,
+        };
+        self.cache
+            .complete_refresh(self.generation, result, &mut self.armed);
+    }
+}
+
+impl Drop for RefreshDriver {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.cache.lock_state();
+        // An explicit install may already have answered our waiters and
+        // started a different flight. Leave its token and waiters alone.
+        if self.cache.generation.load(Ordering::Relaxed) == self.generation
+            && matches!(*state, RefreshState::Refreshing { .. })
+        {
+            let abandoned = std::mem::replace(&mut *state, RefreshState::Empty);
+            drop(state);
+            // Wake callers outside the lock. A lost task calls for a retry,
+            // without asking the user to sign in again.
+            drop(abandoned);
+        }
+    }
+}
+
 impl OAuthRefresher {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, RefreshState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Build a refresher around the given token source. The initial
     /// state is `Empty` - no cached token, no in-flight refresh. The
     /// first `token()` call transitions to `Refreshing` and drives
@@ -493,8 +540,8 @@ impl OAuthRefresher {
     ) -> Result<Option<AccessToken>, Error> {
         // Lifetime block: snapshot the state, decide the path, drop
         // the guard before any `.await`.
-        let (rx, generation) = {
-            let mut state = self.state.lock().await;
+        let (rx, generation) = 'decision: {
+            let mut state = self.lock_state();
             let fallback = match &mut *state {
                 RefreshState::Fresh {
                     token,
@@ -570,14 +617,7 @@ impl OAuthRefresher {
                         wants_new_token: force,
                         recheck: claims.is_some() && claims != active.as_ref(),
                     });
-                    drop(state);
-                    tracing::debug!(
-                        target: "bifrost.net.auth",
-                        forced = force,
-                        after_rejection = rejected.is_some(),
-                        "joined an in-flight token refresh"
-                    );
-                    return wait_for_refresh(rx).await;
+                    break 'decision (rx, None);
                 }
             };
             let (tx, rx) = oneshot::channel();
@@ -590,14 +630,27 @@ impl OAuthRefresher {
                 fallback,
                 claims: claims.cloned(),
             };
-            (rx, self.generation.load(Ordering::Relaxed))
+            (rx, Some(self.generation.load(Ordering::Relaxed)))
+        };
+        let Some(generation) = generation else {
+            tracing::debug!(
+                target: "bifrost.net.auth",
+                forced = force,
+                after_rejection = rejected.is_some(),
+                "joined an in-flight token refresh"
+            );
+            return wait_for_refresh(rx).await;
+        };
+        let driver = RefreshDriver {
+            cache: self.clone_handle(),
+            generation,
+            armed: true,
         };
 
         let request = rejected
             .zip(claims)
             .map(|(used, challenge)| (used.clone(), Arc::clone(challenge)));
         use tracing::Instrument as _;
-        let driver = self.clone_handle();
         // The flight serves every waiter that joins it, whatever
         // trace each came from, so its span is a root of its own and
         // never a child of the request that happened to start it.
@@ -615,35 +668,26 @@ impl OAuthRefresher {
             after_rejection = rejected.is_some(),
             "starting a token refresh"
         );
-        tokio::spawn(
-            async move {
-                let _ = driver.drive_refresh(generation, request).await;
-            }
-            .instrument(span),
-        );
+        tokio::spawn(driver.run(request).instrument(span));
         wait_for_refresh(rx).await
     }
 
-    /// Run the refresh future and fan the result out. Re-acquires
-    /// the state lock once the network call completes to install the
-    /// new `Fresh` entry and drain any waiters that joined while we
-    /// were off the lock.
-    async fn drive_refresh(
+    fn complete_refresh(
         &self,
         generation: u64,
-        request: Option<(AccessToken, Arc<ClaimsChallenge>)>,
-    ) -> Result<AccessToken, Error> {
-        let result = match request {
-            Some((used, challenge)) => self.source.refresh_with_claims(used, &challenge).await,
-            None => self.source.refresh().await,
-        };
-        let mut state = self.state.lock().await;
+        result: Result<AccessToken, Error>,
+        armed: &mut bool,
+    ) {
+        let mut state = self.lock_state();
+        // No await remains. Disarm under the lock before a later refresh
+        // can reuse this generation.
+        *armed = false;
         // A token installed while this flight was out supersedes it: its
         // waiters were answered with the installed token, and its result -
         // success or failure - must not replace that token or start a
         // backoff in front of it.
         if self.generation.load(Ordering::Relaxed) != generation {
-            return result;
+            return;
         }
         // We were the driver. Whatever state we left behind in
         // `Refreshing` must be replaced; pull the waiters out before
@@ -664,7 +708,6 @@ impl OAuthRefresher {
 
         match result {
             Ok(token) => {
-                refresh_ended("refreshed", None, 0);
                 self.consecutive_failures.store(0, Ordering::Relaxed);
                 *state = RefreshState::Fresh {
                     token: token.clone(),
@@ -673,10 +716,10 @@ impl OAuthRefresher {
                     refresh_not_before: None,
                 };
                 drop(state);
+                refresh_ended("refreshed", None, 0);
                 for waiter in waiters {
                     let _ = waiter.tx.send(Ok((!waiter.recheck).then(|| token.clone())));
                 }
-                Ok(token)
             }
             Err(err) => {
                 let terminal = is_terminal_auth_error(&err);
@@ -693,7 +736,6 @@ impl OAuthRefresher {
                         .and_then(|(token, _, _)| token_expiry(token))
                         .is_some_and(|expires_at| tokio::time::Instant::now() < expires_at);
                 if can_fallback {
-                    refresh_ended("failed_kept_token", Some(&err), 0);
                     self.proxy_deferred.store(proxy_rejected, Ordering::Relaxed);
                     let (token, refreshed_at, claims) =
                         fallback.expect("fallback was checked as present");
@@ -711,6 +753,7 @@ impl OAuthRefresher {
                         ),
                     };
                     drop(state);
+                    refresh_ended("failed_kept_token", Some(&err), 0);
                     // Ordinary callers keep the remaining token lifetime. A
                     // caller that forced a refresh asked for a NEW token and
                     // gets the failure, not the one it already had.
@@ -723,21 +766,12 @@ impl OAuthRefresher {
                         };
                         let _ = waiter.tx.send(answer);
                     }
-                    return Ok(token);
+                    return;
                 }
                 let consecutive = self
                     .consecutive_failures
                     .fetch_add(1, Ordering::Relaxed)
                     .saturating_add(1);
-                refresh_ended(
-                    if terminal {
-                        "failed_terminal"
-                    } else {
-                        "failed"
-                    },
-                    Some(&err),
-                    consecutive,
-                );
                 let shared = Arc::new(err);
                 *state = RefreshState::Backoff {
                     error: Arc::clone(&shared),
@@ -745,10 +779,19 @@ impl OAuthRefresher {
                         + failed_refresh_delay(consecutive, terminal || proxy_rejected),
                 };
                 drop(state);
+                refresh_ended(
+                    if terminal {
+                        "failed_terminal"
+                    } else {
+                        "failed"
+                    },
+                    Some(&shared),
+                    consecutive,
+                );
+
                 for waiter in waiters {
                     let _ = waiter.tx.send(Err(Arc::clone(&shared)));
                 }
-                Err(arc_err_to_error(shared))
             }
         }
     }
@@ -781,7 +824,7 @@ impl OAuthRefresher {
     /// A usable fallback token and other issuer failures retain their policy.
     /// A refresh already in flight continues under single-flight coordination.
     pub async fn clear_proxy_rejection(&self) {
-        let mut state = self.state.lock().await;
+        let mut state = self.lock_state();
         match &mut *state {
             RefreshState::Backoff { error, .. } if error.is_proxy_authentication_refusal() => {
                 *state = RefreshState::Empty;
@@ -808,7 +851,7 @@ impl OAuthRefresher {
     /// receive `token`, and that flight's result is discarded when it lands.
     /// Any backoff is cleared.
     pub async fn install(&self, token: AccessToken) {
-        let mut state = self.state.lock().await;
+        let mut state = self.lock_state();
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.consecutive_failures.store(0, Ordering::Relaxed);
         self.proxy_deferred.store(false, Ordering::Relaxed);
@@ -1755,7 +1798,7 @@ mod tests {
         });
         let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
         if with_fallback {
-            *refresher.state.lock().await = RefreshState::Fresh {
+            *refresher.lock_state() = RefreshState::Fresh {
                 token: AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30))),
                 refreshed_at: tokio::time::Instant::now(),
                 claims: None,
@@ -1791,6 +1834,53 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[test]
+    fn runtime_shutdown_releases_refresh_waiters_and_allows_retry() {
+        use futures::FutureExt as _;
+
+        let refresher = OAuthRefresher::new(Arc::new(StaticTokenSource::new("issuer", None)));
+        let old = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        {
+            let _entered = old.enter();
+            assert!(refresher.token().now_or_never().is_none());
+        }
+        let mut first = Box::pin(refresher.force_refresh());
+        let mut joined = Box::pin(refresher.token());
+        {
+            // Enter without running the scheduler. Shutdown drops the driver
+            // before its first poll while both callers survive the runtime.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            refresher
+                .install(AccessToken::new("installed", None))
+                .now_or_never()
+                .unwrap();
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(joined.as_mut().now_or_never().is_none());
+            // The superseded driver must leave the new flight alone.
+            drop(old);
+            assert!(first.as_mut().now_or_never().is_none());
+            assert!(joined.as_mut().now_or_never().is_none());
+        }
+        for answer in [first.now_or_never(), joined.now_or_never()] {
+            assert!(matches!(
+                answer,
+                Some(Err(Error::RefreshFailed { source, .. })) if matches!(*source, Error::Cancelled)
+            ));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime.block_on(refresher.token()).unwrap().as_str(),
+            "issuer"
+        );
     }
 
     /// A waiter whose driver went away - cancelled task, panic, runtime
@@ -1859,7 +1949,7 @@ mod tests {
         });
         let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
         let cached = AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30)));
-        *refresher.state.lock().await = RefreshState::Fresh {
+        *refresher.lock_state() = RefreshState::Fresh {
             token: cached.clone(),
             refreshed_at: tokio::time::Instant::now(),
             claims: None,
@@ -1895,7 +1985,7 @@ mod tests {
             "the rejected token is no fallback for anyone"
         );
         assert!(matches!(
-            &*refresher.state.lock().await,
+            &*refresher.lock_state(),
             RefreshState::Backoff { .. }
         ));
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
@@ -1923,7 +2013,7 @@ mod tests {
             "cached"
         );
         assert!(matches!(
-            &*refresher.state.lock().await,
+            &*refresher.lock_state(),
             RefreshState::Fresh { .. }
         ));
     }
@@ -1938,7 +2028,7 @@ mod tests {
             healthy: AtomicBool::new(true),
         });
         let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>);
-        *refresher.state.lock().await = RefreshState::Fresh {
+        *refresher.lock_state() = RefreshState::Fresh {
             token: AccessToken::new("replacement", Some(Instant::now())),
             refreshed_at: tokio::time::Instant::now(),
             claims: None,
@@ -1963,7 +2053,7 @@ mod tests {
             "still-valid",
             Some(Instant::now() + Duration::from_secs(30)),
         );
-        *refresher.state.lock().await = RefreshState::Fresh {
+        *refresher.lock_state() = RefreshState::Fresh {
             token,
             refreshed_at: tokio::time::Instant::now(),
             claims: None,
@@ -1990,7 +2080,7 @@ mod tests {
             1,
             "the next request must not immediately retry the failed refresh"
         );
-        let state = refresher.state.lock().await;
+        let state = refresher.lock_state();
         let RefreshState::Fresh { token, .. } = &*state else {
             panic!("still-valid token was not restored");
         };
@@ -2014,7 +2104,7 @@ mod tests {
             "minted",
             Some((tokio::time::Instant::now() + Duration::from_secs(600)).into_std()),
         );
-        *refresher.state.lock().await = RefreshState::Fresh {
+        *refresher.lock_state() = RefreshState::Fresh {
             token,
             refreshed_at: tokio::time::Instant::now(),
             claims: None,
@@ -2056,7 +2146,7 @@ mod tests {
         });
         let refresher = OAuthRefresher::new(Arc::clone(&source) as Arc<dyn TokenSource>)
             .with_max_age(Duration::from_secs(300));
-        *refresher.state.lock().await = RefreshState::Fresh {
+        *refresher.lock_state() = RefreshState::Fresh {
             token: AccessToken::new("opaque", None),
             refreshed_at: tokio::time::Instant::now(),
             claims: None,

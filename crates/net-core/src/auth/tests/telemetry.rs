@@ -88,7 +88,7 @@ async fn token_refresh_telemetry_counts_flights_and_keeps_them_at_the_root() {
         let fallback = OAuthRefresher::new(Arc::new(FailingRefreshSource {
             calls: AtomicUsize::new(0),
         }));
-        *fallback.state.lock().await = RefreshState::Fresh {
+        *fallback.lock_state() = RefreshState::Fresh {
             token: AccessToken::new(
                 "private-fallback",
                 Some(Instant::now() + Duration::from_secs(30)),

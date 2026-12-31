@@ -41,6 +41,11 @@ any claims challenge the source used.
 Failure fans an `Arc<Error>` to every waiter, since `Error` is not `Clone`.
 The driver is spawned apart from the requesting task, so cancelling the
 request that started it neither poisons the state nor strands waiters.
+The driver owns a drop guard before its first poll. If the runtime drops
+the driver, the guard resets its flight to `Empty` and closes the reply
+channels outside the lock. A later `install` changes the generation, so
+an old driver cannot cancel a newer flight. The state mutex is synchronous
+so cleanup works during shutdown. No caller holds it across an await.
 
 `Error::RefreshFailed { retry_after, source: Arc<Error> }` keeps transient
 failures distinct: `Network` and `Timeout` survive as themselves, and a token
