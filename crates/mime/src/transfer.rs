@@ -93,9 +93,10 @@ const FORGIVING_BASE64: base64::engine::GeneralPurpose = base64::engine::General
         .with_decode_allow_trailing_bits(true),
 );
 
-/// Decode quoted-printable per RFC 2045 section 6.7. Whitespace immediately
-/// before a line break is transport padding and is dropped; a malformed `=XY`
-/// is emitted literally.
+/// Decode quoted-printable per RFC 2045 section 6.7. Rule 3 drops literal
+/// spaces and tabs immediately before a hard break. Keep them before a
+/// soft break because the `=` still follows them on the encoded line.
+/// Emit malformed escapes literally.
 fn decode_quoted_printable(body: &[u8], defects: &mut Vec<Defect>) -> Vec<u8> {
     let mut output = Vec::with_capacity(body.len());
     let mut pending = Vec::new();
@@ -113,11 +114,11 @@ fn decode_quoted_printable(body: &[u8], defects: &mut Vec<Defect>) -> Vec<u8> {
                 i += 1;
             }
             b'=' if i + 1 < body.len() && body[i + 1] == b'\n' => {
-                pending.clear();
+                output.append(&mut pending);
                 i += 2;
             }
             b'=' if i + 2 < body.len() && body[i + 1] == b'\r' && body[i + 2] == b'\n' => {
-                pending.clear();
+                output.append(&mut pending);
                 i += 3;
             }
             b'=' => {

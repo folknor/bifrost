@@ -44,6 +44,11 @@ and the effective type is `application/octet-stream`.
 `declared_content_type()` preserves the type before that substitution,
 including the `message/rfc822` default in a multipart digest.
 
+Quoted-printable decoding preserves spaces and tabs before a soft break
+(`=\r\n` or `=\n`) so words stay separate across wrapped lines. It drops
+literal spaces and tabs immediately before a hard line break as transport
+padding (RFC 2045 section 6.7, rule 3).
+
 The parser decodes with the first transfer field. Different labels yield
 `ConflictingTransferEncoding`. A continuation line resembling a transfer
 field yields `FoldedTransferEncoding`. The parser still unfolds it into

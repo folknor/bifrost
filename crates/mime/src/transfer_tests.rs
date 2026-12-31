@@ -53,6 +53,22 @@ fn transfer_quoted_printable_soft_line_breaks() {
 }
 
 #[test]
+fn quoted_printable_keeps_space_before_soft_crlf() {
+    let mut defects = Vec::new();
+    let decoded = decode_quoted_printable(b"hos =\r\noss!", &mut defects);
+    assert_eq!(decoded, b"hos oss!");
+    assert!(defects.is_empty());
+}
+
+#[test]
+fn quoted_printable_keeps_whitespace_before_soft_lf_even_at_a_hard_break() {
+    let mut defects = Vec::new();
+    let decoded = decode_quoted_printable(b"a \t=\n \t\nb", &mut defects);
+    assert_eq!(decoded, b"a \t\nb");
+    assert!(defects.is_empty());
+}
+
+#[test]
 fn transfer_quoted_printable_strips_trailing_whitespace() {
     assert_eq!(
         decode_transfer(
