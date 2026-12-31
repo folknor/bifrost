@@ -141,8 +141,7 @@ the company.
 - A house number and a street name show as one line of an address's `street`,
   where the card says in which order they go. A second city, region, postcode
   or country shows beside the first.
-- An address sent with nothing in it is removed. One that has no text, such as
-  coordinates alone, no longer shows, and an edit leaves it.
+- Emptying an address removes it. One that has no text, such as coordinates alone, no longer shows, and an edit leaves it.
 - A job title without a company shows as an organization with an empty
   `company`, and is stored without one. A second job title at a company shows as
   an organization of its own. An organization with only units shows those.
@@ -400,8 +399,8 @@ the company.
 - `ContactEntryId::is_read_only` marks a row from a linked Google profile or a
   derived vCard line. Removing it has no effect, so lock it in your form.
   Google profile entries are no longer copied into the contact.
-- A JMAP address with no part at all is refused with the new
-  `FieldConstraint::Empty`.
+- A new JMAP address with nothing in it is refused with the new
+  `FieldConstraint::Empty`. One with an `id` is removed.
 - `bifrost_types::contact::entries` holds the rules, for your own provider.
 - An address whose parts were all emptied no longer keeps the `formatted` text
   it was read with.
