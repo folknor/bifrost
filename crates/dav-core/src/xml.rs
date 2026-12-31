@@ -148,16 +148,15 @@ pub(crate) fn property_namespace(property_name: &str) -> &'static str {
 
 /// Opaque lookup key for equivalent DAV href spellings.
 ///
-/// This key is for matching only. Callers must keep the href they received or
-/// persisted as the native id; rewriting ids to this key would change account
-/// identities and cursor contents.
+/// Keep the received or persisted href as the resource's native id. Use the
+/// key to match resources and [`Self::to_text`] to derive ids for their contents.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DavHrefKey(HrefIdentity);
 
 impl DavHrefKey {
-    /// The key as text, equal for every spelling of one resource. It is for
-    /// hashing into ids of what the resource holds, which consumers store, so
-    /// the form cannot change. It is not a URL to request.
+    /// Stable hash input shared by equivalent href spellings. CardDAV uses
+    /// this text to derive stored entry ids, so changing the format would
+    /// invalidate those ids. Never use it as a request URL.
     #[must_use]
     pub fn to_text(&self) -> String {
         match &self.0 {

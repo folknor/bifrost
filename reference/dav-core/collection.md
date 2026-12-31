@@ -44,10 +44,16 @@ two spellings can route to different resources. Every other reserved
 character still decodes, because servers that map the decoded path do mix
 spellings of one resource (an email-named home as `user%40x` and `user@x`),
 and splitting those would turn a restated collection id into a move onto
-itself. Keys index comparisons only; cursors, hydration and
-inventory keep the native spelling. Within one identity bucket, exact
-spelling matches pair first, so previously published aliases keep their own
-ETags; the raw-string comparison is only that tie-break.
+itself.
+
+Cursors, hydration and inventory keep the native href. Within one identity
+bucket, the diff pairs exact spellings first so previously published aliases
+keep their own ETags.
+
+CardDAV hashes `DavHrefKey::to_text()` into entry ids within a contact.
+Equivalent hrefs must produce identical text so a spelling change leaves
+those ids intact. Changing the format would invalidate stored entry ids.
+Use the native href for requests.
 
 ## Paging
 
