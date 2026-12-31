@@ -78,9 +78,9 @@ there. Scoped to any other crate, the selector works, because `-p` leaves the
 `doctests` entry out.
 
 Entries that select different packages with each package's own features fold
-into one `feature_unification = "package"` entry (`no-default` and
+into one `resolve = "alone"` entry (`no-default` and
 `sync-pim-off-and-smtp-tokio`). Brokkr runs entries strictly one after
-another, and package mode already resolves each package independently.
+another, and `alone` already resolves each package independently.
 Entries over the same package with different features cannot fold. Use
 package-qualified feature tokens in a folded entry so a token cannot enable
 a same-named feature on another package in that entry.

@@ -84,6 +84,10 @@ by side and reports every failure in the sweep; `brokkr test` stays serial. Why
 the check is shaped this way, and what keeps it fast, is
 `reference/brokkr-check.md`.
 
+Every sweep states `resolve`, which packages' features are resolved together:
+`workspace` (every member's), `group` (exactly the sweep's `packages`) or
+`alone` (each of its packages by itself).
+
 - `workspace` - every member, default features. Cargo unification across the
   workspace selection donates the non-default features in-workspace consumers
   ask for (`bifrost-smtp/tokio` via bifrost-imap, `bifrost-net/test-support`
@@ -98,29 +102,29 @@ the check is shaped this way, and what keeps it fast, is
 - `jmap-debug` - `bifrost-jmap` with its defaults plus `debug`, so clippy
   and tests compile the helpers in `email/` and `email_submission/get.rs`.
 - `jmap-calendars-off` - `bifrost-jmap` with its default features minus
-  `calendars`, pinned to `feature_unification = "selected"`. It names only
+  `calendars`, with `resolve = "group"`. It names only
   `contacts`, which proves that the family enables `sync` itself. It
   typechecks `#[cfg(not(feature = "calendars"))]` code, the exhaustiveness
   arms that exist only for a calendars-off build, and the Account layer's
   disabled calendar doors.
 - `jmap-contacts-off` - the mirror image: default features minus `contacts`,
-  naming only `calendars`, `selected` unification.
+  naming only `calendars`, also resolved as a group.
 - `no-default` - `bifrost-jmap`, `bifrost-smtp` and `bifrost-imap` each with
-  no features at all, pinned to `feature_unification = "package"`: one resolution per package,
+  no features at all, with `resolve = "alone"`: one resolution per package,
   the way `cargo install` resolves, so no sibling member can donate a feature
   back. Every default feature of jmap is optional, so its zero-feature build is
   a promise to consumers; smtp's default `account-error` gates a large part of
   the crate, and the code that only compiles with it off is typechecked nowhere
   else. imap without its default `dav` feature is the mail-only build with no
   HTTP stack.
-- `sync-pim-off-and-smtp-tokio` - two package-mode resolutions in one entry:
+- `sync-pim-off-and-smtp-tokio` - two `alone` resolutions in one entry:
   `bifrost-jmap` with `sync` alone (neither PIM feature), the mail-only Account
   build, which also proves `sync` enables everything it needs itself; and
   `bifrost-smtp` with `tokio` alone, the async transport without the
   account-error layer. The feature tokens are package-qualified so each
   reaches only its own package.
-- `install-shape` - every published crate at its default features, pinned to
-  `feature_unification = "package"`, so each builds and passes its tests the
+- `install-shape` - every published crate at its default features, with
+  `resolve = "alone"`, so each builds and passes its tests the
   way a downstream dependent resolves it. Its `packages` list must be kept in
   step with the workspace's published members. It runs on every check: its
   warm cost was measured small enough to keep in the gate, and it roughly
@@ -133,10 +137,13 @@ the check is shaped this way, and what keeps it fast, is
 Declaring `[[check]]` entries replaced brokkr's implicit single `--all-features`
 sweep, so these sweeps are the coverage, not an addition to it. A new optional
 feature that no workspace member enables is unchecked until a sweep names it.
-`feature_unification = "package"` is the tool for the other blind spot: a
+`resolve = "alone"` is the tool for the other blind spot: a
 crate that compiles in the workspace only because a sibling donates a feature
 (the blocking SMTP transport once failed to build without `tokio` for exactly
-that reason); `install-shape` applies it to every published crate. `brokkr man config check` documents every sweep key.
+that reason); `install-shape` applies it to every published crate. The
+`[member_check]` phase goes one step further and builds each member's library
+alone without its dev-dependencies, which can donate features too. `brokkr man
+sweeps` documents the sweep keys.
 
 Validate a `brokkr.toml` key by running brokkr before writing it into any
 document: a config-load failure is raised before any phase runs, so it costs
@@ -146,7 +153,7 @@ then into a filed ruling, with nothing in the loop checking it against the tool.
 ### brokkr check
 
 - `brokkr check` - the full pipeline, in order: gremlins, header, textlint,
-  manifest, script_check, dependency_rules, publish_cycle, clippy, tests.
+  manifest, script_check, dependency_rules, publish_cycle, clippy, member_check, tests.
   Each phase short-circuits the next. Doctests run in the `doctests` sweep.
 - Every check first rewrites banned Unicode that has a built-in replacement, in
   place, so a check can edit files. The `[gremlins]` table in `brokkr.toml` is

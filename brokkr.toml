@@ -46,6 +46,7 @@ sweeps = [
 [[check]]
 name = "workspace"
 parallel = { budget = "cores" }
+resolve = "workspace"
 
 # smtp's DKIM signer is behind an optional feature no workspace member enables,
 # so it is invisible to the baseline sweep above.
@@ -54,6 +55,7 @@ name = "smtp-dkim"
 parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 features = ["dkim"]
+resolve = "group"
 
 # Exercise tracing on both runtimes, with and without the account API.
 [[check]]
@@ -61,7 +63,7 @@ name = "smtp-tracing"
 parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 features = ["tokio", "tracing"]
-feature_unification = "package"
+resolve = "alone"
 
 [[check]]
 name = "smtp-tracing-raw"
@@ -69,17 +71,19 @@ parallel = { budget = "cores" }
 packages = ["bifrost-smtp"]
 no_default_features = true
 features = ["tokio", "tracing", "test-support"]
-feature_unification = "package"
+resolve = "alone"
 
 # The `metrics` features of net-core, net and sync: optional, enabled by no
 # workspace member, so invisible to every other sweep. Each crate's own
 # feature is named so the net-core and net counters are typechecked without
-# riding sync's.
+# riding sync's. Resolved as a group: the three layers record into one build in a
+# consumer that turns metrics on.
 [[check]]
 name = "metrics"
 parallel = { budget = "cores" }
 packages = ["bifrost-net-core", "bifrost-net", "bifrost-sync"]
 features = ["bifrost-net-core/metrics", "bifrost-net/metrics", "bifrost-sync/metrics"]
+resolve = "group"
 
 # No workspace member enables the debug helpers on Email and DeliveryStatus.
 [[check]]
@@ -87,9 +91,10 @@ name = "jmap-debug"
 parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 features = ["debug"]
+resolve = "group"
 
 # The feature-OFF leg checks the calendars-off cfg and exhaustiveness arms.
-# `feature_unification = "selected"` prevents a sibling member from enabling
+# `resolve = "group"` prevents a sibling member from enabling
 # calendars again.
 #
 # This is the default feature set MINUS `calendars`, so the Account impl's
@@ -104,7 +109,7 @@ parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 no_default_features = true
 features = ["contacts"]
-feature_unification = "selected"
+resolve = "group"
 
 # The mirror image: default features MINUS `contacts`. With the calendars-off
 # leg above it proves neither PIM family leans on the other's code.
@@ -114,7 +119,7 @@ parallel = { budget = "cores" }
 packages = ["bifrost-jmap"]
 no_default_features = true
 features = ["calendars"]
-feature_unification = "selected"
+resolve = "group"
 
 # bifrost-jmap, bifrost-smtp and bifrost-imap each with NO features, resolved
 # as `cargo install` would - one resolution per package, so no sibling member
@@ -125,16 +130,16 @@ feature_unification = "selected"
 # only default is `dav`, the composed CardDAV/CalDAV legs; off, it is the
 # mail-only build that compiles no HTTP stack. One entry instead
 # of two because brokkr runs entries strictly one after another, each paying
-# its own floor, while package mode already gives each package its own
+# its own floor, while `resolve = "alone"` already gives each package its own
 # resolution.
 [[check]]
 name = "no-default"
 parallel = { budget = "cores" }
 packages = ["bifrost-jmap", "bifrost-smtp", "bifrost-imap"]
 no_default_features = true
-feature_unification = "package"
+resolve = "alone"
 
-# Two no-default shapes folded into one package-mode entry, for the same reason
+# Two no-default shapes folded into one `alone` entry, for the same reason
 # as `no-default`. bifrost-jmap with `sync` and neither `contacts` nor
 # `calendars`: the Account impl built for a mail-only consumer. `sync` does not
 # enable the PIM features, so this shape is reachable by any dependent that
@@ -150,15 +155,17 @@ parallel = { budget = "cores" }
 packages = ["bifrost-jmap", "bifrost-smtp"]
 no_default_features = true
 features = ["bifrost-jmap/sync", "bifrost-smtp/tokio"]
-feature_unification = "package"
+resolve = "alone"
 
 # Every published crate at its DEFAULT features, resolved per package the way
 # `cargo install` and a downstream dependent resolve it. The `workspace` sweep
 # unifies features across members, so a crate that compiles only because a
 # sibling donates a feature it forgot to enable itself passes there and breaks
 # for its consumers - the shape of the blocking SMTP transport that once failed
-# to build without `tokio`. `package` resolution is the only mode that catches
-# it. Keep this list in step with the workspace's published members.
+# to build without `tokio`. Only `resolve = "alone"` catches it. The member check
+# below overlaps with this for production code; this sweep also runs each
+# crate's tests under its own resolution. Keep this list in step with the
+# workspace's published members.
 [[check]]
 name = "install-shape"
 parallel = { budget = "cores" }
@@ -179,7 +186,7 @@ packages = [
     "bifrost-caldav",
     "bifrost-sync",
 ]
-feature_unification = "package"
+resolve = "alone"
 
 # A parallel lane runs no doctests, so they get an entry of their own.
 # `cargo test --doc` ignores a manifest's `doctest = false`, so this names only
@@ -190,6 +197,13 @@ feature_unification = "package"
 name = "doctests"
 packages = ["bifrost-dav-core", "bifrost-imap"]
 doc_only = true
+resolve = "group"
+
+# Every member's library, resolved alone and without its dev-dependencies. A test
+# sweep cannot show that a library builds without them, because a
+# dev-dependency can donate a feature to a dependency the library also uses.
+[member_check]
+when = "always"
 
 # The socket-protocol crates and the sync engine must not compile an HTTP stack:
 # that is bifrost-net's, and the account plumbing they share with it lives in
@@ -213,7 +227,7 @@ features = [
     "bifrost-smtp/tracing",
     "bifrost-sync/metrics",
 ]
-feature_unification = "package"
+resolve = "alone"
 
 [[lint_sweep]]
 name = "http-free-windows"
@@ -229,7 +243,7 @@ features = [
     "bifrost-smtp/tracing",
     "bifrost-sync/metrics",
 ]
-feature_unification = "package"
+resolve = "alone"
 target = "x86_64-pc-windows-msvc"
 
 [[lint_sweep]]
@@ -246,7 +260,7 @@ features = [
     "bifrost-smtp/tracing",
     "bifrost-sync/metrics",
 ]
-feature_unification = "package"
+resolve = "alone"
 target = "aarch64-apple-darwin"
 
 [[dependency_rule]]
