@@ -34,9 +34,9 @@ impl ClockOffset {
     /// The middle of the interval, for display.
     #[must_use]
     pub fn midpoint(self) -> SignedDuration {
-        // Halved apart so that bounds near the representable ends cannot
-        // overflow in the sum.
-        (self.earliest / 2).saturating_add(self.latest / 2)
+        // Two i64 seconds fields expressed in nanoseconds fit in i128.
+        // Divide once so two odd bounds keep their shared nanosecond.
+        SignedDuration::from_nanos_i128((self.earliest.as_nanos() + self.latest.as_nanos()) / 2)
     }
 
     /// Whether both intervals can describe one clock, allowing `slack`
@@ -143,6 +143,18 @@ mod tests {
         assert!(!offset(0, 61).is_within(minute));
         assert_eq!(offset(-10, 20).midpoint(), SignedDuration::from_secs(5));
         assert!(ClockOffset::new(SignedDuration::MAX, SignedDuration::MIN).is_none());
+    }
+
+    #[test]
+    fn a_point_interval_is_its_own_midpoint() {
+        for point in [
+            SignedDuration::from_nanos(1),
+            SignedDuration::MIN,
+            SignedDuration::MAX,
+        ] {
+            let interval = ClockOffset::new(point, point).expect("equal bounds");
+            assert_eq!(interval.midpoint(), point);
+        }
     }
 
     #[test]
