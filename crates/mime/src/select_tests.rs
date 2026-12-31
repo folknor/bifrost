@@ -124,3 +124,47 @@ fn select_metadata_only_does_not_decode_base64() {
     assert_eq!(selected.attachments[0].size, 3);
     assert!(selected.attachments[0].data.is_none());
 }
+
+#[test]
+fn select_alternative_discards_superseded_related_body_and_assets() {
+    let message = crate::parse_message(
+        b"Content-Type: multipart/alternative; boundary=a\r\n\r\n\
+          --a\r\nContent-Type: multipart/related; boundary=r\r\n\r\n\
+          --r\r\nContent-Type: text/html\r\n\r\nold\r\n\
+          --r\r\nContent-Type: image/png\r\nContent-ID: <old>\r\n\r\nasset\r\n--r--\r\n\
+          --a\r\nContent-Type: text/html\r\n\r\nnew\r\n--a--\r\n",
+    );
+    let selected = select_body(&message);
+    assert_eq!(selected.html.as_deref(), Some("new"));
+    assert!(selected.attachments.is_empty());
+}
+
+#[test]
+fn select_alternative_in_related_resource_cannot_supply_body() {
+    let message = crate::parse_message(
+        b"Content-Type: multipart/related; boundary=r\r\n\r\n\
+          --r\r\nContent-Type: text/html\r\n\r\nroot\r\n\
+          --r\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n\
+          --a\r\nContent-Type: text/plain\r\n\r\nresource\r\n--a--\r\n--r--\r\n",
+    );
+    let selected = select_body(&message);
+    assert_eq!(selected.html.as_deref(), Some("root"));
+    assert!(selected.text.is_none());
+    assert_eq!(selected.attachments.len(), 1);
+    assert_eq!(
+        selected.attachments[0].data.as_deref(),
+        Some(&b"resource"[..])
+    );
+}
+
+#[test]
+fn select_alternative_marked_attachment_keeps_its_text_out_of_body() {
+    let message = crate::parse_message(
+        b"Content-Type: multipart/alternative; boundary=a\r\n\
+          Content-Disposition: attachment\r\n\r\n\
+          --a\r\nContent-Type: text/plain\r\n\r\nfile\r\n--a--\r\n",
+    );
+    let selected = select_body(&message);
+    assert!(selected.text.is_none());
+    assert_eq!(selected.attachments.len(), 1);
+}

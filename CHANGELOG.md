@@ -362,6 +362,9 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-mime
 
+- Message previews exclude text from attached multiparts and related
+  resources. Discarded HTML alternatives no longer add files or images
+  to the attachment list.
 - Inspect defects, transfer recovery, header separation, multipart closure
   and the original media type on each `MimePart`. Struct literals need
   `defects`, `decoded_len` and `original_content_type`.

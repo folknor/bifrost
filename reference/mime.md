@@ -68,6 +68,18 @@ borrow the input during parsing. The parser keeps at most one segment
 beyond the remaining part count to detect overflow. Nested forwards share
 their raw bytes where the encoding allows.
 
+## Body selection
+
+`select_body` and `select_body_with` choose the last supported plain text
+and HTML representations in a `multipart/alternative`. A nested alternative
+contributes attachments only when it supplies a selected representation.
+This keeps images from discarded HTML out of the attachment list.
+
+The selector treats every leaf of an attached multipart as a file. The same
+rule applies to non-root resources in `multipart/related`. A reader expects
+the preview to show the message itself, even when an attached document
+contains text.
+
 ## Address parsing
 
 `src/address.rs` holds the workspace's only address-list grammar: a

@@ -39,14 +39,13 @@ impl Default for SelectOptions {
     }
 }
 
-/// Selection state. `cid_candidates` parallels `body.attachments` and marks the
-/// entries selection rule 9 may still flip to inline: a `Content-ID` with NO
-/// explicit `Content-Disposition`. An explicit disposition is the sender's
-/// answer and a `cid:` reference does not get to overrule it.
+// Decide which alternatives contribute before decoding text or copying files.
+// A discarded branch must leave no attachments or text decoding defects.
 #[derive(Default)]
-struct Selection {
-    body: DecodedBody,
-    cid_candidates: Vec<bool>,
+struct Selection<'a> {
+    text: Option<&'a MimePart>,
+    html: Option<&'a MimePart>,
+    attachments: Vec<&'a MimePart>,
 }
 
 pub fn select_body(message: &ParsedMessage) -> DecodedBody {
@@ -56,22 +55,33 @@ pub fn select_body(message: &ParsedMessage) -> DecodedBody {
 pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> DecodedBody {
     let mut selection = Selection::default();
     let truncated = message.defects.iter().any(is_truncation);
-    walk(&message.root, &mut selection, options, false, truncated);
-    let Selection {
-        mut body,
-        cid_candidates,
-    } = selection;
-    let html = body.html.clone();
-    for (attachment, candidate) in body.attachments.iter_mut().zip(cid_candidates) {
-        if !candidate {
-            continue;
-        }
-        let Some(id) = attachment.content_id.as_deref() else {
-            continue;
-        };
-        attachment.inline = html.as_deref().is_some_and(|body| contains_cid(body, id));
+    walk(&message.root, &mut selection, false);
+    let mut limits = options.limits;
+    if let Some(max) = options.max_body_bytes {
+        limits.max_text_bytes = limits.max_text_bytes.min(max);
     }
-    body
+    let mut defects = Vec::new();
+    let mut decode = |part: &MimePart| part.text_with(&limits, &mut defects);
+    let text = selection.text.and_then(&mut decode);
+    let html = selection.html.and_then(decode);
+    let attachments = selection
+        .attachments
+        .into_iter()
+        .map(|part| {
+            attachment(
+                part,
+                html.as_deref(),
+                options.include_attachment_bytes,
+                truncated,
+            )
+        })
+        .collect();
+    DecodedBody {
+        text,
+        html,
+        attachments,
+        defects,
+    }
 }
 
 fn is_truncation(defect: &Defect) -> bool {
@@ -85,37 +95,34 @@ fn is_truncation(defect: &Defect) -> bool {
     )
 }
 
-fn walk(
-    part: &MimePart,
-    selection: &mut Selection,
-    options: SelectOptions,
-    force_attachment: bool,
-    truncated: bool,
-) {
+fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment: bool) {
+    // A preview must never come from an attached document or a related
+    // resource, even when it contains its own multipart/alternative.
+    let force_attachment = force_attachment || part.is_attachment();
     match &part.body {
+        // RFC 1847 section 2.2 gives multipart/encrypted a control part
+        // and ciphertext. Neither can supply a preview.
+        PartBody::Multipart(children)
+            if force_attachment || part.content_type.subtype == "encrypted" =>
+        {
+            for child in children {
+                walk(child, selection, true);
+            }
+        }
         PartBody::Multipart(children) if part.content_type.subtype == "alternative" => {
-            // RFC 2046 section 5.1.4: the LAST alternative is the richest, so
-            // the scan runs in reverse and the first representation of each
-            // kind wins. A child that is neither text/plain nor text/html (a
-            // nested multipart/related carrying the HTML plus its inline
-            // images) is recursed into; alternatives that are not chosen
-            // contribute nothing at all, not even attachments.
+            // RFC 2046 section 5.1.4 prefers the last supported representation.
+            // Keep a branch's inline resources only if it supplies a body.
             for child in children.iter().rev() {
-                match child.content_type.essence().as_str() {
-                    "text/plain" if !child.is_attachment() => {
-                        if selection.body.text.is_none() {
-                            selection.body.text = decode_text(child, selection, options);
-                        }
-                    }
-                    "text/html" if !child.is_attachment() => {
-                        if selection.body.html.is_none() {
-                            selection.body.html = decode_text(child, selection, options);
-                        }
-                    }
-                    _ if child.is_multipart() => {
-                        walk(child, selection, options, force_attachment, truncated);
-                    }
-                    _ => {}
+                if selection.text.is_some() && selection.html.is_some() {
+                    break;
+                }
+                // Nested alternatives must see the formats already chosen
+                // outside them, or they can keep a superseded HTML image.
+                let before = (selection.text.is_some(), selection.html.is_some());
+                let files = selection.attachments.len();
+                walk(child, selection, false);
+                if before == (selection.text.is_some(), selection.html.is_some()) {
+                    selection.attachments.truncate(files);
                 }
             }
         }
@@ -132,118 +139,74 @@ fn walk(
                 })
                 .unwrap_or(0);
             if let Some(child) = children.get(root) {
-                walk(child, selection, options, force_attachment, truncated);
+                walk(child, selection, false);
             }
             for (index, child) in children.iter().enumerate() {
                 if index != root {
-                    walk(child, selection, options, true, truncated);
+                    walk(child, selection, true);
                 }
             }
         }
         PartBody::Multipart(children) if part.content_type.subtype == "signed" => {
             if let Some((first, rest)) = children.split_first() {
-                walk(first, selection, options, force_attachment, truncated);
+                walk(first, selection, false);
                 for child in rest {
-                    walk(child, selection, options, true, truncated);
+                    walk(child, selection, true);
                 }
-            }
-        }
-        PartBody::Multipart(children) if part.content_type.subtype == "encrypted" => {
-            // RFC 1847 section 2.2: the first child is control information, not
-            // content. Neither child is a body.
-            for child in children {
-                walk(child, selection, options, true, truncated);
             }
         }
         PartBody::Multipart(children) => {
             for child in children {
-                walk(child, selection, options, force_attachment, truncated);
+                walk(child, selection, false);
             }
         }
-        PartBody::Embedded { raw, .. } => push_attachment(
-            part,
-            raw.len() as u64,
-            || raw.clone(),
-            selection,
-            options,
-            truncated,
+        PartBody::Leaf(_)
+            if !force_attachment
+                && selection.text.is_none()
+                && part.content_type.essence() == "text/plain" =>
+        {
+            selection.text = Some(part);
+        }
+        PartBody::Leaf(_)
+            if !force_attachment
+                && selection.html.is_none()
+                && part.content_type.essence() == "text/html" =>
+        {
+            selection.html = Some(part);
+        }
+        PartBody::Leaf(_) | PartBody::Embedded { .. } => selection.attachments.push(part),
+    }
+}
+
+fn attachment(
+    part: &MimePart,
+    html: Option<&str>,
+    include_bytes: bool,
+    truncated: bool,
+) -> DecodedAttachment {
+    let (size, data) = match &part.body {
+        PartBody::Leaf(bytes) => (
+            bytes.len(),
+            include_bytes.then(|| Bytes::copy_from_slice(bytes)),
         ),
-        PartBody::Leaf(_) if force_attachment => {
-            push_leaf_attachment(part, selection, options, truncated);
-        }
-        PartBody::Leaf(_)
-            if part.content_type.essence() == "text/plain" && !part.is_attachment() =>
-        {
-            if selection.body.text.is_none() {
-                selection.body.text = decode_text(part, selection, options);
-            } else {
-                push_leaf_attachment(part, selection, options, truncated);
-            }
-        }
-        PartBody::Leaf(_)
-            if part.content_type.essence() == "text/html" && !part.is_attachment() =>
-        {
-            if selection.body.html.is_none() {
-                selection.body.html = decode_text(part, selection, options);
-            } else {
-                push_leaf_attachment(part, selection, options, truncated);
-            }
-        }
-        PartBody::Leaf(_) => push_leaf_attachment(part, selection, options, truncated),
-    }
-}
-
-fn decode_text(
-    part: &MimePart,
-    selection: &mut Selection,
-    options: SelectOptions,
-) -> Option<String> {
-    let mut limits = options.limits;
-    if let Some(max) = options.max_body_bytes {
-        limits.max_text_bytes = limits.max_text_bytes.min(max);
-    }
-    part.text_with(&limits, &mut selection.body.defects)
-}
-
-fn push_leaf_attachment(
-    part: &MimePart,
-    selection: &mut Selection,
-    options: SelectOptions,
-    truncated: bool,
-) {
-    let bytes = part.bytes().unwrap_or_default();
-    push_attachment(
-        part,
-        bytes.len() as u64,
-        || Bytes::copy_from_slice(bytes),
-        selection,
-        options,
-        truncated,
-    );
-}
-
-/// `data` is a thunk, so the metadata-only lane measures the payload without
-/// copying it.
-fn push_attachment(
-    part: &MimePart,
-    size: u64,
-    data: impl FnOnce() -> Bytes,
-    selection: &mut Selection,
-    options: SelectOptions,
-    truncated: bool,
-) {
-    selection.body.attachments.push(DecodedAttachment {
+        PartBody::Embedded { raw, .. } => (raw.len(), include_bytes.then(|| raw.clone())),
+        PartBody::Multipart(_) => unreachable!("walk expands multipart attachments"),
+    };
+    // A cid reference only fills in for an absent disposition.
+    let inline = part.disposition == "inline"
+        || (part.disposition.is_empty()
+            && html
+                .zip(part.content_id.as_deref())
+                .is_some_and(|(body, id)| contains_cid(body, id)));
+    DecodedAttachment {
         filename: part.filename.clone(),
         content_type: part.content_type.essence(),
         content_id: part.content_id.clone(),
-        inline: part.disposition == "inline",
-        size,
-        data: options.include_attachment_bytes.then(data),
+        inline,
+        size: size as u64,
+        data,
         truncated,
-    });
-    selection
-        .cid_candidates
-        .push(part.disposition.is_empty() && part.content_id.is_some());
+    }
 }
 
 /// Selection rule 9: the `cid:` SCHEME is matched case-insensitively, the id
