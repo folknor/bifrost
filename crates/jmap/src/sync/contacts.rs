@@ -1591,6 +1591,9 @@ mod tests {
         };
         let changed = edit_card(card.clone(), patch(Some("edit"))).await.unwrap();
         assert_eq!(edit_card(card.clone(), patch(Some("first"))).await, None);
+        let mut blank = card.clone();
+        blank["notes"]["a"]["note"] = json!("");
+        assert_eq!(edit_card(blank, patch(Some(""))).await, None);
         let mut inserted = card.clone();
         inserted["notes"]["0"] = json!({"note":"other"});
         let corrected = edit_card(inserted.clone(), patch(Some("edit")))

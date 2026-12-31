@@ -301,7 +301,10 @@ pub(super) fn patch_note(
     // only the note they saw to go, even without a version precondition.
     let stored = card.notes();
     let shown = note(owner, stored, edit.id());
-    if shown.map(|(_, text)| text) == edit.text() {
+    // Emptying a note removes it, but one stored empty was not edited.
+    let echoed = matches!((edit, shown), (bifrost_types::ContactNoteEdit::Set(note), Some((_, text)))
+        if note.text == text);
+    if echoed || shown.map(|(_, text)| text) == edit.text() {
         return Ok(());
     }
     let mut entries = stored.cloned().unwrap_or_default();

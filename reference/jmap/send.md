@@ -550,7 +550,7 @@ draft, and any other one is judged by what it records (`staged_send::judge`):
 | Under a reschedule or cancel claim | Refuse with `ConcurrencyConflict`; the message may be about to go out again |
 | Its carrier is canceled | Withdrawn. In Drafts alone all three doors remove it first. Elsewhere a held one refuses them with `ConcurrencyConflict`, since the [sweep](#recovery-sweep) would return it beside what the door made of the draft. A filed one stays where it is and loses every keyword that ties it to the draft |
 | Accepted, and its carrier is not listed, or it names none and no canceled submission names the Email | The send went out as far as anyone can tell. `draft_send` completes it like a listed one, `draft_update` refuses and `draft_discard` goes on |
-| A submission names it, it states no check, and its message is not the draft's (`Date` and `Message-ID` aside); or it states two checks | It may be the send of another draft. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`; `draft_discard` goes on |
+| A submission names it or a claim is on it, it states no check, and its message is not the draft's (`Date` and `Message-ID` aside); or it states two checks | It may be the send of another draft. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`; `draft_discard` goes on |
 | It names no carrier, and a canceled submission names the Email | Nothing says whether that cancel stopped the message. `draft_send` and `draft_update` refuse `Unsupported(RequestShape)`, so no outbox repeats the call. `draft_discard` goes on |
 | Not accepted, for an hour after its import | `draft_update` and `draft_discard` refuse with `ConcurrencyConflict`, since its request may still submit it; `draft_send` ignores it |
 | Not accepted, later, filed anywhere but Drafts alone, or not held and carrying `$draft` | The user's own. Never destroyed, and it blocks nothing |
@@ -574,10 +574,12 @@ Email cannot be told from one whose submission was refused. Holding the draft
 back for it would block every resend after a failed cleanup. Staging Emails of
 bifrost 0.2 have no marker and are in the same position. Their link hashes the
 draft id alone and is still looked up, and no check counts beside it. One that
-no submission names counts as a leftover or blocks the draft under a claim
-only if its message matches the draft. Where the server repaired such an import,
-its message no longer compares equal, and the draft is refused while the
-submission is listed. Two drafts that differ only in `Date` and `Message-ID`
+no submission names counts as a leftover only if its message matches the
+draft. Where the server repaired such an import, its message no longer compares
+equal, and the draft is refused while the submission is listed or a claim is on
+the Email. A copy from another account looks the same. An Outlook user who meets
+that refusal can look in Sent, while a message that went out twice cannot be
+taken back. Two drafts that differ only in `Date` and `Message-ID`
 cannot be told apart by it.
 
 The proof holds across a move that keeps the account id and the octets of

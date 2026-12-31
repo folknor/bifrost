@@ -134,7 +134,9 @@ refused for what it holds, since an Outlook user expects to see the contact:
   title names is a row without a title. Each row shows the company and
   ordered `OrgUnit` names separately (RFC 9553 section 2.2.3). An organization
   with only units has an empty company. One without company, units or title
-  stays hidden.
+  stays hidden. Empty units after the last named one do not
+  show and stay on the card, and a form that sends them stores none, as on
+  CardDAV.
 - **A role isn't a job title.** A title counts when its `kind` is `title` or
   absent, the default of RFC 9553 section 2.2.5. A `role` is an assignment,
   such as leading a project, and the shared card has no field for it.
@@ -182,7 +184,8 @@ showed, so another entry can appear on the next read.
   card and note key.
   [Editing the shown note](../types/contact.md#editing-the-shown-note)
   follows that key even when another now sorts first. A correction of a
-  missing note gives `ConcurrencyConflict`. Empty text is a value here.
+  missing note gives `ConcurrencyConflict`. A stored note without text shows
+  as one, and sending it back leaves it alone.
 - Jobs follow the rules in [Editing jobs](#editing-jobs).
 - Emails, phones, addresses and organizations follow the shared rule
   ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)).

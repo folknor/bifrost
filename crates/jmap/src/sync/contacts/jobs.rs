@@ -44,10 +44,22 @@ fn units(organization: &Value) -> &[Value] {
 }
 
 fn unit_names(organization: &Value) -> Vec<String> {
-    units(organization)
-        .iter()
-        .filter_map(|unit| unit.get("name")?.as_str().map(str::to_owned))
-        .collect()
+    without_empty_end(
+        units(organization)
+            .iter()
+            .filter_map(|unit| unit.get("name")?.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// The units without the empty ones after the last, as on CardDAV: a form sends
+/// an empty text for a department left blank, and a user expects no blank
+/// department to show. One ahead of another says which level that one is.
+fn without_empty_end(mut units: Vec<String>) -> Vec<String> {
+    while units.last().is_some_and(String::is_empty) {
+        units.pop();
+    }
+    units
 }
 
 // A department change can separate two jobs at the same company. Compare
@@ -91,9 +103,10 @@ fn rename(organization: &mut Value, (company, names): Employer<'_>) {
         set(organization, "sortAs", None);
     }
     // Keep a unit's own metadata when it moves or its spelling changes.
-    let (shown, hidden): (Vec<&Value>, Vec<&Value>) = units(organization)
+    let (mut shown, hidden): (Vec<&Value>, Vec<&Value>) = units(organization)
         .iter()
         .partition(|unit| unit.get("name").and_then(Value::as_str).is_some());
+    let blank = shown.split_off(old.len());
     let mut edited = Vec::new();
     for (name, at) in names.iter().zip(pair_lines(&old, names)) {
         let mut unit = at.map_or_else(|| json!({"@type":"OrgUnit"}), |i| shown[i].clone());
@@ -103,7 +116,7 @@ fn rename(organization: &mut Value, (company, names): Employer<'_>) {
         }
         edited.push(unit);
     }
-    edited.extend(hidden.into_iter().cloned());
+    edited.extend(blank.into_iter().chain(hidden).cloned());
     set(
         organization,
         "units",
@@ -199,6 +212,7 @@ pub(super) fn read(
 fn submitted(rows: &[ContactOrganization]) -> Vec<ContactOrganization> {
     rows.iter()
         .map(|row| ContactOrganization {
+            units: without_empty_end(row.units.clone()),
             title: row.title.clone().filter(|title| !title.is_empty()),
             ..row.clone()
         })
@@ -878,6 +892,42 @@ mod tests {
             write("A;B", &["Sales", "West", "R;D"])["units"][2],
             json!({"@type":"OrgUnit","name":"R;D"})
         );
+    }
+
+    /// As on CardDAV: a stored blank unit at the end does not show and stays,
+    /// and a form that leaves the department blank does not store one.
+    #[test]
+    fn an_empty_end_of_a_company_is_no_department() {
+        let company = json!({"organizations": {"o": {"name": "Acme", "units": [
+            {"name": ""}, {"name": "Lab"}, {"name": "", "vendor": 1}]}}});
+        assert_eq!(shown(&company)[0].units, ["", "Lab"]);
+        let unit = |name: &str| {
+            let patch = patched(&company, &company, |card| {
+                card.organizations[0].units = vec!["".into(), name.into(), "".into()];
+            });
+            patch.unwrap()
+        };
+        assert_eq!(unit("Lab"), json!({}));
+        assert_eq!(
+            written(&company, &unit("Ward"))["organizations"]["o"]["units"],
+            json!([{"name": ""}, {"name": "Ward"}, {"name": "", "vendor": 1}])
+        );
+
+        let stored = json!({"organizations": {"o": {"units": [{"name": ""}]}}});
+        assert!(shown(&stored).is_empty());
+        let form = |title: &str| ContactOrganization {
+            units: vec![String::new()],
+            ..row(None, ("", title))
+        };
+        let (organizations, titles) = create(&[form(""), form("Clerk")]);
+        assert!(organizations.is_empty());
+        assert_eq!(titles.len(), 1);
+        let patch = patched(&stored, &stored, |card| {
+            card.organizations = vec![form("Clerk")];
+        })
+        .unwrap();
+        assert!(patch.get("organizations").is_none());
+        assert_eq!(patch["titles"].as_object().unwrap().len(), 1);
     }
 
     #[test]

@@ -130,12 +130,13 @@
 //! position. A non-bifrost client sending the draft is not fenced.
 //!
 //! A staging Email of bifrost 0.2, or one somebody stripped, states no check.
-//! When a submission names it and the draft is there, the two messages are
-//! compared whole, without the two fields a restamp replaces. Where they
-//! differ (another draft's send, or an import the server repaired) nothing
-//! tells which, and the doors refuse rather than lose the draft or send it
-//! twice ([`Fate::Unproven`]), for as long as that submission is listed. One no
-//! submission names is removed as a leftover only if it compares equal.
+//! When a submission names it or a claim is on it, and the draft is there, the
+//! two messages are compared whole, without the two fields a restamp replaces.
+//! Where they differ (another draft's send, or an import the server repaired)
+//! nothing tells which, and the doors refuse rather than lose the draft or send
+//! it twice ([`Fate::Unproven`]), for as long as that submission is listed or
+//! the claim stands. Any other one is removed as a leftover only if it compares
+//! equal.
 //!
 //! The proof holds across a move that keeps the account id and the octets of
 //! messages. A move that
@@ -713,8 +714,9 @@ pub(super) enum Fate {
     /// one that carried the message.
     Untold,
     /// Its keywords contradict each other about the draft it was made from, or
-    /// they state none, a submission names it and its message is not that of
-    /// the draft. It may be a copy of another draft's send.
+    /// they state none, a submission names it or a claim is on it, and its
+    /// message is not that of the draft. It may be a copy of another draft's
+    /// send.
     Unproven,
     /// Nothing shows that it was ever submitted, or the user made it a draft.
     Unsubmitted,
@@ -765,9 +767,13 @@ pub(super) async fn judge(
         return Ok(None);
     }
     let live = super::draft_update::submission_naming(submission, staging).await?;
+    // A claim is only ever put on an Email a pending submission named, so it
+    // is as much evidence of a send as a listed submission. The message can
+    // differ because the server repaired the import. Passing the Email over
+    // would then send the draft beside the replacement of a reschedule.
     let unproven = match (&said, &staged.source) {
         (Stated::Contradiction, _) => true,
-        (Stated::Nothing, Some(row)) if live.is_some() => !restamps(
+        (Stated::Nothing, Some(row)) if live.is_some() || !seen.is_free() => !restamps(
             &origin.message(mail, row).await?,
             &stored_message(mail, staged.blob.as_ref()).await?,
         ),
@@ -800,15 +806,13 @@ pub(super) async fn judge(
             _ => Fate::Unsubmitted,
         }
     };
-    // Verify a legacy link before removing a leftover or letting a
-    // copied claim block an unrelated draft with the same id.
-    let needs_match = match fate {
+    // A door may remove it as a leftover of the draft, so it has to be one.
+    let removable = match fate {
         Fate::Unsubmitted => !seen.draft && !staged.in_flight,
         Fate::Withdrawn => true,
-        Fate::Unsettled => !seen.is_free(),
         _ => false,
     };
-    if needs_match
+    if removable
         && said == Stated::Nothing
         && let Some(row) = &staged.source
         && !restamps(

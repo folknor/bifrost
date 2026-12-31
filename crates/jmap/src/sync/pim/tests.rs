@@ -6611,20 +6611,38 @@ async fn a_copy_of_another_drafts_send_never_passes_for_this_ones() {
     }
 }
 
+/// A claimed staging Email of bifrost 0.2 with another message is a copy, or
+/// this draft's own schedule, repaired by the server on import, between its
+/// cancel and its replacement. Sending the draft could then send the message
+/// twice, and no retry would ever tell. So the refusal is final.
 #[tokio::test]
-async fn jmap_preserves_access_to_a_draft_beside_an_unrelated_legacy_claim() {
+async fn a_legacy_claim_on_another_message_refuses_the_send_for_good() {
     let link = super::staged_send::unbound_keyword(&EmailId::new("email-old"));
-    let mut transport = unlisted_staging(
-        vec![link.as_str().to_owned(), "$bifrost-rescheduling".into()],
-        serde_json::json!({"sent": true}),
-        None,
-    );
-    transport.messages.insert("email-staged", ANOTHER_MESSAGE);
-    let receipt = draft_send_against(&transport)
-        .await
-        .expect("unrelated claim");
-    assert_eq!(receipt.id, message_ref("email-old"));
-    assert!(transport.writes_to("email-staged").is_empty());
+    for (message, reason) in [
+        (
+            ANOTHER_MESSAGE,
+            Some(bifrost_types::UnsupportedReason::RequestShape),
+        ),
+        // The schedule of this draft: a later try can go through.
+        (STORED_DRAFT, None),
+    ] {
+        let mut transport = unlisted_staging(
+            vec![
+                link.as_str().to_owned(),
+                "$bifrost-rescheduling".into(),
+                "$bifrost-dispatching-0000000000000001".into(),
+            ],
+            serde_json::json!({"sent": true}),
+            None,
+        );
+        transport.messages.insert("email-staged", message);
+        let error = draft_send_against(&transport)
+            .await
+            .expect_err("the claimed Email may be this draft's send");
+        assert_eq!(error.unsupported_reason(), reason);
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+        assert!(transport.calls("Email/set").is_empty());
+    }
 }
 
 /// A staging Email of bifrost 0.2 names no account and states no check. A
