@@ -108,20 +108,16 @@ fn throttled_error(scope: Option<ErrorScope>) -> AccountError {
 
 #[tokio::test(start_paused = true)]
 async fn net_local_hold_paces_without_recording_an_engine_hold() {
-    use bifrost_net::{HoldDeadline, HoldKind, HttpErrorPolicy, NetErrorContext};
+    use bifrost_net::{Held, HoldDeadline, HoldKind, HttpErrorPolicy, NetErrorContext};
     use bifrost_types::{Application, PartialCommitBuilder, PrimaryLeg, StepReplay, StepTargets};
 
     let account = AccountId("held".into());
     let budget = bifrost_types::ThrottleBudget::new("gmail-project|123");
     let now = Instant::now();
     let wall = SystemTime::now();
-    let net = bifrost_net::Net::new(bifrost_net::NetConfig::default()).unwrap();
-    let hold = net.shared_hold(budget.as_str());
+    let deadline = HoldDeadline::new(wall + Duration::from_secs(10), wall, now);
     for kind in [HoldKind::RateLimited, HoldKind::QuotaExhausted] {
-        hold.record(
-            HoldDeadline::new(wall + Duration::from_secs(10), wall, now),
-            kind,
-        );
+        let held = Held::new(deadline, kind);
         for commit in [
             bifrost_net::CommitEvidence::Unsent,
             bifrost_net::CommitEvidence::MayHaveCommitted,
@@ -130,7 +126,7 @@ async fn net_local_hold_paces_without_recording_an_engine_hold() {
                 let local = bifrost_net::into_account_error(
                     bifrost_net::Error::LocalHold {
                         key: budget.as_str().to_owned(),
-                        held: hold.current().unwrap(),
+                        held,
                         evidence: bifrost_net::RequestEvidence::new(Vec::new(), commit),
                     },
                     NetErrorContext {

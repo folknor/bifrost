@@ -360,14 +360,11 @@ Narrow edge cases, audits with no known defect, and design work.
   `hydrated_page`.
 
 - **Some tests outside bifrost-net read the host trust store.**
-  `net_local_hold_paces_without_recording_an_engine_hold`
-  (`crates/sync/src/throttle_tests.rs`) unwraps `Net::new` with default trust,
-  and the priority and reopen tests in `crates/graph/src/client/tests.rs` and
+  The priority and reopen tests in `crates/graph/src/client/tests.rs` and
   `default_dav_rides_the_shared_net_on_the_shared_registry`
   (`crates/imap/src/account/factory.rs`) use `Net::shared_default`. On a host
-  with an unreadable `SSL_CERT_FILE` or no CA bundle the first fails to build,
-  and the shared constructor retries on each call, so the Graph tests cannot
-  rely on getting one `Net`.
+  with an unreadable `SSL_CERT_FILE` or no CA bundle the shared constructor
+  retries on each call, so the Graph tests cannot rely on getting one `Net`.
 - **DAV text search trusts that the server's `text-match` is a substring
   test.** The text legs now send `server_text_needle`'s inert run
   (`crates/dav-core/src/query.rs`), which is complete against any server
