@@ -17,6 +17,12 @@ runtime. Internal work stays in the git history.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
+### bifrost-dav-core
+
+- When a saved cursor contains two URL spellings for one event or contact,
+  CalDAV and CardDAV polling now keeps the id the server still lists. A
+  refused read preserves both ids until a later poll can reconcile them.
+
 ### bifrost-caldav
 
 - A parameter without a value (`X-FOO;BAR:x`) no longer makes the whole event

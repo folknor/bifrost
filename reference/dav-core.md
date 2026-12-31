@@ -1,6 +1,6 @@
 # bifrost-dav-core reference
 
-`bifrost-dav-core` is the private crate under `bifrost-caldav` and
+`bifrost-dav-core` is the shared implementation crate under `bifrost-caldav` and
 `bifrost-carddav`. It owns everything the two DAV dialects share: the request
 dispatcher and its credential gate, principal discovery, the Multi-Status
 (207) reader, the outcome rules for PUT, DELETE and MOVE, and the collection

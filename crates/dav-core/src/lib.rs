@@ -1,29 +1,14 @@
-//! Private shared WebDAV layer for `bifrost-caldav` and `bifrost-carddav`.
+//! Shared WebDAV implementation for `bifrost-caldav` and `bifrost-carddav`.
 //!
-//! These two crates are near-duplicates by construction: CalDAV and CardDAV are
-//! the same protocol with different property names, query bodies and payload
-//! projections. Everything below that difference - the transport seam, the
-//! redirect policy, the credential-origin gate, the status-to-`AccountError`
-//! ladder, etag handling - was hand-mirrored between them, and nothing compared
-//! the copies, so divergence was silent. Eight separate defects were exactly
-//! that: a fix landing in one crate and not its twin.
+//! Use the protocol crates to open calendar and contact accounts. Both use
+//! [`DavDispatch`] for principal discovery, credential and redirect policy,
+//! request dispatch and error classification.
 //!
-//! This crate exists to delete the mirror rather than to keep policing it. It
-//! is PRIVATE - the precedent is `bifrost-sasl` - so neither published surface
-//! moves: `CalDavConfig`, `CardDavConfig`, both factories and both `Account`
-//! impls are exactly what they were. Consumers see nothing.
-//!
-//! What stays in the protocol crates is what genuinely differs: property
-//! constants, query XML, the iCalendar and vCard projections, the lanes only
-//! one side has (CalDAV's `sync-collection` and scheduling, CardDAV's
-//! `getctag`), and the discovery steps after the principal. The principal walk
-//! itself - well-known probe, fallback predicate, configured base - is
-//! `DavDispatch::discover_current_user_principal`.
-
-//! Collection mechanics are shared too: `collection::Dialect` supplies syntax,
-//! parsers and replay policy to `DavCollectionClient`; `DavCollectionAccount`
-//! owns cursor, inventory, page and relocation contracts. Protocol hooks keep
-//! CalDAV sync-collection/scheduling and CardDAV ctag/directory behavior local.
+//! [`collection::Dialect`] supplies syntax, parsers and replay policy to
+//! [`collection::DavCollectionClient`]. [`collection_account::DavCollectionAccount`]
+//! handles cursors, inventory, paging and relocation. The protocol crates
+//! implement iCalendar and vCard conversion, CalDAV scheduling and collection
+//! sync, and CardDAV directory access and ctag polling.
 
 pub mod collection;
 pub mod collection_account;

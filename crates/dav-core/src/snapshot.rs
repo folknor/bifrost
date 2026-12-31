@@ -112,19 +112,25 @@ pub fn diff_snapshots(
     let previous_by_key = snapshot_index(previous);
     let mut current_by_key = snapshot_index(current);
     let mut changes = Vec::new();
-    for (key, old_indices) in previous_by_key {
+    for (key, mut old_indices) in previous_by_key {
         let Some(mut new_indices) = current_by_key.remove(&key) else {
             for old_index in old_indices {
                 push_destroyed_unless_failed(&mut changes, &failed, &previous[old_index].uri);
             }
             continue;
         };
+        // Reserve exact matches before pairing respelled hrefs. Otherwise
+        // an earlier alias can take the surviving id's ETag and make the
+        // diff delete the very id the next cursor keeps.
+        if old_indices.len() > 1 {
+            old_indices.sort_by_key(|old| {
+                new_indices
+                    .binary_search_by(|new| current[*new].uri.cmp(&previous[*old].uri))
+                    .is_err()
+            });
+        }
         for old_index in old_indices {
             let old = &previous[old_index];
-            // Exact spelling is only a tie-break INSIDE one identity bucket.
-            // Keep it: old cursors can contain multiple published aliases, and
-            // pairing their own spelling first avoids swapping their etags.
-            // It never decides whether two resources are equivalent.
             let new_position = new_indices
                 .iter()
                 .position(|new_index| current[*new_index].uri == old.uri)
@@ -242,8 +248,8 @@ impl Observation {
 /// previous snapshot. URL equivalence is used only for this lookup: when a
 /// current member matches an old one under another spelling, the old native id
 /// is retained. Observed results are re-sorted and deduplicated by DAV identity.
-/// A wholly unobserved persisted snapshot keeps its historical aliases until
-/// a real listing can reconcile them. The returned observation also decides
+/// Each unobserved member keeps its historical aliases until a successful
+/// listing can reconcile them. The returned observation also decides
 /// whether the collection token can advance; preserving entries alone cannot make
 /// checkpointing past a refused member safe.
 pub fn preserve_unobserved_entries(
@@ -282,25 +288,24 @@ pub fn preserve_unobserved_entries(
         .iter()
         .map(|href| dav_href_key(href))
         .collect();
-    let observed: HashSet<DavHrefKey> = current
-        .iter()
-        .map(|entry| dav_href_key(&entry.uri))
-        .collect();
-    current.extend(
-        previous
-            .iter()
-            .filter(|entry| {
-                failed.contains(&dav_href_key(&entry.uri))
-                    && !observed.contains(&dav_href_key(&entry.uri))
-            })
-            .cloned(),
-    );
+    // Collapse observed aliases before restoring refused members. Every
+    // published id needs to stay in the cursor until a poll can retire it.
     current.sort_by(|left, right| left.uri.cmp(&right.uri));
-    // Inventory must expose one resource per DAV identity. Keep the first
-    // native spelling deterministically; changing aliases must not duplicate
-    // an enterprise user's calendar event or contact.
-    let mut seen = HashSet::new();
-    current.retain(|entry| seen.insert(dav_href_key(&entry.uri)));
+    let mut observed = HashSet::new();
+    current.retain(|entry| observed.insert(dav_href_key(&entry.uri)));
+    if !failed.is_empty() {
+        // A 207 can both list and refuse equivalent spellings. Keep the
+        // fresh ETag for the observed id and restore only the missing ids.
+        let missing = previous.iter().filter(|entry| {
+            failed.contains(&dav_href_key(&entry.uri))
+                && current
+                    .binary_search_by(|item| item.uri.cmp(&entry.uri))
+                    .is_err()
+        });
+        let retained: Vec<_> = missing.cloned().collect();
+        current.extend(retained);
+        current.sort_by(|left, right| left.uri.cmp(&right.uri));
+    }
     observation.retry_from_previous = !observation.complete && current == previous;
     observation
 }
@@ -723,6 +728,37 @@ mod tests {
         SnapshotEntry {
             uri: uri.to_string(),
             etag: etag.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn historical_aliases_retire_only_the_missing_spelling() {
+        let obsolete = "https://dav.test/c/%61";
+        let surviving = "https://dav.test/c/a";
+        let previous = vec![entry(obsolete, Some("old")), entry(surviving, Some("new"))];
+        let mut current = vec![entry(surviving, Some("new"))];
+        preserve_unobserved_entries(&previous, &mut current, &[]);
+        assert_eq!(current, vec![entry(surviving, Some("new"))]);
+        assert!(matches!(
+            diff_snapshots(&previous, &current, &[]).as_slice(),
+            [Change::ObjectChange(ObjectChange { id, kind: ObjectChangeKind::Destroyed })]
+                if id.0 == obsolete
+        ));
+    }
+
+    #[test]
+    fn historical_aliases_survive_a_refusal_beside_a_healthy_member() {
+        let healthy = entry("https://dav.test/c/b", Some("ok"));
+        let previous = vec![
+            entry("https://dav.test/c/%61", Some("old")),
+            entry("https://dav.test/c/a", Some("new")),
+            healthy.clone(),
+        ];
+        let failed = vec!["https://dav.test/c/a".to_string()];
+        for mut current in [vec![healthy.clone()], vec![previous[0].clone(), healthy]] {
+            preserve_unobserved_entries(&previous, &mut current, &failed);
+            assert!(diff_snapshots(&previous, &current, &failed).is_empty());
+            assert_eq!(current, previous);
         }
     }
 

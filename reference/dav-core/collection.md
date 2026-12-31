@@ -291,9 +291,10 @@ only a complete observation advances the token:
   empty success, with the local copy kept.
 - **Spelling changes**: the diff and failed-href guard index `DavHrefKey`, so
   a listing that only respells an href keeps the existing native id.
-- **Wholly unobserved**: keeps its historical entries until a real listing
-  can reconcile them; the token does not advance. Observed preservation
-  dedupes by `DavHrefKey`, keeping the first native spelling in sorted order.
+- **Historical aliases**: a refused member keeps every previously published
+  spelling, even when other members succeed. For observed members, the kernel
+  keeps one spelling per `DavHrefKey` in sorted order. The diff reserves exact
+  matches first so it never reports the retained id as deleted.
 
 Inventory entries carry ETag fingerprints (a protocol- and object-scoped
 `ServerVersion`, or `Unavailable` with no tag), and inventory reports full

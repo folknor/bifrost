@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-dav-core"
-description = "Private shared WebDAV layer for the bifrost CalDAV and CardDAV clients"
+description = "Shared WebDAV layer for the bifrost CalDAV and CardDAV clients"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
