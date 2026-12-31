@@ -28,10 +28,32 @@ Code that has to change. The sections below have the details.
   `Defect::Truncated` that should also catch an unclosed multipart needs
   `Defect::UnclosedMultipart`.
 
+What still compiles but works differently:
+
+- **Your own `Account`.** If it advertises `TimeWindowed`, treat a missing
+  window edge as no limit. If it wraps another account, forward the new
+  `settle_sends` and `server_clocks`.
+- **JMAP without bifrost-sync.** Call the new `Account::settle_sends` after a
+  send and from time to time. It removes messages sent without a Sent copy from
+  Drafts.
+- **JMAP drafts left over after a send.** Read `SendReceipt::source_draft`
+  instead of `draft_discard`.
+- **Graph schedules.** `reschedule_send` returns a new handle. Store it, since
+  the old one stops working.
+
 Contacts stored by 0.2.0 have to be read again before the user edits them. They
-have no entry ids, and a CardDAV company with departments is stored as one text
-such as `Acme;Research`. Sent back as `company`, that text becomes the name of
-the company.
+have no entry ids, and sending them back can change more than the user did:
+
+- **CardDAV.** A company with departments is stored as one text such as
+  `Acme;Research`, which becomes the name of the company. A contact can hold the
+  phones and emails of its assistant, which are then added to it, or a blank
+  name, which clears the stored one.
+- **JMAP.** Job titles can be missing, and are then removed.
+- **Google.** A note, job or address can hold text from the person's Google
+  profile, which is then saved. Lines of an address can be missing.
+
+Events stored from JMAP servers such as Cyrus 3.8 and 3.12 can miss guests. Read
+them again before editing the attendees, or those guests are removed.
 
 ### All crates
 
@@ -48,232 +70,6 @@ the company.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
-### bifrost-dav-core
-
-- When a saved cursor contains two URL spellings for one event or contact,
-  CalDAV and CardDAV polling now reports one of the two ids deleted and keeps
-  the other. It could report the id it kept, or leave a copy that no later
-  poll removed.
-
-### bifrost-caldav
-
-- A parameter without a value (`X-FOO;BAR:x`) no longer makes the whole event
-  unreadable. It reads as empty, and an update keeps the line as it was.
-- A `TZID` with an empty value reads as no time zone instead of an empty name.
-- Saving an event nobody edited writes nothing, and moving one with unchanged
-  fields only moves it. An unchanged save in place with an `expected_version`
-  is a `ConcurrencyConflict` when the server's version differs, and
-  `Unsupported` when the server states no strong one.
-- An update keeps the stored line of every field sent back unchanged. A series
-  with edited occurrences can be saved with its schedule sent back unchanged,
-  where that was `Unsupported`.
-- Answering an invitation with the answer it already holds writes nothing to
-  the event. A reply the client sends itself is still sent.
-- An RSVP by a user invited to one occurrence of a series no longer answers for
-  the entire series. Where the server does not send the reply itself, it is
-  refused with `Unsupported`.
-- `is_default` stays on the calendar that calls without a calendar go to, even
-  when the server changes the listing order. If that calendar is gone, no other
-  gets the flag.
-- An empty privilege set marks a calendar read-only. Privileges for other users
-  no longer affect the calendar's write flags.
-- A resource with multiple master events or a nested or unfinished VEVENT
-  fails to read. This prevents edits to the wrong meeting and keeps a
-  truncated cancellation from restoring a meeting.
-
-### bifrost-carddav
-
-- The default address book flag follows the destination for new contacts
-  even when the server changes the listing order. If that book is gone, no other
-  gets the flag.
-- A department left empty at the end of an organization, as Apple's clients
-  write it, no longer counts as one.
-- An empty privilege set marks an address book read-only. Privileges for
-  other users no longer affect the book's write flags.
-- Old vCards that name an encoding without `ENCODING=` (`PHOTO;BASE64:`,
-  `NOTE;QUOTED-PRINTABLE:`) show their photo and text, and the encoding no
-  longer appears as a label.
-- A photo link is read as `photo_url` even when the card marks it as binary.
-- Editing a card whose last note is a cut-off quoted-printable one no longer
-  loses the end of the card or the edit.
-- Editing a contact stored as vCard 2.1 writes the preference, photo, link and
-  text in 2.1 form, so older clients can read them.
-- Encoded line breaks in old vCards read as LF, not CRLF.
-- A contact update with an empty photo is refused. Send `Some(None)` to remove
-  the photo.
-- An assistant's card inside an old vCard (`AGENT:`) no longer shows as the
-  contact's name, phones and emails, and editing the contact no longer deletes
-  it. Read such contacts again before editing them: a list read by an earlier
-  version can hold the assistant's values, and sending it back adds them to the
-  contact.
-- Renaming a contact also updates the structured name other clients show and
-  sort by, and clearing the name clears it. A name of only spaces counts as no
-  name.
-- A contact whose display name is only spaces shows the name from its
-  structured name, as does one with an empty structured name after a filled
-  one. Read contacts with a blank name again before editing them: sending the
-  blank name back clears the stored one.
-- Saving a contact nobody edited writes nothing, and moving one with unchanged
-  fields only moves it. An unchanged save in place with an `expected_version`
-  is a `ConcurrencyConflict` when the server's version differs, and
-  `Unsupported` when the server states no strong one.
-- Editing an organization or job title keeps the labels, languages and empty
-  company or department parts that other clients stored with it. Organizations
-  have an `id` now: keep it on the rows you send back.
-- A job title stored ahead of its company shows as one organization, not as one
-  without a name and one without a title. Company and title are matched within
-  their vCard group, whatever stands between them.
-- Changing or clearing the note leaves the contact's other notes, so an earlier
-  one can show after a clear. Unchanged notes and photos are left alone.
-
-### bifrost-jmap
-
-- A draft send no longer retries an import conflict when the server also
-  acknowledged the submission. A conflicting answer reports the accepted
-  submission and leaves the draft alone.
-- Shared mailbox owner lookups use the directory each share names.
-  Answers for another principal can no longer supply the owner address
-  or add aliases to your own sending addresses.
-- An empty time zone name counts as no zone. Saving a guest list unchanged
-  keeps a null guest name and avoids an unintended meeting update.
-- A contact whose card states its name only in parts shows that name.
-- A contact with a district, a separator or an unknown part in an address no
-  longer fails to read, nor the whole list or search page with it. A part
-  without a field of its own shows in the street.
-- A house number and a street name show as one line of an address's `street`,
-  where the card says in which order they go. A second city, region, postcode
-  or country shows beside the first.
-- Emptying an address removes it. One that has no text, such as coordinates alone, no longer shows, and an edit leaves it.
-- A job title without a company shows as an organization with an empty
-  `company`, and is stored without one. A second job title at a company shows as
-  an organization of its own. An organization with only units shows those.
-- Read JMAP contacts again before editing them. A list read by an earlier
-  version can miss job titles, and sending it back removes them.
-- A role, such as leading a project, no longer shows as the job title, and
-  editing the job title no longer overwrites it.
-- Editing a contact keeps roles, extra notes and media, including photos
-  stored as blobs. Clearing a note or photo URL removes only the one shown.
-- Contact edits skip unchanged fields. Except for a move alone, they read
-  the card first and fail with `ConcurrencyConflict` if contacts change
-  before the write. Read the contact again and retry.
-- The `Account` API is exported under default features. Naming
-  `features = ["sync"]` still works and is no longer needed.
-- The `contacts` and `calendars` features each enable `sync`. With default
-  features off, name one of them to add it to mail, or `sync` for mail only.
-- Creating a repeating event, or making an event repeat, works on calendar
-  servers that only know the older `recurrenceRules` property, such as
-  Cyrus 3.8. A server that knows neither form refuses with `Unsupported`.
-- Replacing or clearing a recurrence no longer fails on servers that do not
-  know `excludedDates`.
-- Guests and organizers show on calendar servers that keep them in the older
-  `sendTo` and `replyTo` properties, such as Cyrus 3.8 and 3.12. Read events
-  again before editing attendees there: an attendee list read by an earlier
-  version is missing those guests, and sending it back removes them.
-- Inviting guests and answering invitations work on those servers.
-- On another user's calendar, answering an invitation answers for that user
-  instead of for the signed-in one. When the server does not show which address
-  is theirs, the answer is refused with `Unsupported`, and a meeting created
-  there with an organizer sends no invitations.
-- Adding an attendee who is already on an event with details that cannot be
-  shown is refused with `Unsupported`.
-- Sending an event's unchanged times back in another spelling, such as `Z` or
-  without the zone name, no longer changes its length or its zone. To move an
-  event to UTC, name `Etc/UTC`. A rule and dates sent with a start that equals
-  the stored one and names no zone are read in the event's zone.
-- Sending unchanged times back with a personal change to a received invitation
-  is no longer refused.
-
-### bifrost-jmap and bifrost-types
-
-- `draft_send` honours `save_to_sent = Some(false)` on JMAP. The draft leaves
-  Drafts once it was sent, and stays in any other mailbox it is filed in. The
-  receipt reports `SentCopy::NotRequested`. An account with no Drafts
-  mailbox refuses the decline before sending.
-- A JMAP `draft_send` with an origination date no longer deletes a draft that
-  is also filed outside Drafts.
-- A JMAP `draft_send` with an origination date keeps the draft's flags and
-  labels on the sent message, unless the server refuses them there.
-- Cancelling a scheduled JMAP send returns one draft, not two, when the draft it
-  was sent from could not be removed at the time. A cancel that cannot remove it
-  either reports `Unconfirmed`, and `settle_sends` finishes later.
-- A JMAP draft returned by a cancel can be scheduled and cancelled again without
-  getting stuck in Drafts.
-- `reschedule_send` leaves a JMAP schedule as it was when the server will not
-  let the message be marked for it. It could cancel the send and leave the
-  message stuck.
-- `reschedule_send` no longer panics on JMAP when the connection drops after the
-  old schedule was cancelled. The message goes back to Drafts.
-- Read `SendReceipt::source_draft` instead of `draft_discard` for a JMAP draft
-  that could not be removed after a send. It is a message id. Take the message
-  out of Drafts, and don't pass it to `draft_discard`.
-- `StagingAction` gains `RemoveFromDrafts` and loses `Destroy`, which nothing
-  reports any more. `StagingOutcome` gains `NotAttempted`, `Deferred` and
-  `Held`. Leave a `Deferred` message in place until the draft in
-  `source_draft` no longer exists.
-- Cancelling an immediate JMAP send that declined its Sent copy returns the
-  message to Drafts. It was deleted as soon as the server accepted it, even
-  while the server could still stop it. Until the server reports it sent, the
-  message stays in Drafts and the receipt says `Held`. bifrost-sync removes it
-  soon after it was sent. Without the engine, call the new
-  `Account::settle_sends` after a send and from time to time.
-- A scheduled JMAP message without a Sent copy that is cancelled in another
-  mail client comes back as a draft with the next `settle_sends`. It was stuck
-  in Drafts.
-- Scheduled sends work on Stalwart servers that count a waiting message as sent
-  in their lists (0.14.0 and 0.15.5 do). `scheduled_sends_list` shows them, a
-  move or delete of such a message is refused, and one without a Sent copy is
-  no longer deleted before it goes out.
-- `scheduled_sends_list` can return sends of an account and list the same
-  account as skipped, when it could not find out whether there are more.
-- A JMAP cancel that could not read the schedule first still returns the
-  message to Drafts.
-- `abandon_scheduled_send_claim` turns a stuck JMAP message without a Sent copy
-  into an ordinary draft, and returns an `AbandonedClaim` instead of a `bool`.
-  Offer it when a message refuses every change and its send is no longer
-  listed. Warn that the message may already have gone out.
-- `SendRequest::message_id` is kept on a JMAP send without a Sent copy. A
-  scheduled one got another id.
-- Repeating a JMAP `draft_send` with an origination date no longer sends the
-  message twice when the server has dropped its record of the first send. If a
-  cancelled send of the draft is listed and nothing says whether it stopped the
-  message, `draft_send` and `draft_update` refuse with `Unsupported`.
-- A JMAP `draft_send` no longer deletes an unsent draft and reports it sent when
-  a sent message copied from another account or server is linked to the same
-  draft id. For a message bifrost 0.2 sent that cannot be told from such a copy,
-  `draft_send` and `draft_update` refuse with `Unsupported`.
-- Taking back a held JMAP message or abandoning a withdrawal in Sent with
-  `abandon_scheduled_send_claim` retires the original draft when the client
-  can verify the draft and the server's acceptance. Another device could
-  otherwise send that draft again.
-- Repeating a JMAP `draft_send` reports what the first send was. It could report
-  a scheduled message as sent, or the reverse.
-- `reschedule_send` leaves a JMAP schedule as it was when another send of the
-  same message stands in the way. It could cancel the schedule.
-- Cancelling an immediate JMAP send whose move to Sent failed returns an editable
-  draft. The message was stuck in Drafts.
-
-### bifrost-graph and bifrost-types
-
-- `cancel_scheduled_send` puts the message back in Drafts and reports
-  `Withdrawn` when Exchange deleted it well before it was due.
-- `reschedule_send` works on messages Exchange already holds. It returns a new
-  handle, and the old one stops working.
-- `scheduled_sends_list` lists the queued sends of your own and each
-  configured shared mailbox.
-- `CancelSendReceipt::WithdrawalUnconfirmed` now carries a `DraftRestoration`.
-
-### bifrost-graph
-
-- Saving a contact nobody edited writes nothing, and moving one with unchanged
-  fields only moves it. An unchanged save with an `expected_version` is a
-  `ConcurrencyConflict` when the server's version differs.
-- A contact's department shows in `units`, also in public folders.
-- An empty job, note or address no longer shows. An empty company, department or
-  title sent back clears that field.
-- Editing or moving a contact fails with `Protocol(MissingField)` before the
-  write when Graph states a malformed ETag for it. It could overwrite a newer
-  version.
-
 ### bifrost-types and every calendar provider
 
 - `EventCreate::end` and `EventPatch::end` take an `EventEnd`: `At(time)` for a
@@ -287,20 +83,71 @@ the company.
   changing which one it is.
 - An event can be given a new length without sending its start.
 
-### bifrost-sync, bifrost-net and bifrost-types
+### bifrost-types and every contact provider
 
-- `SyncEngineBuilder::build` returns `Error::InvalidConfig` for a zero
-  `MultiplexerConfig::changes_capacity`, or for one or a permit pool above
-  Tokio's semaphore limit. These panicked before, some only at attach. A huge
-  accepted `changes_capacity` works too: the observer ring stops at 1,048,576
-  events. Large mutation shares now round up correctly even when multiplying the
-  numerator by the account budget would overflow.
+- `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
+  gain `id`. To edit a contact, keep the `id` of each row you read, and use
+  `None` for a row you add. A row without one is a new entry, so a cached
+  contact needs its ids stored (`ContactEntryId::as_str`) or a fresh read
+  before you edit a list.
+- Editing a contact's emails, phones, addresses or organizations keeps what the
+  shared contact doesn't show: other labels and ranks, address parts, the dates
+  of a Google job, and labels set in Apple's clients, which could also move to
+  another entry. Unchanged lists are left alone.
+- `ContactEntryId::is_read_only` marks what the contact can't change, such as a
+  row from a linked Google profile or a derived vCard line. Lock it in your
+  form. Removing such a row has no effect, and clearing such a note fails.
+- `ContactOrganization::name` is now `company`, with the departments in `units`.
+  A semicolon is plain text in both. Google and Graph store one department and
+  refuse more before sending anything, naming `ContactSlot::Department`.
+- `ContactCard::notes` and `ContactCreate::notes` hold a `ContactNote`: use
+  `ContactNote::new(text)` for a new one. `ContactPatch::notes` takes a
+  `ContactNoteEdit`: `Set(note)` with the id you read, or `Clear(id)`. A `Set`
+  with an id and an empty text clears the note too. Repeating a clear never
+  removes another note.
+- Google and Graph have one note per contact. A note sent back as read is left
+  alone, even if someone else rewrote it since, and clearing one that was
+  rewritten is a `ConcurrencyConflict`. A changed note replaces what is there:
+  send `expected_version` to notice.
+- Read a Google or Graph contact again after saving or moving it. A note or
+  Graph organization changed back under its old id counts as unchanged.
+- Read a CardDAV contact again after moving it. Its entry ids change with the
+  address book.
+- Changing or emptying the parts of an address drops a `formatted` text sent
+  back unchanged, which described the old one.
+- Correcting one part of a contact's name changes only that part on Google, JMAP
+  and CardDAV. Middle names, titles and suffixes are no longer repeated on
+  Google or lost on JMAP. Any other new name, or one where the edited part is
+  not certain, is stored undivided: on Google in the first name, for new
+  contacts too.
+- Sending a contact's unchanged name back leaves it alone. On Google, JMAP and
+  CardDAV a name of only spaces counts as no name.
+- `bifrost_types::contact::entries` and `bifrost_types::contact::name` hold the
+  rules, for your own provider.
+
+### bifrost-net and bifrost-net-core
+
+- An HTTPS proxy that ends TLS during CONNECT, for instance because it wants a
+  client certificate, is reported as `TunnelError::ProxyTls`. It was a plain I/O
+  error. This applies to `AccountNet::connect_tunnel` and JMAP push.
+- A tunnel or JMAP push connection that the system gave up on is a timeout over
+  TLS too. It was an aborted connection.
+- Ask `TlsError::of` and `tls::is_timeout` what went wrong on a TLS stream of
+  your own.
+
+### bifrost-sync and bifrost-types
+
+- `SyncEngineBuilder::build` returns `Error::InvalidConfig` for a
+  `MultiplexerConfig::changes_capacity` of zero, and for a capacity or permit
+  pool above Tokio's semaphore limit. These panicked, some only at attach. A
+  huge capacity below the limit works too.
 - If you construct `BudgetGate` directly and assign zero permits to an
   account pool, `Scheduler::admit` returns `Error::InvalidConfig` for that
   pool instead of waiting forever.
 - `SyncEngine::clock_health` says whether JMAP, Google, Graph, CalDAV and
   CardDAV servers agree with this computer's clock. The change stream warns
-  once when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.
+  once when they don't. `WarningKind::ClockSkew` now has a `source` and an
+  `offset`.
 - Set `EngineConfig::clock.skew_warn` instead of
   `BackfillConfig::clock_skew_warn`. The default is still 5 minutes.
 - Implement `Account::server_clocks` in your own provider to take part. Over
@@ -313,135 +160,142 @@ the company.
   again. To redo it, call `CheckpointStore::invalidate_scope` with
   `PurgeLane::Backfill` while the account is detached.
 
-### bifrost-sasl
+### bifrost-jmap
 
-- PLAIN rejects an empty authentication identity or password locally. SCRAM
-  rejects a username that is empty after SASLprep. Both return `InvalidCredential`.
-- OAUTHBEARER omits the optional authorization identity when you pass an empty
-  string, so the server uses the identity associated with the token.
+#### Features
 
-### bifrost-smtp
+- The `Account` API is exported under default features. Naming
+  `features = ["sync"]` still works and is no longer needed.
+- The `contacts` and `calendars` features each enable `sync`. With default
+  features off, name one of them to add it to mail, or `sync` for mail only.
 
-- With `serde`, an `Address` object with `user` and `domain` fields now
-  loads from an owned JSON value or a reader.
-- Ask `Error::phase` which step of the session failed, to tell a refused
-  login from a refused message whatever code the server used.
+#### Accounts
+
+- Shared mailbox owner lookups use the directory each share names.
+  Answers for another principal can no longer supply the owner address
+  or add aliases to your own sending addresses.
+
+#### Sending
+
+- `draft_send` honours `save_to_sent = Some(false)`. The draft leaves
+  Drafts once it was sent, and stays in any other mailbox it is filed in. The
+  receipt reports `SentCopy::NotRequested`. An account with no Drafts
+  mailbox refuses the decline before sending.
+- Cancelling an immediate send that declined its Sent copy returns the
+  message to Drafts. It was deleted as soon as the server accepted it, even
+  while the server could still stop it. Until the server reports it sent, the
+  message stays in Drafts and the receipt says `Held`. bifrost-sync removes it
+  soon after it was sent. Without the engine, call the new
+  `Account::settle_sends` after a send and from time to time.
+- `StagingAction` gains `RemoveFromDrafts` and loses `Destroy`, which nothing
+  reports any more. `StagingOutcome` gains `NotAttempted`, `Deferred` and
+  `Held`. Leave a `Deferred` message in place until the draft in
+  `source_draft` no longer exists.
+- Read `SendReceipt::source_draft` instead of `draft_discard` for a draft
+  that could not be removed after a send. It is a message id. Take the message
+  out of Drafts, and don't pass it to `draft_discard`.
+- A `draft_send` with an origination date no longer deletes a draft that
+  is also filed outside Drafts. It keeps the draft's flags and labels on the
+  sent message, unless the server refuses them there.
+- Repeating a `draft_send` with an origination date no longer sends the
+  message twice when the server has dropped its record of the first send. If a
+  cancelled send of the draft is listed and nothing says whether it stopped the
+  message, `draft_send` and `draft_update` refuse with `Unsupported`.
+- A `draft_send` no longer deletes an unsent draft and reports it sent when
+  a sent message copied from another account or server is linked to the same
+  draft id. For a message bifrost 0.2 sent that cannot be told from such a copy,
+  `draft_send` and `draft_update` refuse with `Unsupported`.
+- Repeating a `draft_send` reports what the first send was. It could report
+  a scheduled message as sent, or the reverse.
+- A draft send no longer retries an import conflict when the server also
+  acknowledged the submission. A conflicting answer reports the accepted
+  submission and leaves the draft alone.
+- `SendRequest::message_id` is kept on a scheduled send without a Sent copy. It
+  got another id.
+
+#### Scheduled sends
+
+- Cancelling a scheduled send returns one draft, not two, when the draft it
+  was sent from could not be removed at the time. A cancel that cannot remove it
+  either reports `Unconfirmed`, and `settle_sends` finishes later.
+- A draft returned by a cancel can be scheduled and cancelled again without
+  getting stuck in Drafts.
+- A cancel that could not read the schedule first still returns the
+  message to Drafts.
+- Cancelling an immediate send whose move to Sent failed returns an editable
+  draft. The message was stuck in Drafts.
+- A scheduled message without a Sent copy that is cancelled in another
+  mail client comes back as a draft with the next `settle_sends`. It was stuck
+  in Drafts.
+- `reschedule_send` leaves a schedule as it was when the server will not
+  let the message be marked for it, or when another send of the same message
+  stands in the way. It could cancel the send and leave the message stuck.
+- `reschedule_send` no longer panics when the connection drops after the
+  old schedule was cancelled. The message goes back to Drafts.
+- `abandon_scheduled_send_claim` turns a stuck message without a Sent copy
+  into an ordinary draft, and returns an `AbandonedClaim` instead of a `bool`.
+  Offer it when a message refuses every change and its send is no longer
+  listed. Warn that the message may already have gone out. Where it can, it also
+  removes the draft the message was sent from, so that another device does not
+  send that one.
+- Scheduled sends work on Stalwart servers that count a waiting message as sent
+  in their lists (0.14.0 and 0.15.5 do). `scheduled_sends_list` shows them, a
+  move or delete of such a message is refused, and one without a Sent copy is
+  no longer deleted before it goes out.
+- `scheduled_sends_list` can return sends of an account and list the same
+  account as skipped, when it could not find out whether there are more.
+
+#### Contacts
+
+- A contact whose card states its name only in parts shows that name.
+- A contact with a district, a separator or an unknown part in an address no
+  longer fails to read, nor the whole list or search page with it. A part
+  without a field of its own shows in the street.
+- A house number and a street name show as one line of an address's `street`,
+  where the card says in which order they go. A second city, region, postcode
+  or country shows beside the first.
+- Emptying an address removes it. A new one with nothing in it is refused with
+  the new `FieldConstraint::Empty`. A stored one that has no text, such as
+  coordinates alone, no longer shows, and an edit leaves it.
+- A job title without a company shows as an organization with an empty
+  `company`, and is stored without one. A second job title at a company shows as
+  an organization of its own. An organization with only units shows those.
+- A role, such as leading a project, no longer shows as the job title, and
+  editing the job title no longer overwrites it.
+- Editing a contact keeps roles, extra notes and media, including photos
+  stored as blobs. Clearing a note or photo URL removes only the one shown.
+- Contact edits skip unchanged fields. Except for a move alone, they read
+  the card first and fail with `ConcurrencyConflict` if contacts change
+  before the write. Read the contact again and retry.
+
+#### Calendars
+
+- Creating a repeating event, or making an event repeat, works on calendar
+  servers that only know the older `recurrenceRules` property, such as
+  Cyrus 3.8. A server that knows neither form refuses with `Unsupported`.
+- Replacing or clearing a recurrence no longer fails on servers that do not
+  know `excludedDates`.
+- Guests and organizers show on calendar servers that keep them in the older
+  `sendTo` and `replyTo` properties, such as Cyrus 3.8 and 3.12. Inviting guests
+  and answering invitations work there too.
+- On another user's calendar, answering an invitation answers for that user
+  instead of for the signed-in one. When the server does not show which address
+  is theirs, the answer is refused with `Unsupported`, and a meeting created
+  there with an organizer sends no invitations.
+- Adding an attendee who is already on an event with details that cannot be
+  shown is refused with `Unsupported`.
+- Sending an event's unchanged times back in another spelling, such as `Z` or
+  without the zone name, no longer changes its length or its zone. To move an
+  event to UTC, name `Etc/UTC`. A rule and dates sent with a start that equals
+  the stored one and names no zone are read in the event's zone.
+- Sending unchanged times back with a personal change to a received invitation
+  is no longer refused.
+- An empty time zone name counts as no zone. Saving a guest list unchanged
+  keeps a null guest name and avoids an unintended meeting update.
 
 ### bifrost-imap
 
-- Moving a conversation to its current folder leaves it in place. IMAP could
-  delete the originals when the server supplied the conversation ID.
-- A conversation move removes only messages it copied. On Gmail, IMAP
-  matches messages across labels so a scheduled reply stays in Inbox even
-  if its hold expires after IMAP skips the copy.
-- A flag edit that adds `\Deleted` checks for scheduled sends just as deletion
-  does. Other messages in the batch still proceed.
-- Invalid IMAP keywords fail before either half of a flag patch runs. Adding or
-  removing `\Recent`, or naming `\*`, fails instead of being dropped from the
-  request. A `FlagOp::Set` may still carry the `\Recent` you read.
-- An IMAP `draft_send` keeps the draft's flags and labels on the Sent copy,
-  unless the server refuses them there.
-- `draft_send` and `draft_discard` refuse a message that a JMAP account on the
-  same mailbox holds for a scheduled send. Sending one made it go out twice.
-- Changing flags no longer removes the `$bifrost-` keywords that mark such a
-  message. A flag write that names one is refused, and `Message::flags` and
-  `FlagsOnly` leave them out.
-- Replacing a message's flags reads them first. If another client changes them
-  in between, a server with CONDSTORE refuses the write as a
-  `ConcurrencyConflict`. Without CONDSTORE the change goes out as an add and a
-  remove, so two clients replacing flags at once can leave a mixture. A message
-  the read finds gone reports `Skipped`.
-- Moving, copying or deleting a message that a JMAP account on the same mailbox
-  holds for a scheduled send, or is changing the schedule of, is refused with
-  `Unsupported`. A deleted one still went out. Cancel the send over JMAP
-  instead. `move_thread` and `delete_thread` leave such a message where it is,
-  finish the rest of the conversation and return the refusal.
-- Every move, copy and delete reads the messages' flags first. A message that is
-  already gone reports `Skipped` instead of `Applied`.
-- When a folder cannot be opened and a bulk change stops, the messages it had
-  not reached are reported as `StoppedBeforeDispatch`, or with the same error
-  when a retry can pass, as after a failed token refresh. They got no answer.
-- When a server refuses a guarded flag change for some messages only, the ones
-  it changed are reported as changed. They were reported as failed.
-- A flag patch that adds and removes the same flag under two names, such as
-  `$seen` and `\Seen`, is refused.
-
-### bifrost-google, bifrost-jmap and bifrost-types
-
-- Correcting one part of a contact's name changes only that part. Middle
-  names, titles and suffixes are no longer repeated on Google or lost on JMAP.
-  Any other new name, or one where the edited part is not certain, is stored
-  undivided: on Google in the first name, for new contacts too.
-- Sending a contact's unchanged name back leaves it alone.
-- A name of only spaces counts as no name.
-- `bifrost_types::contact::name` is the rule itself, for your own provider.
-
-### bifrost-types and every contact provider
-
-- `ContactOrganization::name` is now `company`, with the departments in `units`.
-  A semicolon is plain text in both. Google and Graph store one department and
-  refuse more before sending anything, naming `ContactSlot::Department`.
-- `ContactCard::notes` and `ContactCreate::notes` hold a `ContactNote`: use
-  `ContactNote::new(text)` for a new one. `ContactPatch::notes` takes a
-  `ContactNoteEdit`: `Set(note)` with the id you read, or `Clear(id)`. A `Set`
-  with an id and an empty text clears the note too. Repeating a clear never
-  removes another note. Lock the field when `id.is_read_only()`.
-- Google and Graph have one note per contact. A note sent back as read is left
-  alone, even if someone else rewrote it since, and clearing one that was
-  rewritten is a `ConcurrencyConflict`. A changed note replaces what is there:
-  send `expected_version` to notice.
-- Graph organizations have an `id` now. Keep it on the row you send back, so a
-  department someone else added meanwhile stays.
-- Read a Google or Graph contact again after saving or moving it. A note or
-  Graph organization changed back under its old id counts as unchanged.
-- Read a CardDAV contact again after moving it. Its entry ids change with the
-  address book.
-- `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
-  gain `id`. To edit a contact, keep the `id` of each row you read, and use
-  `None` for a row you add. A row without one is a new entry, so a cached
-  contact needs its ids stored (`ContactEntryId::as_str`) or a fresh read
-  before you edit a list.
-- Editing a contact's emails, phones, addresses or Google organizations keeps
-  what the shared contact doesn't show: other labels and ranks, address parts,
-  the dates of a Google job, and labels set in Apple's clients, which could
-  also move to another entry. Unchanged lists are left alone.
-- Changing part of an address drops a `formatted` text sent back unchanged,
-  which described the old one.
-- `ContactEntryId::is_read_only` marks a row from a linked Google profile or a
-  derived vCard line. Removing it has no effect, so lock it in your form.
-  Google profile entries are no longer copied into the contact.
-- A new JMAP address with nothing in it is refused with the new
-  `FieldConstraint::Empty`. One with an `id` is removed.
-- `bifrost_types::contact::entries` holds the rules, for your own provider.
-- An address whose parts were all emptied no longer keeps the `formatted` text
-  it was read with.
-
-### bifrost-google
-
-- A contact shows the name you saved for it, not one from the person's Google
-  profile, in whatever order Google sends them.
-- A contact's `notes` is the note you saved, not text from the person's Google
-  profile. An unchanged note is left alone, and correcting a word in a formatted
-  (HTML) note keeps the formatting.
-- A job title without a company shows as an organization with an empty
-  `company`. An organization sent with nothing in it is removed.
-- Repeating a contact update, such as after a failed photo, writes a list that is
-  already stored no second time.
-- A PO box and an extended address, such as a suite, show as lines of an
-  address's `street` before the street itself, and an edit keeps each in its
-  place. An address sent with nothing in it is removed.
-- Read Google contacts again before editing them. A note, job or address read
-  by an earlier version can hold a profile's text or miss these lines, and
-  sending it back stores that.
-- An error about one event names that event as its scope instead of the whole
-  calendar.
-- Gmail now lists attachments delivered in the message itself and keeps
-  them when you edit a draft. A save stops if the draft read is incomplete.
-- A Gmail answer about another message or thread than the one asked for fails
-  with `Protocol(ContractViolation)`. Its content could show under the wrong
-  message.
-
-### bifrost-imap and bifrost-types
+#### Folders
 
 - Set `ImapAccountConfig::folder_roles` to disable guesses per role or
   assign exact personal folder names in priority order. The same policy
@@ -449,6 +303,170 @@ the company.
   built-in name matching.
 - Read the full decoded LIST name and the server's SPECIAL-USE declaration
   from `Container::imap`, independently of the effective role.
+- An account with very many shared folders gets the user's rights on them. The
+  question could time out for all of them at once.
+
+#### Sending
+
+- `draft_send` keeps the draft's flags and labels on the Sent copy, unless the
+  server refuses them there.
+- `draft_send` and `draft_discard` refuse a message that a JMAP account on the
+  same mailbox holds for a scheduled send. Sending one made it go out twice.
+
+#### Moving and deleting
+
+- Moving a conversation to its current folder leaves it in place. IMAP could
+  delete the originals when the server supplied the conversation ID.
+- `move_thread` refuses a source folder that a conversation found by search is
+  not in before it copies anything. It left copies in the target folder.
+- Moving, copying or deleting a message that a JMAP account on the same mailbox
+  holds for a scheduled send, or is changing the schedule of, is refused with
+  `Unsupported`, and so is adding `\Deleted` to it. A deleted one still went
+  out. Cancel the send over JMAP instead. `move_thread` and `delete_thread`
+  leave such a message where it is, finish the rest of the conversation and
+  return the refusal.
+- Every move, copy and delete reads the messages' flags first. A message that is
+  already gone reports `Skipped` instead of `Applied`.
+- When a folder cannot be opened and a bulk change stops, the messages it had
+  not reached are reported as `StoppedBeforeDispatch`, or with the same error
+  when a retry can pass, as after a failed token refresh. They got no answer.
+
+#### Flags
+
+- Changing flags no longer removes the `$bifrost-` keywords that mark a message
+  held for a scheduled send. A flag write that names one is refused, and
+  `Message::flags` and `FlagsOnly` leave them out.
+- Replacing a message's flags reads them first. If another client changes them
+  in between, a server with CONDSTORE refuses the write as a
+  `ConcurrencyConflict`. Without CONDSTORE the change goes out as an add and a
+  remove, so two clients replacing flags at once can leave a mixture. A message
+  the read finds gone reports `Skipped`.
+- Invalid IMAP keywords fail before either half of a flag patch runs. Adding or
+  removing `\Recent`, or naming `\*`, fails instead of being dropped from the
+  request. A `FlagOp::Set` may still carry the `\Recent` you read.
+- A flag patch that adds and removes the same flag under two names, such as
+  `$seen` and `\Seen`, is refused.
+- When a server refuses a guarded flag change for some messages only, the ones
+  it changed are reported as changed. They were reported as failed.
+
+### bifrost-google
+
+- Gmail now lists attachments delivered in the message itself and keeps
+  them when you edit a draft. A save stops if the draft read is incomplete.
+- A Gmail answer about another message or thread than the one asked for fails
+  with `Protocol(ContractViolation)`. Its content could show under the wrong
+  message.
+- A contact shows the name you saved for it, not one from the person's Google
+  profile, in whatever order Google sends them.
+- A contact's `notes` is the note you saved, not text from the person's Google
+  profile. An unchanged note is left alone, and correcting a word in a formatted
+  (HTML) note keeps the formatting.
+- Editing a contact no longer copies entries of the person's Google profile into
+  it.
+- A job title without a company shows as an organization with an empty
+  `company`. An organization sent with nothing in it is removed.
+- A PO box and an extended address, such as a suite, show as lines of an
+  address's `street` before the street itself, and an edit keeps each in its
+  place. An address sent with nothing in it is removed.
+- An error about one event names that event as its scope instead of the whole
+  calendar.
+
+### bifrost-graph
+
+- `cancel_scheduled_send` puts the message back in Drafts and reports
+  `Withdrawn` when Exchange deleted it well before it was due. Otherwise
+  `CancelSendReceipt::WithdrawalUnconfirmed` says what became of the draft.
+- `reschedule_send` works on messages Exchange already holds. It returns a new
+  handle, and the old one stops working.
+- `scheduled_sends_list` lists the queued sends of your own and each
+  configured shared mailbox.
+- Saving a contact nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save with an `expected_version` is a
+  `ConcurrencyConflict` when the server's version differs.
+- A contact's department shows in `units`, also in public folders. Keep the `id`
+  of the organization on the row you send back, so a department someone else
+  added meanwhile stays.
+- An empty job, note or address no longer shows. An empty company, department or
+  title sent back clears that field.
+- Editing or moving a contact fails with `Protocol(MissingField)` before the
+  write when Graph states a malformed ETag for it. It could overwrite a newer
+  version.
+- An answer about another contact than the one asked for fails with
+  `Protocol(ContractViolation)`. It could show under the wrong contact, or
+  supply the version for an edit or a delete.
+
+### bifrost-caldav
+
+- An invitation to one occurrence of a series can be answered under the id it is
+  listed with, where the server sends the reply. That id was always refused.
+- An RSVP by a user invited to one occurrence of a series no longer answers for
+  the entire series. Where the server does not send the reply itself, it is
+  refused with `Unsupported`.
+- Answering an invitation with the answer it already holds writes nothing to
+  the event. A reply the client sends itself is still sent.
+- Saving an event nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save in place with an `expected_version`
+  is a `ConcurrencyConflict` when the server's version differs, and
+  `Unsupported` when the server states no strong one.
+- An update keeps the stored line of every field sent back unchanged. A series
+  with edited occurrences can be saved with its schedule sent back unchanged,
+  where that was `Unsupported`.
+- A parameter without a value (`X-FOO;BAR:x`) no longer makes the whole event
+  unreadable. It reads as empty, and an update keeps the line as it was.
+- A `TZID` with an empty value reads as no time zone instead of an empty name.
+- A resource with multiple master events or a nested or unfinished VEVENT
+  fails to read. This prevents edits to the wrong meeting and keeps a
+  truncated cancellation from restoring a meeting.
+- `is_default` stays on the calendar that calls without a calendar go to, even
+  when the server changes the listing order. If that calendar is gone, no other
+  gets the flag.
+- An empty privilege set marks a calendar read-only. Privileges for other users
+  no longer affect the calendar's write flags.
+
+### bifrost-carddav
+
+- Saving a contact nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save in place with an `expected_version`
+  is a `ConcurrencyConflict` when the server's version differs, and
+  `Unsupported` when the server states no strong one.
+- Renaming a contact also updates the structured name other clients show and
+  sort by, and clearing the name clears it.
+- A contact whose display name is only spaces shows the name from its
+  structured name, as does one with an empty structured name after a filled
+  one.
+- Editing an organization or job title keeps the labels, languages and empty
+  company or department parts that other clients stored with it.
+- A job title stored ahead of its company shows as one organization, not as one
+  without a name and one without a title. Company and title are matched within
+  their vCard group, whatever stands between them.
+- Changing or clearing the note leaves the contact's other notes, so an earlier
+  one can show after a clear. A change is a `ConcurrencyConflict` when the note
+  was rewritten or removed since, or when another note would hide the new text.
+- An assistant's card inside an old vCard (`AGENT:`) no longer shows as the
+  contact's name, phones and emails, and editing the contact no longer deletes
+  it.
+- Old vCards that name an encoding without `ENCODING=` (`PHOTO;BASE64:`,
+  `NOTE;QUOTED-PRINTABLE:`) show their photo and text, and the encoding no
+  longer appears as a label.
+- Encoded line breaks in old vCards read as LF, not CRLF.
+- Editing a contact stored as vCard 2.1 writes the preference, photo, link and
+  text in 2.1 form, so older clients can read them.
+- Editing a card whose last note is a cut-off quoted-printable one no longer
+  loses the end of the card or the edit.
+- A photo link is read as `photo_url` even when the card marks it as binary.
+- A contact update with an empty photo is refused. Send `Some(None)` to remove
+  the photo.
+- The default address book flag follows the destination for new contacts
+  even when the server changes the listing order. If that book is gone, no other
+  gets the flag.
+- An empty privilege set marks an address book read-only. Privileges for
+  other users no longer affect the book's write flags.
+
+### bifrost-caldav and bifrost-carddav
+
+- When a saved cursor contains two URL spellings for one event or contact,
+  polling now reports one of the two ids deleted and keeps the other. It could
+  report the id it kept, or leave a copy that no later poll removed.
 
 ### bifrost-mime
 
@@ -468,6 +486,20 @@ the company.
   close reports `UnclosedMultipart`. `Truncated` means the input byte limit.
 - A quoted-printable message no longer loses the space before a wrapped line,
   which joined two words.
+
+### bifrost-smtp
+
+- Ask `Error::phase` which step of the session failed, to tell a refused
+  login from a refused message whatever code the server used.
+- With `serde`, an `Address` object with `user` and `domain` fields now
+  loads from an owned JSON value or a reader.
+
+### bifrost-sasl
+
+- PLAIN rejects an empty authentication identity or password locally. SCRAM
+  rejects a username that is empty after SASLprep. Both return `InvalidCredential`.
+- OAUTHBEARER omits the optional authorization identity when you pass an empty
+  string, so the server uses the identity associated with the token.
 
 ## 0.2.0
 
