@@ -166,6 +166,12 @@ multi-step partial-commit contract.
 ## Message hydration
 
 `thread_hydrate` calls `users.threads.get` and projects each message.
+The Gmail client checks the returned thread id and each message's thread id.
+It also checks the message id on every `users.messages.get` response.
+A mismatch fails with `Protocol(ContractViolation)`. This keeps unrelated
+MIME bytes and attachment handles out of the same message and leaves
+inventory repair pending for the requested id.
+
 `message_hydrate` picks the cheapest format for the `HydrationProjection`,
 maps label ids to `MembershipScope::Label` memberships and canonical flags, and
 surfaces attachment handles for `FullWithBlobs`.

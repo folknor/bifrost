@@ -309,16 +309,10 @@ async fn hydrate_chunk(
         let client = Arc::clone(client);
         let label_names = Arc::clone(label_names);
         async move {
-            let outcome = match client.get_message(&id, "metadata").await {
-                // Accepting another message would deliver that one and count
-                // this one as accounted for.
-                Ok(message) if message.id != id => Err(crate::Error::provider_response(
-                    crate::error::ProviderFault::ContractViolation,
-                    "gmail users.messages.get answered with another message",
-                )),
-                Ok(message) => Ok(inventory_entry_from_message_indexed(&message, &label_names)),
-                Err(error) => Err(error),
-            };
+            let outcome = client
+                .get_message(&id, "metadata")
+                .await
+                .map(|message| inventory_entry_from_message_indexed(&message, &label_names));
             (id, outcome)
         }
     }))
@@ -2348,6 +2342,68 @@ mod tests {
         assert_eq!(batch.items.len(), HYDRATE_BATCH_SIZE);
         // The producer is still open, so this batch cannot claim to be final.
         assert!(matches!(batch.page_boundary, PageBoundary::Page));
+    }
+
+    #[tokio::test]
+    async fn mismatched_gmail_reply_cannot_replace_a_thread() {
+        for reply in [
+            json!({"id": "other"}),
+            json!({"id": "wanted", "messages": [{"id": "m", "threadId": "other"}]}),
+        ] {
+            let client = scripted_client(vec![ok_json(reply)]);
+            assert!(client.get_thread("wanted", "full").await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mismatched_gmail_reply_prevents_joining_two_messages() {
+        let client = scripted_client(vec![
+            ok_json(json!({"id": "wanted", "threadId": "t", "raw": "aGk"})),
+            ok_json(json!({"id": "other", "threadId": "t", "raw": "aGk"})),
+        ]);
+        let result = hydrate_one(
+            &client,
+            &flags::label_name_index(&[]),
+            ObjectId("wanted".to_owned()),
+            Projection::FullWithBlobs,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(crate::Error::Local(
+                crate::error::GmailLocalError::ProviderResponse {
+                    fault: crate::error::ProviderFault::ContractViolation,
+                    ..
+                }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mismatched_gmail_reply_defers_repair() {
+        let client = scripted_client(vec![
+            ok_json(json!({ "labels": [] })),
+            ok_json(json!({"id": "other", "threadId": "t"})),
+        ]);
+        let request = bifrost_types::InventoryRepairRequest {
+            attempt: bifrost_types::RepairAttemptId(7),
+            key: bifrost_types::ObligationKey(b"gmail:message:wanted".to_vec()),
+            domain: bifrost_types::CoverageDomain::full(CursorScope::Account),
+            target: bifrost_types::InventoryRepairTarget::Object {
+                id: ObjectId("wanted".to_owned()),
+                repair: Vec::new(),
+            },
+        };
+        let mut events = repair_inventory(client, empty_cache(), Box::pin(stream::iter([request])));
+        assert!(matches!(
+            events.next().await,
+            Some(bifrost_types::InventoryRepairEvent::Outcome(
+                bifrost_types::InventoryRepairOutcome::Deferred {
+                    attempt: bifrost_types::RepairAttemptId(7),
+                    ..
+                }
+            ))
+        ));
     }
 
     #[tokio::test]

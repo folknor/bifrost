@@ -319,14 +319,10 @@ async fn complete_added_labels(
         stream::iter(reads).buffer_unordered(crate::transport::GMAIL_DATA_CONCURRENCY);
     while let Some((message, result)) = pending.next().await {
         let error = match result {
-            Ok(current) if current.id == message.id => {
+            Ok(current) => {
                 message.label_ids = Some(current.label_ids);
                 continue;
             }
-            Ok(_) => Error::provider_response(
-                ProviderFault::ContractViolation,
-                "gmail users.messages.get answered with another message",
-            ),
             Err(error) => error,
         };
         let error = account_error::into_account_error(

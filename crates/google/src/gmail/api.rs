@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use crate::Result;
+use crate::error::{Error, ProviderFault};
 pub(crate) use crate::transport::GmailApi;
 use crate::types::{
     CreateAnswer, GmailAttachmentData, GmailDraft, GmailFilter, GmailHistoryResponse, GmailLabel,
@@ -121,9 +122,22 @@ impl GmailApi {
     }
 
     pub(crate) async fn get_thread(&self, thread_id: &str, format: &str) -> Result<GmailThread> {
-        let thread_id = bifrost_net::url::encode_path_component(thread_id);
-        self.get(&format!("/threads/{thread_id}?format={format}"))
-            .await
+        let encoded = bifrost_net::url::encode_path_component(thread_id);
+        let thread: GmailThread = self
+            .get(&format!("/threads/{encoded}?format={format}"))
+            .await?;
+        if thread.id != thread_id
+            || thread
+                .messages
+                .iter()
+                .any(|message| message.thread_id != thread_id)
+        {
+            return Err(Error::provider_response(
+                ProviderFault::ContractViolation,
+                "gmail users.threads.get answered with another thread",
+            ));
+        }
+        Ok(thread)
     }
 
     pub(crate) async fn modify_thread(
@@ -154,9 +168,20 @@ impl GmailApi {
     }
 
     pub(crate) async fn get_message(&self, message_id: &str, format: &str) -> Result<GmailMessage> {
-        let message_id = bifrost_net::url::encode_path_component(message_id);
-        self.get(&format!("/messages/{message_id}?format={format}"))
-            .await
+        let encoded = bifrost_net::url::encode_path_component(message_id);
+        let message: GmailMessage = self
+            .get(&format!("/messages/{encoded}?format={format}"))
+            .await?;
+        // Every projection must describe the requested message. Otherwise
+        // hydration can join unrelated MIME bytes and attachment handles,
+        // and repair can discharge the wrong inventory obligation.
+        if message.id != message_id {
+            return Err(Error::provider_response(
+                ProviderFault::ContractViolation,
+                "gmail users.messages.get answered with another message",
+            ));
+        }
+        Ok(message)
     }
 
     pub(crate) async fn send_message(
