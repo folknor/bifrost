@@ -160,11 +160,127 @@ fn select_alternative_in_related_resource_cannot_supply_body() {
 #[test]
 fn select_alternative_marked_attachment_keeps_its_text_out_of_body() {
     let message = crate::parse_message(
-        b"Content-Type: multipart/alternative; boundary=a\r\n\
+        b"Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+          --m\r\nContent-Type: multipart/alternative; boundary=a\r\n\
           Content-Disposition: attachment\r\n\r\n\
-          --a\r\nContent-Type: text/plain\r\n\r\nfile\r\n--a--\r\n",
+          --a\r\nContent-Type: text/plain\r\n\r\nfile\r\n--a--\r\n--m--\r\n",
     );
     let selected = select_body(&message);
     assert!(selected.text.is_none());
     assert_eq!(selected.attachments.len(), 1);
+}
+
+/// A multipart whose children are already rendered.
+fn multipart(subtype: &str, headers: &str, children: &[&str]) -> String {
+    // Each level needs its own boundary.
+    let boundary = format!("b{}", children.concat().len());
+    let mut out =
+        format!("Content-Type: multipart/{subtype}; boundary={boundary}{headers}\r\n\r\n");
+    for child in children {
+        out.push_str(&format!("--{boundary}\r\n{child}\r\n"));
+    }
+    out.push_str(&format!("--{boundary}--\r\n"));
+    out
+}
+
+/// The text, the HTML and the bytes of each attachment.
+fn shown(message: &str) -> (Option<String>, Option<String>, Vec<String>) {
+    let selected = select_body(&crate::parse_message(message.as_bytes()));
+    let files = selected
+        .attachments
+        .iter()
+        .map(|file| String::from_utf8_lossy(file.data.as_deref().unwrap()).into_owned())
+        .collect();
+    (selected.text, selected.html, files)
+}
+
+fn body(text: &str, html: &str, files: &[&str]) -> (Option<String>, Option<String>, Vec<String>) {
+    (
+        Some(text.to_owned()),
+        Some(html.to_owned()),
+        files.iter().map(ToString::to_string).collect(),
+    )
+}
+
+const PLAIN: &str = "Content-Type: text/plain\r\n\r\nplain";
+const HTML: &str = "Content-Type: text/html\r\n\r\nhtml";
+const PDF: &str = "Content-Type: application/pdf\r\n\
+                   Content-Disposition: attachment; filename=a.pdf\r\n\r\npdf";
+
+#[test]
+fn a_disposition_or_a_name_on_the_container_never_blanks_the_message() {
+    for headers in [
+        "\r\nContent-Disposition: attachment",
+        "; name=\"mail.eml\"",
+        "\r\nContent-Disposition: inline; filename=mail",
+    ] {
+        let message = multipart("alternative", headers, &[PLAIN, HTML]);
+        assert_eq!(shown(&message), body("plain", "html", &[]), "{headers}");
+    }
+    let named = multipart("alternative", "; name=x", &[PLAIN, HTML]);
+    let message = multipart("mixed", "", &[&named, PDF]);
+    assert_eq!(shown(&message), body("plain", "html", &["pdf"]));
+}
+
+#[test]
+fn a_file_in_an_alternative_that_supplies_no_body_is_kept() {
+    let named = "Content-Type: application/pdf; name=a.pdf\r\n\r\npdf";
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let logo = "Content-Type: image/png; name=logo.png\r\nContent-ID: <logo>\r\n\r\nlogo";
+    for branch in [
+        PDF.to_owned(),
+        multipart("mixed", "", &[PDF]),
+        multipart("mixed", "", &[named]),
+    ] {
+        for order in [[PLAIN, HTML, &branch], [&branch, PLAIN, HTML]] {
+            let message = multipart("alternative", "", &order);
+            assert_eq!(
+                shown(&message),
+                body("plain", "html", &["pdf"]),
+                "{message}"
+            );
+        }
+    }
+    // A superseded version leaves the file beside it, not its own images.
+    let superseded = multipart("mixed", "", &[&multipart("related", "", &[old, logo]), PDF]);
+    let message = multipart("alternative", "", &[&superseded, PLAIN, HTML]);
+    assert_eq!(shown(&message), body("plain", "html", &["pdf"]));
+    let invite = "Content-Type: text/calendar; method=REQUEST; name=a.ics\r\n\r\ninvite";
+    let message = multipart("alternative", "", &[PLAIN, HTML, invite]);
+    assert_eq!(shown(&message), body("plain", "html", &[]));
+}
+
+/// A gateway's notice, itself an alternative, set before the original message.
+#[test]
+fn a_second_message_beside_the_first_becomes_an_attachment() {
+    let notice = multipart(
+        "alternative",
+        "",
+        &[
+            "Content-Type: text/plain\r\n\r\nnotice",
+            "Content-Type: text/html\r\n\r\n<p>notice",
+        ],
+    );
+    let rich = multipart("mixed", "", &[HTML, PDF]);
+    for (original, files) in [
+        (multipart("alternative", "", &[PLAIN, HTML]), &["html"][..]),
+        (
+            multipart("alternative", "", &[PLAIN, &rich]),
+            &["html", "pdf"],
+        ),
+        (multipart("alternative", "", &[PLAIN]), &["plain"]),
+    ] {
+        let message = multipart("mixed", "", &[&notice, &original]);
+        assert_eq!(shown(&message), body("notice", "<p>notice", files));
+    }
+}
+
+#[test]
+fn a_nested_alternative_leaves_no_images_of_a_superseded_version() {
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let image = "Content-Type: image/png\r\nContent-ID: <old>\r\n\r\nasset";
+    let related = multipart("related", "", &[old, image]);
+    let inner = multipart("alternative", "", &[PLAIN, &related]);
+    let message = multipart("alternative", "", &[&inner, HTML]);
+    assert_eq!(shown(&message), body("plain", "html", &[]));
 }

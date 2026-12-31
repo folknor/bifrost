@@ -71,14 +71,22 @@ their raw bytes where the encoding allows.
 ## Body selection
 
 `select_body` and `select_body_with` choose the last supported plain text
-and HTML representations in a `multipart/alternative`. A nested alternative
-contributes attachments only when it supplies a selected representation.
-This keeps images from discarded HTML out of the attachment list.
+and HTML representations in a `multipart/alternative`. A branch that supplies
+neither leaves only its files: parts with an `attachment` disposition, and
+named parts with no disposition and no Content-ID that aren't text. A user
+expects a document to be listed wherever a broken sender put it, and doesn't
+expect the images of an HTML version that isn't shown.
 
-The selector treats every leaf of an attached multipart as a file. The same
-rule applies to non-root resources in `multipart/related`. A reader expects
-the preview to show the message itself, even when an attached document
-contains text.
+An alternative after another body in a `multipart/mixed` is a second message,
+not a better version of the first. A mail gateway that puts its notice before
+the original builds this. The HTML of the second alternative becomes an
+attachment, or its text if it has no HTML, like a second plain body does.
+
+The selector treats every leaf of a multipart with an `attachment` disposition
+as a file. The same rule applies to non-root resources in `multipart/related`.
+A reader expects the preview to show the message itself, even when an attached
+document contains text. A disposition on the root multipart, or a `name` on any
+multipart, hides nothing, since it would leave the user a blank message.
 
 ## Address parsing
 

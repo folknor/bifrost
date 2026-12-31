@@ -40,12 +40,29 @@ impl Default for SelectOptions {
 }
 
 // Decide which alternatives contribute before decoding text or copying files.
-// A discarded branch must leave no attachments or text decoding defects.
+// A discarded branch must leave no inline resources or text decoding defects.
 #[derive(Default)]
 struct Selection<'a> {
     text: Option<&'a MimePart>,
     html: Option<&'a MimePart>,
+    /// The formats a later sibling of an enclosing alternative supplies.
+    outside: Formats,
     attachments: Vec<&'a MimePart>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Formats {
+    text: bool,
+    html: bool,
+}
+
+impl Selection<'_> {
+    fn taken(&self) -> Formats {
+        Formats {
+            text: self.outside.text || self.text.is_some(),
+            html: self.outside.html || self.html.is_some(),
+        }
+    }
 }
 
 pub fn select_body(message: &ParsedMessage) -> DecodedBody {
@@ -55,7 +72,14 @@ pub fn select_body(message: &ParsedMessage) -> DecodedBody {
 pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> DecodedBody {
     let mut selection = Selection::default();
     let truncated = message.defects.iter().any(is_truncation);
-    walk(&message.root, &mut selection, false);
+    // The disposition of a root multipart describes the message itself. Hiding
+    // the whole text of a mail behind it would show the user a blank one.
+    let root = &message.root;
+    walk(
+        root,
+        &mut selection,
+        !root.is_multipart() && root.is_attachment(),
+    );
     let mut limits = options.limits;
     if let Some(max) = options.max_body_bytes {
         limits.max_text_bytes = limits.max_text_bytes.min(max);
@@ -95,11 +119,41 @@ fn is_truncation(defect: &Defect) -> bool {
     )
 }
 
+/// Whether the sender attached this part instead of writing it as the message.
+/// A name alone does not attach a multipart, since a sender can put a `name` on
+/// the container that holds the message.
+fn attached(part: &MimePart) -> bool {
+    if part.is_multipart() {
+        part.disposition == "attachment"
+    } else {
+        part.is_attachment()
+    }
+}
+
+/// The files of a branch that supplies no body. An Outlook user expects a
+/// document somebody attached to be there, wherever a broken sender put it, and
+/// does not expect the images of a version of the message they never see.
+fn keep_files<'a>(part: &'a MimePart, attached: bool, attachments: &mut Vec<&'a MimePart>) {
+    let attached = attached || part.disposition == "attachment";
+    if let PartBody::Multipart(children) = &part.body {
+        for child in children {
+            keep_files(child, attached, attachments);
+        }
+    } else if attached
+        || (part.disposition.is_empty()
+            && part.filename.is_some()
+            && part.content_id.is_none()
+            // A named text/calendar is one more version of the message.
+            && part.content_type.ty != "text")
+    {
+        attachments.push(part);
+    }
+}
+
 fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment: bool) {
-    // A preview must never come from an attached document or a related
-    // resource, even when it contains its own multipart/alternative.
-    let force_attachment = force_attachment || part.is_attachment();
     match &part.body {
+        // A preview must never come from an attached document or a related
+        // resource, even when it contains its own multipart/alternative.
         // RFC 1847 section 2.2 gives multipart/encrypted a control part
         // and ciphertext. Neither can supply a preview.
         PartBody::Multipart(children)
@@ -111,20 +165,44 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
         }
         PartBody::Multipart(children) if part.content_type.subtype == "alternative" => {
             // RFC 2046 section 5.1.4 prefers the last supported representation.
-            // Keep a branch's inline resources only if it supplies a body.
+            // Choose without regard to what stands before this alternative in a
+            // multipart/mixed: that is other content, not a better version.
+            // What an enclosing alternative chose does count, or its superseded
+            // HTML would leave its images here.
+            let mut chosen = Selection {
+                outside: selection.outside,
+                ..Selection::default()
+            };
             for child in children.iter().rev() {
-                if selection.text.is_some() && selection.html.is_some() {
-                    break;
+                let mut branch = Selection {
+                    outside: chosen.taken(),
+                    ..Selection::default()
+                };
+                walk(child, &mut branch, attached(child));
+                if branch.text.is_none() && branch.html.is_none() {
+                    keep_files(child, false, &mut chosen.attachments);
+                    continue;
                 }
-                // Nested alternatives must see the formats already chosen
-                // outside them, or they can keep a superseded HTML image.
-                let before = (selection.text.is_some(), selection.html.is_some());
-                let files = selection.attachments.len();
-                walk(child, selection, false);
-                if before == (selection.text.is_some(), selection.html.is_some()) {
-                    selection.attachments.truncate(files);
-                }
+                chosen.text = chosen.text.or(branch.text);
+                chosen.html = chosen.html.or(branch.html);
+                chosen.attachments.append(&mut branch.attachments);
             }
+            // Of a second message beside the first, such as the original below
+            // a gateway's notice, the richest version becomes an attachment, as
+            // a second plain body does.
+            let left = if selection.html.is_none() {
+                selection.html = chosen.html;
+                None
+            } else {
+                chosen.html
+            };
+            if selection.text.is_none() {
+                selection.text = chosen.text;
+            } else if chosen.html.is_none() {
+                selection.attachments.extend(chosen.text);
+            }
+            selection.attachments.extend(left);
+            selection.attachments.append(&mut chosen.attachments);
         }
         PartBody::Multipart(children) if part.content_type.subtype == "related" => {
             let start = part
@@ -139,7 +217,7 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
                 })
                 .unwrap_or(0);
             if let Some(child) = children.get(root) {
-                walk(child, selection, false);
+                walk(child, selection, attached(child));
             }
             for (index, child) in children.iter().enumerate() {
                 if index != root {
@@ -149,7 +227,7 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
         }
         PartBody::Multipart(children) if part.content_type.subtype == "signed" => {
             if let Some((first, rest)) = children.split_first() {
-                walk(first, selection, false);
+                walk(first, selection, attached(first));
                 for child in rest {
                     walk(child, selection, true);
                 }
@@ -157,19 +235,19 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
         }
         PartBody::Multipart(children) => {
             for child in children {
-                walk(child, selection, false);
+                walk(child, selection, attached(child));
             }
         }
         PartBody::Leaf(_)
             if !force_attachment
-                && selection.text.is_none()
+                && !selection.taken().text
                 && part.content_type.essence() == "text/plain" =>
         {
             selection.text = Some(part);
         }
         PartBody::Leaf(_)
             if !force_attachment
-                && selection.html.is_none()
+                && !selection.taken().html
                 && part.content_type.essence() == "text/html" =>
         {
             selection.html = Some(part);
