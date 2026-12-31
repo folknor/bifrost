@@ -1670,21 +1670,14 @@ mod tests {
         );
     }
 
-    /// A recurrence-instance `EventId` is refused before anything is sent by the
-    /// two doors that act on the whole resource.
-    ///
-    /// `events_from_ical` mints `"{uri}#{recurrence_id}"` for override VEVENTs,
-    /// and a URL fragment never goes on the wire - so unguarded, every one of
-    /// these ids addressed the master resource. `event_delete` was the severe
-    /// case: deleting one occurrence DELETEd the whole `.ics` and destroyed the
-    /// entire series. (`event_get` and `event_update` resolve the qualified id
-    /// instead; see `a_listed_override_id_reads_and_updates_the_vevent_it_named`.)
+    /// DELETE removes the entire resource. A listed override id must never
+    /// delete the series.
     ///
     /// The script is deliberately EMPTY. Any request at all starves it and
     /// panics, so this fails loudly if a guard is removed rather than quietly
     /// asserting on an error some other layer produced.
     #[tokio::test]
-    async fn recurrence_instance_ids_are_refused_before_reaching_the_wire() {
+    async fn recurrence_instance_delete_is_refused_before_reaching_the_wire() {
         use bifrost_types::account::Account as _;
 
         let script = dav_script_empty();
@@ -1699,13 +1692,9 @@ mod tests {
         );
 
         account
-            .event_delete(instance.clone())
+            .event_delete(instance)
             .await
             .expect_err("deleting one occurrence must not delete the series");
-        account
-            .event_rsvp(instance, bifrost_types::RsvpStatus::Accepted)
-            .await
-            .expect_err("answering for one occurrence must not answer for the series");
 
         assert!(
             transcripts(&script).is_empty(),

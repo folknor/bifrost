@@ -240,8 +240,14 @@ body that is replaced.
 
 `event_rsvp` answers for a series or a standalone meeting, or for the one
 occurrence a user was invited to. That one is stored as a lone override, the
-event of the bare URL. A server that schedules answers for that occurrence. For
-explicit delivery the client returns `Unsupported` before the POST, because
+event of the bare URL. The listing and `event_get` give that override a
+qualified id. Either id works when the server sends the reply. The client
+checks the key on GET and refuses a qualified id with `Unsupported` if the
+resource also contains other events. A user answering one invitation expects
+only that occurrence to change.
+
+For explicit delivery of an occurrence reply the client returns
+`Unsupported` before the POST, because
 its reply carries no `RECURRENCE-ID` and would answer for the entire series.
 
 `event_rsvp` selects the one invited attendee whose address matches the

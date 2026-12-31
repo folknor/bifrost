@@ -1870,6 +1870,12 @@ pub(crate) enum ScheduleAgent {
 /// answer an invitation should see a refusal if we cannot send the reply.
 pub(crate) fn rsvp_agent(current: &CalendarEvent) -> Option<ScheduleAgent> {
     let blocks = parse_vevents(current.raw_ical.as_deref()?).ok()?;
+    // A user invited to one occurrence expects to answer only that one.
+    // Accept its listed id wherever the bare URL would select the same
+    // override. A series with other VEVENTs needs a series-level answer.
+    if current.recurrence.recurrence_id.is_some() && blocks.len() != 1 {
+        return None;
+    }
     let mut agent = None;
     for organizer in blocks
         .iter()

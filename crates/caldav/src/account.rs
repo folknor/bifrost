@@ -1040,7 +1040,6 @@ impl Account for CalDavAccount {
         let rsvp_addresses = self.rsvp_addresses.clone();
         let schedule_outbox_url = self.schedule_outbox_url.clone();
         Box::pin(async move {
-            reject_recurrence_instance_id(&event, AccountOperation::EventRsvp)?;
             // Use the capability predicate here too: a present but blank value
             // cannot identify an attendee or a scheduling destination.
             if !scheduling_available(
@@ -1076,7 +1075,7 @@ impl Account for CalDavAccount {
                 .organizer
                 .as_ref()
                 .ok_or_else(|| unsupported_error(AccountOperation::EventRsvp))?;
-            let url = client.resolve_url(&event.0);
+            let url = client.resolve_url(split_event_id(&event.0).0);
             let scoped = |error: AccountError| {
                 error
                     .into_builder()
@@ -1654,13 +1653,8 @@ type EventSnapshotEntry = SnapshotEntry;
 ///
 /// `events_from_ical` mints `EventId("{uri}#{recurrence_id}")` for an override
 /// VEVENT so a consumer's index can tell the occurrences of a series apart.
-/// `event_get` and `event_update` resolve such an id to the override it names
-/// (`split_event_id` peels the fragment off the wire address and the
-/// `RECURRENCE-ID` selects the VEVENT). `event_delete` and `event_rsvp` do not:
-/// a DELETE removes the whole `.ics`, so deleting one occurrence would destroy
-/// every occurrence, and an RSVP answers for the series.
-/// Both would act on more than the id names, so they refuse before any I/O with
-/// `Request(Malformed)` -> `ClientBug`, which no retry or reopen can heal.
+/// DELETE removes the whole `.ics`, so deleting one occurrence would destroy
+/// every occurrence. Refuse before I/O with `Request(Malformed)`.
 ///
 /// Real per-occurrence delete means an `EXDATE` on the master or
 /// `STATUS:CANCELLED` on the override - they differ in what attendees see -
@@ -2375,39 +2369,59 @@ mod tests {
             body: body.to_owned(),
             url: bifrost_dav_core::DavHref::parse(url).unwrap(),
         };
-        let mut options = response(StatusCode::OK, "");
-        options.headers.insert(
-            "dav",
-            "1, calendar-access, calendar-auto-schedule"
-                .parse()
-                .unwrap(),
-        );
-        let script = dav_script([
-            response(
-                StatusCode::OK,
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
-                 UID:series\r\nRECURRENCE-ID:20260601T120000Z\r\nDTSTART:20260601T130000Z\r\n\
-                 ORGANIZER:mailto:boss@example.test\r\n\
-                 ATTENDEE:mailto:me@example.test\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
-            ),
-            options,
-            response(StatusCode::NO_CONTENT, ""),
-        ]);
-        let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
-        let mut account =
-            CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
-        account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
-        account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
-        account
-            .event_rsvp(EventId(url.into()), RsvpStatus::Accepted)
-            .await
-            .expect("answered");
-        let requests = transcripts(&script);
-        let put = requests.last().unwrap();
-        assert_eq!(put.method, http::Method::PUT);
-        let body = put.body.replace("\r\n ", "");
-        assert!(body.contains("RECURRENCE-ID:20260601T120000Z"));
-        assert!(body.contains("PARTSTAT=ACCEPTED:mailto:me@example.test"));
+        let occurrence = "BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:20260601T120000Z\r\n\
+                          DTSTART:20260601T130000Z\r\nORGANIZER:mailto:boss@example.test\r\n\
+                          ATTENDEE:mailto:me@example.test\r\nEND:VEVENT\r\n";
+        let master = "BEGIN:VEVENT\r\nUID:series\r\nDTSTART:20260501T120000Z\r\n\
+                      RRULE:FREQ=DAILY\r\nEND:VEVENT\r\n";
+        let listed = "#2026-06-01T12:00:00";
+        let unsupported = bifrost_types::AccountErrorKind::Unsupported(AccountOperation::EventRsvp);
+        let missing = bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Event);
+        for (suffix, other, refusal) in [
+            ("", "", None),
+            (listed, "", None),
+            (listed, master, Some(unsupported)),
+            ("#2026-06-02T12:00:00", "", Some(missing)),
+        ] {
+            let mut options = response(StatusCode::OK, "");
+            options.headers.insert(
+                "dav",
+                "1, calendar-access, calendar-auto-schedule"
+                    .parse()
+                    .unwrap(),
+            );
+            let body =
+                format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{other}{occurrence}END:VCALENDAR\r\n");
+            let script = dav_script([
+                response(StatusCode::OK, &body),
+                options,
+                response(StatusCode::NO_CONTENT, ""),
+            ]);
+            let client = CalDavClient::with_account_net(url, scripted_dav_net(&script));
+            let mut account =
+                CalDavAccount::for_tests(Arc::new(client), "https://dav.example.test/cal/");
+            account.rsvp_addresses = vec![CalendarAddress::Email("me@example.test".into())];
+            account.schedule_outbox_url = Some("https://dav.example.test/outbox/".into());
+            let result = account
+                .event_rsvp(EventId(format!("{url}{suffix}")), RsvpStatus::Accepted)
+                .await;
+            let requests = transcripts(&script);
+            assert!(requests.iter().all(|request| request.url == url));
+            if let Some(kind) = refusal {
+                let error = result.expect_err("only the named lone override can be answered");
+                assert_eq!(error.kind(), &kind);
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].method, http::Method::GET);
+                continue;
+            }
+            result.expect("answered");
+            assert_eq!(requests.len(), 3);
+            let put = &requests[2];
+            assert_eq!(put.method, http::Method::PUT);
+            let body = put.body.replace("\r\n ", "");
+            assert!(body.contains("RECURRENCE-ID:20260601T120000Z"));
+            assert!(body.contains("PARTSTAT=ACCEPTED:mailto:me@example.test"));
+        }
     }
 
     #[tokio::test]

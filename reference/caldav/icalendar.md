@@ -229,7 +229,8 @@ What each door does with a qualified id:
 |---|---|
 | `event_get` | the named VEVENT under the asked id; a missing instance is `NotFound` with `AbsenceEvidence::Local`, so no consumer settles an absence on it |
 | `event_update` | splices only that VEVENT and PUTs the resource, every other VEVENT byte for byte; a recurrence replacement is refused, and a `calendar_id` move is refused before I/O because MOVE relocates the whole series |
-| `event_delete`, `event_rsvp` | refused before I/O as `Request(Malformed)` by `reject_recurrence_instance_id` |
+| `event_rsvp` | only a lone override with [server scheduling](account.md#scheduling-replies) |
+| `event_delete` | refused before I/O as `Request(Malformed)` by `reject_recurrence_instance_id` |
 
 The refusal exists because a URL fragment is never sent, so the request would
 act on the whole resource: deleting one occurrence would delete every
