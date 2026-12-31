@@ -189,9 +189,8 @@ fn contact_context(operation: AccountOperation, contact: &ContactId) -> GraphErr
     })
 }
 
-/// The card without its photo: the etag reads ahead of an update or a delete
-/// need only the version, so they never pay for the photo GET, and a failure
-/// there is attributed to the operation that asked.
+/// Read the card without its photo. Updates compare the fields and folder,
+/// and deletes use the version. Attribute failures to the operation that asked.
 async fn read_card(
     account: &GraphAccount,
     contact: &ContactId,
@@ -206,9 +205,27 @@ async fn read_card(
         .get_json::<GraphContact>(Resource::Outlook, &path)
         .await
         .map_err(|error| {
-            // A dropped etag GET can be retried. No DELETE has been sent.
+            // A dropped GET can be retried. No write has been sent.
             graph_error::into_account_error(error, contact_context(operation, contact).idempotent())
         })?;
+    // Another card cannot prove an edit is already saved, supply a write
+    // precondition or be shown with the requested contact's photo.
+    if card.id != contact.0 {
+        let attempt = if operation == AccountOperation::ContactGet {
+            bifrost_types::AttemptCause::unreadable_success()
+        } else {
+            bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent)
+        };
+        return Err(graph_error::protocol_violation(
+            bifrost_types::ProtocolErrorKind::ContractViolation,
+            operation,
+            Some(bifrost_types::ErrorScope::Contact {
+                id: contact.clone(),
+            }),
+            attempt,
+            "Graph returned a different contact than requested",
+        ));
+    }
     Ok(contact_from_graph(card))
 }
 
@@ -707,23 +724,6 @@ fn usable_string(value: Option<Value>) -> Option<String> {
     }
 }
 
-/// The source read of a move, attributed to the update it is part of. It has
-/// the whole card, to tell which fields sent beside the move are unchanged.
-async fn read_for_move(
-    account: &GraphAccount,
-    contact: &ContactId,
-) -> Result<GraphContact, AccountError> {
-    let prefix = account.mailboxes.primary().api_path_prefix();
-    let encoded = bifrost_net::url::encode_path_component(&contact.0);
-    let path = format!("{prefix}/contacts/{encoded}?$select={CONTACT_READ_SELECT}");
-    account
-        .mailboxes
-        .primary()
-        .get_json::<GraphContact>(Resource::Outlook, &path)
-        .await
-        .map_err(|error| into_error(error, AccountOperation::ContactUpdate))
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GraphParentOnly {
@@ -777,19 +777,22 @@ async fn move_contact(
     let scope = || bifrost_types::ErrorScope::Contact {
         id: contact.clone(),
     };
-    let source = read_for_move(&account, &contact).await?;
-    let current = contact_from_graph(source.clone());
+    let current = read_card(&account, &contact, operation).await?;
     refuse_clearing_another_note(&contact, patch, &current)?;
     // A form that moves a contact sends its other fields back as well. As in
     // an update in place, the read judges only the version it shows.
     if caller_etag
         .as_deref()
-        .is_none_or(|caller| source.etag.as_deref() == Some(caller))
+        .is_none_or(|caller| card_etag(&current).is_some_and(|tag| tag.as_str() == caller))
     {
         body.omit_unchanged(patch, &current);
     }
     let has_fields = body_changes_content(&body);
-    let Some(source_parent) = source.parent_folder_id.filter(|id| !id.is_empty()) else {
+    let Some(AddressBookId(source_parent)) = current
+        .address_book_id
+        .as_ref()
+        .filter(|id| !id.0.is_empty())
+    else {
         return Err(graph_error::protocol_violation(
             bifrost_types::ProtocolErrorKind::MissingField,
             operation,
@@ -798,6 +801,7 @@ async fn move_contact(
             "Graph contact read carried no parentFolderId to move from",
         ));
     };
+    let source_parent = source_parent.as_str();
     let destination_id = if destination.0 == DEFAULT_CONTACTS_ID {
         resolve_default_folder_id(&account).await?
     } else {
@@ -806,7 +810,7 @@ async fn move_contact(
     let etag = match caller_etag {
         Some(tag) => Some(tag),
         None if source_parent == destination_id && !has_fields => None,
-        None => checked_read_etag(source.etag.map(Into::into).as_ref(), &contact, operation)?,
+        None => checked_read_etag(card_etag(&current), &contact, operation)?,
     };
     if source_parent == destination_id {
         // Already there: an Outlook user sees the contact where they asked.
@@ -3407,6 +3411,29 @@ mod tests {
             organizations: Some(card.organizations),
             notes: card.notes.map(bifrost_types::ContactNoteEdit::Set),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn another_contact_cannot_confirm_an_edit_or_move() {
+        for folder in [None, Some(AddressBookId("folder-2".into()))] {
+            let (client, account) = test_account();
+            client.script_rest([ok(stored_contact("W/\"v1\""))]);
+            let patch = ContactPatch {
+                display_name: Some(Some("Sam".into())),
+                address_book_id: folder,
+                ..Default::default()
+            };
+            let error = update(account, ContactId("other".into()), patch)
+                .await
+                .expect_err("only contact-1 has the requested name and folder");
+            assert_eq!(
+                *error.kind(),
+                bifrost_types::AccountErrorKind::Protocol(
+                    bifrost_types::ProtocolErrorKind::ContractViolation
+                )
+            );
+            assert_eq!(client.wire_attempts(), 1);
         }
     }
 

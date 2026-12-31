@@ -486,6 +486,11 @@ pages already returned stay valid.
 
 ## Contacts
 
+For a single REST contact, Graph must return the requested id. A mismatch
+gives `Protocol(ContractViolation)` before the photo read or any write.
+Another card cannot establish that an edit or move is already complete,
+or supply the version for an update or delete.
+
 ### Field mapping
 
 Contact writes are validated whole before any I/O by one mapper shared by
@@ -566,8 +571,8 @@ The card still opens with `Unavailable`: a user expects the card during a
 photo outage, and `Absent` would tell an upload verifier the photo is gone
 when it is unknown. The failure is logged with kind, message key and
 retryability, without contact ids, URLs or response text. Lists, searches
-and public cards report `NotRead`; etag reads ahead of an update or delete
-skip the photo.
+and public cards report `NotRead`. Reads before an update or delete skip
+the photo.
 
 A `ContactPatch::photo` upload PUTs the bytes as `image/jpeg`, the only type
 Graph documents. Non-JPEG bytes (by start-of-image signature), more than
