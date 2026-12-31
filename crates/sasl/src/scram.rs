@@ -125,16 +125,18 @@ pub(crate) fn escape_username(user: &str) -> String {
 
 /// Apply RFC 4013 SASLprep, then RFC 5802 saslname escaping to a SCRAM username.
 ///
-/// SASLprep failure (a prohibited code point, an unassigned one, or a bidi
-/// violation) is an `InvalidCredential` error rather than a pass-through:
-/// sending the raw bytes would make the client and the server derive
-/// `SaltedPassword` over different inputs, and would let visually equivalent
-/// identities reach the same account. It is the caller's input, refused
-/// before the exchange starts, so it is not a protocol fault.
+/// Returns [`SaslError::InvalidCredential`] before the exchange starts if
+/// SASLprep fails or leaves an empty username.
 pub fn prepare_scram_username(user: &str) -> Result<String, SaslError> {
     let prepared = stringprep::saslprep(user).map_err(|e| {
         SaslError::InvalidCredential(format!("SCRAM username failed SASLprep: {e}"))
     })?;
+    // RFC 5802 requires a non-empty saslname. SASLprep can remove every character.
+    if prepared.is_empty() {
+        return Err(SaslError::InvalidCredential(
+            "SCRAM username is empty after SASLprep".into(),
+        ));
+    }
     Ok(escape_username(&prepared))
 }
 

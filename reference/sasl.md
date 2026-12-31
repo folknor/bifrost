@@ -42,7 +42,8 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
 - `SaslError` - `#[non_exhaustive]`. `Protocol(String)` for malformed or
   unexpected SASL/SCRAM messages and peer-controlled input (the server's
   certificate); `InvalidCredential(String)` for a caller-supplied username or
-  password that fails SASLprep, a PLAIN field containing NUL, or an OAuth
+  password that fails SASLprep, a SCRAM username empty after preparation,
+  an empty PLAIN authentication identity or password, a PLAIN field containing NUL, or an OAuth
   field containing SOH, NUL, CR or LF;
   `ServerRejected(ScramServerError)` for a typed SCRAM `e=` refusal;
   `LocalRuntime(String)` for a local cryptographic facility failure.
@@ -127,7 +128,8 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
   RFC 2195 CRAM-MD5 response.
 - `plain_payload(authzid, authcid, password) -> Result<Secret, SaslError>`
   (`plain.rs`) - RFC 4616 raw PLAIN bytes, assembled directly in zeroizing
-  storage. Refuses NUL in every field as `InvalidCredential` before framing.
+  storage. Only `authzid` may be empty. Refuses NUL in every field as
+  `InvalidCredential` before framing.
   IMAP, ManageSieve and SMTP use it with an empty authorization identity. ManageSieve also uses the shared
   XOAUTH2 builder and keeps its base64 payload and authentication command in
   zeroizing storage.
@@ -140,7 +142,8 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
   SASL client payloads as a zeroizing `Secret` of the *raw* (un-base64'd)
   bytes; the protocol crate frames them (IMAP base64-encodes for AUTHENTICATE,
   SMTP's AUTH command base64-encodes downstream). XOAUTH2 has no GS2 framing so
-  nothing is escaped; OAUTHBEARER's `a=` identity is GS2-escaped via
+  nothing is escaped. OAUTHBEARER omits `a=` for an empty identity (`n,,`).
+  It escapes a supplied identity via
   `escape_username` (same RFC-derived escape table as SCRAM saslname) and the
   optional RFC 7628 `host=` / `port=` attributes are deliberately omitted to
   stay transport-agnostic. Both helpers refuse SOH, NUL, CR and LF in either

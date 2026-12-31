@@ -234,6 +234,41 @@ mod tests {
     }
 
     #[test]
+    fn empty_fields_plain_requires_both_credentials() {
+        for (user, password) in [("", "pw"), ("user", "")] {
+            assert!(matches!(
+                SaslClient::plain("", user, password),
+                Err(SaslError::InvalidCredential(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_fields_scram_checks_username_after_preparation() {
+        for user in ["\u{ad}", ""] {
+            assert!(matches!(
+                SaslClient::scram(
+                    ScramHash::Sha256,
+                    ScramChannelBinding::None,
+                    user,
+                    "pw",
+                    "nonce".into(),
+                ),
+                Err(SaslError::InvalidCredential(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_fields_oauthbearer_omits_authorization_identity() {
+        let mut client = SaslClient::oauth(OAuthMechanism::OAuthBearer, "", "token").unwrap();
+        assert_eq!(
+            client.initial_response().unwrap().as_bytes(),
+            b"n,,\x01auth=Bearer token\x01\x01"
+        );
+    }
+
+    #[test]
     fn login_owns_position_independently_of_prompt_text() {
         let mut client = SaslClient::login("alice", "secret".into());
         assert!(client.initial_response().is_none());

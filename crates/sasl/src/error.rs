@@ -13,8 +13,7 @@ pub enum SaslError {
     /// fault, or a peer-controlled input such as its certificate.
     #[error("SASL protocol error: {0}")]
     Protocol(String),
-    /// A credential the CALLER supplied cannot be used: it fails RFC 4013
-    /// SASLprep (a prohibited or unassigned code point, a bidi violation).
+    /// A local credential fails SASLprep or a mechanism's field requirements.
     /// Raised while preparing the exchange, before any byte of it is sent,
     /// so a protocol crate maps it to its local invalid-input lane - never
     /// to a provider fault, and never as a reason to retire the connection.

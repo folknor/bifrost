@@ -6,9 +6,15 @@ use crate::{SaslError, Secret};
 
 /// Build raw `authzid NUL authcid NUL password` bytes in zeroizing storage.
 ///
+/// Only the authorization identity may be empty (RFC 4616 section 2).
 /// NUL is a structural delimiter and cannot appear in any credential field.
 /// Refuse it rather than allowing a caller to inject another identity field.
 pub fn plain_payload(authzid: &str, authcid: &str, password: &str) -> Result<Secret, SaslError> {
+    if authcid.is_empty() || password.is_empty() {
+        return Err(SaslError::InvalidCredential(
+            "PLAIN requires a non-empty authentication identity and password".into(),
+        ));
+    }
     if [authzid, authcid, password]
         .iter()
         .any(|field| field.as_bytes().contains(&0))

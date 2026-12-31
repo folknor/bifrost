@@ -255,6 +255,13 @@ runtime. Internal work stays in the git history.
   again. To redo it, call `CheckpointStore::invalidate_scope` with
   `PurgeLane::Backfill` while the account is detached.
 
+### bifrost-sasl
+
+- PLAIN rejects an empty authentication identity or password locally. SCRAM
+  rejects a username that is empty after SASLprep. Both return `InvalidCredential`.
+- OAUTHBEARER omits the optional authorization identity when you pass an empty
+  string, so the server uses the identity associated with the token.
+
 ### bifrost-smtp
 
 - Ask `Error::phase` which step of the session failed, to tell a refused

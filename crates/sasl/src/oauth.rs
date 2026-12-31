@@ -66,13 +66,19 @@ pub fn xoauth2_payload(user: &str, access_token: &str) -> Result<Secret, SaslErr
 /// OAUTHBEARER (RFC 7628) client payload:
 /// `n,a=<identity>,\x01auth=Bearer <token>\x01\x01`.
 ///
-/// The `a=` authorization identity is a GS2 attribute and is GS2-escaped
+/// An empty identity omits the optional GS2 authorization identity (`n,,`).
+/// A supplied `a=` authorization identity is GS2-escaped
 /// (`,` -> `=2C`, `=` -> `=3D`). The optional RFC 7628 `host=` / `port=`
 /// attributes are deliberately omitted: bearer auth does not require them and
 /// omitting them keeps the builder transport-agnostic.
 /// SOH, NUL, CR and LF in either field return `InvalidCredential`.
 pub fn oauthbearer_payload(identity: &str, access_token: &str) -> Result<Secret, SaslError> {
     validate_fields(identity, access_token)?;
+    if identity.is_empty() {
+        return Ok(Secret::from(format!(
+            "n,,\x01auth=Bearer {access_token}\x01\x01"
+        )));
+    }
     let identity = Zeroizing::new(crate::scram::escape_username(identity));
     Ok(Secret::from(format!(
         "n,a={},\x01auth=Bearer {}\x01\x01",
