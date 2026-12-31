@@ -250,6 +250,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn crlf_from_a_form_preserves_name_translations_and_sort_keys() {
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN;LANGUAGE=fr:Entreprise\r\n\
+                      FN;LANGUAGE=en:Acme\\nResearch\r\nSORT-STRING:Acme\r\nEND:VCARD\r\n";
+        let current = contact_from_vcard("/ab/1.vcf".into(), None, None, source).unwrap();
+        assert_eq!(current.display_name.as_deref(), Some("Acme\nResearch"));
+        let patch = ContactPatch {
+            display_name: Some(Some("Acme\r\nResearch".into())),
+            ..Default::default()
+        };
+        assert_eq!(vcard_from_patch(&current, source, &patch), Ok(None));
+    }
+
     /// What already agrees with the new name stays as the card has it.
     #[test]
     fn a_structured_name_that_is_not_stale_stays() {

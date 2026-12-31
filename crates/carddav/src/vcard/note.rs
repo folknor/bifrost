@@ -48,6 +48,7 @@ pub(super) fn edit_note(
     // user's card, where every other client sees it. An Outlook user expects
     // no private bookkeeping there, and that the contact changed is true.
     let mut displays_new = false;
+    let mut last_note = None;
     // Whether a note after the one named has the text.
     let mut new_follows = false;
     let mut matched_line: Option<&str> = None;
@@ -67,6 +68,7 @@ pub(super) fn edit_note(
         let id = ids.mint(&group.logical, &line);
         let is_new = lf_line_breaks(&text) == new;
         displays_new = is_new;
+        last_note = Some(index);
         if edit.id().is_none_or(|target| target == &id) {
             matched_line = Some(group.logical.as_ref());
             shown = Some((index, group, line, text));
@@ -79,9 +81,18 @@ pub(super) fn edit_note(
             new_follows |= is_new;
         }
     }
-    if let Some((_, _, _, text)) = &shown {
+    if let Some((index, _, _, text)) = &shown {
         if lf_line_breaks(text) == new {
             return Ok(None);
+        }
+        // A later cut-off note must stay after the insertion point. Saving
+        // a correction before it would still show the other client's note
+        // and make a retry conflict. Clearing the named line is safe.
+        if !new.is_empty()
+            && !displays_new
+            && last_note.is_some_and(|last| last > *index && last >= insertion_point(groups))
+        {
+            return Err(NOTE_GONE);
         }
     } else if new.is_empty() || displays_new {
         return Ok(None);
@@ -235,6 +246,41 @@ mod tests {
             .notes
             .unwrap();
         assert!(derived.id.unwrap().is_read_only());
+    }
+
+    #[test]
+    fn a_later_cut_off_note_cannot_hide_a_correction() {
+        let read = |body: &str| contact_from_vcard("/ab/1".into(), None, None, body).unwrap();
+        let source = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada\r\nNOTE:old\r\nEND:VCARD\r\n";
+        let mut note = read(source).notes.unwrap();
+        let clear = ContactPatch {
+            notes: Some(ContactNoteEdit::Clear(note.id.clone().unwrap())),
+            ..Default::default()
+        };
+        note.text = "changed".into();
+        let change = ContactPatch {
+            notes: Some(ContactNoteEdit::Set(note)),
+            ..Default::default()
+        };
+        let later = source.replace("END:", "NOTE;ENCODING=QUOTED-PRINTABLE:later=\r\nEND:");
+        assert_eq!(
+            vcard_from_patch(&read(&later), &later, &clear),
+            Ok(Some(later.replace("NOTE:old\r\n", "")))
+        );
+        let mut correction = read(&later).notes.unwrap();
+        correction.text = "fixed".into();
+        let fix = ContactPatch {
+            notes: Some(ContactNoteEdit::Set(correction)),
+            ..Default::default()
+        };
+        let fixed = vcard_from_patch(&read(&later), &later, &fix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read(&fixed).notes.unwrap().text, "fixed");
+        assert_eq!(
+            vcard_from_patch(&read(&later), &later, &change),
+            Err(super::NOTE_GONE)
+        );
     }
 
     #[test]

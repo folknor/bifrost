@@ -474,8 +474,10 @@ client.
   repeat conflicts when another client added a later note in between. Nothing
   in the card marks the correction, because an Outlook user expects no private
   bookkeeping in a contact that other clients read. A new identical copy of the
-  original makes the target ambiguous, so a change conflicts. Line breaks
-  compare as LF.
+  original makes the target ambiguous, so a change conflicts. A correction
+  also conflicts if a later note ends in an unfinished soft break and would
+  hide the correction. You can still clear the named note or edit the later
+  one. Line breaks compare as LF.
   Empty text clears a named note. A `DERIVED` note has a read-only id.
   Clearing it fails. A change adds a separate note after it, unless a
   cut-off line prevents that, in which case the write fails. Its id still
@@ -494,7 +496,7 @@ client.
   - A blank name clears every component. If no name line holds any text
     or `SORT-AS`, it changes nothing.
   - The name the card already shows leaves every name line, translations
-    included.
+    included. CRLF and CR from a form compare as LF.
   - Where several N lines hold text, the one shown is the one corrected.
   - An empty, blank or missing N stays when the card had a display name, because
     company cards leave it empty on purpose.
@@ -578,14 +580,14 @@ bare, as RFC 6350 requires) and refuses every ASCII control, line breaks
 included; the inline photo media type is validated as above instead. The
 reader still unescapes a PHOTO URI, which is lossless because a valid URI has a backslash only percent-encoded.
 `vcard_from_create` and `vcard_from_patch` return a `VCardWriteError` naming
-the field, which `write_error` maps to a local `Request(Malformed)`. An
-update refuses before its GET: `check_patch` runs the same patch writers
-against no card, for every version, since no encoder refusal depends on the
-card's version, group prefixes or N. Only the refusals about `DERIVED` lines
-come after it. The FN the writer synthesizes for a 3.0 or
-4.0 card that has none comes from the server's N, not from the caller, so it drops the
-controls TEXT cannot carry instead of failing the edit; the N line is kept
-verbatim there. An update that changes nothing synthesizes none.
+the field. `write_error` maps `NOTE_GONE` to `ConcurrencyConflict` and other
+errors to `Request(Malformed)`. Before the GET, `check_patch` runs the patch
+writers against no card for every version. Encoder refusals are independent
+of the card's version, group prefixes and N. Note conflicts and refusals
+about `DERIVED` lines depend on the fetched card. For a 3.0 or 4.0
+card without FN, the writer builds FN from the server's N. It drops controls
+that TEXT cannot carry and keeps N verbatim. An update that changes nothing
+adds no FN.
 
 ## Address book sync
 

@@ -612,17 +612,6 @@ through `get` and writes to the requested URL under that tag. A redirected PUT
 follows too, so harm takes a server that redirects the GET of an item and not
 its PUT; none is known.
 
-## BUG-1285 - CardDAV takes a display name sent with CRLF for a rename
-
-**Reported by:** the blank CardDAV name work (spar finding). Read from code.
-
-`vcard_from_patch` (`crates/carddav/src/vcard.rs`) compares the patched name
-with the shown one as text. A read gives LF for a line break, so a form that
-sends CRLF renames a contact the user did not rename: translated FN lines and
-the sort keys go. Repeating the update can write again, since FN moves behind
-the other lines it wrote. `edit_note` (`vcard/note.rs`) already compares line
-breaks as LF. It takes a contact with a line break in its display name.
-
 ## BUG-1286 - A blank part of a structured name shows as extra spaces
 
 **Reported by:** the blank CardDAV name work (scout and spar finding). Read from

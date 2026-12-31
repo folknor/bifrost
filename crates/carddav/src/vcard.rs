@@ -288,18 +288,20 @@ pub(crate) fn vcard_from_patch(
     let version = detect_version(source);
     let groups = logical_line_groups(source).collect::<Vec<_>>();
 
-    let rename = patch
+    // A form can return CRLF for the LF it read. Treating that as a
+    // rename would discard translations and sort keys on an unedited save.
+    let submitted_name = patch
         .display_name
         .as_ref()
-        .map(|name| written_name(name.as_deref()))
-        .filter(|name| {
-            if name.is_empty() {
-                // A name in the card can be one the contact does not show.
-                groups.iter().any(|group| holds_name(group, version))
-            } else {
-                current.display_name.as_deref() != Some(*name)
-            }
-        });
+        .map(|name| lf_line_breaks(written_name(name.as_deref())));
+    let rename = submitted_name.as_deref().filter(|name| {
+        if name.is_empty() {
+            // A name in the card can be one the contact does not show.
+            groups.iter().any(|group| holds_name(group, version))
+        } else {
+            current.display_name.as_deref() != Some(*name)
+        }
+    });
     let structured_name = rename.and_then(|new| {
         let lines = groups
             .iter()
