@@ -231,7 +231,7 @@ impl LifecycleWorker {
                     carry = true;
                     continue;
                 }
-                () = tokio::time::sleep(delay.max(retry_wait)) => {}
+                () = crate::recovery::sleep_for(delay.max(retry_wait)) => {}
             }
         }
     }

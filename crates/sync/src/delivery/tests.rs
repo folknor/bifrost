@@ -1460,6 +1460,17 @@ fn departure_regressions_sweep_after_the_gate_is_dropped() {
     assert!(coverage.take_backfill_discard(&CursorScope::Account));
 }
 
+/// The builder accepts any capacity a semaphore can count, but the ring has
+/// to be allocated. A large capacity somebody can run with stays exact.
+#[test]
+fn the_observer_ring_follows_the_capacity_only_as_far_as_memory_allows() {
+    assert_eq!(observer_ring(100_000), 100_000);
+    assert_eq!(
+        observer_ring(tokio::sync::Semaphore::MAX_PERMITS),
+        1_048_576
+    );
+}
+
 #[tokio::test]
 async fn changes_receiver_surfaces_broadcast_lag_as_lag_warning() {
     let delivery = ChangeDelivery::with_ring_capacity(1);

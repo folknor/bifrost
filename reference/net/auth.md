@@ -42,8 +42,10 @@ Failure fans an `Arc<Error>` to every waiter, since `Error` is not `Clone`.
 The driver is spawned apart from the requesting task, so cancelling the
 request that started it neither poisons the state nor strands waiters.
 The driver owns a drop guard before its first poll. If the runtime drops
-the driver, the guard resets its flight to `Empty` and closes the reply
-channels outside the lock. A later `install` changes the generation, so
+the driver, the guard ends its flight. An unexpired fallback is restored and
+answers ordinary waiters, as after a [transient failure](#freshness).
+Otherwise the state is `Empty`. The remaining reply channels close outside
+the lock. A later `install` changes the generation, so
 an old driver cannot cancel a newer flight. The state mutex is synchronous
 so cleanup works during shutdown. No caller holds it across an await.
 
@@ -52,7 +54,7 @@ failures distinct: `Network` and `Timeout` survive as themselves, and a token
 endpoint 401 or 403 maps to `AuthLost`. A 429 or 503 from the issuer stores
 the receipt-anchored hint ([errors.md](errors.md#retry-after-hints)); only
 actual waits cap it. A driver that drops its sender unanswered (cancelled,
-panicked, runtime shutting down) gives waiters `RefreshFailed` with
+panicked, runtime shutting down) gives them `RefreshFailed` with
 `Error::Cancelled`, which maps to `Retry(AfterAuthRefresh)`. As `AuthLost` it
 would tell the engine a shutdown race means the user must reauthorize.
 Token-source failures from `current()` pass through the request loop

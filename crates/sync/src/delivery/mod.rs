@@ -1011,6 +1011,14 @@ pub enum UnackedPublication {
     Refused,
 }
 
+/// The observer ring for a configured `changes_capacity`. The numbered queue
+/// only counts permits, but the broadcast channel allocates every slot at once,
+/// so a capacity meant as "unlimited" would panic or exhaust memory at attach.
+/// An observer that falls a million events behind is told that it lagged.
+pub(crate) fn observer_ring(changes_capacity: usize) -> usize {
+    changes_capacity.min(1 << 20)
+}
+
 impl ChangeDelivery {
     /// Build a gate that owns its observer broadcast ring of `ring` events,
     /// with the default numbered capacity. No raw sender exists outside the
@@ -1028,7 +1036,8 @@ impl ChangeDelivery {
 
     /// Build a gate that owns its observer ring of `ring` events and a
     /// lossless numbered queue of exactly `numbered` publication units. The
-    /// engine passes its configured `changes_capacity` to both.
+    /// engine passes its configured `changes_capacity` to both, with the ring
+    /// limited to about a million events.
     ///
     /// # Panics
     ///

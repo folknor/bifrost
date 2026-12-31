@@ -358,16 +358,16 @@ impl SyncEngine {
 
         // The delivery gate: it owns the per-account observer broadcast for
         // the unified Change stream, so no raw sender exists outside its send
-        // guards, plus the numbering of the receivers handed out on it. Both
-        // the observer ring and the numbered queue take the configured
-        // `changes_capacity`. A backfill page's send and its delivery
+        // guards, plus the numbering of the receivers handed out on it. The
+        // numbered queue takes the configured `changes_capacity`, and the
+        // observer ring too, up to a limit. A backfill page's send and its delivery
         // stamp happen together under its lock, as do a receiver's subscribe and
         // its number, and a departing receiver's unregister and its sweep - which
         // is what makes "can any live receiver still reach this page" an exact
         // question rather than an approximate one. See
         // `delivery::ChangeDelivery`.
         let delivery = Arc::new(crate::delivery::ChangeDelivery::with_capacities(
-            self.config.multiplexer.changes_capacity,
+            crate::delivery::observer_ring(self.config.multiplexer.changes_capacity),
             self.config.multiplexer.changes_capacity,
         ));
         // An observer kept on the slot, taken before any producer exists, so

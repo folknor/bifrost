@@ -113,6 +113,7 @@ pub struct MultiplexerConfig {
     /// readers to dequeue or leave. Advisory events have a separate bounded
     /// allowance, and observer overflow is reported locally.
     /// The engine builder accepts 1 through [`tokio::sync::Semaphore::MAX_PERMITS`].
+    /// The observer ring is allocated up front and stops at 1,048,576 events.
     pub changes_capacity: usize,
 }
 

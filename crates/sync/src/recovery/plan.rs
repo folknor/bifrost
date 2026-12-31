@@ -137,6 +137,16 @@ fn floored(hint: Option<bifrost_types::RetryHint>, now: SystemTime, floor: Durat
     hint.map_or(floor, |hint| hint.min_delay(now).max(floor))
 }
 
+/// Sleep out a wait that may be a server's. `tokio::time::sleep` ends after 30
+/// years whatever it is given, which would retry before the server asked where
+/// no retained hold is checked again on waking.
+pub(crate) fn sleep_for(wait: Duration) -> tokio::time::Sleep {
+    tokio::time::sleep_until(
+        bifrost_types::RetryHint::After(wait)
+            .deadline(SystemTime::now(), tokio::time::Instant::now()),
+    )
+}
+
 /// The reconcile counterpart of [`retry_delay`], floored the same way. A throttle that lands
 /// mid-flight on a non-idempotent operation classifies as
 /// `Reconcile(ThrottledMidFlight)` rather than `Retry`, and it carries

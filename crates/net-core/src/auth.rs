@@ -429,14 +429,43 @@ impl Drop for RefreshDriver {
         let mut state = self.cache.lock_state();
         // An explicit install may already have answered our waiters and
         // started a different flight. Leave its token and waiters alone.
-        if self.cache.generation.load(Ordering::Relaxed) == self.generation
-            && matches!(*state, RefreshState::Refreshing { .. })
+        if self.cache.generation.load(Ordering::Relaxed) != self.generation
+            || !matches!(*state, RefreshState::Refreshing { .. })
         {
-            let abandoned = std::mem::replace(&mut *state, RefreshState::Empty);
-            drop(state);
-            // Wake callers outside the lock. A lost task calls for a retry,
-            // without asking the user to sign in again.
-            drop(abandoned);
+            return;
+        }
+        let RefreshState::Refreshing {
+            waiters, fallback, ..
+        } = std::mem::replace(&mut *state, RefreshState::Empty)
+        else {
+            return;
+        };
+        self.cache.proxy_deferred.store(false, Ordering::Relaxed);
+        // Losing the task says no more about the cached token than a failed
+        // issuer call does, so keep it on the same terms. The lost call may
+        // have spent a single-use refresh token, which leaves this one as all
+        // the user has until they sign in again.
+        let kept = fallback.filter(|(token, _, _)| is_unexpired(token));
+        let token = kept.as_ref().map(|(token, _, _)| token.clone());
+        if let Some((token, refreshed_at, claims)) = kept {
+            *state = RefreshState::Fresh {
+                token,
+                claims,
+                refreshed_at,
+                refresh_not_before: Some(
+                    tokio::time::Instant::now() + PROACTIVE_REFRESH_RETRY_DELAY,
+                ),
+            };
+        }
+        drop(state);
+        // Wake callers outside the lock. Dropping a sender unanswered calls
+        // for a retry, without asking the user to sign in again.
+        for waiter in waiters {
+            if let Some(token) = &token
+                && !waiter.wants_new_token
+            {
+                let _ = waiter.tx.send(Ok(Some(token.clone())));
+            }
         }
     }
 }
@@ -733,8 +762,7 @@ impl OAuthRefresher {
                 let can_fallback = !terminal
                     && fallback
                         .as_ref()
-                        .and_then(|(token, _, _)| token_expiry(token))
-                        .is_some_and(|expires_at| tokio::time::Instant::now() < expires_at);
+                        .is_some_and(|(token, _, _)| is_unexpired(token));
                 if can_fallback {
                     self.proxy_deferred.store(proxy_rejected, Ordering::Relaxed);
                     let (token, refreshed_at, claims) =
@@ -889,8 +917,11 @@ impl TokenSource for OAuthRefresher {
     fn snapshot(&self) -> Result<TokenSnapshot, Error> {
         // Never drive token_inner here: an empty or stale cache would spawn a
         // refresh task, panicking on a blocking caller without a runtime.
-        let Ok(state) = self.state.try_lock() else {
-            return Ok(TokenSnapshot::Contended);
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            // As in `lock_state`: a poisoned lock is free, not busy forever.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(TokenSnapshot::Contended),
         };
         match &*state {
             RefreshState::Fresh {
@@ -1029,9 +1060,13 @@ fn token_is_usable(
 }
 
 fn refresh_is_deferred(token: &AccessToken, not_before: Option<tokio::time::Instant>) -> bool {
-    let now = tokio::time::Instant::now();
-    not_before.is_some_and(|not_before| now < not_before)
-        && token_expiry(token).is_some_and(|expires_at| now < expires_at)
+    not_before.is_some_and(|not_before| tokio::time::Instant::now() < not_before)
+        && is_unexpired(token)
+}
+
+/// Whether the issuer gave `token` an expiry that is still ahead.
+fn is_unexpired(token: &AccessToken) -> bool {
+    token_expiry(token).is_some_and(|expires_at| tokio::time::Instant::now() < expires_at)
 }
 
 /// A token's issuer-supplied expiry on the tokio clock.
@@ -1880,6 +1915,44 @@ mod tests {
         assert_eq!(
             runtime.block_on(refresher.token()).unwrap().as_str(),
             "issuer"
+        );
+    }
+
+    /// A lost driver keeps an unexpired cached token, as a failed issuer call
+    /// does: ordinary callers go on using it, and only a forced caller, which
+    /// asked for a new one, gets the retry. Ablation: resetting to `Empty`
+    /// fails the ordinary waiter and discards the token.
+    #[test]
+    fn a_lost_refresh_driver_keeps_the_unexpired_token() {
+        use futures::FutureExt as _;
+
+        let refresher = OAuthRefresher::new(Arc::new(StaticTokenSource::new("issuer", None)));
+        *refresher.lock_state() = RefreshState::Fresh {
+            token: AccessToken::new("cached", Some(Instant::now() + Duration::from_secs(30))),
+            refreshed_at: tokio::time::Instant::now(),
+            claims: None,
+            refresh_not_before: None,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut ordinary = Box::pin(refresher.token());
+        let mut forced = Box::pin(refresher.force_refresh());
+        {
+            let _entered = runtime.enter();
+            assert!(ordinary.as_mut().now_or_never().is_none());
+            assert!(forced.as_mut().now_or_never().is_none());
+        }
+        drop(runtime);
+        assert_eq!(ordinary.now_or_never().unwrap().unwrap().as_str(), "cached");
+        assert!(matches!(
+            forced.now_or_never(),
+            Some(Err(Error::RefreshFailed { source, .. })) if matches!(*source, Error::Cancelled)
+        ));
+        // Served from the cache: a refresh would need a runtime.
+        assert_eq!(
+            refresher.token().now_or_never().unwrap().unwrap().as_str(),
+            "cached"
         );
     }
 

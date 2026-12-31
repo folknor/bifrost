@@ -715,6 +715,34 @@ async fn a_retry_hint_longer_than_the_backoff_is_honored_and_recorded() {
     assert_eq!(f.opens(), 2);
     f.finish().await;
 }
+/// `Unavailable` records no shared hold, so the lane's own timer is all that
+/// keeps it off the server. Ablation: `tokio::time::sleep` ends at 30 years.
+#[tokio::test(start_paused = true)]
+async fn a_retry_hint_beyond_the_relative_sleep_limit_is_honored() {
+    const YEAR: Duration = Duration::from_secs(365 * 86_400);
+    let error = bifrost_types::AccountErrorBuilder::new(bifrost_types::PrimaryCause::Server(
+        bifrost_types::ServerCause::Unavailable {
+            retry_hint: Some(bifrost_types::RetryHint::After(YEAR * 40)),
+        },
+    ))
+    .try_build()
+    .unwrap();
+    let f = Fixture::new(
+        PushLaneKind::Connection,
+        vec![vec![S::Emit(E::Failed(error))]],
+        0,
+        false,
+        false,
+    )
+    .await;
+    tokio::time::advance(YEAR * 39).await;
+    settle().await;
+    assert_eq!(f.opens(), 1);
+    tokio::time::advance(YEAR).await;
+    settle().await;
+    assert_eq!(f.opens(), 2);
+    f.finish().await;
+}
 #[tokio::test(start_paused = true)]
 async fn a_retiring_generation_cannot_mutate_the_replacement_lane() {
     let mut f = Fixture::new(

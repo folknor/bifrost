@@ -288,7 +288,7 @@ impl PushSupervisor {
         stop: &CancellationToken,
         boundary: &mut BoundaryView,
     ) -> bool {
-        let deadline = tokio::time::sleep(duration);
+        let deadline = recovery::sleep_for(duration);
         tokio::pin!(deadline);
         loop {
             tokio::select! {

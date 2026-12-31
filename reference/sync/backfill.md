@@ -406,8 +406,9 @@ requests while delivery is full.
 multiplexer and backfill wiring carry no parallel sender. `with_ring_capacity`
 and `with_capacities` build the channel inside the gate, so no raw sender
 exists outside it; a caller that needs the ring kept open holds an `observe`
-receiver. Attach passes `changes_capacity` to both capacities and keeps its
-sentinel from `observe`. A numbered receiver comes from `subscribe(control)`,
+receiver. Attach passes `changes_capacity` to both capacities, the ring
+limited by `delivery::observer_ring` because it is allocated at once, and
+keeps its sentinel from `observe`. A numbered receiver comes from `subscribe(control)`,
 which takes the control's publication ledger and retains it. When a departure
 retires publications, the ledger wakes every `pause` or `checkpoint_now` waiter
 over it. Each control rechecks its own generation and activity and reports

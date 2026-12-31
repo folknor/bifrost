@@ -706,16 +706,6 @@ draft stays, and the outbox of a device that lost the answer can still send it.
 It takes a lost answer, a server that has dropped the submission, and a second
 device used before the first one is back.
 
-## BUG-1299 - A wait of over 30 years ends early where the timer takes a duration
-
-**Reported by:** the clock overflow work (lateral). Read from code.
-
-Tokio's `sleep` stops at 30 years, while `sleep_until` does not. The status retry
-of `bifrost-net` with an unbounded deadline and a huge `max_absorbed_wait`, and
-the lifecycle and push retry sleeps of `bifrost-sync`, pass a duration. Paths
-that check a retained hold again after waking are safe. It takes a server that
-asks for such a wait.
-
 ## BUG-1301 - Two edge cases of quoted-printable decoding
 
 **Reported by:** the soft line break work (lateral). Read from code.
