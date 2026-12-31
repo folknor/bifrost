@@ -341,7 +341,9 @@ hydration; only its container row waits for the next `containers_list`.
 
 Owner-email resolution is a two-level RFC 9670 gate (`owner_email_plans`): no
 session `urn:ietf:params:jmap:principals` capability means no plans, and per
-account the `...:principals:owner` capability supplies the principal id.
+account the `...:principals:owner` capability supplies the principal id and
+the directory account (`accountIdForPrincipal`). Without a directory id the
+client asks the mail account.
 `Principal/get` is authoritative. `fetch_principal_email` returns a three-way
 `PrincipalEmail`, and `owner_email_from_lookup` permits the account-name
 fallback only on `Absent`; on `Unavailable` the owner email stays unset, so a

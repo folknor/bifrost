@@ -268,7 +268,6 @@ async fn fetch_containers(
 /// The JMAP principals capabilities (RFC 9670) gating owner-email
 /// resolution.
 const PRINCIPALS_CAPABILITY: &str = "urn:ietf:params:jmap:principals";
-const PRINCIPALS_OWNER_CAPABILITY: &str = "urn:ietf:params:jmap:principals:owner";
 
 /// How one foreign account's owner email resolves. Pure decision core of
 /// `resolve_owner_emails`, split out so the gate is unit-pinnable.
@@ -283,6 +282,7 @@ pub(super) enum OwnerEmailPlan {
     /// is itself an address.
     FromPrincipal {
         principal_id: String,
+        directory: Option<String>,
         name_fallback: Option<String>,
     },
     /// No owner principal, but the account's session NAME is an address:
@@ -302,13 +302,14 @@ pub(super) enum OwnerEmailPlan {
 /// `PrincipalEmail`. A lookup that failed teaches nothing, and guessing
 /// over it would overwrite real ownership with metadata.
 pub(super) fn owner_email_plan(
-    owner_principal_id: Option<&str>,
+    owner: Option<(&str, Option<&str>)>,
     account_name: &str,
 ) -> OwnerEmailPlan {
     let name_email = account_name_as_address(account_name);
-    if let Some(principal_id) = owner_principal_id {
+    if let Some((principal_id, directory)) = owner {
         return OwnerEmailPlan::FromPrincipal {
             principal_id: principal_id.to_string(),
+            directory: directory.map(str::to_owned),
             name_fallback: name_email,
         };
     }
@@ -368,19 +369,19 @@ pub(super) fn owner_email_plans(
         .iter()
         .filter_map(|account_id| {
             let account = session.account(account_id)?;
-            // Level TWO: the individual account's owner capability.
-            let owner_principal_id =
-                account
-                    .capability(PRINCIPALS_OWNER_CAPABILITY)
-                    .and_then(|capability| match capability {
-                        crate::core::session::Capabilities::PrincipalsOwner(owner) => {
-                            owner.principal_id().map(|id| id.as_str().to_string())
-                        }
-                        _ => None,
-                    });
+            // Principal ids are local to the directory named by this
+            // owner. A delegate can have shares in several directories.
+            let owner = account.principals_owner_capabilities().and_then(|owner| {
+                Some((
+                    owner.principal_id()?.as_str(),
+                    owner
+                        .account_id_for_principal()
+                        .map(crate::core::id::Id::as_str),
+                ))
+            });
             Some((
                 (*account_id).clone(),
-                owner_email_plan(owner_principal_id.as_deref(), account.name()),
+                owner_email_plan(owner, account.name()),
             ))
         })
         .collect()
@@ -405,10 +406,6 @@ async fn resolve_owner_emails(
         .map(|(id, _)| id.to_string())
         .collect();
     let foreign_ids: Vec<&String> = foreign_ids.iter().collect();
-    let principals_account_id = session
-        .principals_capabilities()
-        .and_then(|capabilities| capabilities.account_id_for_principal())
-        .map(|id| id.as_str().to_string());
     for (account_id, plan) in owner_email_plans(&session, &foreign_ids) {
         match plan {
             OwnerEmailPlan::Skip => {}
@@ -417,11 +414,11 @@ async fn resolve_owner_emails(
             }
             OwnerEmailPlan::FromPrincipal {
                 principal_id,
+                directory,
                 name_fallback,
             } => {
                 let outcome =
-                    fetch_principal_email(mail, principals_account_id.as_deref(), &principal_id)
-                        .await;
+                    fetch_principal_email(mail, directory.as_deref(), &principal_id).await;
                 if let Some(email) = owner_email_from_lookup(outcome, name_fallback) {
                     resolved.insert(account_id, email);
                 }
@@ -472,7 +469,7 @@ pub(super) fn owner_email_from_lookup(
     }
 }
 
-/// `Principal/get` for one owner principal, against the session's
+/// `Principal/get` for one owner principal, against the owner's
 /// principals account when it names one (falling back to the mail
 /// account's id, matching the legacy default-account behavior).
 ///

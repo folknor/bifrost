@@ -800,13 +800,15 @@ pub(super) async fn judge(
             _ => Fate::Unsubmitted,
         }
     };
-    // A door may remove it as a leftover of the draft, so it has to be one.
-    let removable = match fate {
+    // Verify a legacy link before removing a leftover or letting a
+    // copied claim block an unrelated draft with the same id.
+    let needs_match = match fate {
         Fate::Unsubmitted => !seen.draft && !staged.in_flight,
         Fate::Withdrawn => true,
+        Fate::Unsettled => !seen.is_free(),
         _ => false,
     };
-    if removable
+    if needs_match
         && said == Stated::Nothing
         && let Some(row) = &staged.source
         && !restamps(

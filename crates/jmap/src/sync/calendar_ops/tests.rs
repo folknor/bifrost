@@ -1274,6 +1274,30 @@ fn an_offset_start_is_written_in_the_zone_sent_beside_it() {
     );
 }
 
+#[test]
+fn jmap_preserves_the_instant_with_an_empty_zone_name() {
+    for value in ["2026-06-02T09:00:00+01:00", "2026-06-02T09:00:00"] {
+        assert_eq!(
+            written_start(value, Some("")).unwrap(),
+            written_start(value, None).unwrap()
+        );
+    }
+}
+
+#[test]
+fn jmap_preserves_a_guests_null_name_on_an_unchanged_save() {
+    let mut stored = Map::new();
+    stored.insert(
+        "p1".into(),
+        json!({"email": "guest@example.test", "name": null}),
+    );
+    let guests = attendees(Some(&stored)).unwrap();
+    assert_eq!(
+        reconcile_participants(Some(&stored), &guests).unwrap(),
+        stored
+    );
+}
+
 /// The second 02:30 of Oslo's 2026 fall-back cannot be written in Oslo:
 /// JSCalendar resolves that wall clock to the first one, an hour earlier.
 #[test]

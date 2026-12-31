@@ -2268,41 +2268,30 @@ pub(crate) fn draft_send_at(
                 AccountOperation::DraftSend,
                 Some(EmailId::new(public_email.clone())),
             ))?;
-            // The staging Email this request imported, and the state its
-            // import produced (the guard of a refused send's cleanup). An
-            // import refused for a moved Email state sent nothing: the
-            // draft changed, so the whole preflight runs again.
+            // Keep the import answer until we know whether the server
+            // accepted the submission. Even an import stateMismatch must
+            // never cause a second send beside an acknowledged first one.
             let mut imported = None;
-            let mut import_failure = None;
-            if let Some((handle, create_id)) = &import {
-                match response.get(handle) {
-                    Ok(mut result) => {
-                        let state = result.new_state().clone();
-                        email_states
-                            .observe_set(state_cache::set_transition(
-                                result.old_state(),
-                                Some(result.new_state()),
-                            ))
-                            .await;
-                        let id = match result.created(create_id) {
-                            Ok(email) => email.id().cloned(),
-                            Err(error) => {
-                                if matches!(error, crate::Error::Set(_)) {
-                                    import_failure = Some(error);
-                                }
-                                None
-                            }
-                        };
-                        imported = Some((id, state));
-                    }
-                    Err(error)
-                        if attempts_left > 0 && crate::sync::error::is_state_mismatch(&error) =>
-                    {
-                        continue;
-                    }
-                    Err(error) => import_failure = Some(error),
+            let import = if let Some((handle, create_id)) = import {
+                let answer = response.get(&handle);
+                if let Ok(result) = &answer {
+                    email_states
+                        .observe_set(state_cache::set_transition(
+                            result.old_state(),
+                            Some(result.new_state()),
+                        ))
+                        .await;
                 }
-            }
+                let answer = answer.map(|mut result| {
+                    let email = result.created(&create_id);
+                    let id = email.as_ref().ok().and_then(|email| email.id().cloned());
+                    imported = Some((id, result.new_state().clone()));
+                    email
+                });
+                Some((create_id, answer))
+            } else {
+                None
+            };
             // A proven refusal is the plain leaf (a lone `NotApplied` primary);
             // anything else is an uncertain submission of the caller's draft,
             // which `draft_send` never compensates.
@@ -2324,7 +2313,15 @@ pub(crate) fn draft_send_at(
             };
             match created {
                 Ok(created) => {
-                    let import = import.map(|(_, create_id)| (create_id, imported));
+                    let import = import.map(|(create_id, answer)| {
+                        let submitted = submitted_email_id(
+                            CreateEvidence::read(answer, op),
+                            response.created_id(&create_id),
+                            &created,
+                            op,
+                        );
+                        (submitted, imported)
+                    });
                     break (
                         created,
                         listed,
@@ -2349,6 +2346,20 @@ pub(crate) fn draft_send_at(
                 Err(error) => {
                     let (error, rejected) =
                         submission_create_error(error, &listed, AccountOperation::DraftSend);
+                    let import_failure = match import {
+                        Some((_, Err(error) | Ok(Err(error @ crate::Error::Set(_))))) => {
+                            Some(error)
+                        }
+                        _ => None,
+                    };
+                    if rejected
+                        && attempts_left > 0
+                        && import_failure
+                            .as_ref()
+                            .is_some_and(crate::sync::error::is_state_mismatch)
+                    {
+                        continue;
+                    }
                     if rejected
                         && (inherits || mark_seen)
                         && import_failure
@@ -2384,21 +2395,15 @@ pub(crate) fn draft_send_at(
         // The submission is already committed. A failed cache refresh must
         // not turn that success into an error that invites a duplicate send;
         // the stale state will be reconciled by the next conditional mutation.
-        // The Email that went out: the draft itself, or the staging Email,
-        // named by the same three sources a raw send reads.
-        let submitted = match &import {
-            None => SubmittedEmail::Identified(draft_id.clone()),
-            Some((create_id, imported)) => submitted_email_id(
-                match imported {
-                    Some((Some(id), _)) => CreateEvidence::Named(id.clone()),
-                    _ => CreateEvidence::Unknown,
-                },
-                response.created_id(create_id),
-                &submission,
-                op,
+        let handle = named_submission(&submission, listed_submission);
+        let restamped = import.is_some();
+        let (submitted, unmoved) = match import {
+            Some((submitted, imported)) => (submitted, imported.map(|(_, state)| state)),
+            None => (
+                SubmittedEmail::Identified(draft_id.clone()),
+                Some(draft_state),
             ),
         };
-        let handle = named_submission(&submission, listed_submission);
         let (implicit_state, implicit) = match &submitted {
             SubmittedEmail::Identified(email_id) => take_implicit_email_set(
                 &mut response,
@@ -2410,10 +2415,6 @@ pub(crate) fn draft_send_at(
         };
         // The state the submission's patch left, when nothing moved it since
         // the import of the staging Email, or since the read of a stored draft.
-        let unmoved = match &import {
-            Some((_, imported)) => imported.as_ref().map(|(_, state)| state.clone()),
-            None => Some(draft_state),
-        };
         let held_at = implicit_state
             .as_ref()
             .filter(|(before, _)| Some(before) == unmoved.as_ref())
@@ -2428,7 +2429,7 @@ pub(crate) fn draft_send_at(
         // The send was accepted: a staged one retires the draft it replaced.
         // A failed retirement rides the receipt.
         let check = staged.flatten().map(|restamped| restamped.check);
-        let source_draft = if import.is_some() {
+        let source_draft = if restamped {
             let payload = match &submitted {
                 SubmittedEmail::Identified(email_id) => Some(email_id),
                 _ => None,
@@ -2493,7 +2494,7 @@ pub(crate) fn draft_send_at(
             own: true,
             status: submission.undo_status().copied(),
             created_at: submission_created_at.as_ref(),
-            may_be_unheld: import.is_none() && !matches!(implicit, ImplicitOutcome::Applied),
+            may_be_unheld: !restamped && !matches!(implicit, ImplicitOutcome::Applied),
             held_at: held_at.as_ref(),
         });
         // While the draft may still be sendable, the staging Email is what a

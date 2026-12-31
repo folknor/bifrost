@@ -355,7 +355,8 @@ recovery, since submission has not run.
   it, so of two concurrent sends of one draft only the first create lands;
   the other answers `stateMismatch` and re-runs the preflight, which finds the
   winner and refuses. Up to three attempts absorb unrelated submission
-  traffic. A scheduled release time is rechecked before each dispatch.
+  traffic. An import conflict permits another attempt only if the server
+  also refused the submission. A scheduled release time is rechecked before each dispatch.
 - **Envelope.** An immediate send lets the server derive the envelope. A
   scheduled one (a positive `maxDelayedSend`) validates the instant, reads To,
   Cc and Bcc, and sends an explicit envelope with `holduntil`; missing
@@ -573,7 +574,8 @@ Email cannot be told from one whose submission was refused. Holding the draft
 back for it would block every resend after a failed cleanup. Staging Emails of
 bifrost 0.2 have no marker and are in the same position. Their link hashes the
 draft id alone and is still looked up, and no check counts beside it. One that
-no submission names is a leftover only while its message is the draft's. Where the server repaired such an import,
+no submission names counts as a leftover or blocks the draft under a claim
+only if its message matches the draft. Where the server repaired such an import,
 its message no longer compares equal, and the draft is refused while the
 submission is listed. Two drafts that differ only in `Date` and `Message-ID`
 cannot be told apart by it.

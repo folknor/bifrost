@@ -448,7 +448,8 @@ of a received invitation.
 
 The `start` writer `jmap_time_from_shared` has no raw fallback, so no caller
 can put unparsed text on the wire, and it writes `start` and `timeZone`
-together. An offset date-time is written as its instant's wall clock in the
+together. An empty zone name counts as no annotation.
+An offset date-time is written as its instant's wall clock in the
 zone sent beside it, so the server resolves the instant the caller gave; with
 no zone annotation it uses `Etc/UTC`, or the fixed zone below, unless it is the
 [stored start](#unchanged-times); an unknown zone
@@ -870,7 +871,8 @@ success and leave that guest hidden. A match keeps its participant id,
 scheduling address, `email` and fields outside the shared model, so editing the list does not break later
 replies. Omitted projected attendees, URI attendees included, are removed;
 the organizer and participants with no projected address stay, and each new
-attendee gets an unused key.
+attendee gets an unused key. A guest with a null name keeps that null on
+an unchanged save, so the organizer sends no unintended meeting update.
 
 An absent `participationStatus` means `NeedsAction` (JSCalendarbis-10
 section 4.4.5). Copying a meeting keeps explicit answers and leaves

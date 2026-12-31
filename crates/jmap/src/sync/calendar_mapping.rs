@@ -1605,7 +1605,9 @@ fn reconcile_with_reserved_ids(
             let mut entry = stored_entry.clone();
             if let Some(name) = &attendee.name {
                 entry.insert("name".into(), json!(name));
-            } else {
+            } else if stored_entry.get("name").is_some_and(Value::is_string) {
+                // Only clear a name the guest list showed. Removing an
+                // explicit null would send a meeting update on an echo.
                 entry.remove("name");
             }
             // An Outlook user editing the invitees expects an unanswered status
@@ -3684,7 +3686,7 @@ pub(super) fn jmap_time_from_shared(
 /// its own annotation. The recurrence `UNTIL` conversion reads the zone
 /// through here too, so it is taken in the clock the series is written in.
 pub(super) fn wire_time_zone(start: &EventTime) -> Option<&str> {
-    match start.timezone() {
+    match zone_name(start) {
         None if start.instant().is_some() => Some("Etc/UTC"),
         zone => zone,
     }
@@ -3709,7 +3711,7 @@ fn instant_wall(
     instant: Timestamp,
     operation: AccountOperation,
 ) -> Result<civil::DateTime, AccountError> {
-    match time.timezone() {
+    match zone_name(time) {
         None => Ok(Offset::UTC.to_datetime(instant)),
         Some(name) => {
             let Some(zone) = known_zone(Some(name)) else {
@@ -3733,7 +3735,7 @@ fn instant_wall(
 /// annotated `Etc/UTC`, and the spelled offset proves nothing about which
 /// clock the caller means kept keys on.
 fn start_clock_moves(start: &EventTime) -> bool {
-    if start.timezone().is_some_and(|name| !name.is_empty()) {
+    if zone_name(start).is_some() {
         return false;
     }
     let Some(instant) = start.instant() else {

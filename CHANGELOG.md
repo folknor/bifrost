@@ -82,6 +82,14 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-jmap
 
+- A draft send no longer retries an import conflict when the server also
+  acknowledged the submission. A conflicting answer reports the accepted
+  submission and leaves the draft alone.
+- A copied 0.2 scheduled message with an unfinished cancellation or reschedule
+  no longer blocks an unrelated draft with the same id and different contents.
+- Shared mailbox owner lookups use the directory each share names.
+- An empty time zone name counts as no zone. Saving a guest list unchanged
+  keeps a null guest name and avoids an unintended meeting update.
 - A contact whose card states its name only in parts shows that name.
 - A contact with a district, a separator or an unknown part in an address no
   longer fails to read, nor the whole list or search page with it. A part

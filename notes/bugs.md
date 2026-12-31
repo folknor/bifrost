@@ -340,27 +340,6 @@ keeps a trailing space, so `AGENT :` is not taken for an AGENT and
 
 The spellings are from the 2.1 grammar, not from a real export.
 
-## BUG-1214 - Sending back an unchanged JMAP attendee list can count as an edit
-
-**Reported by:** the meeting guests on RFC 8984 calendar servers work (lateral).
-Read from code.
-
-A guest stored with `name: null` reads with no name, and
-`reconcile_with_reserved_ids` (`crates/jmap/src/sync/calendar_mapping.rs`) then
-removes the key instead of keeping the null, so the map differs from the stored
-one. Guests can get an update nobody made, or a series with edited occurrences
-refuses the save. It takes a server that sends an explicit null name.
-
-## BUG-1216 - A refused restamped import beside an accepted submission is read as unanswered
-
-**Reported by:** the restamped draft keywords work (spar lateral). Read from
-code.
-
-`draft_send_at` (`crates/jmap/src/sync/pim/submission.rs`) maps an import that
-was not created to `CreateEvidence::Unknown`, while the other send doors treat
-a refused create beside an accepted submission as a contradiction
-(`submitted_email_id`). It takes a server that contradicts itself.
-
 ## BUG-1224 - A vCard 2.1 line folded at a space reads with the space lost
 
 **Reported by:** the vCard 2.1 writer work (lateral). Read from code, with the
@@ -442,36 +421,6 @@ has no `repair_inventory`. The retry itself is deliberate, so that a message
 which becomes readable is picked up; `reference/sync/backfill.md` states its
 cost for blocked or untargeted debt, and its "without rereading hours of
 history" holds only for JMAP and Gmail.
-
-## BUG-1234 - An explicit instant with an empty zone name is written to JMAP as `timeZone: ""`
-
-**Reported by:** the JMAP unchanged-times work (lateral). Read from code, not
-run.
-
-`wire_time_zone` (`crates/jmap/src/sync/calendar_mapping.rs`) substitutes
-`Etc/UTC` for an instant only when `EventTime::timezone()` is `None`. For
-`Some("")` the empty name is written beside `start`, on create and update,
-where `EventTime` kinds and `SeriesClock::of_start` count an empty name as no
-zone. A server would be expected to refuse the write. It takes a caller that
-spells "no zone" as an empty string; no provider read that produces one was
-looked for.
-
-## BUG-1235 - JMAP reads the principals account of a shared owner from the wrong capability
-
-**Reported by:** the delegate RSVP work (scout and lateral). Checked in the code
-and in server source, not run.
-
-`resolve_owner_emails` (`crates/jmap/src/sync/pim/containers.rs`) takes the
-account to send `Principal/get` to from `accountIdForPrincipal` in the primary
-`urn:ietf:params:jmap:principals` block. RFC 9670 puts that property in each
-shared account's `...:principals:owner` block (`reference/jmap/SHARING.md`),
-which `owner_email_plans` reads for `principalId` only. Cyrus 3.8, 3.12 and
-3.14 and Stalwart send it only there, so the value is always absent and the
-call falls back to the mail account. A server that keeps principals in another
-account loses the owner email. `self_principal_lookup` (`sync/factory.rs`)
-already reads the owner block. Cyrus names the shared account itself there, so
-check that it answers `Principal/get` on that account: today's fallback works
-on it, and the new route must not lose that.
 
 ## BUG-1236 - Stalwart 0.14 saves a delegate's answer or meeting without sending it
 
@@ -737,24 +686,6 @@ CardDAV, JMAP and Google do that. `graph_contact_from_patch` and the create
 builder (`crates/graph/src/account/contacts.rs`) send the spaces as given, and
 the reader shows them back; the EWS public folder reader filters them. What
 Exchange makes of such a name was not checked. It takes a form that sends one.
-
-## BUG-1297 - A claimed bifrost 0.2 staging Email copied to another account blocks the draft with the same id
-
-**Reported by:** the work on what a JMAP staging Email identifies (scout
-lateral). Read from code.
-
-A staging Email of bifrost 0.2 states no check of its draft. When it also has a
-claim keyword and no submission here names it, `judge`
-(`crates/jmap/src/sync/pim/staged_send.rs`) answers `Unsettled` without comparing
-the two messages, and `draft_send`, `draft_update` and `draft_discard` of a draft
-with that id answer a retryable conflict that no retry clears. An Email that states a check is
-compared before its claim is looked at, so it does not do this. Nothing is lost,
-and the draft can still be read. The whole-message comparison `judge` already
-makes for its other cases without a check would close it.
-
-It takes a schedule of bifrost 0.2 whose cancel or reschedule was interrupted, a
-copy or a move of that Email to another account or server with its keywords, and
-a draft there with the id of the old one.
 
 ## BUG-1291 - The implicit move to Sent can undo a cancel that came first
 

@@ -139,6 +139,21 @@ impl crate::test_wire::ServerDouble for RightsTransport {
         let request: serde_json::Value =
             serde_json::from_slice(&body).expect("the client emits JSON");
         let call = &request["methodCalls"][0];
+        if call[0] == "Principal/get" {
+            assert_eq!(call[1]["accountId"], "directory");
+            assert_eq!(call[1]["ids"], serde_json::json!(["p-owner"]));
+            return Ok(Bytes::from(
+                serde_json::json!({
+                    "sessionState": "session-1",
+                    "methodResponses": [["Principal/get", {
+                        "accountId": "directory", "state": "p1",
+                        "list": [{"id": "p-owner", "email": "owner@example.test"}],
+                        "notFound": []
+                    }, call[2]]]
+                })
+                .to_string(),
+            ));
+        }
         assert_eq!(call[0], "Mailbox/get");
         let call_id = call[2].clone();
         let response = serde_json::json!({
@@ -146,7 +161,7 @@ impl crate::test_wire::ServerDouble for RightsTransport {
             "methodResponses": [[
                 "Mailbox/get",
                 {
-                    "accountId": "shared",
+                    "accountId": call[1]["accountId"],
                     "state": "s1",
                     "list": [
                         {
@@ -543,6 +558,37 @@ async fn a_created_mailbox_without_a_usable_id_is_an_unidentified_success() {
     assert_eq!(
         result.expect("a usable created id").id(),
         Some(&ContainerId(pq("mbx-1")))
+    );
+}
+
+#[tokio::test]
+async fn jmap_preserves_the_directory_named_by_a_shared_owner() {
+    use crate::sync::registry::{Registry, Slot};
+    use serde_json::json;
+    let mut doc = serde_json::to_value(search_session()).unwrap();
+    let uri = "urn:ietf:params:jmap:principals";
+    doc["capabilities"][uri] = json!({});
+    doc["primaryAccounts"][uri] = json!("primary");
+    doc["accounts"]["primary"]["accountCapabilities"][uri] = json!({});
+    doc["accounts"]["shared"]["accountCapabilities"]["urn:ietf:params:jmap:principals:owner"] =
+        json!({"principalId": "p-owner", "accountIdForPrincipal": "directory"});
+    doc["accounts"]["directory"] = json!({
+        "name": "Directory", "isPersonal": true, "isReadOnly": true,
+        "accountCapabilities": {uri: {}}
+    });
+    let client = crate::client::Client::with_transport(
+        RightsTransport,
+        serde_json::from_value(doc).unwrap(),
+        "https://example.test/.well-known/jmap",
+    )
+    .unwrap();
+    let mut registry = Registry::new(Slot::new(client.clone(), "primary"));
+    registry.insert_shared(Slot::new(client, "shared"));
+    let list = containers_list(Arc::new(registry)).await.unwrap();
+    assert!(
+        list.containers
+            .iter()
+            .any(|c| c.owner_email.as_deref() == Some("owner@example.test"))
     );
 }
 
@@ -2546,9 +2592,10 @@ fn owner_email_plan_prefers_principal_over_name() {
     // A present principal id always routes through `Principal/get`
     // first, even when the account name looks like an address.
     assert_eq!(
-        owner_email_plan(Some("p-1"), "shared@example.test"),
+        owner_email_plan(Some(("p-1", None)), "shared@example.test"),
         OwnerEmailPlan::FromPrincipal {
             principal_id: "p-1".to_string(),
+            directory: None,
             name_fallback: Some("shared@example.test".to_string()),
         }
     );
@@ -2568,7 +2615,7 @@ fn unresolvable_principal_degrades_to_the_name_instead_of_blanking() {
     // nothing authoritative, so the plan carries the parsed session
     // name to degrade to. (Only `PrincipalEmail::Absent` actually
     // consumes it; a failed lookup does not.)
-    let plan = owner_email_plan(Some("p-unreadable"), "shared@example.test");
+    let plan = owner_email_plan(Some(("p-unreadable", None)), "shared@example.test");
     let OwnerEmailPlan::FromPrincipal { name_fallback, .. } = plan else {
         panic!("a present principal id must plan a principal lookup");
     };
@@ -2618,9 +2665,10 @@ fn a_display_name_account_never_becomes_a_fallback() {
     // carry no fallback at all, so a completed-but-empty lookup
     // resolves to nothing rather than to a label.
     assert_eq!(
-        owner_email_plan(Some("p-1"), "Support <support@example.com>"),
+        owner_email_plan(Some(("p-1", None)), "Support <support@example.com>"),
         OwnerEmailPlan::FromPrincipal {
             principal_id: "p-1".to_string(),
+            directory: None,
             name_fallback: None,
         }
     );
@@ -2669,9 +2717,10 @@ fn unresolvable_principal_without_an_address_name_has_nothing_to_fall_back_to() 
     // into one; the fallback stays empty and the account resolves to
     // no owner email at all.
     assert_eq!(
-        owner_email_plan(Some("p-unreadable"), "Shared Mailbox"),
+        owner_email_plan(Some(("p-unreadable", None)), "Shared Mailbox"),
         OwnerEmailPlan::FromPrincipal {
             principal_id: "p-unreadable".to_string(),
+            directory: None,
             name_fallback: None,
         }
     );
@@ -2762,6 +2811,7 @@ fn session_with_principals_capability_plans_per_account() {
                 // account has no name to degrade to.
                 OwnerEmailPlan::FromPrincipal {
                     principal_id: "p-owner".to_string(),
+                    directory: Some("acct-principals".to_string()),
                     name_fallback: None,
                 }
             ),
@@ -3882,6 +3932,19 @@ impl crate::test_wire::ServerDouble for SendTransport {
                 }
             }
             let result = match method {
+                "Email/import" if self.submission_reply == Some("import_mismatch") => {
+                    responses
+                        .push(serde_json::json!(["error", {"type": "stateMismatch"}, call_id]));
+                    continue;
+                }
+                "Email/import" if self.submission_reply == Some("refused_email") => {
+                    serde_json::json!({
+                        "accountId": account_id,
+                        "oldState": "email-state",
+                        "newState": "email-state",
+                        "notCreated": {"i0": {"type": "forbidden"}}
+                    })
+                }
                 "Email/import" if refused_import.is_some() => serde_json::json!({
                     "accountId": account_id,
                     "oldState": "email-state",
@@ -6548,6 +6611,22 @@ async fn a_copy_of_another_drafts_send_never_passes_for_this_ones() {
     }
 }
 
+#[tokio::test]
+async fn jmap_preserves_access_to_a_draft_beside_an_unrelated_legacy_claim() {
+    let link = super::staged_send::unbound_keyword(&EmailId::new("email-old"));
+    let mut transport = unlisted_staging(
+        vec![link.as_str().to_owned(), "$bifrost-rescheduling".into()],
+        serde_json::json!({"sent": true}),
+        None,
+    );
+    transport.messages.insert("email-staged", ANOTHER_MESSAGE);
+    let receipt = draft_send_against(&transport)
+        .await
+        .expect("unrelated claim");
+    assert_eq!(receipt.id, message_ref("email-old"));
+    assert!(transport.writes_to("email-staged").is_empty());
+}
+
 /// A staging Email of bifrost 0.2 names no account and states no check. A
 /// submission of it completes the send of the draft only if its message is the
 /// draft's. Any other one refuses for good, and nothing is removed.
@@ -8683,6 +8762,32 @@ async fn draft_send_stamped(
 /// 2023-11-14 22:13:20 UTC, the moment the user pressed Send.
 fn pressed_send() -> SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
+}
+
+#[tokio::test]
+async fn jmap_preserves_an_acknowledged_submission_despite_a_refused_import() {
+    for reply in ["import_mismatch", "refused_email"] {
+        let mut transport = SendTransport::new(false, false, false, false);
+        transport.submission_reply = Some(reply);
+        transport.submission_echo = Some("email-elsewhere");
+        let result = draft_send_stamped(&transport, Some(pressed_send())).await;
+        assert_eq!(transport.calls("EmailSubmission/set").len(), 1, "{reply}");
+        let error = result.expect_err("the import contradicts the submission");
+        let record = error.partial_commit().expect("the submission is recorded");
+        assert!(
+            record
+                .steps()
+                .iter()
+                .any(|step| step.effect() == Some(StepEffect::Submitted))
+        );
+        assert!(
+            record
+                .steps()
+                .iter()
+                .all(|step| step.effect() != Some(StepEffect::Created))
+        );
+        assert!(transport.calls("Email/set").is_empty());
+    }
 }
 
 /// An origination instant sends a staging Email restamped with it, imported
