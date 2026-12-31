@@ -126,7 +126,7 @@ fn mailbox_json(id: &str, parent: Option<&str>, rights: serde_json::Value) -> Ma
 /// Answers one `Mailbox/get` with two shared mailboxes: one that
 /// reports `myRights`, one that omits it.
 #[derive(Clone)]
-struct RightsTransport;
+struct RightsTransport(&'static str);
 
 // A double's `expect` asserts what the client sent; it is not an error path.
 #[allow(clippy::unwrap_in_result)]
@@ -147,7 +147,7 @@ impl crate::test_wire::ServerDouble for RightsTransport {
                     "sessionState": "session-1",
                     "methodResponses": [["Principal/get", {
                         "accountId": "directory", "state": "p1",
-                        "list": [{"id": "p-owner", "email": "owner@example.test"}],
+                        "list": [{"id": self.0, "email": "owner@example.test"}],
                         "notFound": []
                     }, call[2]]]
                 })
@@ -576,20 +576,27 @@ async fn jmap_preserves_the_directory_named_by_a_shared_owner() {
         "name": "Directory", "isPersonal": true, "isReadOnly": true,
         "accountCapabilities": {uri: {}}
     });
-    let client = crate::client::Client::with_transport(
-        RightsTransport,
-        serde_json::from_value(doc).unwrap(),
-        "https://example.test/.well-known/jmap",
-    )
-    .unwrap();
-    let mut registry = Registry::new(Slot::new(client.clone(), "primary"));
-    registry.insert_shared(Slot::new(client, "shared"));
-    let list = containers_list(Arc::new(registry)).await.unwrap();
-    assert!(
-        list.containers
-            .iter()
-            .any(|c| c.owner_email.as_deref() == Some("owner@example.test"))
-    );
+    doc["accounts"]["shared"]["name"] = json!("label@example.test");
+    for returned in ["p-owner", "someone-else"] {
+        let client = crate::client::Client::with_transport(
+            RightsTransport(returned),
+            serde_json::from_value(doc.clone()).unwrap(),
+            "https://example.test/.well-known/jmap",
+        )
+        .unwrap();
+        let mut registry = Registry::new(Slot::new(client.clone(), "primary"));
+        registry.insert_shared(Slot::new(client, "shared"));
+        let list = containers_list(Arc::new(registry)).await.unwrap();
+        if returned == "p-owner" {
+            assert!(
+                list.containers
+                    .iter()
+                    .any(|c| c.owner_email.as_deref() == Some("owner@example.test"))
+            );
+        } else {
+            assert!(list.containers.iter().all(|c| c.owner_email.is_none()));
+        }
+    }
 }
 
 /// A share whose `Mailbox/get` answers without `myRights` projected
@@ -601,7 +608,7 @@ async fn jmap_preserves_the_directory_named_by_a_shared_owner() {
 #[tokio::test]
 async fn a_share_omitting_my_rights_is_reported_as_a_degradation() {
     let client = crate::client::Client::with_transport(
-        RightsTransport,
+        RightsTransport("p-owner"),
         search_session(),
         "https://example.test/.well-known/jmap",
     )
@@ -10598,6 +10605,40 @@ async fn filed_cancel_intent_recovers_after_withdrawal_and_restart() {
     assert_eq!(writes.len(), 3);
     assert_returned_to_drafts(&writes[2]["update"]["email-old"]);
     assert!(markers_of(&transport).is_empty());
+}
+
+#[tokio::test]
+async fn abandoning_a_filed_withdrawal_retires_the_source_before_detaching() {
+    let [_, (_, mut transport)] = payloads_beside_their_draft();
+    transport.write_refused = vec!["source-draft"];
+    assert_eq!(
+        cancel_held_against(&transport).await.unwrap().unwrap(),
+        bifrost_types::DraftRestoration::Unconfirmed
+    );
+    assert_withdrawn(&transport, "filed");
+    let id = EmailId::new("email-old");
+    let mail = send_account(transport.clone());
+    super::schedule_claim::abandon(None, &mail, &id)
+        .await
+        .expect_err("a refused retirement must preserve the link");
+    assert_withdrawn(&transport, "filed");
+
+    transport.write_refused.clear();
+    transport.requests.lock().unwrap().clear();
+    let mail = send_account(transport.clone());
+    assert_eq!(
+        super::schedule_claim::abandon(None, &mail, &id)
+            .await
+            .unwrap(),
+        bifrost_types::AbandonedClaim::Released
+    );
+    assert_eq!(transport.writes_to("source-draft"), ["destroy"]);
+    assert!(markers_of(&transport).is_empty());
+    assert!(
+        transport.writes_to("email-old")[0]
+            .get("keywords/$draft")
+            .is_none()
+    );
 }
 
 #[tokio::test]

@@ -491,19 +491,24 @@ async fn fetch_principal_email(
     let Ok(account) = account else {
         return PrincipalEmail::Unavailable;
     };
+    use crate::core::answer::IdAnswer;
+    let id = crate::principal::PrincipalId::new(principal_id);
     let get = crate::principal::PrincipalGet::new()
-        .ids([crate::principal::PrincipalId::new(principal_id)])
+        .ids([id.clone()])
         .properties([
             crate::principal::Property::Email,
-            crate::principal::Property::Name,
+            crate::principal::Property::Id,
         ]);
     match account.call(get).await {
-        Ok(response) => response
-            .into_list()
-            .into_iter()
-            .next()
-            .and_then(|principal| principal.email().map(String::from))
-            .map_or(PrincipalEmail::Absent, PrincipalEmail::Resolved),
+        Ok(response) => match response.answer(&id, |principal| principal.id() == Some(&id)) {
+            IdAnswer::Ok(principal) => principal
+                .email()
+                .map(String::from)
+                .map_or(PrincipalEmail::Absent, PrincipalEmail::Resolved),
+            IdAnswer::NotFound(_) => PrincipalEmail::Absent,
+            // A missing or contradictory answer cannot establish ownership.
+            _ => PrincipalEmail::Unavailable,
+        },
         // Transport failure, method error, unimplemented method: we
         // learned nothing about who owns this account.
         Err(_) => PrincipalEmail::Unavailable,

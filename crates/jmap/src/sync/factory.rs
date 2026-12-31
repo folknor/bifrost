@@ -676,12 +676,15 @@ async fn fetch_self_emails(client: &Client, credentials: &JmapCredentials) -> Ve
     };
 
     let Ok(response) = principals
-        .call(PrincipalGet::new().ids([principal_id]))
+        .call(PrincipalGet::new().ids([principal_id.clone()]))
         .await
     else {
         return emails;
     };
-    for principal in response.into_list() {
+    // Only the requested principal can supply addresses for our Sender.
+    if let crate::core::answer::IdAnswer::Ok(principal) =
+        response.answer(&principal_id, |row| row.id() == Some(&principal_id))
+    {
         if let Some(email) = principal.email() {
             push_email_alias(&mut emails, email);
         }
@@ -1862,7 +1865,10 @@ mod tests {
             let principal_id = if use_owner { "owner" } else { "self" };
             let response = method_reply(vec![json!(["Principal/get", {
                 "accountId": account_id, "state": "p1",
-                "list": [{"id": principal_id, "email": "Self@Example.Test", "aliases": ["alias@example.test"]}],
+                "list": [
+                    {"id": "other", "email": "other@example.test", "aliases": ["foreign@example.test"]},
+                    {"id": principal_id, "email": "Self@Example.Test", "aliases": ["alias@example.test"]}
+                ],
                 "notFound": []
             }, "s0"])]).for_account(account_id);
             let client =

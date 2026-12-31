@@ -1209,18 +1209,54 @@ async fn accepted_hold(owner: &SubmissionAccount, seen: &Scheduled) -> Result<bo
     super::held_send::named_by(owner, &seen.id, UndoStatus::Canceled).await
 }
 
+/// A user giving up a withdrawal or taking back a hold expects another
+/// device's outbox to stop too. Keep the link until the proven source is
+/// retired. Even a lost destroy answer can mean success, so read again
+/// before detaching if the state may have changed.
+async fn ready_to_detach(
+    mail: &MailAccount,
+    seen: &Scheduled,
+    drafts: &MailboxId,
+    attempts_left: u32,
+) -> Result<bool, bifrost_types::AccountError> {
+    let mut lost = Lost::default();
+    match settle_source(
+        mail,
+        &seen.links,
+        &seen.id,
+        Some(drafts),
+        &seen.state,
+        &mut lost,
+    )
+    .await
+    {
+        Settled::Clear | Settled::Unproven => Ok(true),
+        Settled::Moved if attempts_left > 0 && !lost.throttled() => Ok(false),
+        Settled::Moved | Settled::Stays => {
+            let op = AccountOperation::RescheduleSend;
+            Err(match lost.0 {
+                Some(error) => error
+                    .into_builder()
+                    .operation(op)
+                    .try_build()
+                    .expect("source retirement error"),
+                None => super::staged_send::unsettled(op),
+            })
+        }
+    }
+}
+
 /// Give the user back a message whose send nobody can account for any more,
 /// after they accepted that it may have gone out or still may. An Outlook
 /// user needs to manage the message even when the provider purged the
 /// outcome. Nothing here recalls a submission already in flight.
 ///
 /// A filed Email only loses its claim and keeps its place; releasing a
-/// withdrawal also gives up its return to Drafts, and leaves the draft it was
-/// sent in place of to be sent again. A held one would still be
+/// withdrawal also gives up its return to Drafts. A held one would still be
 /// held without its claim, and every door refuses it, so it becomes an
 /// ordinary draft: claimed or not, with a hold that verifies or not. While a
 /// pending or final submission names it, it is that send's, and loses at most
-/// a claim. As on a cancel, retire a proven source before returning a held
+/// a claim. As on a cancel, retire a proven source before detaching a
 /// message whose submission was accepted.
 pub(in crate::sync) async fn abandon(
     owner: Option<&SubmissionAccount>,
@@ -1242,6 +1278,17 @@ pub(in crate::sync) async fn abandon(
                 return Ok(AbandonedClaim::Nothing);
             };
             if claim.phase == Phase::Withdrawn {
+                // Withdrawal proves acceptance even after the server
+                // has purged the canceled submission.
+                if super::staged_send::names_draft(&seen.links) {
+                    let drafts = super::containers::role_mailboxes(mail, &[FolderRole::Drafts], OP)
+                        .await?
+                        .remove(&FolderRole::Drafts)
+                        .ok_or_else(|| super::containers::missing_role_mailbox(OP))?;
+                    if !ready_to_detach(mail, &seen, &drafts, attempts_left).await? {
+                        continue;
+                    }
+                }
                 seen.write(mail, |patch| seen.detach(patch)).await
             } else {
                 seen.release(mail, &Carrier::Accepted).await
@@ -1272,36 +1319,10 @@ pub(in crate::sync) async fn abandon(
                             .remove(&FolderRole::Drafts)
                             .ok_or_else(|| super::containers::missing_role_mailbox(OP))?,
                     };
-                    // An Outlook user taking a message back expects no
-                    // automatic replay from another device. Keep the link
-                    // until the draft behind an accepted send is retired.
-                    if accepted_hold(owner, &seen).await.map_err(failed)? {
-                        let mut lost = Lost::default();
-                        let settled = settle_source(
-                            mail,
-                            &seen.links,
-                            id,
-                            Some(&drafts),
-                            &seen.state,
-                            &mut lost,
-                        )
-                        .await;
-                        match settled {
-                            Settled::Clear | Settled::Unproven => {}
-                            // Even a lost destroy answer can mean success.
-                            // Recheck the hold and any competing submission.
-                            Settled::Moved if attempts_left > 0 && !lost.throttled() => continue,
-                            Settled::Moved | Settled::Stays => {
-                                return Err(match lost.0 {
-                                    Some(error) => error
-                                        .into_builder()
-                                        .operation(OP)
-                                        .try_build()
-                                        .expect("source retirement error"),
-                                    None => super::staged_send::unsettled(OP),
-                                });
-                            }
-                        }
+                    if accepted_hold(owner, &seen).await.map_err(failed)?
+                        && !ready_to_detach(mail, &seen, &drafts, attempts_left).await?
+                    {
+                        continue;
                     }
                     seen.write(mail, |patch| {
                         seen.unschedule(patch);

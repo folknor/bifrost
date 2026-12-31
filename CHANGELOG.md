@@ -132,6 +132,8 @@ the company.
   acknowledged the submission. A conflicting answer reports the accepted
   submission and leaves the draft alone.
 - Shared mailbox owner lookups use the directory each share names.
+  Answers for another principal can no longer supply the owner address
+  or add aliases to your own sending addresses.
 - An empty time zone name counts as no zone. Saving a guest list unchanged
   keeps a null guest name and avoids an unintended meeting update.
 - A contact whose card states its name only in parts shows that name.
@@ -239,9 +241,10 @@ the company.
   a sent message copied from another account or server is linked to the same
   draft id. For a message bifrost 0.2 sent that cannot be told from such a copy,
   `draft_send` and `draft_update` refuse with `Unsupported`.
-- Taking back a JMAP message with `abandon_scheduled_send_claim` also removes
-  the draft it was sent from, when the server had accepted the send. A repeated
-  `draft_send` from another device could send that draft.
+- Taking back a held JMAP message or abandoning a withdrawal in Sent with
+  `abandon_scheduled_send_claim` retires the original draft when the client
+  can verify the draft and the server's acceptance. Another device could
+  otherwise send that draft again.
 - Repeating a JMAP `draft_send` reports what the first send was. It could report
   a scheduled message as sent, or the reverse.
 - `reschedule_send` leaves a JMAP schedule as it was when another send of the

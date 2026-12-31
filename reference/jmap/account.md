@@ -347,7 +347,10 @@ client asks the mail account.
 `Principal/get` is authoritative. `fetch_principal_email` returns a three-way
 `PrincipalEmail`, and `owner_email_from_lookup` permits the account-name
 fallback only on `Absent`; on `Unavailable` the owner email stays unset, so a
-transport blip cannot replace real ownership with a label.
+transport blip cannot replace real ownership with a label. Both this lookup
+and the factory's own address and alias lookup use only a single matching
+principal. An omitted or contradictory answer leaves the owner unavailable
+and cannot add addresses to the user's Sender choices.
 `account_name_as_address` parses the name and accepts only a bare addr-spec
 with a dotted domain; display-name forms are refused, because a wrong owner is
 worse than none.

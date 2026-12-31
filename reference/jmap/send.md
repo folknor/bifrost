@@ -1136,14 +1136,15 @@ hence the draft. `ReturnedToDrafts` reports that write and nothing more: a
 replacement still in flight can land after it, and the draft doors then refuse
 the Email until that send is cancelled.
 
-An Outlook user taking a held message back expects another device's outbox
-to respect that decision. Before removing the link, the client retires the
-[draft behind a payload](#the-draft-behind-a-payload) under the exact Email
-state of the hold. An accepted marker, a carrier, a claim with the verified
-hold digest or a listed cancellation proves submission. The client reads
-the hold and checks for other submissions again after retiring the draft,
-including after a lost write answer. If retirement fails, the call fails
-and leaves the link intact.
+An Outlook user taking back a hold or abandoning a withdrawal expects
+another device's outbox to respect that decision. Before removing the link,
+the client retires the [draft behind a payload](#the-draft-behind-a-payload)
+under the exact Email state it read. A filed withdrawal proves submission.
+For a hold the proof is an accepted marker, a carrier, a claim with the
+verified hold digest or a listed cancellation. The client reads the Email
+again after retiring the draft, including after a lost write answer. For a
+hold it also checks for other submissions again. If retirement fails, the
+call fails and leaves the link intact.
 
 The client leaves the original draft alone if it cannot verify the source
 or prove submission. The request that imported the staging Email may still

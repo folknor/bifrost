@@ -903,7 +903,7 @@ mod tests {
         assert_eq!(shown(&company)[0].units, ["", "Lab"]);
         let unit = |name: &str| {
             let patch = patched(&company, &company, |card| {
-                card.organizations[0].units = vec!["".into(), name.into(), "".into()];
+                card.organizations[0].units = vec![String::new(), name.into(), String::new()];
             });
             patch.unwrap()
         };
