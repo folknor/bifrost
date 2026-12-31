@@ -129,9 +129,13 @@ impl RequestDeadline {
     }
 
     /// Wait between attempts without extending the exchange deadline.
+    ///
+    /// With no exchange deadline, a server wait can exceed the 30-year
+    /// timeout limit. The delay still saturates at the timer limit
+    /// described by [`RetryHint::until_from`](crate::RetryHint::until_from).
     pub async fn sleep(self, delay: Duration) -> Result<(), Error> {
-        // Tokio caps sleep(Duration) at 30 years. Use the retry clock's
-        // range so even an unusually long Retry-After cannot fire early.
+        // Tokio caps sleep(Duration) at 30 years even when the clock
+        // can represent a later absolute deadline.
         let wake = crate::RetryHint::After(delay)
             .deadline(std::time::SystemTime::now(), tokio::time::Instant::now());
         self.bound(tokio::time::sleep_until(wake)).await
