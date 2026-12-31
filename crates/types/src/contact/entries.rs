@@ -74,7 +74,7 @@ impl ContactEntryId {
     /// the [`observing`](Self::observing) calls. `None` when it says nothing.
     #[must_use]
     pub fn observed(&self, position: usize, shown: &[&str]) -> Option<bool> {
-        let seen = self.0.split('-').nth(position + 1)?;
+        let seen = self.0.split('-').nth(position.checked_add(1)?)?;
         Some(seen == format!("{:016x}", hash(shown)))
     }
 
@@ -85,7 +85,7 @@ impl ContactEntryId {
 }
 
 /// FNV-1a. Consumers store ids, so the hash cannot depend on the process or
-/// the compiler. The lengths keep the parts apart.
+/// the compiler. Encode lengths as eight bytes on both 32-bit and 64-bit targets.
 fn hash(parts: &[&str]) -> u64 {
     let mut state = 0xcbf2_9ce4_8422_2325_u64;
     let mut write = |bytes: &[u8]| {
@@ -94,7 +94,7 @@ fn hash(parts: &[&str]) -> u64 {
         }
     };
     for part in parts {
-        write(&part.len().to_le_bytes());
+        write(&(part.len() as u64).to_le_bytes());
         write(part.as_bytes());
     }
     state
@@ -543,6 +543,18 @@ pub fn pair_lines(old: &[String], new: &[String]) -> Vec<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_entry_ids_use_the_same_bytes_on_every_target() {
+        let id = ContactEntryId::new(&["owner", "entry"]).observing(&["city"]);
+        assert_eq!(id.as_str(), "wdb0012a8e464528a-58142f55cfe7e8d6");
+    }
+
+    #[test]
+    fn an_absent_observation_never_wraps_to_the_entry_token() {
+        let id = ContactEntryId::new(&["owner"]);
+        assert_eq!(id.observed(usize::MAX, &["owner"]), None);
+    }
 
     fn email(id: Option<&str>, value: &str, kind: &str, is_primary: bool) -> ContactEmail {
         ContactEmail {
