@@ -94,16 +94,16 @@ impl RateWindow {
     /// not under-report a small burst.
     fn bps(&mut self, now: Instant) -> u64 {
         self.advance(now);
-        let total: u64 = self
+        let total: u128 = self
             .samples
             .iter()
-            .map(|s| s.bytes_in.saturating_add(s.bytes_out))
+            .map(|s| u128::from(s.bytes_in) + u128::from(s.bytes_out))
             .sum();
         // Divisor in whole seconds. Saturating to >=1 sec keeps the
         // first sub-second sample from producing a huge spike.
         let elapsed = now.duration_since(self.created_at).as_secs().max(1);
         let divisor = elapsed.min(10);
-        total / divisor
+        u64::try_from(total / u128::from(divisor)).unwrap_or(u64::MAX)
     }
 }
 
@@ -590,9 +590,17 @@ mod tests {
         window.add_in(t0, 1);
         window.add_out(t0, u64::MAX);
         assert_eq!(window.samples[0].bytes_in, u64::MAX);
-        // `bps` sums in + out with `saturating_add` too, so the total
-        // is clamped rather than wrapping to a small number.
+        // Clamp the final rate when both directions fill the bucket.
         assert_eq!(window.bps(t0), u64::MAX);
+    }
+
+    #[test]
+    fn rate_divides_the_full_window_before_saturating() {
+        let start = base();
+        let mut window = RateWindow::new(start);
+        window.add_in(start, u64::MAX);
+        window.add_out(start + Duration::from_secs(1), 1);
+        assert_eq!(window.bps(start + Duration::from_secs(2)), u64::MAX / 2 + 1);
     }
 
     // ---- meter registration ------------------------------------------
