@@ -126,9 +126,64 @@ pub struct ContactOrganization {
     /// The stored entry this row was read from, `None` on a new row. See
     /// [`entries`].
     pub id: Option<ContactEntryId>,
-    /// Empty for a job title without a company.
-    pub name: String,
+    /// Empty for a department or job title without a company.
+    pub company: String,
+    /// Ordered departments or divisions. A semicolon is literal in every
+    /// field. Google and Graph accept at most one department.
+    pub units: Vec<String>,
     pub title: Option<String>,
+}
+
+/// The note shown by a contact form. A provider can store other notes
+/// which the form never saw. Keep the id when editing this one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContactNote {
+    /// None on a new note. A create ignores this field.
+    pub id: Option<ContactEntryId>,
+    pub text: String,
+}
+
+impl ContactNote {
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            text: text.into(),
+        }
+    }
+}
+
+/// Only the addressed note can be cleared. An Outlook user retrying a
+/// deletion expects any other note on the card to survive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ContactNoteEdit {
+    /// Keep the read id to target that exact entry. Without an id, set
+    /// the currently shown note or create one if the card has none.
+    /// Use Clear for deletion because providers differ on empty text.
+    Set(ContactNote),
+    /// Remove the entry by its read id. A missing entry is already gone.
+    /// On Google and Graph the id names a single slot. Use expected_version
+    /// to protect a newer value in the same slot.
+    Clear(ContactEntryId),
+}
+
+impl ContactNoteEdit {
+    #[must_use]
+    pub fn id(&self) -> Option<&ContactEntryId> {
+        match self {
+            Self::Set(note) => note.id.as_ref(),
+            Self::Clear(id) => Some(id),
+        }
+    }
+
+    #[must_use]
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Set(note) => Some(&note.text),
+            Self::Clear(_) => None,
+        }
+    }
 }
 
 /// Postal address on a contact card.
@@ -216,7 +271,7 @@ pub struct ContactCard {
     pub phones: Vec<ContactPhone>,
     pub organizations: Vec<ContactOrganization>,
     pub addresses: Vec<ContactAddress>,
-    pub notes: Option<String>,
+    pub notes: Option<ContactNote>,
     pub photo_url: Option<String>,
     /// The inline photo as this read saw it; see [`ContactPhotoState`].
     pub photo: ContactPhotoState,
@@ -259,7 +314,7 @@ pub struct ContactCreate {
     pub phones: Vec<ContactPhone>,
     pub organizations: Vec<ContactOrganization>,
     pub addresses: Vec<ContactAddress>,
-    pub notes: Option<String>,
+    pub notes: Option<ContactNote>,
     /// `None` requests no photo. A provider that cannot write a photo URL
     /// refuses a `Some` with `Unsupported(ContactCreate)` before creating
     /// anything, never creates the contact without it; the refusal's field
@@ -305,7 +360,7 @@ pub struct ContactPatch {
     pub phones: Option<Vec<ContactPhone>>,
     pub organizations: Option<Vec<ContactOrganization>>,
     pub addresses: Option<Vec<ContactAddress>>,
-    pub notes: Option<Option<String>>,
+    pub notes: Option<ContactNoteEdit>,
     /// Set (`Some(Some)`) or clear (`Some(None)`) the photo URL. A provider
     /// that cannot write it refuses either action with `Unsupported` rather
     /// than acknowledging it, so a card's `photo_url: None` from a read is not

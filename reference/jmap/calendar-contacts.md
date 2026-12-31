@@ -131,9 +131,10 @@ refused for what it holds, since an Outlook user expects to see the contact:
   organization are two rows. A title that names no organization of the card has
   an empty company, as one converted from a vCard usually does. It isn't
   guessed to belong to the only organization there. An organization that no job
-  title names is a row without a title. One with only `units` shows them joined
-  with `;`, as CardDAV does. One with neither, and no title, is hidden and left
-  alone.
+  title names is a row without a title. Each row shows the company and
+  ordered `OrgUnit` names separately (RFC 9553 section 2.2.3). An organization
+  with only units has an empty company. One without company, units or title
+  stays hidden.
 - **A role isn't a job title.** A title counts when its `kind` is `title` or
   absent, the default of RFC 9553 section 2.2.5. A `role` is an assignment,
   such as leading a project, and the shared card has no field for it.
@@ -177,7 +178,11 @@ showed, so another entry can appear on the next read.
 - `photo_url` selects the first photo with a string `uri`. A blob-only
   photo stays even when you clear the URL or add a photo. The client
   leaves logos and sounds alone.
-- `notes` selects the first note with string text.
+- `notes` shows the first note with string text. Its id names the account,
+  card and note key.
+  [Editing the shown note](../types/contact.md#editing-the-shown-note)
+  follows that key even when another now sorts first. A correction of a
+  missing note gives `ConcurrencyConflict`. Empty text is a value here.
 - Jobs follow the rules in [Editing jobs](#editing-jobs).
 - Emails, phones, addresses and organizations follow the shared rule
   ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)).
@@ -214,19 +219,23 @@ showed, so another entry can appear on the next read.
 ### Editing jobs
 
 `contacts/jobs.rs` turns `organizations` and `titles` into rows and back. The
-`id` of a row with a title names the `Title`, and says which organization and
-company the read showed. The `id` of a company alone names the `Organization`.
+`id` of a titled row names the `Title` and records the organization key,
+company and units shown. A row without a title names the `Organization`.
 
-- A title without a company is a `Title` without `organizationId`. No empty
-  name is written, and a row with neither text is a removal.
-- A new company name renames the organization when every job there gets the same
-  one. `sortAs` goes, and units shown in place of a name change one by one when
-  their number fits. If another job stays at the old company, or the jobs
-  get different new names, each new name is a new organization without the old
-  one's details, since it is another company.
+- A title without company or units has no `organizationId` on create.
+  Emptying all three fields removes the row.
+- Jobs share an organization while they agree on company and units. An
+  Outlook user can hold two jobs in different divisions of the same company.
+  When the jobs diverge, each new combination gets its own organization.
+  The units keep their own members across the split. Company details
+  stay with the original organization.
+  When they agree on a change, the existing organization keeps its key.
+- A renamed company loses `sortAs`. A unit keeps its other members when
+  moved or corrected, except for `sortAs` on a correction. With no company,
+  changed units also invalidate the organization's `sortAs`.
 - An organization no job names any more is removed, units included, and roles
   lose their link to it. Clearing a title leaves the company.
-- A company sent back as read is no edit, so a title another client moved
+- Company and units sent back as read make no edit. A title another client moved
   meanwhile stays where it is.
 - An edit of a title that is gone is a `ConcurrencyConflict` while its
   organization is still on the card. A cleared one is done already, unless

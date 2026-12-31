@@ -554,13 +554,14 @@ projected page included. The offset counts wire rows, skipped distribution
 lists included, so no estimated total is reported.
 
 `ews/contacts.rs` projects display name, emails, phones (native keys as
-labels), company and job title, and addresses. Email entries keep
+labels), company, department, job title and addresses. Email entries keep
 `RoutingType`: only SMTP (any case) is emitted; with no attribute the value
 must parse with `email_address` (the SMTP crate's parser, no display-name
 syntax). EX, X400, unknown or empty routing types are omitted, with a counted
 `skipped_email_addresses` warning and no addresses logged. Given name plus
 surname is the display-name fallback. `contact_get` asks for the text body
-through `GetItem`; photos are not projected. `GetItem` checks identity,
+through `GetItem`. Its note id is read-only, so a form can lock the text.
+Photos are not projected. `GetItem` checks identity,
 `Contact` wire kind and `IPM.Contact` class; anything else, distribution
 lists included, is `Unsupported(ContactGet)`. Errors carry
 `ErrorScope::Contact`, so `ErrorItemNotFound` is `NotFound(Contact)`.

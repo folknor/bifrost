@@ -24,6 +24,12 @@ mod jobs;
 mod merge;
 mod name;
 
+#[derive(Debug)]
+enum EntryGone {
+    Title,
+    Note,
+}
+
 #[cfg(test)]
 use crate::account::Account as JmapProtoAccount;
 use crate::address_book::{AddressBookGet, AddressBookId as JmapAddressBookId};
@@ -279,10 +285,18 @@ pub(crate) fn update(
             )
         };
         let card_patch = jmap_patch_from_contact_patch(contacts.id().as_str(), &patch, &card)
-            .map_err(|jobs::TitleGone| {
+            .map_err(|gone| {
                 super::error::concurrency_conflict(
                     AccountOperation::ContactUpdate,
-                    "the job title was replaced since the contact was read; read it again".into(),
+                    match gone {
+                        EntryGone::Title => {
+                            "the job title was replaced since the contact was read; read it again"
+                        }
+                        EntryGone::Note => {
+                            "the note was removed since the contact was read; read it again"
+                        }
+                    }
+                    .into(),
                 )
             })?;
         // Only the read has checked existence and the caller's version.
@@ -649,6 +663,7 @@ fn contact_from_jmap(account: &str, card: JmapContactCard) -> ContactCard {
         account,
         card: &native,
     };
+    let notes = merge::read_note(owner, card.notes());
     let addresses = unranked(addresses(owner, card.addresses()));
     let emails = unranked(emails(owner, card.emails()));
     let phones = unranked(phones(owner, card.phones()));
@@ -676,8 +691,8 @@ fn contact_from_jmap(account: &str, card: JmapContactCard) -> ContactCard {
         phones,
         organizations,
         addresses,
-        notes: merge::Field::Note.read(card.notes()),
-        photo_url: merge::Field::Photo.read(card.media()),
+        notes,
+        photo_url: merge::read_photo(card.media()),
         // JSContact media are projected as a URL; their bytes are not fetched.
         photo: bifrost_types::ContactPhotoState::NotRead,
     }
@@ -802,7 +817,7 @@ fn jmap_patch_from_contact_patch(
     account: &str,
     patch: &ContactPatch,
     card: &JmapContactCard,
-) -> Result<ContactCardPatch, jobs::TitleGone> {
+) -> Result<ContactCardPatch, EntryGone> {
     let id = card.id().map(ContactCardId::into_string);
     let owner = Owner {
         account,
@@ -840,10 +855,10 @@ fn jmap_patch_from_contact_patch(
         merge::patch_addresses(&mut out, card, stored, new);
     }
     if let Some(new) = &patch.notes {
-        merge::Field::Note.patch(&mut out, card, new.as_deref());
+        merge::patch_note(&mut out, owner, card, new)?;
     }
     if let Some(new) = &patch.photo_url {
-        merge::Field::Photo.patch(&mut out, card, new.as_deref());
+        merge::patch_photo(&mut out, card, new.as_deref());
     }
     Ok(out)
 }
@@ -892,7 +907,10 @@ fn write_contact_create(target: &mut Map<String, Value>, contact: &ContactCreate
         );
     }
     if let Some(notes) = &contact.notes {
-        target.insert("notes".to_string(), Value::Object(notes_object(notes)));
+        target.insert(
+            "notes".to_string(),
+            Value::Object(notes_object(&notes.text)),
+        );
     }
     if let Some(url) = &contact.photo_url {
         let mut media = Map::new();
@@ -1360,7 +1378,13 @@ mod tests {
         }
 
         let mut noted = rename("Jane Doe");
-        noted.notes = Some(None);
+        noted.notes = Some(bifrost_types::ContactNoteEdit::Clear(
+            Owner {
+                account: "primary",
+                card: "c1",
+            }
+            .entry("notes", "n"),
+        ));
         let (result, sets) = run(noted, true).await;
         result.expect("notes cleared");
         assert_eq!(sets[0]["update"]["c1"], json!({"notes": null}));
@@ -1384,7 +1408,13 @@ mod tests {
         assert!(!error.recovery().requires_reconciliation(), "{error:?}");
         assert!(sets.is_empty());
         let unnamed = ContactPatch {
-            notes: Some(None),
+            notes: Some(bifrost_types::ContactNoteEdit::Clear(
+                Owner {
+                    account: "primary",
+                    card: "",
+                }
+                .entry("notes", "n"),
+            )),
             ..ContactPatch::default()
         };
         let (result, sets) = run(unnamed, false).await;
@@ -1466,7 +1496,8 @@ mod tests {
         let new = ContactPatch {
             organizations: Some(vec![bifrost_types::ContactOrganization {
                 id: None,
-                name: "New".into(),
+                units: Vec::new(),
+                company: "New".into(),
                 title: Some("Job".into()),
             }]),
             ..Default::default()
@@ -1493,7 +1524,9 @@ mod tests {
         let patch = ContactPatch {
             display_name: Some(None),
             organizations: Some(rows),
-            notes: Some(Some("new".into())),
+            notes: Some(bifrost_types::ContactNoteEdit::Set(
+                bifrost_types::ContactNote::new("new"),
+            )),
             ..Default::default()
         };
         let changed = edit_card(card, patch).await.unwrap();
@@ -1518,9 +1551,7 @@ mod tests {
         assert_eq!(added["media"]["photo"], card["media"]["photo"]);
         assert_eq!(added["media"]["b"], card["media"]["b"]);
         assert_eq!(
-            merge::Field::Photo
-                .read(added["media"].as_object())
-                .as_deref(),
+            merge::read_photo(added["media"].as_object()).as_deref(),
             Some("new")
         );
         assert_eq!(edit_card(card.clone(), patch(None)).await, None);
@@ -1543,12 +1574,39 @@ mod tests {
     async fn contact_merge_note_keeps_other_notes() {
         let mut card =
             json!({"notes":{"a":{"note":"first","author":{"name":"A"}},"b":{"note":"second"}}});
-        let patch = |note: Option<&str>| ContactPatch {
-            notes: Some(note.map(str::to_owned)),
+        let mut read = card.clone();
+        read["id"] = json!("c1");
+        let note = contact_from_jmap("primary", serde_json::from_value(read).unwrap())
+            .notes
+            .unwrap();
+        let patch = |text: Option<&str>| ContactPatch {
+            notes: Some(match text {
+                Some(text) => bifrost_types::ContactNoteEdit::Set(bifrost_types::ContactNote {
+                    id: note.id.clone(),
+                    text: text.into(),
+                }),
+                None => bifrost_types::ContactNoteEdit::Clear(note.id.clone().unwrap()),
+            }),
             ..Default::default()
         };
         let changed = edit_card(card.clone(), patch(Some("edit"))).await.unwrap();
         assert_eq!(edit_card(card.clone(), patch(Some("first"))).await, None);
+        let mut inserted = card.clone();
+        inserted["notes"]["0"] = json!({"note":"other"});
+        let corrected = edit_card(inserted.clone(), patch(Some("edit")))
+            .await
+            .unwrap();
+        assert_eq!(corrected["notes"]["0"], inserted["notes"]["0"]);
+        assert_eq!(
+            corrected["notes"]["a"],
+            json!({"note":"edit","author":{"name":"A"}})
+        );
+        let cleared = edit_card(inserted, patch(None)).await.unwrap();
+        assert_eq!(
+            cleared,
+            json!({"notes":{"0":{"note":"other"},"b":{"note":"second"}}})
+        );
+        assert_eq!(edit_card(cleared, patch(None)).await, None);
         card["notes"]["a"]["note"] = json!("edit");
         assert_eq!(changed, card);
         assert_eq!(
@@ -2506,7 +2564,10 @@ mod tests {
             contact.organizations[0].title.as_deref(),
             Some("Programmer")
         );
-        assert_eq!(contact.notes.as_deref(), Some("notes"));
+        assert_eq!(
+            contact.notes.as_ref().map(|note| note.text.as_str()),
+            Some("notes")
+        );
         assert_eq!(
             contact.photo_url.as_deref(),
             Some("https://example.test/a.jpg")
@@ -2631,7 +2692,7 @@ mod tests {
             .expect("media object");
 
         assert_eq!(
-            merge::Field::Photo.read(Some(media)).as_deref(),
+            merge::read_photo(Some(media)).as_deref(),
             Some("https://example.test/a.jpg")
         );
 
@@ -2648,7 +2709,7 @@ mod tests {
             .as_object()
             .expect("patch media object");
         assert_eq!(
-            merge::Field::Photo.read(Some(media)).as_deref(),
+            merge::read_photo(Some(media)).as_deref(),
             Some("https://example.test/b.jpg")
         );
     }
@@ -2861,7 +2922,8 @@ mod tests {
         let create = jmap_create_from_contact(&ContactCreate {
             organizations: vec![bifrost_types::ContactOrganization {
                 id: None,
-                name: "Analytical Engines".to_string(),
+                units: Vec::new(),
+                company: "Analytical Engines".to_string(),
                 title: Some("Programmer".to_string()),
             }],
             ..ContactCreate::default()
@@ -2929,7 +2991,13 @@ mod tests {
     fn contact_patch_clears_nullable_scalars_with_null() {
         let patch = patched(
             &ContactPatch {
-                notes: Some(None),
+                notes: Some(bifrost_types::ContactNoteEdit::Clear(
+                    Owner {
+                        account: "primary",
+                        card: "",
+                    }
+                    .entry("notes", "n"),
+                )),
                 photo_url: Some(None),
                 ..ContactPatch::default()
             },
@@ -2975,7 +3043,9 @@ mod tests {
     fn contact_patch_without_a_book_leaves_memberships_alone() {
         let patch = patched(
             &ContactPatch {
-                notes: Some(Some("n".to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("n"),
+                )),
                 ..ContactPatch::default()
             },
             &JmapContactCard {

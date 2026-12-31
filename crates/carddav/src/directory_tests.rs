@@ -1032,7 +1032,7 @@ fn directory_and_personal_reads_both_put_the_first_title_on_the_organization() {
         // The first title fills the organization; a later one is kept as its
         // own title-only entry so an organizations patch does not drop it.
         assert_eq!(personal.organizations[0].title.as_deref(), Some("Engineer"));
-        assert_eq!(personal.organizations[1].name, "");
+        assert_eq!(personal.organizations[1].company, "");
         assert_eq!(personal.organizations[1].title.as_deref(), Some("Manager"));
     }
 }

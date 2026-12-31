@@ -233,65 +233,92 @@ pub(super) fn patch_addresses(
     patch_list(out, card, shown, &new);
 }
 
-pub(super) enum Field {
-    Photo,
-    Note,
+fn photo(entries: Option<&Entries>) -> Option<(&str, &str)> {
+    entries?.iter().find_map(|(id, value)| {
+        if value.get("kind")?.as_str()? != "photo" {
+            return None;
+        }
+        Some((id.as_str(), value.get("uri")?.as_str()?))
+    })
 }
 
-impl Field {
-    fn member(&self) -> &'static str {
-        match self {
-            Self::Photo => "uri",
-            Self::Note => "note",
-        }
-    }
+pub(super) fn read_photo(entries: Option<&Entries>) -> Option<String> {
+    photo(entries).map(|(_, text)| text.to_owned())
+}
 
-    fn shown<'a>(&self, entries: Option<&'a Entries>) -> Option<(&'a str, &'a str)> {
-        entries?.iter().find_map(|(id, value)| {
-            if matches!(self, Self::Photo) && value.get("kind")?.as_str()? != "photo" {
-                return None;
-            }
-            Some((id.as_str(), value.get(self.member())?.as_str()?))
-        })
+pub(super) fn patch_photo(out: &mut ContactCardPatch, card: &JmapContactCard, new: Option<&str>) {
+    let stored = card.property("media").and_then(Value::as_object);
+    let shown = photo(stored);
+    if shown.map(|(_, text)| text) == new {
+        return;
     }
-
-    pub(super) fn read(&self, entries: Option<&Entries>) -> Option<String> {
-        self.shown(entries).map(|(_, text)| text.to_owned())
-    }
-
-    pub(super) fn patch(
-        &self,
-        out: &mut ContactCardPatch,
-        card: &JmapContactCard,
-        new: Option<&str>,
-    ) {
-        let (key, prefix) = match self {
-            Self::Photo => ("media", "photo"),
-            Self::Note => ("notes", "n"),
-        };
-        let stored = card.property(key).and_then(Value::as_object);
-        let shown = self.shown(stored);
-        if shown.map(|(_, text)| text) == new {
-            return;
+    let mut entries = stored.cloned().unwrap_or_default();
+    match (shown, new) {
+        (Some((id, _)), Some(text)) => entries[id]["uri"] = json!(text),
+        (Some((id, _)), None) => {
+            entries.remove(id);
         }
-        let mut entries = stored.cloned().unwrap_or_default();
-        match (shown, new) {
-            (Some((id, _)), Some(text)) => entries[id][self.member()] = json!(text),
-            (Some((id, _)), None) => {
-                entries.remove(id);
-            }
-            (None, Some(text)) => {
-                let id = fresh(prefix, |id| entries.contains_key(id));
-                let value = match self {
-                    Self::Photo => photo_media_object(text),
-                    Self::Note => json!({"@type":"Note","note":text}),
-                };
-                entries.insert(id, value);
-            }
-            (None, None) => return,
+        (None, Some(text)) => {
+            let id = fresh("photo", |id| entries.contains_key(id));
+            entries.insert(id, photo_media_object(text));
         }
-        write_changes(out, card, key, entries, &[]);
+        (None, None) => return,
     }
+    write_changes(out, card, "media", entries, &[]);
+}
+
+fn note<'a>(
+    owner: super::Owner<'_>,
+    entries: Option<&'a Entries>,
+    target: Option<&bifrost_types::ContactEntryId>,
+) -> Option<(&'a str, &'a str)> {
+    entries?.iter().find_map(|(key, value)| {
+        let text = value.get("note")?.as_str()?;
+        target
+            .is_none_or(|id| owner.entry("notes", key).same_entry(id))
+            .then_some((key.as_str(), text))
+    })
+}
+
+pub(super) fn read_note(
+    owner: super::Owner<'_>,
+    entries: Option<&Entries>,
+) -> Option<bifrost_types::ContactNote> {
+    let (key, text) = note(owner, entries, None)?;
+    Some(bifrost_types::ContactNote {
+        id: Some(owner.entry("notes", key)),
+        text: text.into(),
+    })
+}
+
+pub(super) fn patch_note(
+    out: &mut ContactCardPatch,
+    owner: super::Owner<'_>,
+    card: &JmapContactCard,
+    edit: &bifrost_types::ContactNoteEdit,
+) -> Result<(), super::EntryGone> {
+    // Another note may now sort first. A user retrying a clear expects
+    // only the note they saw to go, even without a version precondition.
+    let stored = card.notes();
+    let shown = note(owner, stored, edit.id());
+    if shown.map(|(_, text)| text) == edit.text() {
+        return Ok(());
+    }
+    let mut entries = stored.cloned().unwrap_or_default();
+    match (shown, edit.text()) {
+        (Some((key, _)), Some(text)) => entries[key]["note"] = json!(text),
+        (Some((key, _)), None) => {
+            entries.remove(key);
+        }
+        (None, Some(_)) if edit.id().is_some() => return Err(super::EntryGone::Note),
+        (None, Some(text)) => {
+            let key = unused("n", |key| entries.contains_key(key));
+            entries.insert(key, json!({"@type":"Note","note":text}));
+        }
+        (None, None) => return Ok(()),
+    }
+    write_changes(out, card, "notes", entries, &[]);
+    Ok(())
 }
 
 /// `respelled` are the entries whose every translation is stale.
@@ -370,8 +397,8 @@ pub(super) fn write_changes(
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::EntryGone;
     use super::super::address::component as address_component;
-    use super::super::jobs::TitleGone;
     use super::super::{contact_from_jmap, jmap_patch_from_contact_patch};
     use super::*;
     use bifrost_types::{ContactCard, ContactPatch};
@@ -380,7 +407,7 @@ pub(super) mod tests {
         read: &Value,
         stored: &Value,
         change: impl Fn(&mut ContactCard),
-    ) -> Result<Value, TitleGone> {
+    ) -> Result<Value, EntryGone> {
         let card = |value: &Value| {
             let mut properties = value.as_object().expect("card").clone();
             properties.insert("id".to_string(), json!("c1"));

@@ -24,6 +24,7 @@ mod note;
 
 use entries::{Groups, LineIds, ListEdit, Listed, Preference, edit_list, emptied, read_row};
 use jobs::{Jobs, edit_organizations};
+pub(crate) use note::NOTE_GONE;
 use note::edit_note;
 
 /// Projection failed because the resource body contains a malformed
@@ -39,11 +40,9 @@ pub(crate) struct ParsedVCard {
     pub(crate) emails: Vec<ContactEmail>,
     pub(crate) phones: Vec<ContactPhone>,
     pub(crate) organizations: Vec<ContactOrganization>,
-    /// Raw structured ORG components, before personal-contact flattening.
-    organization_components: Vec<Vec<String>>,
     first_title: Option<String>,
     pub(crate) addresses: Vec<ContactAddress>,
-    pub(crate) notes: Option<String>,
+    pub(crate) notes: Option<bifrost_types::ContactNote>,
     pub(crate) photo_url: Option<String>,
     /// A whole vCard was read, so its inline photo is never `NotRead`:
     /// `Absent` when no PHOTO holds inline data (a URL-only PHOTO is
@@ -58,7 +57,7 @@ pub(crate) fn contact_from_vcard(
     etag: Option<String>,
     data: &str,
 ) -> Result<ContactCard, VCardParseError> {
-    let parsed = parse_vcard_for(data, false, entries::owner(&uri))?;
+    let parsed = parse_vcard_for(data, false, &uri)?;
     Ok(ContactCard {
         id: ContactId(uri.clone()),
         address_book_id: address_book_id.clone(),
@@ -90,7 +89,7 @@ pub(crate) fn contact_from_vcard(
 }
 
 /// Dedicated read-only directory projection: no personal-contact identity or
-/// corpus, and ORG components are read before the personal model flattens them.
+/// corpus. Only the directory renders units as a single department.
 pub(crate) fn directory_from_vcard(
     data: &str,
 ) -> Result<Option<bifrost_types::DirectoryCard>, VCardParseError> {
@@ -108,18 +107,21 @@ pub(crate) fn directory_from_vcard(
     let Some(primary) = primary else {
         return Ok(None);
     };
-    let components = parsed.organization_components.first();
-    let company = components
-        .and_then(|c| c.first())
-        .filter(|s| !s.is_empty())
-        .cloned();
-    // ORG's remaining components are nested organizational units, in order.
-    let department = components
-        .map(|c| {
-            c.iter()
-                .skip(1)
-                .filter(|s| !s.is_empty())
-                .cloned()
+    // A directory has a single display field for the department. Skip
+    // standalone titles, then render the same units a personal card edits.
+    let organization = parsed
+        .organizations
+        .iter()
+        .find(|row| !row.company.is_empty() || !row.units.is_empty());
+    let company = organization
+        .map(|row| row.company.clone())
+        .filter(|s| !s.is_empty());
+    let department = organization
+        .map(|row| {
+            row.units
+                .iter()
+                .filter(|unit| !unit.is_empty())
+                .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join("; ")
         })
@@ -317,7 +319,8 @@ pub(crate) fn vcard_from_patch(
         .as_ref()
         .filter(|photo| photo.is_none() || photo.as_ref() != current.photo.photo());
 
-    let owner = entries::owner(&current.id.0);
+    // A basename can recur in another book. Use the full resource id so a clear cannot cross books.
+    let owner = current.id.0.as_str();
     let mut companions = Groups::new(&groups);
     // In the order the new lines are written.
     let edits = [
@@ -343,7 +346,7 @@ pub(crate) fn vcard_from_patch(
             version,
             &mut companions,
         )?,
-        edit_note(&groups, patch.notes.as_ref().map(Option::as_deref), version)?,
+        edit_note(&groups, owner, patch.notes.as_ref(), version)?,
     ];
 
     let mut replacement = LineWriter::new(version);
@@ -480,7 +483,13 @@ pub(crate) fn check_patch(patch: &ContactPatch) -> Result<(), VCardWriteError> {
         append_list(&mut lines, patch.phones.as_deref())?;
         append_organizations(&mut lines, patch.organizations.as_deref())?;
         append_list(&mut lines, patch.addresses.as_deref())?;
-        append_notes(&mut lines, patch.notes.as_ref().and_then(Option::as_deref))?;
+        append_notes(
+            &mut lines,
+            patch
+                .notes
+                .as_ref()
+                .and_then(bifrost_types::ContactNoteEdit::text),
+        )?;
         append_photo(
             &mut lines,
             patch.photo_url.as_ref().and_then(Option::as_deref),
@@ -572,6 +581,9 @@ impl LineWriter {
             self.line(&format!("{head}:{}", escaped.join(";")));
             return Ok(());
         }
+        // ORG is structured even when only the company is supplied.
+        // A bare semicolon there would invent a department on the next read.
+        let structured = components.len() > 1 || property_is(head, "ORG");
         let line = format!("{head}:{}", components.join(";"));
         let plain = line.len() <= LINE_OCTETS
             && components.iter().all(|value| {
@@ -580,7 +592,7 @@ impl LineWriter {
                     .all(|byte| matches!(byte, b' '..=b'~') && byte != b'\\')
                     && !value.starts_with(' ')
                     && !value.ends_with(' ')
-                    && (components.len() == 1 || !value.contains(';'))
+                    && (!structured || !value.contains(';'))
             });
         if plain {
             self.line(&line);
@@ -702,7 +714,7 @@ fn append_contact_fields(
     append_list(lines, Some(&contact.phones))?;
     append_organizations(lines, Some(&contact.organizations))?;
     append_list(lines, Some(&contact.addresses))?;
-    append_notes(lines, contact.notes.as_deref())?;
+    append_notes(lines, contact.notes.as_ref().map(|note| note.text.as_str()))?;
     append_photo(lines, contact.photo_url.as_deref())
 }
 
@@ -821,8 +833,8 @@ fn append_address(
 }
 
 fn append_notes(lines: &mut LineWriter, notes: Option<&str>) -> Result<(), VCardWriteError> {
-    if let Some(edit) = edit_note(&[], Some(notes), lines.version)? {
-        lines.out.push_str(&edit.out);
+    if let Some(text) = notes.filter(|text| !text.is_empty()) {
+        lines.text("NOTE", "notes", &[&lf_line_breaks(text)])?;
     }
     Ok(())
 }
@@ -1183,7 +1195,6 @@ fn parse_vcard_for(
         emails: Vec::new(),
         phones: Vec::new(),
         organizations: Vec::new(),
-        organization_components: Vec::new(),
         first_title: None,
         addresses: Vec::new(),
         notes: None,
@@ -1195,7 +1206,8 @@ fn parse_vcard_for(
     let mut email_preferences = Vec::new();
     let mut phone_preferences = Vec::new();
     let mut address_preferences = Vec::new();
-    let [mut email_ids, mut phone_ids, mut address_ids] = [(); 3].map(|()| LineIds::new(owner));
+    let [mut email_ids, mut phone_ids, mut address_ids, mut note_ids] =
+        [(); 4].map(|()| LineIds::new(owner));
 
     // Only quoted-printable text needs the version; most cards hold none.
     let mut is_v21 = None;
@@ -1239,13 +1251,7 @@ fn parse_vcard_for(
                     phone_preferences.push(preference_ordinal(&content.params));
                 }
             }
-            "ORG" => {
-                let components = split_components(&content);
-                if components.iter().any(|part| !part.is_empty()) {
-                    parsed.organization_components.push(components);
-                }
-                jobs.read(index, line, &content);
-            }
+            "ORG" => jobs.read(index, line, &content),
             "TITLE" => {
                 if directory && parsed.first_title.is_none() && !value.is_empty() {
                     parsed.first_title = Some(value);
@@ -1260,7 +1266,12 @@ fn parse_vcard_for(
                     address_preferences.push(preference_ordinal(&content.params));
                 }
             }
-            "NOTE" if !value.is_empty() => parsed.notes = Some(value),
+            "NOTE" if !value.is_empty() => {
+                parsed.notes = Some(bifrost_types::ContactNote {
+                    id: Some(note_ids.mint(line, &content)),
+                    text: value,
+                });
+            }
             "PHOTO" => {
                 if let PhotoLane::Url(url) = photo_lane(raw_value, &content.params) {
                     // An empty link is no photo: it neither hides an earlier
@@ -2124,7 +2135,10 @@ mod tests {
             contact.organizations[0].title.as_deref(),
             Some("Programmer")
         );
-        assert_eq!(contact.notes.as_deref(), Some("hello\nworld"));
+        assert_eq!(
+            contact.notes.as_ref().map(|note| note.text.as_str()),
+            Some("hello\nworld")
+        );
         assert_eq!(
             contact.photo_url.as_deref(),
             Some("https://example.test/a.jpg")
@@ -2151,7 +2165,10 @@ mod tests {
         assert_eq!(contact.emails[0].kind.as_deref(), Some("work"));
         assert_eq!(contact.addresses[0].street, ["Rue; d'\u{e9}t\u{e9}"]);
         assert_eq!(contact.addresses[0].locality.as_deref(), Some("Paris"));
-        assert_eq!(contact.notes.as_deref(), Some("First\n  Second==ZZ"));
+        assert_eq!(
+            contact.notes.as_ref().map(|note| note.text.as_str()),
+            Some("First\n  Second==ZZ")
+        );
 
         let directory = directory_from_vcard(source).unwrap().unwrap();
         assert_eq!(directory.display_name, contact.display_name);
@@ -2178,14 +2195,22 @@ mod tests {
             &current,
             &source,
             &ContactPatch {
-                notes: Some(Some("New".to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote {
+                        id: current.notes.as_ref().unwrap().id.clone(),
+                        text: "New".into(),
+                    },
+                )),
                 ..Default::default()
             },
         );
         assert!(updated.contains(name));
         assert!(!updated.contains("TEL:"));
         let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &updated);
-        assert_eq!(contact.notes.as_deref(), Some("New"));
+        assert_eq!(
+            contact.notes.as_ref().map(|note| note.text.as_str()),
+            Some("New")
+        );
         assert!(contact.phones.is_empty());
     }
 
@@ -2211,7 +2236,10 @@ mod tests {
             assert!(contact.emails[0].is_primary);
             assert_eq!(contact.phones[0].kind.as_deref(), Some("home"));
             // An explicit TYPE is a label, whatever word it holds.
-            assert_eq!(contact.notes.as_deref(), Some("a=3Db"));
+            assert_eq!(
+                contact.notes.as_ref().map(|note| note.text.as_str()),
+                Some("a=3Db")
+            );
 
             let directory = directory_from_vcard(&source).unwrap().unwrap();
             assert_eq!(directory.email, "jane@example.test");
@@ -2336,7 +2364,10 @@ mod tests {
                 let note = format!("NOTE;{marker}:unfinished=\r\n");
                 let source = format!("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane\r\n{note}{end}");
                 let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
-                assert_eq!(current.notes.as_deref(), Some("unfinished="));
+                assert_eq!(
+                    current.notes.as_ref().map(|note| note.text.as_str()),
+                    Some("unfinished=")
+                );
 
                 let email = ContactEmail {
                     id: None,
@@ -2354,7 +2385,10 @@ mod tests {
                 );
                 assert!(edited.contains(&note), "{edited}");
                 let reread = parse_contact("/ab/1.vcf".to_string(), None, None, &edited);
-                assert_eq!(reread.notes.as_deref(), Some("unfinished="));
+                assert_eq!(
+                    reread.notes.as_ref().map(|note| note.text.as_str()),
+                    Some("unfinished=")
+                );
                 assert_eq!(bare_emails(&reread), std::slice::from_ref(&email));
                 assert!(directory_from_vcard(&edited).unwrap().is_some());
 
@@ -2362,7 +2396,11 @@ mod tests {
                     &reread,
                     &edited,
                     &ContactPatch {
-                        notes: Some(None),
+                        notes: reread
+                            .notes
+                            .as_ref()
+                            .and_then(|note| note.id.clone())
+                            .map(bifrost_types::ContactNoteEdit::Clear),
                         ..Default::default()
                     },
                 );
@@ -2385,12 +2423,19 @@ mod tests {
             "BEGIN:VCARD\r\nVERSION:2.1\r\nFN:Jane\r\n{note}EMAIL:jane@example.test\r\nEND:VCARD\r\n"
         );
         let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
-        assert_eq!(contact.notes.as_deref(), Some("literal END:VCARD"));
+        assert_eq!(
+            contact.notes.as_ref().map(|note| note.text.as_str()),
+            Some("literal END:VCARD")
+        );
         let cleared = vcard_from_patch(
             &contact,
             &source,
             &ContactPatch {
-                notes: Some(None),
+                notes: contact
+                    .notes
+                    .as_ref()
+                    .and_then(|note| note.id.clone())
+                    .map(bifrost_types::ContactNoteEdit::Clear),
                 ..Default::default()
             },
         );
@@ -2413,7 +2458,7 @@ mod tests {
             Some("Programmer"),
             "a title with no ORG is still a title the card carries"
         );
-        assert_eq!(contact.organizations[0].name, "");
+        assert_eq!(contact.organizations[0].company, "");
 
         let source = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nTITLE:Programmer\r\nEND:VCARD\r\n";
         let written = vcard_from_patch(
@@ -2442,7 +2487,7 @@ mod tests {
         let organizations = current
             .organizations
             .iter()
-            .map(|org| (org.name.as_str(), org.title.as_deref()))
+            .map(|org| (org.company.as_str(), org.title.as_deref()))
             .collect::<Vec<_>>();
         assert_eq!(
             organizations,
@@ -2541,7 +2586,7 @@ mod tests {
     fn vcard_from_create_escapes_text_fields() {
         let contact = ContactCreate {
             display_name: Some("Ada, Countess".to_string()),
-            notes: Some("line 1\r\nline 2\rline 3".to_string()),
+            notes: Some(bifrost_types::ContactNote::new("line 1\r\nline 2\rline 3")),
             ..ContactCreate::default()
         };
         let data = vcard_from_create(&contact, "id-1");
@@ -2609,7 +2654,8 @@ mod tests {
         assert_eq!(contact.addresses[0].street, vec!["1 Example St", "Unit 2"]);
         assert_eq!(contact.addresses[0].locality.as_deref(), Some("London"));
         assert!(contact.addresses[0].is_primary);
-        assert_eq!(contact.organizations[0].name, "Acme;R&D;Lab");
+        assert_eq!(contact.organizations[0].company, "Acme;R&D");
+        assert_eq!(contact.organizations[0].units, ["Lab"]);
     }
 
     #[test]
@@ -2622,7 +2668,8 @@ mod tests {
             None,
             "BEGIN:VCARD\r\nFN:Ada\r\nORG:Acme;R&D;Lab\r\nEND:VCARD\r\n",
         );
-        assert_eq!(contact.organizations[0].name, "Acme;R&D;Lab");
+        assert_eq!(contact.organizations[0].company, "Acme");
+        assert_eq!(contact.organizations[0].units, ["R&D", "Lab"]);
 
         let mut lines = LineWriter::new(VCardVersion::V4);
         append_organizations(&mut lines, Some(&contact.organizations)).expect("writable");
@@ -3007,7 +3054,9 @@ mod tests {
             &current,
             source,
             &ContactPatch {
-                notes: Some(Some("hi".into())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("hi"),
+                )),
                 ..ContactPatch::default()
             },
         )
@@ -3165,7 +3214,8 @@ mod tests {
         assert_eq!(
             named(&|c| c.organizations = vec![ContactOrganization {
                 id: None,
-                name: "Ac\u{b}me".to_string(),
+                units: Vec::new(),
+                company: "Ac\u{b}me".to_string(),
                 title: None,
             }]),
             "organization name"
@@ -3173,7 +3223,8 @@ mod tests {
         assert_eq!(
             named(&|c| c.organizations = vec![ContactOrganization {
                 id: None,
-                name: "Acme".to_string(),
+                units: Vec::new(),
+                company: "Acme".to_string(),
                 title: Some("Boss\u{7f}".to_string()),
             }]),
             "organization title"
@@ -3207,7 +3258,7 @@ mod tests {
             "address country"
         );
         assert_eq!(
-            named(&|c| c.notes = Some("note\u{1b}".to_string())),
+            named(&|c| c.notes = Some(bifrost_types::ContactNote::new("note\u{1b}"))),
             "notes"
         );
         assert_eq!(
@@ -3242,7 +3293,9 @@ mod tests {
             &current,
             source,
             &ContactPatch {
-                notes: Some(Some("a\u{0}b".to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("a\u{0}b"),
+                )),
                 ..ContactPatch::default()
             },
         )
@@ -3251,7 +3304,9 @@ mod tests {
 
         // Line breaks and tab remain writable and stay ONE content line.
         let contact = ContactCreate {
-            notes: Some("one\r\ntwo\tthree\rfour\nfive".to_string()),
+            notes: Some(bifrost_types::ContactNote::new(
+                "one\r\ntwo\tthree\rfour\nfive",
+            )),
             display_name: Some("Ada".to_string()),
             emails: vec![ContactEmail {
                 id: None,
@@ -3626,7 +3681,10 @@ mod tests {
         source.push_str("\r\nEND:VCARD\r\n");
 
         let current = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
-        assert_eq!(current.notes.as_deref(), Some(long_value.as_str()));
+        assert_eq!(
+            current.notes.as_ref().map(|note| note.text.as_str()),
+            Some(long_value.as_str())
+        );
 
         let patched = vcard_from_patch(
             &current,
@@ -3644,7 +3702,10 @@ mod tests {
 
         let reparsed = parse_contact("/ab/1.vcf".to_string(), None, None, &patched);
         assert!(patched.contains("new@example.test"));
-        assert_eq!(reparsed.notes.as_deref(), Some(long_value.as_str()));
+        assert_eq!(
+            reparsed.notes.as_ref().map(|note| note.text.as_str()),
+            Some(long_value.as_str())
+        );
     }
 
     #[test]
@@ -3671,7 +3732,9 @@ mod tests {
             &current,
             source,
             &ContactPatch {
-                notes: Some(Some("note".to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("note"),
+                )),
                 ..ContactPatch::default()
             },
         );
@@ -3700,7 +3763,9 @@ mod tests {
 
             for patch in [
                 ContactPatch {
-                    notes: Some(Some("Updated note".into())),
+                    notes: Some(bifrost_types::ContactNoteEdit::Set(
+                        bifrost_types::ContactNote::new("Updated note"),
+                    )),
                     ..ContactPatch::default()
                 },
                 ContactPatch {
@@ -3913,11 +3978,16 @@ mod tests {
             ),
         ] {
             let (new, reread) = v21_patch(&ContactPatch {
-                notes: Some(Some(note.to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new(note),
+                )),
                 ..ContactPatch::default()
             });
             assert_eq!(new, line);
-            assert_eq!(reread.notes.as_deref(), Some(note));
+            assert_eq!(
+                reread.notes.as_ref().map(|note| note.text.as_str()),
+                Some(note)
+            );
         }
 
         let address = ContactAddress {
@@ -3933,7 +4003,8 @@ mod tests {
         };
         let organizations = vec![ContactOrganization {
             id: None,
-            name: "R\u{e9}union;Lab".to_string(),
+            units: vec!["Lab".into()],
+            company: "R\u{e9}union".to_string(),
             title: Some("Chef\\n".to_string()),
         }];
         let (new, reread) = v21_patch(&ContactPatch {
@@ -3969,10 +4040,15 @@ mod tests {
                 "TEL:1 = ".repeat(20)
             );
             let (new, reread) = v21_patch(&ContactPatch {
-                notes: Some(Some(note.clone())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new(note.as_str()),
+                )),
                 ..ContactPatch::default()
             });
-            assert_eq!(reread.notes.as_deref(), Some(note.as_str()));
+            assert_eq!(
+                reread.notes.as_ref().map(|note| note.text.as_str()),
+                Some(note.as_str())
+            );
             assert!(reread.phones.is_empty());
             for (index, line) in new.lines().enumerate() {
                 assert!(line.len() <= LINE_OCTETS, "{line}");
@@ -4038,7 +4114,9 @@ mod tests {
                     data: vec![0; 58],
                     media_type: media_type.map(str::to_string),
                 })),
-                notes: Some(Some("after".to_string())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("after"),
+                )),
                 ..ContactPatch::default()
             });
             assert_eq!(
@@ -4081,7 +4159,8 @@ mod tests {
             &ContactPatch {
                 organizations: Some(vec![ContactOrganization {
                     id: None,
-                    name: String::new(),
+                    units: Vec::new(),
+                    company: String::new(),
                     title: Some("C:\\new".to_string()),
                 }]),
                 ..ContactPatch::default()
@@ -4108,7 +4187,10 @@ mod tests {
             );
             let contact = parse_contact("/ab/1.vcf".to_string(), None, None, &source);
             assert_eq!(contact.organizations[0].title.as_deref(), Some(title));
-            assert_eq!(contact.notes.as_deref(), Some("a\nb"));
+            assert_eq!(
+                contact.notes.as_ref().map(|note| note.text.as_str()),
+                Some("a\nb")
+            );
             assert_eq!(contact.addresses[0].street, ["1 Main", "Unit 2"]);
         }
     }
@@ -4172,7 +4254,9 @@ mod tests {
                     phones: Some(Vec::new()),
                     organizations: Some(Vec::new()),
                     addresses: Some(Vec::new()),
-                    notes: Some(None),
+                    notes: Some(bifrost_types::ContactNoteEdit::Clear(
+                        bifrost_types::ContactEntryId::new(&["missing"]),
+                    )),
                     photo_url: Some(None),
                     photo: Some(None),
                     ..ContactPatch::default()
@@ -4261,12 +4345,20 @@ mod tests {
             let source = format!("{own}{body}END:VCARD\r\n");
             let contact = assert_owner_only(&source);
             assert_eq!(contact.emails.len(), emails, "{source}");
-            assert_eq!(contact.notes.as_deref(), note, "{source}");
+            assert_eq!(
+                contact.notes.as_ref().map(|note| note.text.as_str()),
+                note,
+                "{source}"
+            );
             let cleared = vcard_from_patch(
                 &contact,
                 &source,
                 &ContactPatch {
-                    notes: Some(None),
+                    notes: contact
+                        .notes
+                        .as_ref()
+                        .and_then(|note| note.id.clone())
+                        .map(bifrost_types::ContactNoteEdit::Clear),
                     ..ContactPatch::default()
                 },
             );

@@ -325,7 +325,7 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
         }),
         provenance: ContactProvenance {
             provider: ProtocolKind::Graph,
-            native,
+            native: native.clone(),
             address_book_native: Some(folder.to_string()),
         },
         corpus: ContactCorpus::Main,
@@ -343,11 +343,13 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
             .collect(),
         organizations: node
             .value("CompanyName")
+            .or_else(|| node.value("Department").map(|_| String::new()))
             .or_else(|| node.value("JobTitle").map(|_| String::new()))
             .map(|name| {
                 vec![ContactOrganization {
                     id: None,
-                    name,
+                    units: node.value("Department").into_iter().collect(),
+                    company: name,
                     title: node.value("JobTitle"),
                 }]
             })
@@ -370,7 +372,12 @@ fn project(folder: &str, node: &Node) -> Result<ContactCard, ews::EwsError> {
                 is_primary: false,
             })
             .collect(),
-        notes: node.value("Body"),
+        notes: node.value("Body").map(|text| bifrost_types::ContactNote {
+            id: Some(
+                bifrost_types::ContactEntryId::new(&["ews", folder, &native, "Body"]).read_only(),
+            ),
+            text,
+        }),
         photo_url: None,
         photo: bifrost_types::ContactPhotoState::NotRead,
     })
@@ -502,7 +509,7 @@ mod tests {
             .await;
     }
 
-    const CONTACT: &str = r#"<t:Contact><t:ItemId Id="person&amp;1" ChangeKey="version"/><t:ItemClass>IPM.Contact.Custom</t:ItemClass><t:DisplayName>Ada &amp; Grace</t:DisplayName><t:GivenName>Ada</t:GivenName><t:Surname>Lovelace</t:Surname><t:EmailAddresses><t:Entry Key="EmailAddress1">ada@example.test</t:Entry><t:Entry Key="EmailAddress2">other@example.test</t:Entry></t:EmailAddresses><t:PhoneNumbers><t:Entry Key="BusinessPhone">123</t:Entry><t:Entry Key="MobilePhone">456</t:Entry></t:PhoneNumbers><t:CompanyName>Engine</t:CompanyName><t:JobTitle>Programmer</t:JobTitle><t:PhysicalAddresses><t:Entry Key="Business"><t:Street>First
+    const CONTACT: &str = r#"<t:Contact><t:ItemId Id="person&amp;1" ChangeKey="version"/><t:ItemClass>IPM.Contact.Custom</t:ItemClass><t:DisplayName>Ada &amp; Grace</t:DisplayName><t:GivenName>Ada</t:GivenName><t:Surname>Lovelace</t:Surname><t:EmailAddresses><t:Entry Key="EmailAddress1">ada@example.test</t:Entry><t:Entry Key="EmailAddress2">other@example.test</t:Entry></t:EmailAddresses><t:PhoneNumbers><t:Entry Key="BusinessPhone">123</t:Entry><t:Entry Key="MobilePhone">456</t:Entry></t:PhoneNumbers><t:CompanyName>Engine</t:CompanyName><t:Department>Lab</t:Department><t:JobTitle>Programmer</t:JobTitle><t:PhysicalAddresses><t:Entry Key="Business"><t:Street>First
 Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>12345</t:PostalCode><t:CountryOrRegion>UK</t:CountryOrRegion></t:Entry></t:PhysicalAddresses><t:Body>Notes &amp; details</t:Body></t:Contact>"#;
     fn soap(items: &str, last: bool, offset: Option<u32>) -> String {
         let offset = offset
@@ -603,7 +610,17 @@ Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>1
         assert_eq!(card.emails[0].value, "ada@example.test");
         assert_eq!(card.phones[1].value, "456");
         assert_eq!(card.phones[1].kind.as_deref(), Some("MobilePhone"));
-        assert_eq!(card.organizations[0].name, "Engine");
+        assert_eq!(card.organizations[0].company, "Engine");
+        assert_eq!(card.organizations[0].units, ["Lab"]);
+        assert!(
+            card.notes
+                .as_ref()
+                .unwrap()
+                .id
+                .as_ref()
+                .unwrap()
+                .is_read_only()
+        );
         assert_eq!(card.organizations[0].title.as_deref(), Some("Programmer"));
         let address = &card.addresses[0];
         assert_eq!(address.street, ["First", "Second"]);
@@ -611,7 +628,10 @@ Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>1
         assert_eq!(address.region.as_deref(), Some("Region"));
         assert_eq!(address.postal_code.as_deref(), Some("12345"));
         assert_eq!(address.country.as_deref(), Some("UK"));
-        assert_eq!(card.notes.as_deref(), Some("Notes & details"));
+        assert_eq!(
+            card.notes.as_ref().map(|note| note.text.as_str()),
+            Some("Notes & details")
+        );
         let requests = script.requests();
         assert_eq!(requests.len(), 2);
         for (index, request) in requests.iter().enumerate() {
@@ -636,6 +656,7 @@ Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>1
                 "contacts:PhoneNumbers",
                 "contacts:PhysicalAddresses",
                 "contacts:CompanyName",
+                "contacts:Department",
                 "contacts:JobTitle",
             ] {
                 assert!(
@@ -681,7 +702,10 @@ Second</t:Street><t:City>London</t:City><t:State>Region</t:State><t:PostalCode>1
                 super::super::get(account, foreign::public_contact("people", "person&1")).await;
             if wire == "Contact" && class == "IPM.Contact" {
                 let card = result.unwrap();
-                assert_eq!(card.notes.as_deref(), Some("Notes & details"));
+                assert_eq!(
+                    card.notes.as_ref().map(|note| note.text.as_str()),
+                    Some("Notes & details")
+                );
                 assert_eq!(card.emails.len(), 2);
             } else {
                 assert!(matches!(

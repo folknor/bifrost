@@ -249,7 +249,7 @@ fn prepare_create(contact: &ContactCreate) -> Result<Person, AccountError> {
         contact.address_book_id.as_ref(),
         AccountOperation::ContactCreate,
     )?;
-    reject_photo_url_create(contact)?;
+    validate_create_fields(contact)?;
     Ok(person_from_create(contact))
 }
 
@@ -323,7 +323,17 @@ pub(crate) fn update(
         // comes before the payload's, so a refusal naming payload fields is
         // one the caller can fix by editing the payload.
         reject_address_book_move(&contact, patch.address_book_id.as_ref())?;
-        reject_unstorable_photo_patch(&patch, expected.is_some())?;
+        validate_patch_fields(&patch, expected.is_some())?;
+        // People has one biography slot. A note copied from another
+        // contact must not authorize a clear of this one.
+        if let Some(id) = patch
+            .notes
+            .as_ref()
+            .and_then(bifrost_types::ContactNoteEdit::id)
+            && *id != note_id(&contact.0)
+        {
+            return Err(stale_contact_version(&contact));
+        }
         if expected.is_some() && update_fields.is_empty() {
             return Err(AccountError::unsupported(
                 AccountOperation::ContactUpdate,
@@ -824,30 +834,32 @@ fn person_to_directory_card(person: Person) -> Option<DirectoryCard> {
 /// can drop it (and upload the bytes through `ContactPatch::photo` after
 /// the create) instead of reading the refusal as "this book takes no
 /// creates".
-fn reject_photo_url_create(contact: &ContactCreate) -> Result<(), AccountError> {
+fn validate_create_fields(contact: &ContactCreate) -> Result<(), AccountError> {
+    let mut violations = Vec::new();
     if contact.photo_url.is_some() {
-        return Err(photo_violations_error(
-            AccountOperation::ContactCreate,
-            vec![bifrost_types::FieldViolation::field(
-                bifrost_types::PayloadField::PhotoUrl,
-                bifrost_types::FieldConstraint::Unwritable,
-            )],
-            "Google People cannot create a contact with a photo URL; ContactCreate.photo_url is unsupported",
+        violations.push(bifrost_types::FieldViolation::field(
+            bifrost_types::PayloadField::PhotoUrl,
+            bifrost_types::FieldConstraint::Unwritable,
         ));
     }
-    Ok(())
+    bifrost_types::contact::entries::check_departments(&contact.organizations, &mut violations);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    Err(field_violations_error(
+        AccountOperation::ContactCreate,
+        violations,
+        "Google People accepts one department per organization and cannot create a photo by URL",
+    ))
 }
 
-/// The photo parts of a patch People cannot store, named together: a
+/// Check department capacity alongside both photo constraints: a
 /// `photo_url` set or clear (photos are written as bytes through
 /// `updateContactPhoto`, never by URL), and a raw photo riding a caller
 /// version (the photo verbs carry no source etag, so the version would
 /// claim to guard a write it cannot). `ExclusiveWith` states the
 /// incompatibility; it is no licence to drop either field.
-fn reject_unstorable_photo_patch(
-    patch: &ContactPatch,
-    versioned: bool,
-) -> Result<(), AccountError> {
+fn validate_patch_fields(patch: &ContactPatch, versioned: bool) -> Result<(), AccountError> {
     let mut violations = Vec::new();
     if patch.photo_url.is_some() {
         violations.push(bifrost_types::FieldViolation::field(
@@ -863,17 +875,20 @@ fn reject_unstorable_photo_patch(
             ),
         ));
     }
+    if let Some(rows) = &patch.organizations {
+        bifrost_types::contact::entries::check_departments(rows, &mut violations);
+    }
     if violations.is_empty() {
         return Ok(());
     }
-    Err(photo_violations_error(
+    Err(field_violations_error(
         AccountOperation::ContactUpdate,
         violations,
-        "Google People cannot store this contact photo patch: photo_url is read-only and photos cannot ride a caller version",
+        "Google People accepts one department per organization, photo_url is read-only and photos cannot ride a caller version",
     ))
 }
 
-fn photo_violations_error(
+fn field_violations_error(
     operation: AccountOperation,
     violations: Vec<bifrost_types::FieldViolation>,
     detail: &'static str,
@@ -1046,6 +1061,10 @@ fn person_in_group(person: &Person, group: Option<&str>) -> bool {
         })
 }
 
+fn note_id(owner: &str) -> bifrost_types::ContactEntryId {
+    bifrost_types::ContactEntryId::new(&["people", owner, "biography"])
+}
+
 fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
     let version = contact_source_etag(&person).map(|tag| {
         bifrost_types::ServerVersion::etag(
@@ -1073,7 +1092,14 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
         phones: entries::shown(&native, person.phone_numbers.as_deref()),
         organizations: entries::shown(&native, person.organizations.as_deref()),
         addresses: entries::shown(&native, person.addresses.as_deref()),
-        notes: note::shown(person.biographies.as_deref()).map(str::to_owned),
+        notes: note::shown(person.biographies.as_deref()).map(|text| bifrost_types::ContactNote {
+            id: Some(if corpus == ContactCorpus::OtherAutoCollected {
+                note_id(&native).read_only()
+            } else {
+                note_id(&native)
+            }),
+            text: text.to_owned(),
+        }),
         photo_url: contact_photo_url(person.photos.unwrap_or_default()),
         // People serves photos only as URLs; the bytes are never fetched.
         photo: bifrost_types::ContactPhotoState::NotRead,
@@ -1129,8 +1155,8 @@ fn person_from_create(contact: &ContactCreate) -> Person {
         photos: None,
         biographies: contact
             .notes
-            .as_deref()
-            .and_then(note::whole)
+            .as_ref()
+            .and_then(|note| note::whole(&note.text))
             .map(|note| vec![note]),
         memberships: contact_group_filter(contact.address_book_id.as_ref()).map(|group| {
             vec![Membership {
@@ -1170,7 +1196,7 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
     let notes = patch
         .notes
         .as_ref()
-        .is_some_and(|new| note::patch(&mut person.biographies, new.as_deref()));
+        .is_some_and(|new| note::patch(&mut person.biographies, new.text()));
     // What is not written stays out of the body: it holds a linked profile's
     // entries as well.
     if !emails {
@@ -1989,7 +2015,14 @@ mod tests {
         assert_eq!(card.addresses[0].street, vec!["1 Example St", "Unit 2"]);
         assert!(card.addresses[0].is_primary);
         assert_eq!(card.organizations[0].title.as_deref(), Some("Programmer"));
-        assert_eq!(card.notes.as_deref(), Some("notes"));
+        assert_eq!(
+            card.notes.as_ref().and_then(|note| note.id.as_ref()),
+            Some(&note_id("people/c1"))
+        );
+        assert_eq!(
+            card.notes.as_ref().map(|note| note.text.as_str()),
+            Some("notes")
+        );
         assert_eq!(
             card.photo_url.as_deref(),
             Some("https://example.test/a.jpg")
@@ -2017,7 +2050,7 @@ mod tests {
                 country: Some("UK".to_string()),
                 is_primary: false,
             }],
-            notes: Some(String::new()),
+            notes: Some(bifrost_types::ContactNote::new(String::new())),
             ..ContactCreate::default()
         });
 
@@ -2182,7 +2215,9 @@ mod tests {
         let (client, script) =
             scripted_client_steps(vec![ok_json(NAMED_PERSON), ok_json(SOURCED_PERSON)]);
         let mut patch = echo();
-        patch.notes = Some(Some("met in Oslo".to_string()));
+        patch.notes = Some(bifrost_types::ContactNoteEdit::Set(
+            bifrost_types::ContactNote::new("met in Oslo"),
+        ));
         let _ = update(client, id(), patch).await.expect("notes stored");
         let request = &script.requests()[1];
         let query = request.url.query().unwrap_or_default();
@@ -2249,7 +2284,7 @@ mod tests {
             phones: Some(card.phones.clone()),
             organizations: Some(card.organizations.clone()),
             addresses: Some(card.addresses.clone()),
-            notes: Some(card.notes.clone()),
+            notes: card.notes.clone().map(bifrost_types::ContactNoteEdit::Set),
             ..ContactPatch::default()
         };
         assert_eq!(
@@ -2300,7 +2335,7 @@ mod tests {
         apply_patch_to_person(
             &mut person,
             &ContactPatch {
-                notes: Some(None),
+                notes: Some(bifrost_types::ContactNoteEdit::Clear(note_id(""))),
                 photo_url: Some(None),
                 ..ContactPatch::default()
             },
@@ -2311,8 +2346,42 @@ mod tests {
     }
 
     #[test]
+    fn several_units_refuse_create_and_patch_before_io() {
+        let rows = vec![bifrost_types::ContactOrganization {
+            id: None,
+            company: "A".into(),
+            units: vec!["B".into(), "C".into()],
+            title: None,
+        }];
+        let create = ContactCreate {
+            organizations: rows.clone(),
+            ..Default::default()
+        };
+        let patch = ContactPatch {
+            organizations: Some(rows),
+            ..Default::default()
+        };
+        for error in [
+            create_preflight(&create).unwrap_err(),
+            validate_patch_fields(&patch, false).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.field_violations(),
+                &[bifrost_types::FieldViolation::items(
+                    bifrost_types::PayloadField::Organizations,
+                    vec![0],
+                    bifrost_types::FieldConstraint::MaxItems {
+                        slot: Some(bifrost_types::ContactSlot::Department),
+                        max: 1
+                    }
+                )]
+            );
+        }
+    }
+
+    #[test]
     fn photo_url_patch_is_rejected_as_unsupported() {
-        let error = reject_unstorable_photo_patch(
+        let error = validate_patch_fields(
             &ContactPatch {
                 photo_url: Some(Some("https://example.test/a.jpg".to_string())),
                 ..ContactPatch::default()
@@ -2338,7 +2407,7 @@ mod tests {
     /// Both photo faults of one patch are named in one refusal.
     #[test]
     fn unstorable_photo_patch_names_every_violation() {
-        let error = reject_unstorable_photo_patch(
+        let error = validate_patch_fields(
             &ContactPatch {
                 photo_url: Some(None),
                 photo: Some(None),
@@ -2521,7 +2590,7 @@ mod tests {
             update_fields_for_patch(
                 &ContactPatch {
                     emails: Some(Vec::new()),
-                    notes: Some(None),
+                    notes: Some(bifrost_types::ContactNoteEdit::Clear(note_id(""))),
                     ..ContactPatch::default()
                 },
                 false

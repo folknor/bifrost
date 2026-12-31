@@ -26,6 +26,8 @@ pub enum PayloadField {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[non_exhaustive]
 pub enum ContactSlot {
+    /// The single unit within each submitted organization.
+    Department,
     MobilePhone,
     HomeAddress,
     BusinessAddress,

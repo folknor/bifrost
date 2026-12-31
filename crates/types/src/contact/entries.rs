@@ -12,8 +12,8 @@ use std::collections::HashMap;
 
 use super::{ContactAddress, ContactEmail, ContactOrganization, ContactPhone};
 
-/// Names one stored entry of a contact's list: an email, a phone, an address
-/// or an organization.
+/// Names one stored entry of a contact's list: an email, a phone, an address,
+/// an organization or a note.
 ///
 /// Opaque. Keep it on the row when the user edits the row, and leave it `None`
 /// on a row the user adds. A create ignores it, so rows can be copied into
@@ -209,11 +209,35 @@ impl ContactEntry for ContactOrganization {
 
     fn likeness(&self, other: &Self) -> Option<Likeness> {
         Likeness::of(
-            self.name == other.name && self.title == other.title,
+            self.company == other.company && self.units == other.units && self.title == other.title,
             true,
             true,
         )
     }
+}
+
+/// People and Graph each store a single department. Refuse every row
+/// that exceeds it together, since a copy must never lose a division.
+pub fn check_departments(
+    rows: &[ContactOrganization],
+    violations: &mut Vec<crate::FieldViolation>,
+) {
+    let indices: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| (row.units.len() > 1).then_some(index))
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+    violations.push(crate::FieldViolation::items(
+        crate::PayloadField::Organizations,
+        indices,
+        crate::FieldConstraint::MaxItems {
+            slot: Some(crate::ContactSlot::Department),
+            max: 1,
+        },
+    ));
 }
 
 /// Whether the submitted rows change nothing. `ordered` says that the provider

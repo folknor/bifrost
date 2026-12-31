@@ -51,7 +51,7 @@ back to the output-only `formattedType` when People returns the literal
 
 `updateContact` replaces a whole array, so `account/contacts/entries.rs` sends
 back each entry with the members the shared row doesn't show, such as an
-email's `displayName` or a job's department and dates. The shared rule decides
+email's `displayName` or a job's dates. The shared rule decides
 which entry a row edits
 ([types/contact.md "Editing a list"](../types/contact.md#editing-a-list)). An
 unchanged list leaves both the body and `updatePersonFields`. In addition:
@@ -62,22 +62,27 @@ unchanged list leaves both the body and `updatePersonFields`. In addition:
 - **The contact's own preference** can be hidden behind a profile's. It stays
   until the user picks another entry, and then only that one has it.
 - **A renamed organization** loses `phoneticName`, `symbol` and `domain`.
-- **A job without a company** shows an empty `name`, as on CardDAV and Graph. An
-  empty name or title of a shown job is never written.
+- **A department** is the one unit of an organization. A department or
+  title alone shows an empty `company`. Clearing one leaves the others.
+  See [Companies and units](../types/contact.md#companies-and-units) for the
+  refusal when a copy would lose a unit.
 - **An address** shows `poBox`, `extendedAddress` and `streetAddress` in that
   order as `street`, as CardDAV does, without empty lines. An edited address keeps each line in its
   member, and a line of no known member goes into `streetAddress`. If the lines
   no longer follow that order they all go there, as on a new address.
   `countryCode` goes with the country.
-- **An emptied row**, a job without name and title or an address without street,
-  parts and text, is removed with what it didn't show, since the user would have
+- **An emptied row**, a job without company, units or title, or an address
+  without street, parts and text, is removed with what it didn't show. You have
   no row left to remove that with. The old `formatted` text sent back beside
   emptied parts doesn't keep the address. A stored entry that would show such a
-  row, such as a department alone, isn't shown and stays.
+  row, such as dates alone, isn't shown and stays.
 
 `account/contacts/note.rs` reads and writes `notes` as the contact's own
 biography (a `CONTACT` source, or no source):
 
+- **The note id** names the biography slot by resource name. Auto-collected
+  contacts are read-only. See
+  [Editing the shown note](../types/contact.md#editing-the-shown-note).
 - **A profile's biography** is not shown. It is what the person says about
   themselves, and a user who clears their note expects an empty box, not that
   text.

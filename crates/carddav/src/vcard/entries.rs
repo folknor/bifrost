@@ -22,12 +22,6 @@ use super::{
     read_line, split_components, type_from_params, type_param, writable_text,
 };
 
-/// What names a card among others. Servers spell one href in several ways, and
-/// the last segment is the same in all of them.
-pub(super) fn owner(uri: &str) -> &str {
-    uri.trim_end_matches('/').rsplit('/').next().unwrap_or(uri)
-}
-
 /// Mints the ids of one property's lines.
 pub(super) struct LineIds<'a>(EntryIds<'a>);
 
@@ -36,7 +30,7 @@ impl<'a> LineIds<'a> {
         Self(EntryIds::new(owner))
     }
 
-    fn mint(&mut self, logical: &str, line: &ContentLine) -> ContactEntryId {
+    pub(super) fn mint(&mut self, logical: &str, line: &ContentLine) -> ContactEntryId {
         let id = self.0.mint(logical);
         if is_derived(line) { id.read_only() } else { id }
     }

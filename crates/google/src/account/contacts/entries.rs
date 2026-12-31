@@ -404,22 +404,25 @@ impl Entry for Organization {
         Some(ContactOrganization {
             id: Some(id),
             // A job can have a title alone.
-            name: self.name.clone().unwrap_or_default(),
+            company: self.name.clone().unwrap_or_default(),
+            units: self.department.clone().into_iter().collect(),
             title: filled(self.title.as_deref()),
         })
     }
 
     fn new(row: &ContactOrganization) -> Self {
         Self {
-            name: filled(Some(&row.name)),
+            name: filled(Some(&row.company)),
+            department: row.units.first().cloned(),
             title: filled(row.title.as_deref()),
             ..Self::default()
         }
     }
 
     fn edit(&mut self, old: &ContactOrganization, new: &ContactOrganization) {
-        self.name = filled(Some(&new.name));
-        if old.name != new.name {
+        self.name = filled(Some(&new.company));
+        self.department = new.units.first().cloned();
+        if old.company != new.company {
             // They say which company it is, as the name does.
             for member in ["phoneticName", "symbol", "domain"] {
                 self.extra.remove(member);
@@ -440,7 +443,9 @@ impl Entry for Organization {
     }
 
     fn is_blank(row: &ContactOrganization) -> bool {
-        row.name.is_empty() && row.title.as_deref().is_none_or(str::is_empty)
+        row.company.is_empty()
+            && row.units.is_empty()
+            && row.title.as_deref().is_none_or(str::is_empty)
     }
 }
 
@@ -719,20 +724,38 @@ mod tests {
             expected[0].as_object_mut().expect("object").remove(member);
         }
         assert_eq!(
-            edited::<Organization>(&stored, |rows| rows[0].name = "Acme Ltd".into()),
+            edited::<Organization>(&stored, |rows| rows[0].company = "Acme Ltd".into()),
             Some(expected)
         );
     }
 
     #[test]
+    fn a_department_alone_can_be_read_edited_and_copied() {
+        let stored = json!([{"department":"R;D","jobDescription":"Lab"}]);
+        assert_eq!(
+            edited::<Organization>(&stored, |rows| {
+                assert_eq!(rows[0].units, ["R;D"]);
+                assert!(rows[0].company.is_empty());
+                let copy: Vec<Organization> = created(rows).unwrap();
+                assert_eq!(copy[0].department.as_deref(), Some("R;D"));
+            }),
+            None
+        );
+        assert_eq!(
+            edited::<Organization>(&stored, |rows| rows[0].units[0] = "Sales".into()),
+            Some(json!([{"department":"Sales","jobDescription":"Lab"}]))
+        );
+    }
+
+    #[test]
     fn a_job_can_have_a_title_alone() {
-        let hidden = json!({"name": "", "department": "Payroll"});
+        let hidden = json!({"name": "", "jobDescription": "Payroll"});
         let stored = json!([{"title": "Clerk", "department": "Sales"}, hidden]);
         let entries: Vec<Organization> = serde_json::from_value(stored.clone()).expect("entries");
         let rows = shown("people/c1", Some(&entries));
         assert_eq!(rows.len(), 1);
         assert_eq!(
-            (rows[0].name.as_str(), rows[0].title.as_deref()),
+            (rows[0].company.as_str(), rows[0].title.as_deref()),
             ("", Some("Clerk"))
         );
         let send =
@@ -743,7 +766,7 @@ mod tests {
             Some(json!([{"title": "Manager", "department": "Sales"}, hidden]))
         );
         assert_eq!(
-            send(|rows| rows[0].name = "Acme".into()),
+            send(|rows| rows[0].company = "Acme".into()),
             Some(json!([{"name": "Acme", "title": "Clerk", "department": "Sales"}, hidden]))
         );
         // A form's empty box is an absent title, and no empty name is written.
@@ -760,12 +783,16 @@ mod tests {
         );
         // Emptied, it is removed with what it did not show.
         assert_eq!(
-            send(|rows| rows[0].title = Some(String::new())),
+            send(|rows| {
+                rows[0].title = Some(String::new());
+                rows[0].units.clear();
+            }),
             Some(json!([hidden]))
         );
         let row = |name: &str, title: &str| ContactOrganization {
             id: None,
-            name: name.into(),
+            units: Vec::new(),
+            company: name.into(),
             title: Some(title.into()),
         };
         let new: Vec<Organization> =

@@ -499,7 +499,8 @@ create and update (`map_graph_fields`):
 | Address `home` | `homeAddress` | one |
 | Address `work` / `business` | `businessAddress` | one |
 | Address unlabelled or `other` | `otherAddress` | one |
-| Organization | `companyName` + `jobTitle` | one |
+| Organization | `companyName` + `department` + `jobTitle` | one, with one unit |
+| Note | `personalNotes` | one per contact |
 
 Anything else (a second value for a single slot, a second organization, a
 `fax`, `pager` or custom label, a primary flag, a `formatted` address) is
@@ -511,10 +512,25 @@ A card read from Graph writes back cleanly: the reader emits only accepted
 labels, one value per slot and no primary flag; a cached card carrying a
 primary flag is refused until re-read.
 
-A job title with no company projects one organization with an empty name;
-writing it back leaves the company unset and keeps the title. `photo_url` has
-no carrier, so setting or clearing it is a `PhotoUrl` / `Unwritable`
-violation. `contact_create_preflight` runs the create's preparation
+A department or title alone shows an empty company. See
+[Companies and units](../types/contact.md#companies-and-units) for the
+refusal when a copy would lose a unit. The note id names the contact's
+[one note slot](../types/contact.md#editing-the-shown-note). For ordinary
+unversioned edits, the client compares the form with the etag read and
+omits unchanged fields. This keeps an empty company as stored and skips the
+field PATCH for a form sent back unchanged. With a caller version, Graph
+receives the changes directly under `If-Match`.
+
+Keep the organization id from the read. It records which company, title
+and department the form showed. A title correction leaves the other two
+fields alone even if someone filled in a missing department meanwhile.
+An Outlook user expects a title change to preserve that work. Emptying
+a previously shown department still clears it. A row without the read id
+replaces all three fields.
+
+`photo_url` has no carrier, so setting or clearing it is a
+`PhotoUrl` / `Unwritable` violation. `contact_create_preflight` runs the
+create's preparation
 (`prepare_create`: the public refusal, then `map_graph_fields`) and sends
 nothing, so a copy flow sees the same refusal. Updates emit `null` or `[]`
 for emptied buckets.

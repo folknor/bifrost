@@ -7,14 +7,11 @@
 //! names, or a company without a job title.
 
 use bifrost_types::ContactOrganization;
-use bifrost_types::contact::entries::{ContactEntryId, pair, unchanged};
+use bifrost_types::contact::entries::{ContactEntryId, pair, pair_lines, unchanged};
 use serde_json::{Map, Value, json};
 
 use super::merge::{Entries, set, unused, write_changes};
-use super::{ContactCardPatch, JmapContactCard, Owner};
-
-/// Between the units of an organization without a name, as CardDAV shows them.
-const UNITS: &str = ";";
+use super::{ContactCardPatch, EntryGone, JmapContactCard, Owner};
 
 const LINK: &str = "organizationId";
 
@@ -46,44 +43,72 @@ fn units(organization: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
-/// The company an organization shows: its name, else its units.
-fn company(organization: &Value) -> String {
-    if let Some(name) = filled(organization.get("name")) {
-        return name.to_string();
-    }
+fn unit_names(organization: &Value) -> Vec<String> {
     units(organization)
         .iter()
-        .filter_map(|unit| filled(unit.get("name")))
-        .collect::<Vec<_>>()
-        .join(UNITS)
+        .filter_map(|unit| unit.get("name")?.as_str().map(str::to_owned))
+        .collect()
 }
 
-fn rename(organization: &mut Value, new: &str) {
-    // It files the organization under the old name.
-    set(organization, "sortAs", None);
-    let old = units(organization);
-    let texts = new.split(UNITS).collect::<Vec<_>>();
-    let shows_units = filled(organization.get("name")).is_none() && !old.is_empty();
-    let fits = texts.len() == old.len()
-        && texts.iter().all(|text| !text.is_empty())
-        && old
-            .iter()
-            .all(|unit| filled(unit.get("name")).is_some_and(|name| !name.contains(UNITS)));
-    if !shows_units || !fits {
-        set(organization, "name", Some(json!(new)));
-        if shows_units {
-            set(organization, "units", None);
-        }
+// A department change can separate two jobs at the same company. Compare
+// the full path, since a literal semicolon is ordinary text in either field.
+type Employer<'a> = (&'a str, &'a [String]);
+
+fn employer(row: &ContactOrganization) -> Employer<'_> {
+    (&row.company, &row.units)
+}
+
+fn present(row: &ContactOrganization) -> bool {
+    !row.company.is_empty() || !row.units.is_empty()
+}
+
+fn observed<'a>(company: &'a str, units: &'a [String]) -> Vec<&'a str> {
+    std::iter::once(company)
+        .chain(units.iter().map(String::as_str))
+        .collect()
+}
+
+fn as_read(id: &ContactEntryId, row: &ContactOrganization) -> bool {
+    id.observed(1, &observed(&row.company, &row.units)) == Some(true)
+}
+
+fn rename(organization: &mut Value, (company, names): Employer<'_>) {
+    if filled(organization.get("name")).unwrap_or_default() != company {
+        set(
+            organization,
+            "name",
+            (!company.is_empty()).then(|| json!(company)),
+        );
+        set(organization, "sortAs", None);
+    }
+    let old = unit_names(organization);
+    if old == names {
         return;
     }
-    set(organization, "name", None);
-    let units = organization["units"].as_array_mut().into_iter().flatten();
-    for (unit, text) in units.zip(texts) {
-        if unit["name"] != text {
-            set(unit, "name", Some(json!(text)));
-            set(unit, "sortAs", None);
-        }
+    if company.is_empty() {
+        // With no company, the units are the only filing text.
+        set(organization, "name", None);
+        set(organization, "sortAs", None);
     }
+    // Keep a unit's own metadata when it moves or its spelling changes.
+    let (shown, hidden): (Vec<&Value>, Vec<&Value>) = units(organization)
+        .iter()
+        .partition(|unit| unit.get("name").and_then(Value::as_str).is_some());
+    let mut edited = Vec::new();
+    for (name, at) in names.iter().zip(pair_lines(&old, names)) {
+        let mut unit = at.map_or_else(|| json!({"@type":"OrgUnit"}), |i| shown[i].clone());
+        if unit["name"] != *name {
+            set(&mut unit, "name", Some(json!(name)));
+            set(&mut unit, "sortAs", None);
+        }
+        edited.push(unit);
+    }
+    edited.extend(hidden.into_iter().cloned());
+    set(
+        organization,
+        "units",
+        (!edited.is_empty()).then_some(Value::Array(edited)),
+    );
 }
 
 fn rows<'a>(
@@ -91,20 +116,21 @@ fn rows<'a>(
     organizations: Option<&'a Entries>,
     titles: Option<&'a Entries>,
 ) -> Vec<Row<'a>> {
-    let titled = |key: &'a str, name: &str, organization: Option<(&'a str, &str)>| {
-        let (at, company) = organization.unwrap_or_default();
+    let titled = |key: &'a str, name: &str, organization: Option<(&'a str, &str, &[String])>| {
+        let (at, company, units) = organization.unwrap_or_default();
         Row {
             title: Some(key),
-            organization: organization.map(|(key, _)| key),
+            organization: organization.map(|(key, ..)| key),
             shown: ContactOrganization {
                 // The company can change under the title.
                 id: Some(
                     owner
                         .entry("titles", key)
                         .observing(&[at])
-                        .observing(&[company]),
+                        .observing(&observed(company, units)),
                 ),
-                name: company.to_string(),
+                company: company.to_string(),
+                units: units.to_vec(),
                 title: Some(name.to_string()),
             },
         }
@@ -126,20 +152,24 @@ fn rows<'a>(
             .filter(|(_, organization)| organization.is_object())
     };
     for (at, organization) in organizations() {
-        let company = company(organization);
+        let company = filled(organization.get("name"))
+            .unwrap_or_default()
+            .to_owned();
+        let units = unit_names(organization);
         let before = rows.len();
         for (key, name, link) in &titles {
             if *link == Some(at) {
-                rows.push(titled(key, name, Some((at, &company))));
+                rows.push(titled(key, name, Some((at, &company, &units))));
             }
         }
-        if rows.len() == before && !company.is_empty() {
+        if rows.len() == before && (!company.is_empty() || !units.is_empty()) {
             rows.push(Row {
                 title: None,
                 organization: Some(at),
                 shown: ContactOrganization {
                     id: Some(owner.entry("organizations", at)),
-                    name: company,
+                    units,
+                    company,
                     title: None,
                 },
             });
@@ -172,12 +202,26 @@ fn submitted(rows: &[ContactOrganization]) -> Vec<ContactOrganization> {
             title: row.title.clone().filter(|title| !title.is_empty()),
             ..row.clone()
         })
-        .filter(|row| !row.name.is_empty() || row.title.is_some())
+        .filter(|row| present(row) || row.title.is_some())
         .collect()
 }
 
-fn new_organization(name: &str) -> Value {
-    json!({"@type": "Organization", "name": name})
+fn new_organization(fields: Employer<'_>, source: Option<&Value>) -> Value {
+    // A split creates another company, but the department still
+    // carries its own sorting and extension fields. Seed only the units.
+    let mut organization = json!({"@type":"Organization"});
+    if let Some(source) = source {
+        let visible = units(source)
+            .iter()
+            .filter(|unit| unit.get("name").and_then(Value::as_str).is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        if !visible.is_empty() {
+            organization["units"] = Value::Array(visible);
+        }
+    }
+    rename(&mut organization, fields);
+    organization
 }
 
 fn new_title(name: &str, organization: Option<&str>) -> Value {
@@ -192,9 +236,9 @@ fn new_title(name: &str, organization: Option<&str>) -> Value {
 pub(super) fn create(rows: &[ContactOrganization]) -> (Entries, Entries) {
     let (mut organizations, mut titles) = (Map::new(), Map::new());
     for (index, row) in submitted(rows).iter().enumerate() {
-        let key = (!row.name.is_empty()).then(|| format!("o{index}"));
+        let key = present(row).then(|| format!("o{index}"));
         if let Some(key) = &key {
-            organizations.insert(key.clone(), new_organization(&row.name));
+            organizations.insert(key.clone(), new_organization(employer(row), None));
         }
         if let Some(title) = &row.title {
             titles.insert(format!("t{index}"), new_title(title, key.as_deref()));
@@ -202,11 +246,6 @@ pub(super) fn create(rows: &[ContactOrganization]) -> (Entries, Entries) {
     }
     (organizations, titles)
 }
-
-/// The job title of a submitted row is no longer the one the card has, so the
-/// edit would change or remove one the user never saw.
-#[derive(Debug)]
-pub(super) struct TitleGone;
 
 /// What a submitted row is about.
 #[derive(Clone, Copy)]
@@ -232,7 +271,7 @@ fn standings<'a>(
     organizations: &'a Entries,
     old: &[Row<'_>],
     new: &[ContactOrganization],
-) -> Result<Vec<Standing<'a>>, TitleGone> {
+) -> Result<Vec<Standing<'a>>, EntryGone> {
     let known = |id: &ContactEntryId| {
         organizations.keys().map(String::as_str).find(|key| {
             owner.entry("organizations", key).same_entry(id) || id.observed(0, &[key]) == Some(true)
@@ -248,7 +287,9 @@ fn standings<'a>(
     };
     // The company the row asks for is the one its title was at.
     let stays = |id: &ContactEntryId, row: &ContactOrganization, at: &str| {
-        id.observed(1, &[&row.name]) == Some(true) || company(&organizations[at]) == row.name
+        as_read(id, row)
+            || (filled(organizations[at].get("name")).unwrap_or_default() == row.company
+                && unit_names(&organizations[at]) == row.units)
     };
     let mut resolved = new.to_vec();
     let mut cleared = vec![false; new.len()];
@@ -266,7 +307,7 @@ fn standings<'a>(
         } else if let Some(organization) = known(id)
             && let Some(titled) = old.iter().find(|old| {
                 old.organization == Some(organization)
-                    && old.shown.name == row.name
+                    && employer(&old.shown) == employer(row)
                     && old.shown.title == row.title
                     && !named(old)
             })
@@ -285,21 +326,21 @@ fn standings<'a>(
             (None, None) => Standing::New,
             (None, Some(id)) => {
                 let organization = known(id);
-                let mut bare = (0..old.len())
-                    .filter(free)
-                    .filter(|index| old[*index].title.is_none() && shown[*index].name == row.name);
+                let mut bare = (0..old.len()).filter(free).filter(|index| {
+                    old[*index].title.is_none() && employer(&shown[*index]) == employer(row)
+                });
                 // Another row from there went to the same new company.
                 let joined = || {
                     new.iter().zip(&pairs).any(|(other, pair)| {
-                        other.name == row.name
+                        employer(other) == employer(row)
                             && other.id.as_ref().is_some_and(|id_| same_origin(id, id_))
-                            && pair.is_some_and(|index| shown[index].name == row.name)
+                            && pair.is_some_and(|index| employer(&shown[index]) == employer(row))
                     })
                 };
                 if !cleared[at] {
                     // A copy of a row that is there is a new one.
                     if organization.is_some() && !old.iter().any(|old| names(id, old)) {
-                        return Err(TitleGone);
+                        return Err(EntryGone::Title);
                     }
                     Standing::New
                 } else if let Some(organization) = organization.filter(|at| stays(id, row, at)) {
@@ -307,7 +348,7 @@ fn standings<'a>(
                         old[index].title.is_some() && old[index].organization == Some(organization)
                     });
                     if replaced {
-                        return Err(TitleGone);
+                        return Err(EntryGone::Title);
                     }
                     Standing::Done(Some(organization))
                 } else if joined() {
@@ -315,7 +356,7 @@ fn standings<'a>(
                 } else if let (Some(index), None) = (bare.next(), bare.next()) {
                     Standing::Stored(index)
                 } else if organization.is_some() {
-                    return Err(TitleGone);
+                    return Err(EntryGone::Title);
                 } else {
                     Standing::New
                 }
@@ -335,7 +376,7 @@ pub(super) fn patch(
     owner: Owner<'_>,
     card: &JmapContactCard,
     new: &[ContactOrganization],
-) -> Result<(), TitleGone> {
+) -> Result<(), EntryGone> {
     let stored = card.organizations().cloned().unwrap_or_default();
     let titles = card.property("titles").and_then(Value::as_object);
     let old = rows(owner, Some(&stored), titles);
@@ -357,10 +398,10 @@ pub(super) fn patch(
         .map(|(row, standing)| match standing {
             Standing::Stored(index) => {
                 let old = &old[*index];
-                let read = row.id.as_ref().and_then(|id| id.observed(1, &[&row.name]));
+                let read = row.id.as_ref().is_some_and(|id| as_read(id, row));
                 (
                     old.organization,
-                    old.shown.name == row.name || read == Some(true),
+                    employer(&old.shown) == employer(row) || read,
                 )
             }
             Standing::Done(organization) => (*organization, true),
@@ -376,11 +417,11 @@ pub(super) fn patch(
         .values()
         .filter_map(|job| job.get(LINK)?.as_str().map(str::to_string))
         .collect::<Vec<_>>();
-    let add = |organizations: &mut Entries, name: &str| {
+    let add = |organizations: &mut Entries, name: Employer<'_>, source: Option<&Value>| {
         let key = unused("o", |key| {
             organizations.contains_key(key) || linked.iter().any(|link| link == key)
         });
-        organizations.insert(key.clone(), new_organization(name));
+        organizations.insert(key.clone(), new_organization(name, source));
         key
     };
 
@@ -406,24 +447,24 @@ pub(super) fn patch(
         let stays = left || members.iter().any(|member| origins[*member].1);
         let mut names = members
             .iter()
-            .filter(|member| !origins[**member].1 && !new[**member].name.is_empty())
-            .map(|member| new[*member].name.as_str())
+            .filter(|member| !origins[**member].1 && present(&new[**member]))
+            .map(|member| employer(&new[*member]))
             .collect::<Vec<_>>();
         names.sort_unstable();
         names.dedup();
-        // The company of every job there got one new name. With several, or
-        // beside a job that stays, a new name is another company, which has
-        // none of the old one's details.
+        // An Outlook user may hold two jobs in different divisions of
+        // one company. Keep the shared organization only while the jobs
+        // agree on both the company and the complete unit path.
         let renamed = !stays && names.len() == 1;
         for name in names {
             let key = if renamed {
                 rename(&mut organizations[at], name);
                 at.to_string()
             } else {
-                add(&mut organizations, name)
+                add(&mut organizations, name, Some(&stored[at]))
             };
             for member in &members {
-                if !origins[*member].1 && new[*member].name == name {
+                if !origins[*member].1 && employer(&new[*member]) == name {
                     targets[*member] = Some(key.clone());
                 }
             }
@@ -433,8 +474,8 @@ pub(super) fn patch(
         }
     }
     for (member, row) in new.iter().enumerate() {
-        if origins[member] == (None, false) && !row.name.is_empty() {
-            targets[member] = Some(add(&mut organizations, &row.name));
+        if origins[member] == (None, false) && present(row) {
+            targets[member] = Some(add(&mut organizations, employer(row), None));
         }
     }
 
@@ -505,7 +546,7 @@ mod tests {
     fn jobs(rows: &[ContactOrganization]) -> Vec<Job<'_>> {
         let mut jobs = rows
             .iter()
-            .map(|row| (row.name.as_str(), row.title.as_deref().unwrap_or("")))
+            .map(|row| (row.company.as_str(), row.title.as_deref().unwrap_or("")))
             .collect::<Vec<_>>();
         jobs.sort_unstable();
         jobs
@@ -514,7 +555,8 @@ mod tests {
     fn row(id: Option<ContactEntryId>, (name, title): Job<'_>) -> ContactOrganization {
         ContactOrganization {
             id,
-            name: name.into(),
+            units: Vec::new(),
+            company: name.into(),
             title: Some(title.into()),
         }
     }
@@ -549,7 +591,12 @@ mod tests {
                     .iter()
                     .position(|row| jobs(std::slice::from_ref(row)) == [*old])
                     .expect("a job shown");
-                row(left.remove(at).id, *new)
+                let original = left.remove(at);
+                let mut changed = row(original.id, *new);
+                if !changed.company.is_empty() {
+                    changed.units = original.units;
+                }
+                changed
             })
             .collect::<Vec<_>>();
         let mut card = Value::Null;
@@ -596,13 +643,13 @@ mod tests {
         assert_eq!(
             jobs(&shown(&card)),
             [
+                ("", ""),
                 ("", "Buyer"),
                 ("", "Clerk"),
                 ("", "Cook"),
                 ("", "Guard"),
                 DIRECTOR,
                 ENGINEER,
-                ("Sales;West", "")
             ]
         );
         assert_eq!(
@@ -802,15 +849,63 @@ mod tests {
     fn an_organization_without_a_name_is_renamed_by_its_units() {
         let stored = json!({"organizations": {"o": {"name": "", "sortAs": "s", "units": [
             {"name": "Sales", "sortAs": "s1"}, {"name": "West", "sortAs": "w1"}]}}});
-        let write = |new: &str| {
-            edited(&stored, &[(("Sales;West", ""), (new, ""))], &[(new, "")])["organizations"]["o"]
-                .clone()
+        let shown = shown(&stored);
+        assert_eq!(shown[0].company, "");
+        assert_eq!(shown[0].units, ["Sales", "West"]);
+        let write = |company: &str, units: &[&str]| {
+            let patch = patched(&stored, &stored, |card| {
+                let row = &mut card.organizations[0];
+                row.company = company.into();
+                row.units = units.iter().copied().map(str::to_owned).collect();
+            })
+            .unwrap();
+            written(&stored, &patch)["organizations"]["o"].clone()
         };
+        assert_eq!(write("", &["Sales", "West"]), stored["organizations"]["o"]);
+        let (organizations, _) = create(&shown);
         assert_eq!(
-            write("Sales;East"),
-            json!({"units": [{"name": "Sales", "sortAs": "s1"}, {"name": "East"}]})
+            organizations["o0"],
+            json!({"@type":"Organization", "units":[
+                {"@type":"OrgUnit","name":"Sales"},{"@type":"OrgUnit","name":"West"}
+            ]})
         );
-        assert_eq!(write("Acme"), json!({"name": "Acme"}));
+        assert_eq!(
+            write("", &["Sales", "East"]),
+            json!({"units":[{"name":"Sales","sortAs":"s1"},{"name":"East"}]})
+        );
+        assert_eq!(write("Acme", &[]), json!({"name":"Acme"}));
+        assert_eq!(
+            write("A;B", &["Sales", "West", "R;D"])["units"][2],
+            json!({"@type":"OrgUnit","name":"R;D"})
+        );
+    }
+
+    #[test]
+    fn split_keeps_the_units_members() {
+        let mut stored = card();
+        stored["organizations"]["o"]["units"][0] = json!({"name":"Lab","sortAs":"L","vendor":4});
+        let split = edited(
+            &stored,
+            &[(ENGINEER, ("Globex", "Engineer")), (DIRECTOR, DIRECTOR)],
+            &[DIRECTOR, ("Globex", "Engineer")],
+        );
+        assert_eq!(
+            job(&split, "Engineer").1["units"],
+            stored["organizations"]["o"]["units"]
+        );
+    }
+
+    #[test]
+    fn departments_distinguish_jobs_even_when_the_company_is_the_same() {
+        let stored = card();
+        let change = |card: &mut bifrost_types::ContactCard| {
+            card.organizations[0].units = vec!["Sales;West".into()];
+        };
+        let patch = patched(&stored, &stored, change).unwrap();
+        let after = written(&stored, &patch);
+        assert_eq!(job(&after, "Director").1, &stored["organizations"]["o"]);
+        assert_eq!(job(&after, "Engineer").1["units"][0]["name"], "Sales;West");
+        assert_eq!(patched(&stored, &after, change).unwrap(), json!({}));
     }
 
     /// What another client did since the read is not undone, and no edit gets
@@ -839,7 +934,7 @@ mod tests {
         for (name, title) in [("Acme", "Senior"), ("Globex", "")] {
             assert!(
                 submit(&deleted, &|rows| {
-                    rows[0].name = name.into();
+                    rows[0].company = name.into();
                     rows[0].title = Some(title.into());
                 })
                 .is_err()

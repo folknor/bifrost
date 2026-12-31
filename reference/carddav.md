@@ -419,7 +419,7 @@ client.
   lines without one count as a group. Its only ORG and its only non-empty TITLE
   are one organization in either order, listed where the ORG stands. In any
   other group an ORG takes the first non-empty TITLE between it and the next
-  ORG. Other non-empty titles become organizations with empty names, so each job title
+  ORG. Other non-empty titles become rows with empty companies, so each job title
   survives an edit. The exception is an ORG without any text: it shows nothing
   and takes no title, but counts as an ORG, since a client can write one for a
   job without a company.
@@ -437,28 +437,36 @@ client.
     read-only row, changes its group: a grouped one loses it, or, where that
     doesn't help or it has none, it gets `standalone`, or `standalone2` and so
     on when that name is taken.
-  - **Components**: `ContactOrganization.name` joins the non-empty components
-    with `;`, so the writer can't tell a literal semicolon from a separator,
-    and an edit of a name is best effort. Components still there at either end
-    of the new name keep their place, and their wire text as under Renaming.
-    Between them, as many
-    texts as before are corrections in place, and otherwise each text becomes
-    a component, in the empty ones first. A department doesn't become the
-    company because the company was removed.
+  - **Components** follow the
+    [shared organization fields](types/contact.md#companies-and-units).
+    The first ORG component is the company. Every later component is a unit,
+    including empty positions. Clearing the company keeps a leading separator
+    so a department stays a department. The writer escapes literal semicolons
+    even in a company alone. Unchanged components keep their wire spelling
+    where the encoding permits.
   - **`DERIVED`** on either line makes the row read-only. A company that would
     join the title of such a row, or part its two lines, moves with its own
     title to a group no other job has. A label on the old group stays behind.
     An edit that would make the lines of two such rows read as one job is
     refused, also where moving another of the user's jobs between them could
     prevent it: that could take a job the user did not touch off its label.
-- **NOTE** (`vcard/note.rs`): the last line with text is the note shown, and an
-  edit changes or removes that line alone, keeping its group and the
-  parameters that still fit, as on a TITLE.
-  A clear can therefore bring up an earlier note, as on JMAP: the user did not
-  ask to lose a note they never saw. Line breaks compare as LF. A `DERIVED`
-  note stays: a new text is written after it, and a clear is refused, as is a
-  new text when the note is cut off at the end of the card and nothing can
-  follow it.
+- **NOTE** uses the last non-empty line for display. Its id comes from the
+  full resource URL, the unfolded line and its occurrence among identical
+  lines. All list ids also use the full URL. Two books can both contain
+  `1.vcf`, and clearing a note in one must leave the other alone. Read
+  the contact again after moving it.
+  [Editing the shown note](types/contact.md#editing-the-shown-note) changes
+  only that line, even if another now follows it. A correction keeps the
+  group and applicable parameters. A missing target conflicts on a correction
+  unless a note carries both the requested text and the correction's
+  `X-BIFROST-EDIT` parameter, a fingerprint of the old id and new text.
+  An Outlook user expects a retry to recognize their save even when a
+  different note has the same text. If the server strips the parameter,
+  a missing target conflicts on retry. A new identical copy of the original
+  makes the target ambiguous, so a change conflicts. Line breaks compare as LF.
+  Empty text clears a named note. A `DERIVED` note has a read-only id.
+  Clearing it fails. A change adds a separate note after it, unless a
+  cut-off line prevents that, in which case the write fails.
 - **N**: the create path writes the whole display name as the family part
   (N is mandatory in 3.0). A display name can be a company, a department or a
   person in any name order, so it is never split into guessed parts.

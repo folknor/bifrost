@@ -24,7 +24,8 @@ use super::{
 const STANDALONE: &str = "standalone";
 
 struct Job {
-    name: String,
+    company: String,
+    units: Vec<String>,
     title: Option<String>,
     /// The two lines, by the index they were read with.
     org: Option<usize>,
@@ -89,6 +90,7 @@ struct JobLine {
     index: usize,
     slot: Slot,
     text: String,
+    units: Vec<String>,
     stored: String,
     read_only: bool,
 }
@@ -107,14 +109,11 @@ impl Jobs {
     /// Read a line. Every property but ORG and TITLE is passed over.
     pub(super) fn read(&mut self, index: usize, logical: &str, line: &ContentLine) {
         let org = line.name == "ORG";
-        let text = if org {
-            split_components(line)
-                .into_iter()
-                .filter(|part| !part.is_empty())
-                .collect::<Vec<_>>()
-                .join(";")
+        let (text, units) = if org {
+            let mut parts = split_components(line).into_iter();
+            (parts.next().unwrap_or_default(), parts.collect::<Vec<_>>())
         } else if line.name == "TITLE" {
-            line.text(&line.value)
+            (line.text(&line.value), Vec::new())
         } else {
             return;
         };
@@ -123,9 +122,10 @@ impl Jobs {
             slot: Slot {
                 org,
                 group: group_of(logical),
-                has_text: !text.is_empty(),
+                has_text: !text.is_empty() || units.iter().any(|part| !part.is_empty()),
             },
             text,
+            units,
             stored: logical.to_string(),
             read_only: is_derived(line),
         });
@@ -153,7 +153,8 @@ impl Jobs {
                 let stored =
                     |line: Option<&JobLine>| line.map_or_else(String::new, |l| l.stored.clone());
                 Job {
-                    name: org.map_or_else(String::new, |line| line.text.clone()),
+                    units: org.map_or_else(Vec::new, |line| line.units.clone()),
+                    company: org.map_or_else(String::new, |line| line.text.clone()),
                     title: title.map(|line| line.text.clone()),
                     org: org.map(|line| line.index),
                     title_line: title.map(|line| line.index),
@@ -179,7 +180,8 @@ fn organizations(rows: &[Job], owner: &str) -> Vec<ContactOrganization> {
             let id = ids.mint(&row.stored.join("\n"));
             ContactOrganization {
                 id: Some(if row.read_only { id.read_only() } else { id }),
-                name: row.name.clone(),
+                units: row.units.clone(),
+                company: row.company.clone(),
                 title: row.title.clone(),
             }
         })
@@ -217,14 +219,19 @@ pub(super) fn edit_organizations(
         .iter()
         .map(|row| ContactOrganization {
             id: row.id.clone(),
-            name: lf_line_breaks(&row.name),
+            units: row.units.iter().map(|unit| lf_line_breaks(unit)).collect(),
+            company: lf_line_breaks(&row.company),
             title: row
                 .title
                 .as_deref()
                 .filter(|title| !title.is_empty())
                 .map(lf_line_breaks),
         })
-        .filter(|row| !row.name.is_empty() || row.title.is_some())
+        .filter(|row| {
+            !row.company.is_empty()
+                || row.units.iter().any(|u| !u.is_empty())
+                || row.title.is_some()
+        })
         .collect::<Vec<_>>();
     if unchanged(&shown, &new, true) {
         return Ok(None);
@@ -264,9 +271,11 @@ pub(super) fn edit_organizations(
             pair => pair.map(|index| &rows[index]),
         };
         let org = stored.and_then(|job| job.org);
-        let same_name = org.is_some() && stored.is_some_and(|job| job.name == row.name);
+        let same_org = org.is_some()
+            && stored.is_some_and(|job| job.company == row.company && job.units == row.units);
         // An ORG without any text shows no organization.
-        let has_org = same_name || row.name.split(';').any(|part| !part.is_empty());
+        let has_org =
+            same_org || !row.company.is_empty() || row.units.iter().any(|unit| !unit.is_empty());
         if !has_org && row.title.is_none() {
             continue;
         }
@@ -281,7 +290,7 @@ pub(super) fn edit_organizations(
             row,
             org,
             title_line,
-            same_name,
+            same_org,
             has_org,
             prefix: prefix.clone(),
             stored_prefix: prefix,
@@ -378,7 +387,7 @@ struct PlannedRow<'a> {
     /// The lines it had.
     org: Option<usize>,
     title_line: Option<usize>,
-    same_name: bool,
+    same_org: bool,
     has_org: bool,
     prefix: Option<String>,
     stored_prefix: Option<String>,
@@ -558,7 +567,7 @@ impl RowWriter<'_> {
             self.org(
                 planned.row,
                 planned.org,
-                planned.same_name,
+                planned.same_org,
                 regrouped,
                 prefix,
             )?;
@@ -608,10 +617,9 @@ impl RowWriter<'_> {
     ) -> Result<(), VCardWriteError> {
         const FIELD: &str = "organization name";
         let name = named(prefix, "ORG");
+        let fields = std::iter::once(&row.company).chain(&row.units);
         let Some(index) = stored else {
-            // The shared name joins the components, so a separator in it is
-            // written as one.
-            let parts = row.name.split(';').collect::<Vec<_>>();
+            let parts = fields.map(String::as_str).collect::<Vec<_>>();
             return self.lines.text(&name, FIELD, &parts);
         };
         let (group, line) = (&self.groups[index], &self.content[&index]);
@@ -619,10 +627,18 @@ impl RowWriter<'_> {
             self.stored(index, regrouped, prefix);
             return Ok(());
         }
-        let mut parts = components(line, self.lines.version, 1);
-        if !same {
-            parts = rename(&parts, &row.name);
-        }
+        let old = components(line, self.lines.version, 1);
+        // Keep the wire spelling of untouched components. Empty slots are
+        // significant too, since a department must never become the company.
+        let parts = fields
+            .enumerate()
+            .map(|(index, text)| {
+                old.get(index)
+                    .filter(|part| part.text == *text)
+                    .cloned()
+                    .unwrap_or_else(|| Component::new(text.clone()))
+            })
+            .collect::<Vec<_>>();
         // SORT-AS spells the old name for sorting.
         let kept = line
             .raw_params(&group.logical)
@@ -657,80 +673,6 @@ impl RowWriter<'_> {
     }
 }
 
-/// The components of an ORG after its joined name was edited to `new`: the
-/// company, then its units.
-///
-/// Best effort, since the shared name does not say where a component ends.
-/// Components still there at either end stay what they were, and as many texts
-/// as there were between them are corrections in place. Otherwise the texts
-/// between them become components, in the empty ones first. A unit does not
-/// become the company because the company was removed.
-fn rename(parts: &[Component], new: &str) -> Vec<Component> {
-    let filled = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, part)| !part.text.is_empty())
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let (mut first, mut last) = (0, filled.len());
-    let mut rest = Some(new);
-    while first < last
-        && let Some(after) = rest.and_then(|rest| rest.strip_prefix(&*parts[filled[first]].text))
-        && (after.is_empty() || after.starts_with(';'))
-    {
-        rest = after.strip_prefix(';');
-        first += 1;
-    }
-    while first < last
-        && let Some(before) =
-            rest.and_then(|rest| rest.strip_suffix(&*parts[filled[last - 1]].text))
-        && (before.is_empty() || before.ends_with(';'))
-    {
-        rest = before.strip_suffix(';');
-        last -= 1;
-    }
-    let texts = rest.map_or_else(Vec::new, |rest| rest.split(';').collect());
-
-    let count = |index: &usize| parts[*index].text.split(';').count();
-    if filled[first..last].iter().map(count).sum::<usize>() == texts.len() {
-        let mut edited = parts.to_vec();
-        let mut texts = texts.into_iter();
-        for index in &filled[first..last] {
-            let text = texts
-                .by_ref()
-                .take(count(index))
-                .collect::<Vec<_>>()
-                .join(";");
-            if edited[*index].text != text {
-                edited[*index] = Component::new(text);
-            }
-        }
-        return edited;
-    }
-
-    let start = first.checked_sub(1).map_or(0, |index| filled[index] + 1);
-    let end = filled.get(last).copied().unwrap_or(parts.len());
-    let vacant = parts[start..end]
-        .iter()
-        .filter(|part| part.text.is_empty())
-        .count();
-    let least = vacant.max(usize::from(start == 0 && last < filled.len()));
-    let mut between = texts
-        .into_iter()
-        .map(|text| Component::new(text.to_string()))
-        .collect::<Vec<_>>();
-    if between.len() < least {
-        between.resize_with(least, Component::default);
-    }
-    let mut edited = parts[..start].to_vec();
-    edited.append(&mut between);
-    edited.extend_from_slice(&parts[end..]);
-    while edited.len() > 1 && edited.last().is_some_and(|part| part.text.is_empty()) {
-        edited.pop();
-    }
-    edited
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::{contact_from_vcard, vcard_from_patch};
@@ -745,9 +687,9 @@ mod tests {
         format!("BEGIN:VCARD\r\nVERSION:{version}\r\nFN:Ada\r\n{body}\r\nEND:VCARD\r\n")
     }
 
-    fn values(rows: &[ContactOrganization]) -> Vec<(String, Option<String>)> {
+    fn values(rows: &[ContactOrganization]) -> Vec<(String, Vec<String>, Option<String>)> {
         rows.iter()
-            .map(|row| (row.name.clone(), row.title.clone()))
+            .map(|row| (row.company.clone(), row.units.clone(), row.title.clone()))
             .collect()
     }
 
@@ -832,8 +774,8 @@ mod tests {
         );
         // The components it did not touch keep their place and their text.
         assert_eq!(
-            edit("4.0", LABELLED, |rows| rows[0].name =
-                rows[0].name.replace("Acme", "Apex")),
+            edit("4.0", LABELLED, |rows| rows[0].company =
+                rows[0].company.replace("Acme", "Apex")),
             [label, "item1.ORG;LANGUAGE=en:Apex;;R\\&D", title]
         );
         assert_eq!(
@@ -841,12 +783,16 @@ mod tests {
             [label, org]
         );
         assert_eq!(
-            edit("4.0", LABELLED, |rows| rows[0].name.clear()),
+            edit("4.0", LABELLED, |rows| {
+                rows[0].company.clear();
+                rows[0].units.clear();
+            }),
             [label, title]
         );
         // A line the row gains takes the group and no parameter.
         assert_eq!(
-            edit("4.0", &format!("{title}\r\n{label}"), |rows| rows[0].name =
+            edit("4.0", &format!("{title}\r\n{label}"), |rows| rows[0]
+                .company =
                 "Acme".into()),
             [label, "item1.ORG:Acme", title]
         );
@@ -854,7 +800,7 @@ mod tests {
         assert!(edit("4.0", LABELLED, Vec::clear).is_empty());
         let encoded = "ORG;X-A=1;ENCODING=QUOTED-PRINTABLE;CHARSET=ISO-8859-1:=E5;b";
         assert_eq!(
-            edit("2.1", encoded, |rows| rows[0].name = "\u{e5};c".into()),
+            edit("2.1", encoded, |rows| rows[0].units[0] = "c".into()),
             ["ORG;X-A=1;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=C3=A5;c"]
         );
     }
@@ -885,7 +831,8 @@ mod tests {
         );
         // Lines that show nothing are not the edit's to remove.
         assert_eq!(
-            edit("4.0", "ORG:;\r\nTITLE:\r\nORG:Acme", |rows| rows[0].name =
+            edit("4.0", "ORG:;\r\nTITLE:\r\nORG:Acme", |rows| rows[0]
+                .company =
                 "Apex".into()),
             ["ORG:;", "TITLE:", "ORG:Apex"]
         );
@@ -904,7 +851,7 @@ mod tests {
             edit(
                 "4.0",
                 "standalone.TEL:1\r\nORG:Acme\r\nORG:\r\nTITLE:B",
-                |rows| rows[0].name = "Apex".into()
+                |rows| rows[0].company = "Apex".into()
             ),
             [
                 "standalone.TEL:1",
@@ -933,7 +880,8 @@ mod tests {
         // A new title gets the same group each time the update is made.
         let director = ContactOrganization {
             id: None,
-            name: String::new(),
+            units: Vec::new(),
+            company: String::new(),
             title: Some("Director".into()),
         };
         assert_eq!(
@@ -969,7 +917,8 @@ mod tests {
         let mut rows = current.organizations.clone();
         rows.push(ContactOrganization {
             id: None,
-            name: String::new(),
+            units: Vec::new(),
+            company: String::new(),
             title: Some("Director".into()),
         });
         let patch = ContactPatch {
@@ -988,27 +937,44 @@ mod tests {
 
     #[test]
     fn a_renamed_organization_keeps_its_units_where_they_were() {
-        for (stored, new, expected) in [
-            ("Acme;;Unit", "Apex;Unit", "Apex;;Unit"),
-            ("Acme;;Unit", "Acme;Team", "Acme;;Team"),
-            ("Acme;;Unit", "Acme", "Acme"),
-            ("Acme;Unit", "Apex;Team", "Apex;Team"),
-            ("Acme;Unit", "Acme;Unit;Team", "Acme;Unit;Team"),
-            ("Acme;Unit", "Acme;Dept;Unit", "Acme;Dept;Unit"),
-            ("Acme;;Unit", "Acme;Dept;Unit", "Acme;Dept;Unit"),
-            (";Sales", "Marketing", ";Marketing"),
-            (";Sales", "Acme;Sales", "Acme;Sales"),
-            (";Sales", "Acme;Marketing", "Acme;Marketing"),
-            ("Acme;Sales", "Sales", ";Sales"),
-            ("Acme\\;Co;Unit", "Acme;Inc;Unit", "Acme\\;Inc;Unit"),
+        for (stored, company, units, expected) in [
+            ("Acme;;Unit", "Apex", vec!["", "Unit"], "Apex;;Unit"),
+            ("Acme;;Unit", "Acme", vec!["", "Team"], "Acme;;Team"),
+            ("Acme;;Unit", "Acme", vec![], "Acme"),
+            ("Acme;Unit", "Apex", vec!["Team"], "Apex;Team"),
+            ("Acme;Unit", "Acme", vec!["Unit", "Team"], "Acme;Unit;Team"),
+            ("Acme;Unit", "Acme", vec!["Dept", "Unit"], "Acme;Dept;Unit"),
+            ("Acme;;Unit", "Acme", vec!["Dept", "Unit"], "Acme;Dept;Unit"),
+            (";Sales", "", vec!["Marketing"], ";Marketing"),
+            (";Sales", "Acme", vec!["Sales"], "Acme;Sales"),
+            (";Sales", "Acme", vec!["Marketing"], "Acme;Marketing"),
+            ("Acme;Sales", "", vec!["Sales"], ";Sales"),
+            (
+                "Acme\\;Co;Unit",
+                "Acme;Inc",
+                vec!["Unit"],
+                "Acme\\;Inc;Unit",
+            ),
+            ("A;B;C", "A;B", vec!["C"], "A\\;B;C"),
+            ("A;B;C", "A", vec!["B;C"], "A;B\\;C"),
         ] {
             assert_eq!(
-                edit("4.0", &format!("ORG:{stored}"), |rows| rows[0].name =
-                    new.into()),
+                edit("4.0", &format!("ORG:{stored}"), |rows| {
+                    rows[0].company = company.into();
+                    rows[0].units = units.iter().copied().map(str::to_owned).collect();
+                }),
                 [format!("ORG:{expected}")],
-                "{stored} to {new}"
+                "{stored} to {expected}"
             );
         }
+    }
+
+    #[test]
+    fn v21_a_company_semicolon_never_starts_a_department() {
+        assert_eq!(
+            edit("2.1", "ORG:Old", |rows| rows[0].company = "A;B".into()),
+            ["ORG;ENCODING=QUOTED-PRINTABLE:A=3BB"]
+        );
     }
 
     #[test]
@@ -1016,10 +982,11 @@ mod tests {
         let source = card("4.0", "ORG:Acme");
         let current = read(&source);
         let mut rows = current.organizations.clone();
-        for name in [";Marketing", ";"] {
+        for unit in ["Marketing", ""] {
             rows.push(ContactOrganization {
                 id: None,
-                name: name.into(),
+                units: vec![unit.into()],
+                company: String::new(),
                 title: None,
             });
         }
@@ -1088,7 +1055,7 @@ mod tests {
         let rows = |body: &str| values(&read(&card("4.0", body)).organizations);
         let job = |name: &str, title: &str| {
             let title = (!title.is_empty()).then(|| title.to_string());
-            (name.to_string(), title)
+            (name.to_string(), Vec::<String>::new(), title)
         };
         for (body, expected) in [
             ("TITLE:A\r\nORG:Acme", vec![job("Acme", "A")]),
@@ -1140,7 +1107,8 @@ mod tests {
         assert_eq!(
             edit("4.0", "TITLE:A", |rows| rows.push(ContactOrganization {
                 id: None,
-                name: "Acme".into(),
+                units: Vec::new(),
+                company: "Acme".into(),
                 title: None,
             })),
             ["standalone.TITLE:A", "ORG:Acme"]
@@ -1217,7 +1185,8 @@ mod tests {
         );
         let new = |name: &str, title: Option<&str>| ContactOrganization {
             id: None,
-            name: name.into(),
+            units: Vec::new(),
+            company: name.into(),
             title: title.map(Into::into),
         };
         let pair = ["TITLE;DERIVED=TRUE:Researcher", "ORG:Acme"];
@@ -1299,12 +1268,12 @@ mod tests {
                 let mut form = shown.clone();
                 form.remove(at);
                 forms.push(form);
-                if row.title.is_some() && !row.name.is_empty() {
+                if row.title.is_some() && !row.company.is_empty() {
                     let mut form = shown.clone();
                     form[at].title = None;
                     forms.push(form.clone());
                     form[at] = row.clone();
-                    form[at].name.clear();
+                    form[at].company.clear();
                     forms.push(form);
                 }
             }
@@ -1314,7 +1283,8 @@ mod tests {
                     0,
                     ContactOrganization {
                         id: None,
-                        name: name.into(),
+                        units: Vec::new(),
+                        company: name.into(),
                         title: title.map(Into::into),
                     },
                 );

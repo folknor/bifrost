@@ -23,7 +23,7 @@ use super::graph_error::{self, GraphErrorContext};
 /// identity; REST paths map it to `{prefix}/contacts`.
 pub(crate) const DEFAULT_CONTACTS_ID: &str = "contacts";
 // Typed contact reads need detail fields omitted from the sync identity projection.
-const CONTACT_READ_SELECT: &str = "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,companyName,jobTitle,personalNotes,parentFolderId";
+const CONTACT_READ_SELECT: &str = "id,displayName,emailAddresses,businessPhones,homePhones,mobilePhone,homeAddress,businessAddress,otherAddress,companyName,department,jobTitle,personalNotes,parentFolderId";
 
 pub(crate) async fn address_books_list(
     account: GraphAccount,
@@ -348,8 +348,23 @@ pub(crate) async fn update(
     // Every local refusal runs before any I/O, so a move is never committed
     // for an edit that was always going to be refused, and the refusal names
     // every part of the patch Graph cannot store at once.
-    let (body, photo) = graph_contact_from_patch(&patch)
+    let (mut body, photo) = graph_contact_from_patch(&patch)
         .map_err(|violations| violations_error(AccountOperation::ContactUpdate, violations))?;
+    body.omit_observed_job_fields(&contact, &patch);
+    // A singleton id names this contact's slot. A copied note must
+    // never authorize a clear on a different Outlook contact.
+    if let Some(id) = patch
+        .notes
+        .as_ref()
+        .and_then(bifrost_types::ContactNoteEdit::id)
+        && *id != note_id(&contact.0)
+    {
+        return Err(graph_error::stale_local_state_error(
+            AccountOperation::ContactUpdate,
+            bifrost_types::ErrorScope::Contact { id: contact },
+            "the note belongs to a different contact",
+        ));
+    }
     // Users expect caller versions to require the advertised atomic update
     // door as well as a native If-Match guard, before any content read or write.
     account.capabilities.mutation.concurrency.gate_version(
@@ -393,7 +408,17 @@ pub(crate) async fn update(
     }
     let etag = match caller_etag {
         Some(etag) => Some(etag),
-        None => read_etag(read_card(&account, &contact, AccountOperation::ContactUpdate).await?),
+        None => {
+            let current = read_card(&account, &contact, AccountOperation::ContactUpdate).await?;
+            body.omit_unchanged(&patch, &current);
+            if !body_changes_content(&body) {
+                if let Some(photo) = photo {
+                    put_photo(&account, &contact, photo).await?;
+                }
+                return Ok(ContactUpdated::identified(contact));
+            }
+            read_etag(current)
+        }
     };
     patch_fields(&account, &contact, &body, etag.as_deref()).await?;
     upload_photo_after(
@@ -1822,8 +1847,32 @@ fn folder_to_address_book(folder: GraphContactFolder) -> AddressBook {
     }
 }
 
+fn organization_id(owner: &str) -> bifrost_types::ContactEntryId {
+    bifrost_types::ContactEntryId::new(&["graph", owner, "organization"])
+}
+
+fn note_id(owner: &str) -> bifrost_types::ContactEntryId {
+    bifrost_types::ContactEntryId::new(&["graph", owner, "personalNotes"])
+}
+
 fn contact_from_graph(contact: GraphContact) -> ContactCard {
     let addresses = graph_addresses(&contact);
+    let job_id = organization_id(&contact.id)
+        .observing(&[contact.company_name.as_deref().unwrap_or_default()])
+        .observing(&contact.job_title.as_deref().into_iter().collect::<Vec<_>>())
+        .observing(
+            &contact
+                .department
+                .as_deref()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+    let notes = contact
+        .personal_notes
+        .map(|text| bifrost_types::ContactNote {
+            id: Some(note_id(&contact.id)),
+            text,
+        });
     let mut phones = contact
         .business_phones
         .unwrap_or_default()
@@ -1910,16 +1959,17 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
             .collect(),
         phones,
         // Outlook cards can carry a title independently of their company.
-        organizations: match (contact.company_name, contact.job_title) {
-            (None, None) => Vec::new(),
-            (name, title) => vec![ContactOrganization {
-                id: None,
-                name: name.unwrap_or_default(),
+        organizations: match (contact.company_name, contact.job_title, contact.department) {
+            (None, None, None) => Vec::new(),
+            (name, title, department) => vec![ContactOrganization {
+                id: Some(job_id),
+                units: department.into_iter().collect(),
+                company: name.unwrap_or_default(),
                 title,
             }],
         },
         addresses,
-        notes: contact.personal_notes,
+        notes,
         photo_url: None,
         photo: bifrost_types::ContactPhotoState::NotRead,
     }
@@ -2118,6 +2168,7 @@ fn map_organizations(
             bifrost_types::FieldConstraint::MaxItems { slot: None, max: 1 },
         ));
     }
+    bifrost_types::contact::entries::check_departments(organizations, violations);
     organizations.first().cloned()
 }
 
@@ -2250,10 +2301,13 @@ fn graph_contact_from_create(
         other_address,
         company_name: organization
             .as_ref()
-            .filter(|org| !org.name.is_empty())
-            .map(|org| org.name.clone()),
+            .filter(|org| !org.company.is_empty())
+            .map(|org| org.company.clone()),
+        department: organization
+            .as_ref()
+            .and_then(|org| org.units.first().cloned()),
         job_title: organization.and_then(|org| org.title),
-        personal_notes: contact.notes.clone(),
+        personal_notes: contact.notes.as_ref().map(|note| note.text.clone()),
     })
 }
 
@@ -2363,7 +2417,7 @@ fn graph_contact_from_patch(
         body.display_name = Some(scalar_or_null(display_name.clone()));
     }
     if let Some(notes) = &patch.notes {
-        body.personal_notes = Some(scalar_or_null(notes.clone()));
+        body.personal_notes = Some(scalar_or_null(notes.text().map(str::to_owned)));
     }
     if let Some(emails) = emails {
         body.email_addresses = Some(json!(emails));
@@ -2377,8 +2431,13 @@ fn graph_contact_from_patch(
         body.company_name = Some(scalar_or_null(
             organization
                 .as_ref()
-                .filter(|org| !org.name.is_empty())
-                .map(|org| org.name.clone()),
+                .filter(|org| !org.company.is_empty())
+                .map(|org| org.company.clone()),
+        ));
+        body.department = Some(scalar_or_null(
+            organization
+                .as_ref()
+                .and_then(|org| org.units.first().cloned()),
         ));
         body.job_title = Some(scalar_or_null(organization.and_then(|org| org.title)));
     }
@@ -2412,7 +2471,8 @@ fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
             .iter()
             .any(|phone| contains(&phone.value, needle))
         || contact.organizations.iter().any(|org| {
-            contains(&org.name, needle)
+            contains(&org.company, needle)
+                || org.units.iter().any(|unit| contains(unit, needle))
                 || org
                     .title
                     .as_deref()
@@ -2486,6 +2546,7 @@ struct GraphContact {
     business_address: Option<GraphPhysicalAddress>,
     other_address: Option<GraphPhysicalAddress>,
     company_name: Option<String>,
+    department: Option<String>,
     job_title: Option<String>,
     personal_notes: Option<String>,
     parent_folder_id: Option<String>,
@@ -2530,6 +2591,8 @@ struct GraphContactPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
     company_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    department: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     job_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     personal_notes: Option<String>,
@@ -2563,9 +2626,71 @@ struct GraphContactPatchBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     company_name: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    department: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     job_title: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     personal_notes: Option<Value>,
+}
+
+impl GraphContactPatchBody {
+    // The latest GET cannot tell us which fields the user saw. An Outlook
+    // title correction must not undo a department added since the form opened.
+    // Compare before moves too, while the original contact id still applies.
+    fn omit_observed_job_fields(&mut self, contact: &ContactId, patch: &ContactPatch) {
+        let Some([job]) = patch.organizations.as_deref() else {
+            return;
+        };
+        let Some(id) = job
+            .id
+            .as_ref()
+            .filter(|id| id.same_entry(&organization_id(&contact.0)))
+        else {
+            return;
+        };
+        if id.observed(0, &[&job.company]) == Some(true) {
+            self.company_name = None;
+        }
+        if id.observed(1, &job.title.as_deref().into_iter().collect::<Vec<_>>()) == Some(true) {
+            self.job_title = None;
+        }
+        if id.observed(2, &job.units.iter().map(String::as_str).collect::<Vec<_>>()) == Some(true) {
+            self.department = None;
+        }
+    }
+
+    fn omit_unchanged(&mut self, patch: &ContactPatch, current: &ContactCard) {
+        // A form echoes these fields alongside unrelated edits. Avoid
+        // rewriting the Outlook department or note, including converting
+        // an empty company to null. A caller version still goes straight
+        // to If-Match, and moves keep their own precondition sequence.
+        if patch.organizations.as_ref() == Some(&current.organizations) {
+            self.company_name = None;
+            self.department = None;
+            self.job_title = None;
+        }
+        if let Some(edit) = &patch.notes
+            && edit.text() == current.notes.as_ref().map(|note| note.text.as_str())
+        {
+            self.personal_notes = None;
+        }
+        if patch.display_name.as_ref() == Some(&current.display_name) {
+            self.display_name = None;
+        }
+        if patch.emails.as_ref() == Some(&current.emails) {
+            self.email_addresses = None;
+        }
+        if patch.phones.as_ref() == Some(&current.phones) {
+            self.home_phones = None;
+            self.business_phones = None;
+            self.mobile_phone = None;
+        }
+        if patch.addresses.as_ref() == Some(&current.addresses) {
+            self.home_address = None;
+            self.business_address = None;
+            self.other_address = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2977,7 +3102,8 @@ mod tests {
     fn org(name: &str) -> ContactOrganization {
         ContactOrganization {
             id: None,
-            name: name.into(),
+            units: Vec::new(),
+            company: name.into(),
             title: None,
         }
     }
@@ -3124,6 +3250,7 @@ mod tests {
             business_address: Some(graph_address(&address(None, None))),
             other_address: Some(graph_address(&address(None, None))),
             company_name: Some("Analytical Engines".into()),
+            department: None,
             job_title: None,
             personal_notes: None,
             parent_folder_id: None,
@@ -3147,12 +3274,133 @@ mod tests {
         assert!(value["otherAddress"].is_object());
     }
 
+    #[tokio::test]
+    async fn echoed_units_and_note_need_no_patch() {
+        let (client, account) = test_account();
+        let wire = json!({
+            "id":"contact-1", "displayName":"Sam", "companyName":"",
+            "department":"R;D", "jobTitle":"Lead", "personalNotes":"met",
+            "emailAddresses":[{"address":"a@example.org","name":"Sam"},{"address":"b@example.org"}],
+            "homePhones":["11","12"], "businessPhones":["21","22"], "mobilePhone":"31",
+            "homeAddress":{"street":"A\nB"}, "businessAddress":{"city":"Oslo"},
+            "otherAddress":{"countryOrRegion":"Norway"}
+        });
+        let card = contact_from_graph(serde_json::from_value(wire.clone()).unwrap());
+        assert_eq!(
+            (card.emails.len(), card.phones.len(), card.addresses.len()),
+            (2, 5, 3)
+        );
+        client.script_rest([crate::client::ScriptedRestResponse::json(
+            http::StatusCode::OK,
+            wire,
+        )]);
+        let patch = ContactPatch {
+            display_name: Some(card.display_name),
+            emails: Some(card.emails),
+            phones: Some(card.phones),
+            addresses: Some(card.addresses),
+            organizations: Some(card.organizations),
+            notes: card.notes.map(bifrost_types::ContactNoteEdit::Set),
+            ..Default::default()
+        };
+        let _ = update(account, card.id, patch).await.expect("unchanged");
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.contains("department"));
+    }
+
+    #[tokio::test]
+    async fn title_edit_preserves_concurrent_department() {
+        let (client, account) = test_account();
+        let mut wire = json!({"id":"contact-1","companyName":"A","jobTitle":"Clerk"});
+        let mut card = contact_from_graph(serde_json::from_value(wire.clone()).unwrap());
+        card.organizations[0].title = Some("Lead".into());
+        wire["department"] = json!("Lab");
+        client.script_rest([
+            crate::client::ScriptedRestResponse::json(http::StatusCode::OK, wire),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+        ]);
+        let _ = update(
+            account,
+            card.id,
+            ContactPatch {
+                organizations: Some(card.organizations),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let requests = client.take_rest_requests();
+        assert_eq!(requests[1].body, Some(json!({"jobTitle":"Lead"})));
+    }
+
+    #[test]
+    fn deleting_the_department_that_was_shown_is_an_explicit_clear() {
+        let wire = json!({"id":"c","companyName":"Acme","department":"Lab","jobTitle":"Lead"});
+        let mut card = contact_from_graph(serde_json::from_value(wire).unwrap());
+        card.organizations[0].units.clear();
+        let patch = ContactPatch {
+            organizations: Some(card.organizations),
+            ..Default::default()
+        };
+        let mut body = graph_contact_from_patch(&patch).unwrap().0;
+        body.omit_observed_job_fields(&card.id, &patch);
+        assert_eq!(
+            serde_json::to_value(body).unwrap(),
+            json!({"department":null})
+        );
+    }
+
+    #[test]
+    fn limits_name_both_the_organization_and_department() {
+        let mut row = org("A");
+        row.units = vec!["A".into(), "B".into()];
+        let mut violations = Vec::new();
+        let _ = map_organizations(&[row.clone(), row], &mut violations);
+        assert_eq!(violations.len(), 2);
+        assert_ne!(violations[0].constraint, violations[1].constraint);
+        assert!(violations.iter().all(|v| v.indices == [0, 1]));
+    }
+
+    #[test]
+    fn a_department_without_a_company_round_trips_but_two_are_refused() {
+        let wire = json!({"id":"c","department":"R;D","personalNotes":"met"});
+        let card = contact_from_graph(serde_json::from_value(wire).unwrap());
+        assert_eq!(card.organizations[0].units, ["R;D"]);
+        let note = card.notes.unwrap();
+        assert_eq!(note.id.as_ref(), Some(&note_id("c")));
+        let mut patch = ContactPatch {
+            organizations: Some(card.organizations.clone()),
+            notes: Some(bifrost_types::ContactNoteEdit::Set(note)),
+            ..Default::default()
+        };
+        let body = graph_contact_from_patch(&patch).unwrap().0;
+        assert_eq!(body.department, Some(json!("R;D")));
+        assert_eq!(body.personal_notes, Some(json!("met")));
+        let mut create = ContactCreate {
+            organizations: card.organizations,
+            ..Default::default()
+        };
+        assert_eq!(
+            graph_contact_from_create(&create)
+                .unwrap()
+                .department
+                .as_deref(),
+            Some("R;D")
+        );
+        create.organizations[0].units.push("Lab".into());
+        patch.organizations = Some(create.organizations.clone());
+        let violations = graph_contact_from_create(&create).unwrap_err();
+        assert_eq!(violations[0].indices, [0]);
+        assert_eq!(graph_contact_from_patch(&patch).unwrap_err(), violations);
+    }
+
     #[test]
     fn a_title_without_a_company_survives_card_write_back() {
         let wire = serde_json::from_value(json!({"id": "contact-1", "jobTitle": "Programmer"}))
             .expect("Graph contact");
         let card = contact_from_graph(wire);
-        assert_eq!(card.organizations[0].name, "");
+        assert_eq!(card.organizations[0].company, "");
         let (body, _) = graph_contact_from_patch(&ContactPatch {
             organizations: Some(card.organizations),
             ..ContactPatch::default()
@@ -4363,6 +4611,7 @@ mod tests {
             business_address: None,
             other_address: None,
             company_name: Some("Analytical Engines".to_string()),
+            department: None,
             job_title: Some("Programmer".to_string()),
             personal_notes: Some("notes".to_string()),
             parent_folder_id: Some("folder-1".to_string()),
@@ -4385,7 +4634,10 @@ mod tests {
         assert_eq!(card.addresses[0].street, vec!["1 Example St", "Unit 2"]);
         assert_eq!(card.addresses[0].locality.as_deref(), Some("London"));
         assert_eq!(card.organizations[0].title.as_deref(), Some("Programmer"));
-        assert_eq!(card.notes.as_deref(), Some("notes"));
+        assert_eq!(
+            card.notes.as_ref().map(|note| note.text.as_str()),
+            Some("notes")
+        );
     }
 
     #[test]
@@ -4412,7 +4664,7 @@ mod tests {
                     is_primary: false,
                 },
             ],
-            notes: Some("notes".to_string()),
+            notes: Some(bifrost_types::ContactNote::new("notes")),
             addresses: vec![ContactAddress {
                 id: None,
                 kind: Some("work".to_string()),
@@ -4449,7 +4701,7 @@ mod tests {
     fn graph_contact_patch_emits_null_for_scalar_clears() {
         let body = graph_contact_from_patch(&ContactPatch {
             display_name: Some(None),
-            notes: Some(None),
+            notes: Some(bifrost_types::ContactNoteEdit::Clear(note_id("contact-1"))),
             organizations: Some(Vec::new()),
             ..ContactPatch::default()
         })
@@ -4460,6 +4712,7 @@ mod tests {
         assert!(value.get("displayName").is_some_and(Value::is_null));
         assert!(value.get("personalNotes").is_some_and(Value::is_null));
         assert!(value.get("companyName").is_some_and(Value::is_null));
+        assert!(value.get("department").is_some_and(Value::is_null));
         assert!(value.get("jobTitle").is_some_and(Value::is_null));
     }
 

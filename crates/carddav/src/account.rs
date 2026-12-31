@@ -1460,11 +1460,18 @@ fn unstorable_contact_fields(
         .expect("valid CardDAV contact representation refusal")
 }
 
-/// A value the vCard writers refuse (`VCardWriteError`) is the caller's own
+/// A missing note is a concurrent edit. Any other value the writers refuse (`VCardWriteError`) is the caller's own
 /// request being unwritable: local `Request(Malformed)` naming the field, raised
 /// before any write goes out. The value itself is not echoed into the message,
 /// so a hostile string cannot reach a log through it.
 fn write_error(operation: AccountOperation, error: VCardWriteError) -> AccountError {
+    if error == crate::vcard::NOTE_GONE {
+        return bifrost_dav_core::changed_elsewhere_error(
+            operation,
+            "the note changed since the contact was read",
+            bifrost_dav_core::DavProtocol::CardDav,
+        );
+    }
     local_error(
         operation,
         format!("contact {} {}", error.field, error.reason),
@@ -1633,7 +1640,13 @@ fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
             .iter()
             .any(|phone| contains(&phone.value, needle))
         || contact.organizations.iter().any(|org| {
-            contains(&org.name, needle)
+            contains(&org.company, needle)
+                || org.units.iter().any(|unit| contains(unit, needle))
+                // A search pasted from a compact company and department
+                // display still finds the contact across component boundaries.
+                || (needle.contains(';') && contains(&std::iter::once(&org.company)
+                    .chain(&org.units).filter(|part| !part.is_empty())
+                    .map(String::as_str).collect::<Vec<_>>().join(";"), needle))
                 || org
                     .title
                     .as_deref()
@@ -1664,8 +1677,8 @@ fn contact_matches(contact: &ContactCard, needle: &str) -> bool {
         })
         || contact
             .notes
-            .as_deref()
-            .is_some_and(|value| contains(value, needle))
+            .as_ref()
+            .is_some_and(|note| contains(&note.text, needle))
 }
 
 fn contains(value: &str, needle: &str) -> bool {
@@ -3617,7 +3630,8 @@ mod tests {
             phones: Vec::new(),
             organizations: vec![bifrost_types::ContactOrganization {
                 id: None,
-                name: "Analytical Engines".to_string(),
+                units: vec!["Research".into()],
+                company: "Analytical Engines".to_string(),
                 title: Some("Programmer".to_string()),
             }],
             addresses: vec![bifrost_types::ContactAddress {
@@ -3631,7 +3645,7 @@ mod tests {
                 country: Some("UK".to_string()),
                 is_primary: false,
             }],
-            notes: Some("First algorithm".to_string()),
+            notes: Some(bifrost_types::ContactNote::new("First algorithm")),
             photo_url: None,
             photo: bifrost_types::ContactPhotoState::Absent,
         };
@@ -3639,6 +3653,8 @@ mod tests {
         assert!(contact_matches(&contact, "lovelace"));
         assert!(contact_matches(&contact, "example.test"));
         assert!(contact_matches(&contact, "programmer"));
+        assert!(contact_matches(&contact, "research"));
+        assert!(contact_matches(&contact, "engines;research"));
         assert!(contact_matches(&contact, "analytical way"));
         assert!(contact_matches(&contact, "algorithm"));
         assert!(!contact_matches(&contact, "missing"));

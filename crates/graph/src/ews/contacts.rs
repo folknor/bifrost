@@ -14,6 +14,7 @@ pub(crate) fn shape(body: bool) -> String {
         "contacts:PhoneNumbers",
         "contacts:PhysicalAddresses",
         "contacts:CompanyName",
+        "contacts:Department",
         "contacts:JobTitle",
     ]
     .iter()

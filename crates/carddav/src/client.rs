@@ -979,7 +979,9 @@ mod tests {
                 ..ContactPatch::default()
             },
             ContactPatch {
-                notes: Some(Some("a\u{1}b".into())),
+                notes: Some(bifrost_types::ContactNoteEdit::Set(
+                    bifrost_types::ContactNote::new("a\u{1}b"),
+                )),
                 ..ContactPatch::default()
             },
         ] {
@@ -1097,7 +1099,9 @@ mod tests {
                                 etag,
                             )
                         }),
-                        notes: Some(Some("New".into())),
+                        notes: Some(bifrost_types::ContactNoteEdit::Set(
+                            bifrost_types::ContactNote::new("New"),
+                        )),
                         ..Default::default()
                     },
                 )
@@ -1196,7 +1200,7 @@ mod tests {
                         phones: Some(shown.phones),
                         organizations: Some(shown.organizations),
                         addresses: Some(shown.addresses),
-                        notes: Some(shown.notes),
+                        notes: shown.notes.map(bifrost_types::ContactNoteEdit::Set),
                         photo_url: Some(shown.photo_url),
                         photo: Some(shown.photo.photo().cloned()),
                     },
@@ -2526,7 +2530,9 @@ mod tests {
             },
         ]);
         let restated = bifrost_types::ContactPatch {
-            notes: Some(Some("New".into())),
+            notes: Some(bifrost_types::ContactNoteEdit::Set(
+                bifrost_types::ContactNote::new("New"),
+            )),
             ..patch_to("https://dav.example.test/books/work/")
         };
         let client = Arc::new(CardDavClient::with_account_net(
