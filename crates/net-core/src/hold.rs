@@ -56,6 +56,11 @@ fn far_wall(start: SystemTime, delay: Duration) -> SystemTime {
     let mut at = start;
     while !step.is_zero() {
         if let Some(next) = at.checked_add(step) {
+            // A coarse wall clock can round a sub-tick step to zero.
+            // Smaller steps cannot advance it either.
+            if next == at {
+                break;
+            }
             at = next;
         } else {
             step /= 2;
