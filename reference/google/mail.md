@@ -149,7 +149,10 @@ applies the patch and replaces the draft with re-rendered MIME:
   send-as address, so users see the delegated sender they chose. An explicit
   From wins, an explicit clear uses the account default, and omitting both
   keeps the stored From.
-- Re-rendering uses the same disposition and Content-ID helpers as hydration.
+- Re-rendering keeps files from both Gmail attachment ids and the MIME
+  selector's in-message bytes. If the body or files are incomplete, the
+  update stops before replacing the draft. Editing the subject must never
+  silently remove a file.
 
 ## Acknowledged creates without an id
 
@@ -195,15 +198,19 @@ payload, unavailable body bytes, bad base64url and selector defects
 incomplete; external body bytes are not fetched. A text body with no data, an
 explicit size of zero and no attachment id is complete and empty, so users see
 no download warning for blank mail. An omitted size is unknown, not zero, for
-bodies and attachments alike.
+bodies and external attachments alike.
 
-`attachments_for_message` surfaces each part with a `body.attachment_id` as a
-`MessageAttachment` with `AttachmentSource::Blob(handle)`; inline bodies are
-not surfaced. `message_from_gmail` calls it under `Full` and `FullWithBlobs`,
-matching the rule that `Full` reports attachment metadata and only
-`FullWithBlobs` implies fetchable content. The `inline` marker reads only the
-leading `Content-Disposition` token, case-insensitively, so a filename
-containing `inline` doesn't make a part inline.
+Both full projections list files. Parts with a Gmail `body.attachmentId`
+use `AttachmentSource::Blob`. Their `inline` marker reads the leading
+`Content-Disposition` token case-insensitively, so a filename containing
+`inline` doesn't make a part inline.
+
+For parts Gmail sends in `body.data`, the shared MIME selector identifies
+files, including a second message below a gateway notice. The size is the
+decoded byte count. `Full` returns metadata with `AttachmentSource::None`.
+`FullWithBlobs` returns the bytes with `AttachmentSource::Inline`. An
+external part keeps its place in the MIME tree without contributing a
+second, empty file.
 
 ## Blobs
 

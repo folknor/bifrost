@@ -131,6 +131,8 @@ fn finish_blob_event(event: SyncEvent<Bytes>) -> impl futures::Stream<Item = Syn
     stream::iter(events)
 }
 
+/// External files only. Parsed message hydration adds files from body.data
+/// after MIME selection, while engine hydration has the original MIME bytes.
 pub(crate) fn attachments_for_message(message: &GmailMessage) -> Vec<MessageAttachment> {
     let mut attachments = Vec::new();
     if let Some(payload) = &message.payload {
@@ -334,9 +336,6 @@ mod tests {
         assert!(attachments_for_message(&msg).is_empty());
     }
 
-    /// Only parts carrying an `attachmentId` become attachments.
-    /// Inline bodies (Gmail returns their bytes in `body.data`) are
-    /// deliberately not surfaced as attachments.
     #[test]
     fn inline_bodies_without_an_attachment_id_are_not_attachments() {
         let msg = message(json!({

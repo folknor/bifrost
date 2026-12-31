@@ -17,7 +17,7 @@ use bifrost_types::{
 use bytes::Bytes;
 use std::sync::Arc;
 
-use super::hydrate::{body_parts, header_from, message_headers};
+use super::hydrate::{header_from, message_headers, selected_body_parts};
 
 pub(crate) fn send_message(
     client: Arc<GmailClient>,
@@ -138,7 +138,7 @@ pub(crate) fn draft_update(
             .get_draft(&draft.0, "full")
             .await
             .map_err(|e| account_error_for(e, ctx.clone()))?;
-        let mut doc = document_from_message(&client, &existing.message, true).await?;
+        let mut doc = document_from_message(&client, &existing.message).await?;
         doc.apply_patch(patch);
         let raw = render_message(&doc, &default_address, None)?;
         client
@@ -320,7 +320,6 @@ fn submission_error(
 async fn document_from_message(
     client: &GmailClient,
     message: &GmailMessage,
-    include_attachments: bool,
 ) -> Result<MailDocument, AccountError> {
     let headers = message_headers(message);
     let from = checked_draft_address_list(headers, "From")?
@@ -330,12 +329,26 @@ async fn document_from_message(
     let cc = checked_draft_address_list(headers, "Cc")?;
     let bcc = checked_draft_address_list(headers, "Bcc")?;
     let reply_to = checked_draft_address_list(headers, "Reply-To")?;
-    let (body_text, body_html) = body_parts(message.payload.as_ref());
-    let attachments_inline = if include_attachments {
-        attachment_inlines(client, message).await?
-    } else {
-        Vec::new()
-    };
+    let (body, incomplete) = selected_body_parts(message.payload.as_ref(), true);
+    // A draft PUT replaces the whole message. A partial read must never
+    // turn an unrelated edit into deletion of the unavailable content.
+    if incomplete {
+        return Err(account_error_for(
+            crate::Error::provider_response(
+                crate::error::ProviderFault::ParseFailed,
+                "Gmail draft content is incomplete",
+            ),
+            error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate),
+        ));
+    }
+    let mut attachments_inline = attachment_inlines(client, message).await?;
+    attachments_inline.extend(body.attachments.into_iter().map(|file| AttachmentInline {
+        filename: file.filename.unwrap_or_default(),
+        mime: file.content_type,
+        data: file.data.expect("requested attachment bytes"),
+        inline: file.inline,
+        content_id: file.content_id,
+    }));
     Ok(MailDocument {
         identity: None,
         from,
@@ -344,8 +357,8 @@ async fn document_from_message(
         bcc,
         reply_to,
         subject: header_from(headers, "Subject"),
-        body_text,
-        body_html,
+        body_text: body.text,
+        body_html: body.html,
         attachments_inline,
         attachments_uploaded: Vec::new(),
         in_reply_to: header_from(headers, "In-Reply-To"),
@@ -945,11 +958,11 @@ mod tests {
         let (client, script) = scripted_client(Vec::new());
         let message = gmail_message(serde_json::json!({
             "id": "draft-message", "threadId": "thread", "snippet": "",
-            "payload": {"mimeType": "text/plain", "headers": [
+            "payload": {"mimeType": "text/plain", "body":{"size":0}, "headers": [
                 {"name": "To", "value": "\"a\\\", b\" <x@y>, =?UTF-8?Q?Doe=2C_Jane?= <jane@test>"}
             ]}
         }));
-        let doc = document_from_message(&client, &message, false)
+        let doc = document_from_message(&client, &message)
             .await
             .expect("draft document");
         assert_eq!(doc.to.len(), 2);
@@ -964,6 +977,57 @@ mod tests {
         assert_eq!(parsed[0].name, doc.to[0].name);
         assert_eq!(parsed[1].name, doc.to[1].name);
         assert!(script.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gmail_embedded_files_survive_a_draft_save() {
+        let draft = br#"{"id":"d","message":{"id":"m","threadId":"t","payload":{
+            "mimeType":"multipart/mixed","parts":[
+                {"mimeType":"text/plain","body":{"data":"aGk"}},
+                {"mimeType":"application/pdf","filename":"a.pdf","body":{"data":"cGRm"}}
+            ]}}}"#;
+        let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
+        let _updated = draft_update(
+            client,
+            "sender@test".into(),
+            DraftHandle("d".into()),
+            DraftPatch::default(),
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 2);
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
+        let raw = URL_SAFE_NO_PAD
+            .decode(body["message"]["raw"].as_str().unwrap())
+            .unwrap();
+        let saved = bifrost_mime::select_body(&bifrost_mime::parse_message(&raw));
+        assert_eq!(saved.attachments.len(), 1);
+        assert_eq!(saved.attachments[0].filename.as_deref(), Some("a.pdf"));
+        assert_eq!(
+            saved.attachments[0].data.as_deref(),
+            Some(b"pdf".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn gmail_embedded_files_with_invalid_data_prevent_draft_replacement() {
+        let draft = br#"{"id":"d","message":{"id":"m","threadId":"t","payload":{
+            "mimeType":"application/pdf","filename":"a.pdf","body":{"data":"!!!"}
+        }}}"#;
+        let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
+        assert!(
+            draft_update(
+                client,
+                "sender@test".into(),
+                DraftHandle("d".into()),
+                DraftPatch::default()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(script.requests().len(), 1);
     }
 
     #[tokio::test]
@@ -982,7 +1046,7 @@ mod tests {
             ),
             (None, None, "stored@example.test"),
         ] {
-            let draft = br#"{"id":"draft-1","message":{"id":"message-1","threadId":"thread-1","payload":{"mimeType":"text/plain","headers":[{"name":"From","value":"stored@example.test"}]}}}"#;
+            let draft = br#"{"id":"draft-1","message":{"id":"message-1","threadId":"thread-1","payload":{"mimeType":"text/plain","body":{"size":0},"headers":[{"name":"From","value":"stored@example.test"}]}}}"#;
             let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
             let mut patch = DraftPatch::default();
             patch.identity = identity.map(|address| IdentityId(address.to_owned()));

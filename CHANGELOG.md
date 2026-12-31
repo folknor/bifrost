@@ -430,6 +430,8 @@ the company.
   sending it back stores that.
 - An error about one event names that event as its scope instead of the whole
   calendar.
+- Gmail now lists attachments delivered in the message itself and keeps
+  them when you edit a draft. A save stops if the draft read is incomplete.
 - A Gmail answer about another message or thread than the one asked for fails
   with `Protocol(ContractViolation)`. Its content could show under the wrong
   message.
