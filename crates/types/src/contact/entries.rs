@@ -274,6 +274,14 @@ pub fn check_departments(
 /// value would be written again as new entries, without their hidden details.
 #[must_use]
 pub fn unchanged<T: ContactEntry>(stored: &[T], new: &[T], ordered: bool) -> bool {
+    fn take<T>(left: &mut Vec<&T>, matches: impl Fn(&T) -> bool) -> bool {
+        let Some(at) = left.iter().position(|entry| matches(entry)) else {
+            return false;
+        };
+        left.swap_remove(at);
+        true
+    }
+
     if stored.len() != new.len() {
         return false;
     }
@@ -283,27 +291,37 @@ pub fn unchanged<T: ContactEntry>(stored: &[T], new: &[T], ordered: bool) -> boo
             .is_some_and(|id| !stored.iter().any(|entry| same_id(entry.id(), Some(id))))
     };
     let same = |stored: &T, new: &T| {
-        if unknown(new) {
-            return stored.restated_by(new);
-        }
-        stored.likeness(new) == Some(Likeness::Exact)
-            && (without_ids || same_id(stored.id(), new.id()))
+        (without_ids || same_id(stored.id(), new.id()))
+            && stored.likeness(new) == Some(Likeness::Exact)
     };
     if ordered {
         return stored
             .iter()
             .zip(new)
-            .all(|(stored, new)| same(stored, new));
+            .all(|(stored, new)| same(stored, new) || (unknown(new) && stored.restated_by(new)));
     }
+
+    // Reserve named entries first. Among outdated ids, match exact rows
+    // before allowing a server-composed address. Otherwise a row without
+    // formatted text can take the only match for one with explicit text,
+    // and retrying the save can replace both entries and lose their details.
     let mut left = stored.iter().collect::<Vec<_>>();
-    // A row that names its entry takes it before one that fits any.
-    let (loose, named): (Vec<_>, Vec<_>) = new.iter().partition(|row| unknown(row));
-    named.into_iter().chain(loose).all(|new| {
-        left.iter()
-            .position(|stored| same(stored, new))
-            .map(|at| left.swap_remove(at))
-            .is_some()
-    })
+    let mut loose = Vec::new();
+    for row in new {
+        if unknown(row) {
+            loose.push(row);
+        } else if !take(&mut left, |entry| same(entry, row)) {
+            return false;
+        }
+    }
+    loose.retain(|row| {
+        !take(&mut left, |entry| {
+            entry.likeness(row) == Some(Likeness::Exact) && entry.restated_by(row)
+        })
+    });
+    loose
+        .into_iter()
+        .all(|row| take(&mut left, |entry| entry.restated_by(row)))
 }
 
 fn same_id(a: Option<&ContactEntryId>, b: Option<&ContactEntryId>) -> bool {
@@ -693,11 +711,39 @@ mod tests {
 
         let stored = address(&["Main"], Some("Oslo"), Some("Main, Oslo"));
         let mut sent = address(&["Main"], Some("Oslo"), None);
-        assert!(!unchanged(&[stored.clone()], &[sent.clone()], false));
+        assert!(!unchanged(
+            std::slice::from_ref(&stored),
+            std::slice::from_ref(&sent),
+            false
+        ));
         sent.id = Some(ContactEntryId::new(&["old"]));
-        assert!(unchanged(&[stored.clone()], &[sent.clone()], false));
+        assert!(unchanged(
+            std::slice::from_ref(&stored),
+            std::slice::from_ref(&sent),
+            false
+        ));
         sent.formatted = Some("Reception".into());
         assert!(!unchanged(&[stored], &[sent], false));
+    }
+
+    #[test]
+    fn a_repeated_address_edit_reserves_explicit_formatting_first() {
+        let row = |id: &str, formatted| {
+            let mut row = address(&["Main"], Some("Oslo"), formatted);
+            row.id = Some(ContactEntryId::new(&[id]));
+            row
+        };
+        let stored = [row("a", Some("Reception")), row("b", Some("Main, Oslo"))];
+        // The server filled in the second address. Only the first one can
+        // satisfy the explicit text, even when the server reversed the list.
+        let mut sent = [row("old", None), row("older", Some("Reception"))];
+        assert!(unchanged(&stored, &sent, false));
+        assert!(!unchanged(&stored, &sent, true));
+        sent.reverse();
+        assert!(unchanged(&stored, &sent, false));
+        assert!(unchanged(&stored, &sent, true));
+        sent[1].formatted = Some("Reception".into());
+        assert!(!unchanged(&stored, &sent, false));
     }
 
     #[test]
