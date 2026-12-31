@@ -367,14 +367,11 @@ impl fmt::Debug for AccessToken {
 
 /// Single-flight access-token cache built on top of a `TokenSource`.
 ///
-/// The state machine: `Fresh { token, refreshed_at }` is the steady
-/// state; on either a proactive expiry check or a forced refresh, the
-/// state transitions to `Refreshing { waiters }` and exactly one
-/// spawned task drives the network call. Concurrent callers register a
-/// oneshot receiver in `waiters` and await. The spawned driver is
-/// deliberate: if the first caller is cancelled mid-refresh, the state
-/// still resolves to `Fresh` or `Empty` instead of stranding future
-/// callers behind a stale `Refreshing` entry.
+/// One spawned task drives each refresh, so cancelling the first caller
+/// leaves the refresh running for other waiters. An issuer failure without
+/// a usable fallback starts a backoff. If the task itself is dropped,
+/// ordinary callers can still use an unexpired fallback. Other waiters
+/// receive a retryable error. Losing the task starts no error backoff.
 pub struct OAuthRefresher {
     /// Underlying provider hooked up at construction.
     source: Arc<dyn TokenSource>,
