@@ -514,19 +514,30 @@ primary flag is refused until re-read.
 
 A department or title alone shows an empty company. See
 [Companies and units](../types/contact.md#companies-and-units) for the
-refusal when a copy would lose a unit. The note id names the contact's
-[one note slot](../types/contact.md#editing-the-shown-note). For ordinary
-unversioned edits, the client compares the form with the etag read and
-omits unchanged fields. This keeps an empty company as stored and skips the
-field PATCH for a form sent back unchanged. With a caller version, Graph
-receives the changes directly under `If-Match`.
+refusal when a copy would lose a unit. An empty company, title, department
+or note, and an address without any text, are not shown. An empty box sent
+for one of the job fields clears it.
 
-Keep the organization id from the read. It records which company, title
-and department the form showed. A title correction leaves the other two
-fields alone even if someone filled in a missing department meanwhile.
-An Outlook user expects a title change to preserve that work. Emptying
-a previously shown department still clears it. A row without the read id
-replaces all three fields.
+An update sends only the fields that differ, and a form sent back as read
+sends no field PATCH. Two checks decide what differs:
+
+- **The ids.** The organization id records the company, title and department
+  the form showed, and the note id records its text. A part sent back as shown
+  is left alone, even if someone else changed it since. An Outlook user who
+  corrects a title expects a department a colleague added meanwhile to stay.
+  Emptying a department that was shown clears it. A row without the read id
+  replaces all three job fields, and a changed note replaces the text in the
+  contact's [one note slot](../types/contact.md#editing-the-shown-note). A
+  clear of a note that was rewritten since is `ConcurrencyConflict`, so it
+  never deletes the newer text.
+- **The read before the write** covers the other fields. With a caller version
+  it counts only if its etag is the caller's. A stale caller version is still
+  sent as `If-Match`, so Graph refuses it. When no field is left to send, the
+  read answers the version instead: a different etag is `ConcurrencyConflict`.
+
+The ids describe one read. Read the contact again after a save or a move. Text
+that is changed back under the old id counts as unchanged and is not written,
+and a moved contact can have a new id, which the old note id does not match.
 
 `photo_url` has no carrier, so setting or clearing it is a
 `PhotoUrl` / `Unwritable` violation. `contact_create_preflight` runs the
@@ -570,7 +581,8 @@ final id: move, fields, photo. A photo-only edit is the PUT alone.
 A patch with `address_book_id` moves the contact (`move_contact`). Graph has
 no contact move action, so the move is a PATCH of `parentFolderId` alone:
 
-1. Read the source (failures attributed to `ContactUpdate`). If its parent is
+1. Read the source (failures attributed to `ContactUpdate`) and drop the fields
+   it shows unchanged, as in an update in place. If its parent is
    the destination, no move is sent and field edits go under the caller's
    version or the read's etag; with neither the edit is refused unsent. With
    nothing to write and no version it is done; with a version the PATCH is

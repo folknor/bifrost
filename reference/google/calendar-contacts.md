@@ -63,7 +63,8 @@ unchanged list leaves both the body and `updatePersonFields`. In addition:
   until the user picks another entry, and then only that one has it.
 - **A renamed organization** loses `phoneticName`, `symbol` and `domain`.
 - **A department** is the one unit of an organization. A department or
-  title alone shows an empty `company`. Clearing one leaves the others.
+  title alone shows an empty `company`. Clearing one leaves the others, and an
+  empty unit counts as cleared.
   See [Companies and units](../types/contact.md#companies-and-units) for the
   refusal when a copy would lose a unit.
 - **An address** shows `poBox`, `extendedAddress` and `streetAddress` in that
@@ -80,8 +81,13 @@ unchanged list leaves both the body and `updatePersonFields`. In addition:
 `account/contacts/note.rs` reads and writes `notes` as the contact's own
 biography (a `CONTACT` source, or no source):
 
-- **The note id** names the biography slot by resource name. Auto-collected
-  contacts are read-only. See
+- **The note id** names the biography slot by resource name and records the
+  text shown. A note sent back as shown is left alone, even if it was rewritten
+  since. So read the contact again after a save: text changed back under the old
+  id counts as unchanged. A clear of a note that was rewritten since is
+  `ConcurrencyConflict`, so it never deletes the newer text. The id matches the name the caller used or the one
+  People answers with, since a contact can be renamed. Auto-collected contacts
+  are read-only. See
   [Editing the shown note](../types/contact.md#editing-the-shown-note).
 - **A profile's biography** is not shown. It is what the person says about
   themselves, and a user who clears their note expects an empty box, not that

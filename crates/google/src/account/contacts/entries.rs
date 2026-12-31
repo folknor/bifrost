@@ -405,7 +405,7 @@ impl Entry for Organization {
             id: Some(id),
             // A job can have a title alone.
             company: self.name.clone().unwrap_or_default(),
-            units: self.department.clone().into_iter().collect(),
+            units: filled(self.department.as_deref()).into_iter().collect(),
             title: filled(self.title.as_deref()),
         })
     }
@@ -413,7 +413,7 @@ impl Entry for Organization {
     fn new(row: &ContactOrganization) -> Self {
         Self {
             name: filled(Some(&row.company)),
-            department: row.units.first().cloned(),
+            department: filled(row.units.first().map(String::as_str)),
             title: filled(row.title.as_deref()),
             ..Self::default()
         }
@@ -421,7 +421,7 @@ impl Entry for Organization {
 
     fn edit(&mut self, old: &ContactOrganization, new: &ContactOrganization) {
         self.name = filled(Some(&new.company));
-        self.department = new.units.first().cloned();
+        self.department = filled(new.units.first().map(String::as_str));
         if old.company != new.company {
             // They say which company it is, as the name does.
             for member in ["phoneticName", "symbol", "domain"] {
@@ -437,6 +437,13 @@ impl Entry for Organization {
 
     fn settle(row: &ContactOrganization) -> ContactOrganization {
         ContactOrganization {
+            // A form's empty box is an unset field.
+            units: row
+                .units
+                .iter()
+                .filter(|unit| !unit.is_empty())
+                .cloned()
+                .collect(),
             title: filled(row.title.as_deref()),
             ..row.clone()
         }
@@ -444,7 +451,7 @@ impl Entry for Organization {
 
     fn is_blank(row: &ContactOrganization) -> bool {
         row.company.is_empty()
-            && row.units.is_empty()
+            && row.units.iter().all(String::is_empty)
             && row.title.as_deref().is_none_or(str::is_empty)
     }
 }
@@ -772,7 +779,10 @@ mod tests {
         // A form's empty box is an absent title, and no empty name is written.
         let named = json!([{"name": "Acme"}]);
         assert_eq!(
-            edited::<Organization>(&named, |rows| rows[0].title = Some(String::new())),
+            edited::<Organization>(&named, |rows| {
+                rows[0].title = Some(String::new());
+                rows[0].units = vec![String::new()];
+            }),
             None
         );
         assert_eq!(
@@ -785,7 +795,7 @@ mod tests {
         assert_eq!(
             send(|rows| {
                 rows[0].title = Some(String::new());
-                rows[0].units.clear();
+                rows[0].units[0].clear();
             }),
             Some(json!([hidden]))
         );

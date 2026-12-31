@@ -324,16 +324,6 @@ pub(crate) fn update(
         // one the caller can fix by editing the payload.
         reject_address_book_move(&contact, patch.address_book_id.as_ref())?;
         validate_patch_fields(&patch, expected.is_some())?;
-        // People has one biography slot. A note copied from another
-        // contact must not authorize a clear of this one.
-        if let Some(id) = patch
-            .notes
-            .as_ref()
-            .and_then(bifrost_types::ContactNoteEdit::id)
-            && *id != note_id(&contact.0)
-        {
-            return Err(stale_contact_version(&contact));
-        }
         if expected.is_some() && update_fields.is_empty() {
             return Err(AccountError::unsupported(
                 AccountOperation::ContactUpdate,
@@ -341,6 +331,21 @@ pub(crate) fn update(
             ));
         }
         let mut person = get_person(&client, &contact, AccountOperation::ContactUpdate).await?;
+        // People has one biography slot. A note copied from another
+        // contact must not authorize a clear of this one. A read under an old
+        // name can answer with the contact's new one, which its ids then use.
+        if let Some(id) = patch
+            .notes
+            .as_ref()
+            .and_then(bifrost_types::ContactNoteEdit::id)
+            && (![Some(&contact.0), person.resource_name.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|owner| id.same_entry(&note_id(owner)))
+                || clears_another_note(&patch, &person))
+        {
+            return Err(stale_contact_version(&contact));
+        }
         update_fields = apply_patch_to_person(&mut person, &patch);
         let fields_updated = !update_fields.is_empty();
         // Fields sent back unchanged can be the whole patch. The read then
@@ -1065,6 +1070,27 @@ fn note_id(owner: &str) -> bifrost_types::ContactEntryId {
     bifrost_types::ContactEntryId::new(&["people", owner, "biography"])
 }
 
+/// Whether the form sends the note back as it was shown. It can have been
+/// rewritten since, and a user who edits the phone expects the newer text to
+/// stay.
+fn is_note_as_read(edit: &bifrost_types::ContactNoteEdit) -> bool {
+    edit.id()
+        .zip(edit.text())
+        .is_some_and(|(id, text)| id.observed(0, &[text]) == Some(true))
+}
+
+/// Whether the slot now holds another text than the note to clear had. A user
+/// who deletes a note does not mean the one a colleague wrote in its place.
+fn clears_another_note(patch: &ContactPatch, person: &Person) -> bool {
+    patch
+        .notes
+        .as_ref()
+        .filter(|edit| edit.text().is_none())
+        .and_then(bifrost_types::ContactNoteEdit::id)
+        .zip(note::shown(person.biographies.as_deref()))
+        .is_some_and(|(id, now)| id.observed(0, &[now]) == Some(false))
+}
+
 fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
     let version = contact_source_etag(&person).map(|tag| {
         bifrost_types::ServerVersion::etag(
@@ -1092,13 +1118,16 @@ fn contact_from_person(person: Person, corpus: ContactCorpus) -> ContactCard {
         phones: entries::shown(&native, person.phone_numbers.as_deref()),
         organizations: entries::shown(&native, person.organizations.as_deref()),
         addresses: entries::shown(&native, person.addresses.as_deref()),
-        notes: note::shown(person.biographies.as_deref()).map(|text| bifrost_types::ContactNote {
-            id: Some(if corpus == ContactCorpus::OtherAutoCollected {
-                note_id(&native).read_only()
-            } else {
-                note_id(&native)
-            }),
-            text: text.to_owned(),
+        notes: note::shown(person.biographies.as_deref()).map(|text| {
+            let id = note_id(&native).observing(&[text]);
+            bifrost_types::ContactNote {
+                id: Some(if corpus == ContactCorpus::OtherAutoCollected {
+                    id.read_only()
+                } else {
+                    id
+                }),
+                text: text.to_owned(),
+            }
         }),
         photo_url: contact_photo_url(person.photos.unwrap_or_default()),
         // People serves photos only as URLs; the bytes are never fetched.
@@ -1193,10 +1222,9 @@ fn apply_patch_to_person(person: &mut Person, patch: &ContactPatch) -> String {
         patch.organizations.as_deref(),
     );
     let addresses = entries::patch(&owner, &mut person.addresses, patch.addresses.as_deref());
-    let notes = patch
-        .notes
-        .as_ref()
-        .is_some_and(|new| note::patch(&mut person.biographies, new.text()));
+    let notes = patch.notes.as_ref().is_some_and(|new| {
+        !is_note_as_read(new) && note::patch(&mut person.biographies, new.text())
+    });
     // What is not written stays out of the body: it holds a linked profile's
     // entries as well.
     if !emails {
@@ -2017,7 +2045,7 @@ mod tests {
         assert_eq!(card.organizations[0].title.as_deref(), Some("Programmer"));
         assert_eq!(
             card.notes.as_ref().and_then(|note| note.id.as_ref()),
-            Some(&note_id("people/c1"))
+            Some(&note_id("people/c1").observing(&["notes"]))
         );
         assert_eq!(
             card.notes.as_ref().map(|note| note.text.as_str()),
@@ -2301,6 +2329,82 @@ mod tests {
             body,
             serde_json::json!({"resourceName": "people/c1", "phoneNumbers": [{"value": "2"}]})
         );
+    }
+
+    #[test]
+    fn a_note_rewritten_since_the_read_survives_another_edit() {
+        let person = |note: &str| -> Person {
+            serde_json::from_value(serde_json::json!({
+                "resourceName": "people/c1", "biographies": [{"value": note}]
+            }))
+            .expect("person")
+        };
+        let mut note = contact_from_person(person("met"), ContactCorpus::Main)
+            .notes
+            .expect("note");
+        let send = |note: &bifrost_types::ContactNote| {
+            apply_patch_to_person(
+                &mut person("met in Oslo"),
+                &ContactPatch {
+                    notes: Some(bifrost_types::ContactNoteEdit::Set(note.clone())),
+                    ..ContactPatch::default()
+                },
+            )
+        };
+        assert_eq!(send(&note), "");
+        note.text = "met in Rome".to_string();
+        assert_eq!(send(&note), "biographies");
+    }
+
+    #[tokio::test]
+    async fn a_clear_never_removes_a_note_written_since() {
+        for (now, refused) in [
+            (&br#"{"resourceName":"people/c1"}"#[..], false),
+            (
+                br#"{"resourceName":"people/c1","biographies":[{"value":"met in Oslo"}]}"#,
+                true,
+            ),
+        ] {
+            let (client, script) = scripted_client(now);
+            let shown = note_id("people/c1").observing(&["met"]);
+            let result = update(
+                client,
+                ContactId("people/c1".into()),
+                ContactPatch {
+                    notes: Some(bifrost_types::ContactNoteEdit::Clear(shown)),
+                    ..ContactPatch::default()
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), refused);
+            assert_eq!(script.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_id_names_one_contact_under_either_name() {
+        for (owner, refused) in [
+            ("people/c1", false),
+            ("people/new", false),
+            ("people/c2", true),
+        ] {
+            let (client, script) = scripted_client(
+                br#"{"resourceName":"people/new","biographies":[{"value":"met"}]}"#,
+            );
+            let mut note = bifrost_types::ContactNote::new("met");
+            note.id = Some(note_id(owner).observing(&["met"]));
+            let result = update(
+                client,
+                ContactId("people/c1".into()),
+                ContactPatch {
+                    notes: Some(bifrost_types::ContactNoteEdit::Set(note)),
+                    ..ContactPatch::default()
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), refused, "{owner}");
+            assert_eq!(script.requests().len(), 1);
+        }
     }
 
     #[test]

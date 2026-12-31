@@ -6,6 +6,33 @@ runtime. Internal work stays in the git history.
 
 ## Unreleased
 
+### Upgrading from 0.2.0
+
+Code that has to change. The sections below have the details.
+
+- **Contact lists.** `ContactEmail`, `ContactPhone`, `ContactAddress` and
+  `ContactOrganization` have an `id`. They implement `Default` now, so a row the
+  user adds can end in `..Default::default()`.
+- **Companies.** `ContactOrganization::name` is `company`, beside `units`.
+- **Notes.** `notes` is a `ContactNote` on `ContactCard` and `ContactCreate`, and
+  a `ContactNoteEdit` on `ContactPatch`. A patch of `Some(None)` becomes
+  `Some(ContactNoteEdit::Clear(id))`.
+- **Event ends.** `EventCreate::end` and `EventPatch::end` take an `EventEnd`.
+  `CalendarEvent` has a `duration`.
+- **Cancelled and abandoned sends.** `CancelSendReceipt::WithdrawalUnconfirmed`
+  holds a `DraftRestoration`. `abandon_scheduled_send_claim` returns an
+  `AbandonedClaim`. `StagingAction::Destroy` is gone.
+- **Clock warnings.** `WarningKind::ClockSkew` has fields, and
+  `BackfillConfig::clock_skew_warn` moved to `EngineConfig::clock`.
+- **MIME.** `MimePart` and `MimeLimits` have new fields. A match on
+  `Defect::Truncated` that should also catch an unclosed multipart needs
+  `Defect::UnclosedMultipart`.
+
+Contacts stored by 0.2.0 have to be read again before the user edits them. They
+have no entry ids, and a CardDAV company with departments is stored as one text
+such as `Acme;Research`. Sent back as `company`, that text becomes the name of
+the company.
+
 ### All crates
 
 - A PEM client identity can have its key as PKCS#1 or SEC 1, not only PKCS#8.
@@ -13,7 +40,11 @@ runtime. Internal work stays in the git history.
   ManageSieve and HTTP clients or in the sync engine. A timeout over 30 years
   counts as 30 years.
 - An absurdly long `Retry-After`, or a hold until a date far in the future, no
-  longer panics.
+  longer panics. A wait of up to 10,000 years is kept in full, where some
+  retries stopped waiting after 30.
+- Requests waiting for an OAuth token no longer hang when the runtime that ran
+  the refresh shuts down or the token source panics. They use the cached token
+  until it expires, or fail with a retryable error.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
@@ -100,8 +131,6 @@ runtime. Internal work stays in the git history.
 - A draft send no longer retries an import conflict when the server also
   acknowledged the submission. A conflicting answer reports the accepted
   submission and leaves the draft alone.
-- A copied 0.2 scheduled message with an unfinished cancellation or reschedule
-  no longer blocks an unrelated draft with the same id and different contents.
 - Shared mailbox owner lookups use the directory each share names.
 - An empty time zone name counts as no zone. Saving a guest list unchanged
   keeps a null guest name and avoids an unintended meeting update.
@@ -114,9 +143,9 @@ runtime. Internal work stays in the git history.
   or country shows beside the first.
 - An address sent with nothing in it is removed. One that has no text, such as
   coordinates alone, no longer shows, and an edit leaves it.
-- A job title without a company shows as an organization with an empty name,
-  and is stored without one. A second job title at a company shows as an
-  organization of its own. An organization with only units shows those.
+- A job title without a company shows as an organization with an empty
+  `company`, and is stored without one. A second job title at a company shows as
+  an organization of its own. An organization with only units shows those.
 - Read JMAP contacts again before editing them. A list read by an earlier
   version can miss job titles, and sending it back removes them.
 - A role, such as leading a project, no longer shows as the job title, and
@@ -231,6 +260,18 @@ runtime. Internal work stays in the git history.
   configured shared mailbox.
 - `CancelSendReceipt::WithdrawalUnconfirmed` now carries a `DraftRestoration`.
 
+### bifrost-graph
+
+- Saving a contact nobody edited writes nothing, and moving one with unchanged
+  fields only moves it. An unchanged save with an `expected_version` is a
+  `ConcurrencyConflict` when the server's version differs.
+- A contact's department shows in `units`, also in public folders.
+- An empty job, note or address no longer shows. An empty company, department or
+  title sent back clears that field.
+- Editing or moving a contact fails with `Protocol(MissingField)` before the
+  write when Graph states a malformed ETag for it. It could overwrite a newer
+  version.
+
 ### bifrost-types and every calendar provider
 
 - `EventCreate::end` and `EventPatch::end` take an `EventEnd`: `At(time)` for a
@@ -247,8 +288,10 @@ runtime. Internal work stays in the git history.
 ### bifrost-sync, bifrost-net and bifrost-types
 
 - `SyncEngineBuilder::build` returns `Error::InvalidConfig` for a zero
-  change queue or a queue or permit pool above Tokio's semaphore limit.
-  Large mutation shares now round up correctly even when multiplying the
+  `MultiplexerConfig::changes_capacity`, or for one or a permit pool above
+  Tokio's semaphore limit. These panicked before, some only at attach. A huge
+  accepted `changes_capacity` works too: the observer ring stops at 1,048,576
+  events. Large mutation shares now round up correctly even when multiplying the
   numerator by the account budget would overflow.
 - `SyncEngine::clock_health` says whether JMAP, Google, Graph, CalDAV and
   CardDAV servers agree with this computer's clock. The change stream warns
@@ -283,9 +326,9 @@ runtime. Internal work stays in the git history.
 
 - A flag edit that adds `\Deleted` checks for scheduled sends just as deletion
   does. Other messages in the batch still proceed.
-- Invalid IMAP keywords fail before either half of a flag patch runs. Omit
-  `\Recent` and `\*` when writing back flags. Naming either now fails instead
-  of silently dropping it from the request.
+- Invalid IMAP keywords fail before either half of a flag patch runs. Adding or
+  removing `\Recent`, or naming `\*`, fails instead of being dropped from the
+  request. A `FlagOp::Set` may still carry the `\Recent` you read.
 - An IMAP `draft_send` keeps the draft's flags and labels on the Sent copy,
   unless the server refuses them there.
 - `draft_send` and `draft_discard` refuse a message that a JMAP account on the
@@ -301,9 +344,13 @@ runtime. Internal work stays in the git history.
 - Moving, copying or deleting a message that a JMAP account on the same mailbox
   holds for a scheduled send, or is changing the schedule of, is refused with
   `Unsupported`. A deleted one still went out. Cancel the send over JMAP
-  instead.
+  instead. `move_thread` and `delete_thread` leave such a message where it is,
+  finish the rest of the conversation and return the refusal.
+- Every move, copy and delete reads the messages' flags first. A message that is
+  already gone reports `Skipped` instead of `Applied`.
 - When a folder cannot be opened and a bulk change stops, the messages it had
-  not reached are reported as `StoppedBeforeDispatch`. They got no answer.
+  not reached are reported as `StoppedBeforeDispatch`, or with the same error
+  when a retry can pass, as after a failed token refresh. They got no answer.
 - When a server refuses a guarded flag change for some messages only, the ones
   it changed are reported as changed. They were reported as failed.
 - A flag patch that adds and removes the same flag under two names, such as
@@ -326,17 +373,21 @@ runtime. Internal work stays in the git history.
   refuse more before sending anything, naming `ContactSlot::Department`.
 - `ContactCard::notes` and `ContactCreate::notes` hold a `ContactNote`: use
   `ContactNote::new(text)` for a new one. `ContactPatch::notes` takes a
-  `ContactNoteEdit`: `Set(note)` with the id you read, or `Clear(id)`. Clearing
-  twice no longer removes another note on CardDAV or JMAP. Lock the field when
-  `id.is_read_only()`.
-- Google and Graph have one note per contact, and its id names the place, not
-  the text. Send `expected_version` to notice that someone else changed it.
+  `ContactNoteEdit`: `Set(note)` with the id you read, or `Clear(id)`. A `Set`
+  with an id and an empty text clears the note too. Repeating a clear never
+  removes another note. Lock the field when `id.is_read_only()`.
+- Google and Graph have one note per contact. A note sent back as read is left
+  alone, even if someone else rewrote it since, and clearing one that was
+  rewritten is a `ConcurrencyConflict`. A changed note replaces what is there:
+  send `expected_version` to notice.
 - Graph organizations have an `id` now. Keep it on the row you send back, so a
   department someone else added meanwhile stays.
-- Read CardDAV contacts again before editing them, also after moving one. Their
-  entry ids have changed and now include the address book.
-- A corrected CardDAV note carries an `X-BIFROST-EDIT` parameter, by which a
-  repeated update knows its own work.
+- Read a Google or Graph contact again after saving or moving it. A note or
+  Graph organization changed back under its old id counts as unchanged.
+- Read a CardDAV contact again after moving it. Its entry ids change with the
+  address book.
+- A corrected CardDAV note carries an `X-BIFROST-EDIT` parameter in the stored
+  vCard. It lets a repeated update see that the note is already corrected.
 - `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
   gain `id`. To edit a contact, keep the `id` of each row you read, and use
   `None` for a row you add. A row without one is a new entry, so a cached
@@ -344,8 +395,8 @@ runtime. Internal work stays in the git history.
   before you edit a list.
 - Editing a contact's emails, phones, addresses or Google organizations keeps
   what the shared contact doesn't show: other labels and ranks, address parts,
-  a Google department or job dates, and labels set in Apple's clients, which
-  could also move to another entry. Unchanged lists are left alone.
+  the dates of a Google job, and labels set in Apple's clients, which could
+  also move to another entry. Unchanged lists are left alone.
 - Changing part of an address drops a `formatted` text sent back unchanged,
   which described the old one.
 - `ContactEntryId::is_read_only` marks a row from a linked Google profile or a
@@ -374,27 +425,33 @@ runtime. Internal work stays in the git history.
   sending it back stores that.
 - An error about one event names that event as its scope instead of the whole
   calendar.
+- A Gmail answer about another message or thread than the one asked for fails
+  with `Protocol(ContractViolation)`. Its content could show under the wrong
+  message.
 
 ### bifrost-imap and bifrost-types
 
 - Set `ImapAccountConfig::folder_roles` to disable guesses per role or
   assign exact personal folder names in priority order. The same policy
-  selects Sent, Drafts and Trash targets. Set the field to `Default::default()`
-  in existing struct literals to keep the built-in name matching.
+  selects Sent, Drafts and Trash targets. `ImapAccountConfig::new` keeps the
+  built-in name matching.
 - Read the full decoded LIST name and the server's SPECIAL-USE declaration
   from `Container::imap`, independently of the effective role.
 
 ### bifrost-mime
 
-- Message previews exclude text from attached multiparts and related
-  resources. Discarded HTML alternatives no longer add files or images
-  to the attachment list.
+- `select_body` no longer takes text from a multipart sent as an attachment or
+  from a resource of the HTML. That text is listed as an attachment. Images of
+  an HTML version that isn't shown are no longer listed.
+- A file that a sender put inside the `multipart/alternative` of the text and
+  HTML is listed as an attachment. It was missing.
+- A second message in one mail, such as the original below a gateway's notice,
+  is listed as an attachment. Its text was missing.
 - Inspect defects, transfer recovery, header separation, multipart closure
   and the original media type on each `MimePart`. Struct literals need
   `defects`, `decoded_len` and `original_content_type`.
 - Set `MimeLimits::opaque_rfc822` to keep forwarded messages as files.
-  The default remains recursive. Multipart parsing now bounds segment
-  storage by the part limit and borrows identity-encoded bodies.
+  The default still parses them. Large messages take less memory to parse.
 - Correct padding no longer reports malformed base64. A missing multipart
   close reports `UnclosedMultipart`. `Truncated` means the input byte limit.
 - A quoted-printable message no longer loses the space before a wrapped line,

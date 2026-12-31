@@ -350,14 +350,14 @@ pub(crate) async fn update(
     // every part of the patch Graph cannot store at once.
     let (mut body, photo) = graph_contact_from_patch(&patch)
         .map_err(|violations| violations_error(AccountOperation::ContactUpdate, violations))?;
-    body.omit_observed_job_fields(&contact, &patch);
+    body.omit_observed(&contact, &patch);
     // A singleton id names this contact's slot. A copied note must
     // never authorize a clear on a different Outlook contact.
     if let Some(id) = patch
         .notes
         .as_ref()
         .and_then(bifrost_types::ContactNoteEdit::id)
-        && *id != note_id(&contact.0)
+        && !id.same_entry(&note_id(&contact.0))
     {
         return Err(graph_error::stale_local_state_error(
             AccountOperation::ContactUpdate,
@@ -389,7 +389,8 @@ pub(crate) async fn update(
         let applied = move_contact(
             account.clone(),
             contact,
-            &body,
+            &patch,
+            body,
             photo.is_some(),
             caller_etag,
             destination,
@@ -406,19 +407,39 @@ pub(crate) async fn update(
         put_photo(&account, &contact, photo.clone()).await?;
         return Ok(ContactUpdated::identified(contact));
     }
+    let current = read_card(&account, &contact, AccountOperation::ContactUpdate).await?;
+    refuse_clearing_another_note(&contact, &patch, &current)?;
+    let read_is_callers = caller_etag
+        .as_deref()
+        .is_none_or(|caller| card_etag(&current).is_some_and(|tag| tag.as_str() == caller));
+    // An Outlook user who saves a card without editing it expects nothing to
+    // change. The read can say what is unchanged only about its own version.
+    if read_is_callers {
+        body.omit_unchanged(&patch, &current);
+    }
+    if !body_changes_content(&body) {
+        // No PATCH carries the caller's version, so the read answers it.
+        if !read_is_callers {
+            return Err(graph_error::stale_local_state_error(
+                AccountOperation::ContactUpdate,
+                bifrost_types::ErrorScope::Contact { id: contact },
+                "the contact changed since the caller read it",
+            ));
+        }
+        if let Some(photo) = photo {
+            put_photo(&account, &contact, photo).await?;
+        }
+        return Ok(ContactUpdated::identified(contact));
+    }
+    // A caller version is never replaced by the read's, so Graph itself
+    // refuses a stale one.
     let etag = match caller_etag {
         Some(etag) => Some(etag),
-        None => {
-            let current = read_card(&account, &contact, AccountOperation::ContactUpdate).await?;
-            body.omit_unchanged(&patch, &current);
-            if !body_changes_content(&body) {
-                if let Some(photo) = photo {
-                    put_photo(&account, &contact, photo).await?;
-                }
-                return Ok(ContactUpdated::identified(contact));
-            }
-            read_etag(&current, &contact, AccountOperation::ContactUpdate)?
-        }
+        None => checked_read_etag(
+            card_etag(&current),
+            &contact,
+            AccountOperation::ContactUpdate,
+        )?,
     };
     patch_fields(&account, &contact, &body, etag.as_deref()).await?;
     upload_photo_after(
@@ -433,16 +454,37 @@ pub(crate) async fn update(
     .await
 }
 
-fn read_etag(
-    card: &ContactCard,
+/// Graph has one note slot, so a clear would remove whatever is in it now. An
+/// Outlook user who deletes a note does not mean the one a colleague wrote in
+/// its place since.
+fn refuse_clearing_another_note(
     contact: &ContactId,
-    operation: AccountOperation,
-) -> Result<Option<String>, AccountError> {
-    let tag = card
-        .version
+    patch: &ContactPatch,
+    current: &ContactCard,
+) -> Result<(), AccountError> {
+    let cleared = patch
+        .notes
         .as_ref()
-        .and_then(|version| version.entity_tag());
-    checked_read_etag(tag, contact, operation)
+        .filter(|edit| edit.text().is_none())
+        .and_then(bifrost_types::ContactNoteEdit::id);
+    if let (Some(id), Some(note)) = (cleared, &current.notes)
+        && id.observed(0, &[&note.text]) == Some(false)
+    {
+        return Err(graph_error::stale_local_state_error(
+            AccountOperation::ContactUpdate,
+            bifrost_types::ErrorScope::Contact {
+                id: contact.clone(),
+            },
+            "the note to clear was rewritten since the caller read it",
+        ));
+    }
+    Ok(())
+}
+
+fn card_etag(card: &ContactCard) -> Option<&bifrost_types::EntityTag> {
+    card.version
+        .as_ref()
+        .and_then(|version| version.entity_tag())
 }
 
 // An Outlook user expects a concurrent edit to survive. An omitted tag
@@ -665,14 +707,15 @@ fn usable_string(value: Option<Value>) -> Option<String> {
     }
 }
 
-/// The source read of a move, attributed to the update it is part of.
+/// The source read of a move, attributed to the update it is part of. It has
+/// the whole card, to tell which fields sent beside the move are unchanged.
 async fn read_for_move(
     account: &GraphAccount,
     contact: &ContactId,
 ) -> Result<GraphContact, AccountError> {
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
-    let path = format!("{prefix}/contacts/{encoded}?$select=id,parentFolderId");
+    let path = format!("{prefix}/contacts/{encoded}?$select={CONTACT_READ_SELECT}");
     account
         .mailboxes
         .primary()
@@ -724,17 +767,28 @@ struct GraphParentOnly {
 async fn move_contact(
     account: GraphAccount,
     contact: ContactId,
-    body: &GraphContactPatchBody,
+    patch: &ContactPatch,
+    mut body: GraphContactPatchBody,
     photo_follows: bool,
     caller_etag: Option<String>,
     destination: AddressBookId,
 ) -> Result<Applied, AccountError> {
-    let has_fields = body_changes_content(body);
     let operation = AccountOperation::ContactUpdate;
     let scope = || bifrost_types::ErrorScope::Contact {
         id: contact.clone(),
     };
     let source = read_for_move(&account, &contact).await?;
+    let current = contact_from_graph(source.clone());
+    refuse_clearing_another_note(&contact, patch, &current)?;
+    // A form that moves a contact sends its other fields back as well. As in
+    // an update in place, the read judges only the version it shows.
+    if caller_etag
+        .as_deref()
+        .is_none_or(|caller| source.etag.as_deref() == Some(caller))
+    {
+        body.omit_unchanged(patch, &current);
+    }
+    let has_fields = body_changes_content(&body);
     let Some(source_parent) = source.parent_folder_id.filter(|id| !id.is_empty()) else {
         return Err(graph_error::protocol_violation(
             bifrost_types::ProtocolErrorKind::MissingField,
@@ -772,7 +826,7 @@ async fn move_contact(
                     "Graph contact read carried no usable etag to guard a same-folder edit",
                 ));
             };
-            patch_fields(&account, &contact, body, Some(&etag)).await?;
+            patch_fields(&account, &contact, &body, Some(&etag)).await?;
             return Ok(Applied {
                 id: AppliedId::Known(contact),
                 moved_from: None,
@@ -976,7 +1030,7 @@ async fn move_contact(
             fields: false,
         });
     };
-    patch_fields(&account, &new_id, body, Some(&new_etag))
+    patch_fields(&account, &new_id, &body, Some(&new_etag))
         .await
         .map_err(|error| {
             let mut record =
@@ -1119,7 +1173,7 @@ pub(crate) async fn delete_if_version(
         // that came back but is no valid HTTP entity tag is a broken answer,
         // refused before the DELETE rather than wrapped into `If-Match`.
         let read = read_card(&account, &contact, AccountOperation::ContactDelete).await?;
-        read_etag(&read, &contact, AccountOperation::ContactDelete)?
+        checked_read_etag(card_etag(&read), &contact, AccountOperation::ContactDelete)?
     };
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
@@ -1858,22 +1912,18 @@ fn note_id(owner: &str) -> bifrost_types::ContactEntryId {
 
 fn contact_from_graph(contact: GraphContact) -> ContactCard {
     let addresses = graph_addresses(&contact);
+    // An empty text is no job or note to show.
+    let company = filled(contact.company_name);
+    let title = filled(contact.job_title);
+    let department = filled(contact.department);
     let job_id = organization_id(&contact.id)
-        .observing(&[contact.company_name.as_deref().unwrap_or_default()])
-        .observing(&contact.job_title.as_deref().into_iter().collect::<Vec<_>>())
-        .observing(
-            &contact
-                .department
-                .as_deref()
-                .into_iter()
-                .collect::<Vec<_>>(),
-        );
-    let notes = contact
-        .personal_notes
-        .map(|text| bifrost_types::ContactNote {
-            id: Some(note_id(&contact.id)),
-            text,
-        });
+        .observing(&[company.as_deref().unwrap_or_default()])
+        .observing(&title.as_deref().into_iter().collect::<Vec<_>>())
+        .observing(&department.as_deref().into_iter().collect::<Vec<_>>());
+    let notes = filled(contact.personal_notes).map(|text| bifrost_types::ContactNote {
+        id: Some(note_id(&contact.id).observing(&[&text])),
+        text,
+    });
     let mut phones = contact
         .business_phones
         .unwrap_or_default()
@@ -1960,12 +2010,12 @@ fn contact_from_graph(contact: GraphContact) -> ContactCard {
             .collect(),
         phones,
         // Outlook cards can carry a title independently of their company.
-        organizations: match (contact.company_name, contact.job_title, contact.department) {
+        organizations: match (company, title, department) {
             (None, None, None) => Vec::new(),
-            (name, title, department) => vec![ContactOrganization {
+            (company, title, department) => vec![ContactOrganization {
                 id: Some(job_id),
                 units: department.into_iter().collect(),
-                company: name.unwrap_or_default(),
+                company: company.unwrap_or_default(),
                 title,
             }],
         },
@@ -2170,7 +2220,19 @@ fn map_organizations(
         ));
     }
     bifrost_types::contact::entries::check_departments(organizations, violations);
-    organizations.first().cloned()
+    organizations.first().map(stored_job)
+}
+
+/// What Graph is asked to store of a job. A form's empty box is an unset field.
+fn stored_job(job: &ContactOrganization) -> ContactOrganization {
+    let mut job = job.clone();
+    job.units.retain(|unit| !unit.is_empty());
+    job.title = filled(job.title);
+    job
+}
+
+fn filled(text: Option<String>) -> Option<String> {
+    text.filter(|text| !text.is_empty())
 }
 
 /// Graph has no primary flag on contact emails, phones or addresses, so an
@@ -2337,6 +2399,8 @@ fn graph_addresses(contact: &GraphContact) -> Vec<ContactAddress> {
             is_primary: false,
         })
     })
+    // An empty object is no address to show.
+    .filter(|address| !bifrost_types::contact::entries::is_blank(address))
     .collect()
 }
 
@@ -2636,12 +2700,21 @@ struct GraphContactPatchBody {
 
 impl GraphContactPatchBody {
     // The latest GET cannot tell us which fields the user saw. An Outlook
-    // title correction must not undo a department added since the form opened.
-    // Compare before moves too, while the original contact id still applies.
-    fn omit_observed_job_fields(&mut self, contact: &ContactId, patch: &ContactPatch) {
+    // title correction must not undo a department added since the form opened,
+    // nor a note rewritten since. Compare before moves too, while the original
+    // contact id still applies.
+    fn omit_observed(&mut self, contact: &ContactId, patch: &ContactPatch) {
+        if let Some(bifrost_types::ContactNoteEdit::Set(note)) = &patch.notes
+            && let Some(id) = &note.id
+            && id.same_entry(&note_id(&contact.0))
+            && id.observed(0, &[&note.text]) == Some(true)
+        {
+            self.personal_notes = None;
+        }
         let Some([job]) = patch.organizations.as_deref() else {
             return;
         };
+        let job = stored_job(job);
         let Some(id) = job
             .id
             .as_ref()
@@ -2663,8 +2736,7 @@ impl GraphContactPatchBody {
     fn omit_unchanged(&mut self, patch: &ContactPatch, current: &ContactCard) {
         // A form echoes these fields alongside unrelated edits. Avoid
         // rewriting the Outlook department or note, including converting
-        // an empty company to null. A caller version still goes straight
-        // to If-Match, and moves keep their own precondition sequence.
+        // an empty company to null.
         if patch.organizations.as_ref() == Some(&current.organizations) {
             self.company_name = None;
             self.department = None;
@@ -2919,7 +2991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn caller_contact_version_is_used_without_a_fresh_read() {
+    async fn a_caller_contact_version_is_not_replaced_by_a_fresh_read() {
         for expected in [Some("W/\"stale\""), None] {
             let (client, account) = test_account();
             let status = if expected.is_some() {
@@ -2927,17 +2999,13 @@ mod tests {
             } else {
                 http::StatusCode::NO_CONTENT
             };
-            if expected.is_none() {
-                client.script_rest([
-                    crate::client::ScriptedRestResponse::json(
-                        http::StatusCode::OK,
-                        serde_json::json!({"id": "contact-1", "@odata.etag": "W/\"fresh\""}),
-                    ),
-                    crate::client::ScriptedRestResponse::empty(status),
-                ]);
-            } else {
-                client.script_rest([crate::client::ScriptedRestResponse::empty(status)]);
-            }
+            client.script_rest([
+                crate::client::ScriptedRestResponse::json(
+                    http::StatusCode::OK,
+                    serde_json::json!({"id": "contact-1", "@odata.etag": "W/\"fresh\""}),
+                ),
+                crate::client::ScriptedRestResponse::empty(status),
+            ]);
             let result = update(
                 account,
                 ContactId("contact-1".into()),
@@ -2963,7 +3031,7 @@ mod tests {
                 let _ = result.expect("an absent version keeps ordinary writes working");
             }
             let requests = client.take_rest_requests();
-            assert_eq!(requests.len(), if expected.is_some() { 1 } else { 2 });
+            assert_eq!(requests.len(), 2);
             let write = requests.last().unwrap();
             assert_eq!(write.method, "PATCH");
             assert_eq!(write.if_match.as_deref(), expected.or(Some("W/\"fresh\"")));
@@ -3310,6 +3378,164 @@ mod tests {
         assert!(requests[0].url.contains("department"));
     }
 
+    fn stored_contact(etag: &str) -> Value {
+        json!({
+            "id": "contact-1", "@odata.etag": etag, "parentFolderId": "folder-2",
+            "displayName": "Sam", "companyName": "Acme", "department": "Lab",
+            "jobTitle": "", "personalNotes": "met",
+            "emailAddresses": [{"address": "a@example.org", "name": "Sam"}],
+            "homePhones": [], "businessPhones": ["21"], "mobilePhone": null,
+            "homeAddress": {}, "businessAddress": {"street": "A\r\nB"}, "otherAddress": {}
+        })
+    }
+
+    fn card_of(stored: Value) -> ContactCard {
+        contact_from_graph(serde_json::from_value(stored).expect("Graph contact"))
+    }
+
+    fn ok(stored: Value) -> crate::client::ScriptedRestResponse {
+        crate::client::ScriptedRestResponse::json(http::StatusCode::OK, stored)
+    }
+
+    /// Everything a form shows, sent back.
+    fn echo(card: ContactCard) -> ContactPatch {
+        ContactPatch {
+            display_name: Some(card.display_name),
+            emails: Some(card.emails),
+            phones: Some(card.phones),
+            addresses: Some(card.addresses),
+            organizations: Some(card.organizations),
+            notes: card.notes.map(bifrost_types::ContactNoteEdit::Set),
+            ..Default::default()
+        }
+    }
+
+    /// Whether or not the form names the version or the folder it read.
+    #[tokio::test]
+    async fn a_card_sent_back_as_read_writes_nothing() {
+        for (version, folder) in [(false, false), (true, false), (false, true)] {
+            let (client, account) = test_account();
+            let card = card_of(stored_contact("W/\"v1\""));
+            assert_eq!(card.addresses.len(), 1, "an empty object is no address");
+            client.script_rest([ok(stored_contact("W/\"v1\""))]);
+            let id = card.id.clone();
+            let patch = ContactPatch {
+                expected_version: card.version.clone().filter(|_| version),
+                address_book_id: card.address_book_id.clone().filter(|_| folder),
+                ..echo(card)
+            };
+            let updated = update(account, id.clone(), patch).await.expect("unchanged");
+            assert_eq!(updated.id(), Some(&id));
+            assert_eq!(client.wire_attempts(), 1);
+        }
+    }
+
+    /// The ids prove the job and note unchanged, so no PATCH would carry the
+    /// caller's version.
+    #[tokio::test]
+    async fn an_unchanged_job_and_note_still_answer_a_stale_version() {
+        let (client, account) = test_account();
+        let card = card_of(stored_contact("W/\"v1\""));
+        client.script_rest([ok(stored_contact("W/\"v2\""))]);
+        let patch = ContactPatch {
+            expected_version: card.version,
+            organizations: Some(card.organizations),
+            notes: card.notes.map(bifrost_types::ContactNoteEdit::Set),
+            ..Default::default()
+        };
+        let error = update(account, card.id, patch).await.expect_err("stale");
+        assert_eq!(
+            *error.kind(),
+            bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+        assert_eq!(client.wire_attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_move_sends_no_field_the_form_left_alone() {
+        let (client, account) = test_account();
+        let card = card_of(stored_contact("W/\"v1\""));
+        client.script_rest([ok(stored_contact("W/\"v1\"")), move_answer("folder-3")]);
+        let id = card.id.clone();
+        let patch = ContactPatch {
+            address_book_id: Some(AddressBookId("folder-3".into())),
+            ..echo(card)
+        };
+        let _ = update(account, id, patch).await.expect("moved");
+        let requests = client.take_rest_requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].body,
+            Some(json!({"parentFolderId": "folder-3"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_note_rewritten_since_the_read_survives_another_edit() {
+        let (client, account) = test_account();
+        let card = card_of(stored_contact("W/\"v1\""));
+        let mut now = stored_contact("W/\"v2\"");
+        now["personalNotes"] = json!("met in Oslo");
+        client.script_rest([
+            ok(now),
+            crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+        ]);
+        let id = card.id.clone();
+        let patch = ContactPatch {
+            display_name: Some(Some("Samuel".into())),
+            ..echo(card)
+        };
+        let _ = update(account, id, patch).await.expect("renamed");
+        assert_eq!(
+            client.take_rest_requests()[1].body,
+            Some(json!({"displayName": "Samuel"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clear_never_removes_a_note_written_since() {
+        for (now, folder, writes) in [
+            ("met", None, Some(true)),
+            ("", None, Some(false)),
+            ("met in Oslo", None, None),
+            ("met in Oslo", Some(AddressBookId("folder-3".into())), None),
+        ] {
+            let (client, account) = test_account();
+            let card = card_of(stored_contact("W/\"v1\""));
+            let mut stored = stored_contact("W/\"v2\"");
+            stored["personalNotes"] = json!(now);
+            client.script_rest([
+                ok(stored),
+                crate::client::ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+            ]);
+            let shown = card.notes.and_then(|note| note.id).expect("note id");
+            let patch = ContactPatch {
+                address_book_id: folder,
+                notes: Some(bifrost_types::ContactNoteEdit::Clear(shown)),
+                ..Default::default()
+            };
+            let result = update(account, card.id, patch).await;
+            assert_eq!(result.is_ok(), writes.is_some(), "{now}");
+            let sent = if writes == Some(true) { 2 } else { 1 };
+            assert_eq!(client.wire_attempts(), sent, "{now}");
+        }
+    }
+
+    #[test]
+    fn an_empty_box_of_a_job_is_an_unset_field() {
+        let mut row = org("");
+        row.units = vec![String::new()];
+        row.title = Some(String::new());
+        let patch = ContactPatch {
+            organizations: Some(vec![row]),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(graph_contact_from_patch(&patch).unwrap().0).unwrap(),
+            json!({"companyName": null, "department": null, "jobTitle": null})
+        );
+    }
+
     #[tokio::test]
     async fn title_edit_preserves_concurrent_department() {
         let (client, account) = test_account();
@@ -3345,7 +3571,7 @@ mod tests {
             ..Default::default()
         };
         let mut body = graph_contact_from_patch(&patch).unwrap().0;
-        body.omit_observed_job_fields(&card.id, &patch);
+        body.omit_observed(&card.id, &patch);
         assert_eq!(
             serde_json::to_value(body).unwrap(),
             json!({"department":null})
@@ -3369,7 +3595,7 @@ mod tests {
         let card = contact_from_graph(serde_json::from_value(wire).unwrap());
         assert_eq!(card.organizations[0].units, ["R;D"]);
         let note = card.notes.unwrap();
-        assert_eq!(note.id.as_ref(), Some(&note_id("c")));
+        assert_eq!(note.id, Some(note_id("c").observing(&["met"])));
         let mut patch = ContactPatch {
             organizations: Some(card.organizations.clone()),
             notes: Some(bifrost_types::ContactNoteEdit::Set(note)),
