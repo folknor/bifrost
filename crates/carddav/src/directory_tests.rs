@@ -65,6 +65,35 @@ END:VCARD</C:address-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:props
 }
 
 #[tokio::test]
+async fn addressbook_default_follows_the_open_account_across_listing_changes() {
+    let personal = book("/books/personal/", "<C:addressbook/>");
+    let shared = book("/books/shared/", "<C:addressbook/>");
+    let mut steps = discovery(&[], &personal);
+    steps.push(answer(
+        StatusCode::MULTI_STATUS,
+        multistatus(&(shared.clone() + &personal)),
+    ));
+    steps.push(answer(StatusCode::MULTI_STATUS, multistatus(&shared)));
+    let script = dav_script(steps);
+    let client = CardDavClient::with_account_net(BASE, scripted_dav_net(&script));
+    let account = CardDavAccount::open_with_client(client)
+        .await
+        .expect("open");
+
+    let listed = account.address_books_list().await.expect("reordered");
+    assert_eq!(listed.len(), 2);
+    for entry in listed {
+        assert_eq!(
+            entry.is_default,
+            Some(&entry.native_id) == account.default_addressbook_url.as_ref()
+        );
+    }
+    let remaining = account.address_books_list().await.expect("personal gone");
+    assert_eq!(remaining.len(), 1);
+    assert!(!remaining[0].is_default);
+}
+
+#[tokio::test]
 async fn directory_discovery_admits_only_gateways_and_excludes_them_from_personal_surfaces() {
     for (gateways, expected) in [
         (vec![], 0),

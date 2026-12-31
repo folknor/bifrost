@@ -66,7 +66,7 @@ struct AddressBookProps {
     resource_type_seen: bool,
     is_addressbook: bool,
     is_directory: bool,
-    privilege_seen: bool,
+    privilege_set_seen: bool,
     write_seen: bool,
     display_name: Option<String>,
     ctag: Option<String>,
@@ -77,7 +77,7 @@ impl PropSet for AddressBookProps {
         self.resource_type_seen |= staged.resource_type_seen;
         self.is_addressbook |= staged.is_addressbook;
         self.is_directory |= staged.is_directory;
-        self.privilege_seen |= staged.privilege_seen;
+        self.privilege_set_seen |= staged.privilege_set_seen;
         self.write_seen |= staged.write_seen;
         commit_if_present(&mut self.display_name, staged.display_name);
         commit_if_present(&mut self.ctag, staged.ctag);
@@ -177,13 +177,22 @@ impl MultiStatusSink for AddressBookSink<'_> {
         {
             parts.marker_mut().is_directory = true;
         }
-        if name.is(DAV_NAMESPACE, "privilege") {
-            parts.marker_mut().privilege_seen = true;
+        // Even an empty set answers the property. Privileges in an ACL
+        // can describe other principals and say nothing about this user.
+        if name.is(DAV_NAMESPACE, "current-user-privilege-set")
+            && stack
+                .last()
+                .is_some_and(|parent| parent.is(DAV_NAMESPACE, "prop"))
+        {
+            parts.marker_mut().privilege_set_seen = true;
         }
         if (name.is(DAV_NAMESPACE, "write")
             || name.is(DAV_NAMESPACE, "write-content")
             || name.is(DAV_NAMESPACE, "all"))
-            && stack.iter().any(|item| item.is(DAV_NAMESPACE, "privilege"))
+            && let [.., prop, set, privilege] = stack
+            && prop.is(DAV_NAMESPACE, "prop")
+            && set.is(DAV_NAMESPACE, "current-user-privilege-set")
+            && privilege.is(DAV_NAMESPACE, "privilege")
         {
             parts.marker_mut().write_seen = true;
         }
@@ -232,7 +241,7 @@ impl MultiStatusSink for AddressBookSink<'_> {
             href: href.to_string(),
             display_name: props.display_name.clone(),
             ctag: props.ctag.clone(),
-            can_edit: props.privilege_seen.then_some(props.write_seen),
+            can_edit: props.privilege_set_seen.then_some(props.write_seen),
             is_directory: props.is_directory,
         });
     }
@@ -1024,6 +1033,7 @@ END:VCARD</C:address-data>
                 r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
   <D:response><D:href>/contacts/shared/</D:href><D:propstat><D:prop>
     <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+    <D:acl><D:ace><D:grant><D:privilege><D:all/></D:privilege></D:grant></D:ace></D:acl>
     <D:current-user-privilege-set>{privileges}</D:current-user-privilege-set>
   </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
 </D:multistatus>"#
@@ -1031,6 +1041,7 @@ END:VCARD</C:address-data>
             parse_addressbook_collections(&xml).expect("valid XML")[0].can_edit
         };
 
+        assert_eq!(book(""), Some(false), "empty set grants no writes");
         assert_eq!(
             book("<D:privilege><D:read/></D:privilege>"),
             Some(false),
@@ -1047,10 +1058,11 @@ END:VCARD</C:address-data>
     /// A server that never answers the property leaves the answer unknown,
     /// and the account assumes writable rather than locking the user out.
     #[test]
-    fn an_unanswered_privilege_set_leaves_writability_unknown() {
+    fn addressbook_with_an_unanswered_privilege_set_leaves_writability_unknown() {
         let xml = r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
   <D:response><D:href>/contacts/personal/</D:href><D:propstat><D:prop>
     <D:resourcetype><D:collection/><C:addressbook/></D:resourcetype>
+    <D:acl><D:ace><D:grant><D:privilege><D:read/></D:privilege></D:grant></D:ace></D:acl>
   </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
 </D:multistatus>"#;
 

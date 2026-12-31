@@ -62,13 +62,17 @@ the whole path runs against a scripted transport.
 `address_books_list` is a depth-1 PROPFIND on the home, keeping
 `resourcetype` entries containing `addressbook`. The PROPFIND asks for
 `current-user-privilege-set`, and `can_create_contacts`, `can_update_contacts`
-and `can_delete_contacts` derive from it: an answered set naming no write
-privilege is read-only, and an unanswered one is assumed writable, so a
-consumer's capability gate does not pass a PUT the server will refuse. A home
-with no address book collections yields an empty list, never a placeholder: a
-home that is itself a book is already in the depth-1 answer, so empty means an
-empty backend, which a consumer can reap rather than chase a phantom whose
-writes 404.
+and `can_delete_contacts` derive from it. An empty set or a set without a
+write privilege means read-only. An unanswered property leaves the book
+writable by assumption. Privileges in other properties don't count.
+
+A home with no address books yields an empty list. The depth-1 answer
+includes the home itself, so a home that doubles as a book already appears
+in the list.
+
+Only the book selected at open gets `is_default`, even if a later listing
+changes order. If that book disappears, no other book gets the flag. Users
+expect a save without a book id to go to the displayed default.
 
 The default address book is `Option<String>`, `None` for an empty home, for
 the reasons [caldav/account.md](caldav/account.md#calendars) gives: a call

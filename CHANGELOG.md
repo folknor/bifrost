@@ -34,6 +34,10 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-carddav
 
+- The default address book flag follows the destination for new contacts
+  even when the server changes the listing order.
+- An empty privilege set marks an address book read-only. Privileges for
+  other users no longer affect the book's write flags.
 - Old vCards that name an encoding without `ENCODING=` (`PHOTO;BASE64:`,
   `NOTE;QUOTED-PRINTABLE:`) show their photo and text, and the encoding no
   longer appears as a label.

@@ -716,6 +716,7 @@ impl Account for CardDavAccount {
     fn address_books_list(&self) -> AccountFuture<Result<Vec<AddressBook>, AccountError>> {
         let client = Arc::clone(&self.client);
         let home = self.addressbook_home.clone();
+        let default = self.default_addressbook_url.clone();
         Box::pin(async move {
             let collections = client.list_addressbooks(&home).await?;
             let mut books = collections
@@ -737,8 +738,15 @@ impl Account for CardDavAccount {
             // home URL got a 404 or 405 it had done nothing to deserve.
             // `bifrost-caldav::calendars_list` removed the identical shape for
             // the identical reasons; the two must not drift apart again.
-            if let Some(first) = books.first_mut() {
-                first.is_default = true;
+            // A user saving without an explicit book expects the displayed
+            // default to receive the contact, even if the listing reordered
+            // or omitted the book selected at open.
+            if let Some(url) = default
+                && let Some(book) = books
+                    .iter_mut()
+                    .find(|book| same_collection_url(&book.native_id, &url))
+            {
+                book.is_default = true;
             }
             Ok(books)
         })
