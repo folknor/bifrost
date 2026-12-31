@@ -379,6 +379,23 @@ is `Unsupported` with `RequestShape` before any request. Draft create and
 update use the selected identity's address as From when the patch omits
 From; an explicit From or clear wins.
 
+Graph stores one body, so `insert_body` maps the two forms of a `DraftPatch`
+onto it:
+
+| `body_html`, `body_text` | `draft_update` | create and send |
+|---|---|---|
+| HTML supplied, with or without text | that HTML | that HTML |
+| only text supplied | that text | that text |
+| both cleared | empty body | empty body |
+| one cleared, the other `None` | `Unsupported(RequestShape)` before any request | empty body |
+| both `None` | body left as it is | empty body |
+
+An empty string counts as supplied. Clearing one form alone does not say what
+is left of the body. The caller may be sending back the `None` it read, or the
+user may have deleted the text. An Outlook user expects to find what they
+wrote, and expects deleted text to be gone, so the update is refused rather
+than saved on a guess. Reading the draft first would not tell the two apart.
+
 Reply threading uses the MAPI properties Exchange renders into the headers
 (`String 0x1042` `PidTagInReplyToId`, `String 0x1039`
 `PidTagInternetReferences`, per MS-OXCMAIL), on draft create, draft update and

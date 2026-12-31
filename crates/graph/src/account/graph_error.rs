@@ -1106,6 +1106,23 @@ pub(crate) fn remove_parts_refused(operation: AccountOperation) -> AccountError 
         .expect("valid account error classification")
 }
 
+/// A `draft_update` that clears one body form and leaves the other out. Graph
+/// stores one body, so the request does not say what is left of it. The text
+/// names every way out: advice only to clear both forms would empty a draft
+/// whose user never touched the body.
+#[must_use]
+pub(crate) fn lone_body_clear_refused(operation: AccountOperation) -> AccountError {
+    unsupported_account_error(operation)
+        .into_builder()
+        .unsupported_reason(bifrost_types::UnsupportedReason::RequestShape)
+        .text(bifrost_types::DiagnosticText::support_only(
+            "Graph stores one body: leave both body forms out to keep it, clear both to empty \
+             it, or supply the new one",
+        ))
+        .try_build()
+        .expect("valid account error classification")
+}
+
 /// Build an `AccountError` for ONE item a batch surface cannot address.
 ///
 /// The per-item twin of [`unsupported_account_error`], carrying the item's

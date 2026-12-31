@@ -325,7 +325,7 @@ pub(super) fn message_from_draft_patch(
     } else if include_empty {
         message.insert("subject".to_string(), Value::String(String::new()));
     }
-    insert_body(&mut message, patch, include_empty);
+    insert_body(&mut message, patch, include_empty, operation)?;
     if let Some(attachments) = &patch.attachments_inline {
         message.insert(
             "attachments".to_string(),
@@ -445,17 +445,38 @@ pub(super) fn insert_recipient_list(
     }
 }
 
-pub(super) fn insert_body(map: &mut Map<String, Value>, patch: &DraftPatch, include_empty: bool) {
-    // Graph has one body. A supplied form always wins over a cleared one: a
-    // send names both, so a plain text mail arrives here with its HTML cleared,
-    // and its recipient must not get an empty message.
+/// Write the one body Graph stores. `include_empty` is a create, which has no
+/// stored body to lose.
+///
+/// A supplied form always wins over a cleared one: a send names both, so a
+/// plain text mail arrives here with its HTML cleared, and its recipient must
+/// not get an empty message.
+///
+/// An update that clears one form and leaves the other out is refused. It says
+/// what is gone and not what remains, and Graph has no second form to keep. The
+/// caller may be sending back the `None` it read, or the user may have deleted
+/// the text. An Outlook user expects to find what they wrote, and expects
+/// deleted text to be gone, so neither guess may be reported as saved. Reading
+/// the draft first does not settle it: a read tells which form the server
+/// reports now, not what the user did.
+fn insert_body(
+    map: &mut Map<String, Value>,
+    patch: &DraftPatch,
+    include_empty: bool,
+    operation: AccountOperation,
+) -> Result<(), AccountError> {
     let body = match (&patch.body_html, &patch.body_text) {
         (Some(Some(html)), _) => Some(("HTML", html.clone())),
         (_, Some(Some(text))) => Some(("Text", text.clone())),
+        (Some(None), None) | (None, Some(None)) if !include_empty => {
+            return Err(crate::account::graph_error::lone_body_clear_refused(
+                operation,
+            ));
+        }
         (Some(None), _) => Some(("HTML", String::new())),
         (None, Some(None)) => Some(("Text", String::new())),
-        _ if include_empty => Some(("Text", String::new())),
-        _ => None,
+        (None, None) if include_empty => Some(("Text", String::new())),
+        (None, None) => None,
     };
     if let Some((content_type, content)) = body {
         map.insert(
@@ -463,6 +484,7 @@ pub(super) fn insert_body(map: &mut Map<String, Value>, patch: &DraftPatch, incl
             json!({ "contentType": content_type, "content": content }),
         );
     }
+    Ok(())
 }
 
 pub(super) fn graph_recipient(address: &Address) -> Value {

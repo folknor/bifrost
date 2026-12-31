@@ -46,6 +46,9 @@ What still compiles but works differently:
   instead of `draft_discard`.
 - **Graph schedules.** `reschedule_send` returns a new handle. Store it, since
   the old one stops working.
+- **Graph drafts.** `draft_update` refuses to clear one body form while the other
+  is `None`. Leave both `None` when the user did not touch the body, and clear
+  both when they emptied it.
 
 Contacts stored by 0.2.0 have to be read again before the user edits them. They
 have no entry ids, and sending them back can change more than the user did:
@@ -403,6 +406,10 @@ them again before editing the attendees, or those guests are removed.
 
 - A message or draft with only plain text is sent and saved with its text. A send
   went out empty, as did a draft update that set the text and cleared the HTML.
+- `draft_update` refuses with `Unsupported(RequestShape)` to clear one body form
+  while the other is `None`. It emptied a draft stored in the other form, such
+  as an HTML draft when the `None` it reads with as `body_text` was sent back as
+  a clear. Nothing of the update is saved.
 - `cancel_scheduled_send` puts the message back in Drafts and reports
   `Withdrawn` when Exchange deleted it well before it was due. Otherwise
   `CancelSendReceipt::WithdrawalUnconfirmed` says what became of the draft.

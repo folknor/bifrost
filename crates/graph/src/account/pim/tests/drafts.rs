@@ -98,26 +98,63 @@ fn an_explicitly_cleared_draft_field_still_emits_its_clear() {
 fn a_supplied_body_is_never_lost_to_a_cleared_one() {
     let set = |text: &str| Some(Some(text.to_string()));
     let clear = Some(None);
-    for (html, text, expected) in [
-        (set("<p>h</p>"), set("t"), Some(("HTML", "<p>h</p>"))),
-        (set("<p>h</p>"), clear.clone(), Some(("HTML", "<p>h</p>"))),
-        (set("<p>h</p>"), None, Some(("HTML", "<p>h</p>"))),
-        (clear.clone(), set("t"), Some(("Text", "t"))),
-        (None, set("t"), Some(("Text", "t"))),
-        (clear.clone(), clear.clone(), Some(("HTML", ""))),
-        (clear.clone(), None, Some(("HTML", ""))),
-        (None, clear.clone(), Some(("Text", ""))),
-        (None, None, None),
+    let body = |kind: &str, content: &str| json!({ "contentType": kind, "content": content });
+    // Each row: what an update writes (`Err` for a refusal), then what a
+    // create writes, which has no stored body to lose.
+    for (html, text, update, create) in [
+        (
+            set("<p>h</p>"),
+            set("t"),
+            Ok(Some(body("HTML", "<p>h</p>"))),
+            body("HTML", "<p>h</p>"),
+        ),
+        (
+            set("<p>h</p>"),
+            clear.clone(),
+            Ok(Some(body("HTML", "<p>h</p>"))),
+            body("HTML", "<p>h</p>"),
+        ),
+        (
+            set("<p>h</p>"),
+            None,
+            Ok(Some(body("HTML", "<p>h</p>"))),
+            body("HTML", "<p>h</p>"),
+        ),
+        (
+            clear.clone(),
+            set("t"),
+            Ok(Some(body("Text", "t"))),
+            body("Text", "t"),
+        ),
+        (
+            None,
+            set("t"),
+            Ok(Some(body("Text", "t"))),
+            body("Text", "t"),
+        ),
+        // An empty string is a new value, not a clear.
+        (None, set(""), Ok(Some(body("Text", ""))), body("Text", "")),
+        (
+            clear.clone(),
+            clear.clone(),
+            Ok(Some(body("HTML", ""))),
+            body("HTML", ""),
+        ),
+        (clear.clone(), None, Err(()), body("HTML", "")),
+        (None, clear.clone(), Err(()), body("Text", "")),
+        (None, None, Ok(None), body("Text", "")),
     ] {
         let patch = draft_patch(|patch| {
             patch.body_html = html.clone();
             patch.body_text = text.clone();
         });
-        let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)
-            .expect("patch builds");
-        let expected =
-            expected.map(|(kind, content)| json!({ "contentType": kind, "content": content }));
-        assert_eq!(message.get("body"), expected.as_ref(), "{html:?} {text:?}");
+        let written = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)
+            .map(|message| message.get("body").cloned())
+            .map_err(|_| ());
+        assert_eq!(written, update, "update {html:?} {text:?}");
+        let created = message_from_draft_patch(&patch, true, AccountOperation::DraftCreate)
+            .expect("a create takes any body");
+        assert_eq!(created["body"], create, "create {html:?} {text:?}");
     }
 
     // A send names both forms, so a plain text mail comes with its HTML unset.
@@ -128,6 +165,36 @@ fn a_supplied_body_is_never_lost_to_a_cleared_one() {
         message["body"],
         json!({ "contentType": "Text", "content": "See you at noon" })
     );
+}
+
+#[tokio::test]
+async fn clearing_one_body_form_alone_refuses_the_update_before_any_request() {
+    // The rest of the patch asks for a PATCH and a threading DELETE; neither
+    // may go out without the body edit.
+    for (html, text) in [(Some(None), None), (None, Some(None))] {
+        let client = GraphClient::new("token");
+        // Requests are only recorded once a script is set.
+        client.script_rest([]);
+        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+        let error = draft_update(
+            account,
+            bifrost_types::DraftHandle("draft".into()),
+            draft_patch(|patch| {
+                patch.subject = Some(Some("Updated".into()));
+                patch.in_reply_to = Some(None);
+                patch.body_html = html;
+                patch.body_text = text;
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.operation(), Some(AccountOperation::DraftUpdate));
+        assert_eq!(
+            error.unsupported_reason(),
+            Some(bifrost_types::UnsupportedReason::RequestShape)
+        );
+        assert!(client.take_rest_requests().is_empty());
+    }
 }
 
 #[tokio::test]

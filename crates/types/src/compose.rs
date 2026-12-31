@@ -725,8 +725,16 @@ pub fn validate_scheduled(
 ///   Clearing one form keeps what the other shows.
 /// - JMAP does the same for a body of one text, one HTML document or both, and
 ///   refuses to rebuild any other.
-/// - Graph stores one form. HTML wins over text, and a patch of either field
-///   replaces the stored body.
+/// - Graph stores one form. HTML wins over text, and a new value of either
+///   replaces the stored body, also when it is an empty string. Clearing one
+///   form while the other is `None` does not say what is left, so the whole
+///   update is refused with `Unsupported(RequestShape)` before anything is sent.
+///
+/// These edits mean the same on every provider that updates drafts: leave both
+/// fields `None` when the user did not touch the body, set both to `Some(None)`
+/// when the user emptied it, and supply one form and clear the other to replace
+/// it. Do not send a `None` you read back as `Some(None)`: on full hydration, a
+/// draft whose text exists only as HTML reads with `body_text: None`.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DraftPatch {
