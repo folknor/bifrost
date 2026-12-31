@@ -43,7 +43,7 @@
 //! be retired (`declined::Accepted::record`) or whose schedule was moved.
 //!
 //! A queued send can stand beside a draft whose retirement failed. So a
-//! staging Email a cancel may return to Drafts, a scheduled or a held one,
+//! staging Email, even for an immediate send that keeps its Sent copy,
 //! also names its draft ([`source_keyword`]), and the doors that return such a payload to Drafts,
 //! or remove a sent one, retire the draft first ([`settle_source`]). The
 //! linkage keyword cannot serve: it is one-way, and hashing the ids of the
@@ -163,8 +163,8 @@ use bifrost_types::{AccountError, AccountOperation, FolderRole, UnsupportedReaso
 /// hashed the draft's id alone ([`unbound_keyword`]).
 const STAGING_KEYWORD_PREFIX: &str = "$bifrost-sent-for-";
 
-/// The prefix of the keyword naming the draft the staging Email of a scheduled
-/// or held send replaced: the [`DraftCheck`], then the lowercase hex of
+/// The prefix of the keyword naming the draft the staging Email
+/// replaced: the [`DraftCheck`], then the lowercase hex of
 /// the draft's native id, which survives the case folding of keywords and can
 /// be decoded again.
 const SOURCE_KEYWORD_PREFIX: &str = "$bifrost-source-";
@@ -238,7 +238,7 @@ impl DraftCheck {
     }
 }
 
-/// The keyword naming the draft of a scheduled or held staging Email, or
+/// The keyword naming the draft of a staging Email, or
 /// `None` when the id does not fit in a keyword (over 111 octets).
 /// Without it no door could find a draft left beside its payload, so such a
 /// draft goes out itself and keeps its stored Date, as a DKIM-signed one does.
@@ -406,21 +406,21 @@ pub(super) struct HeldImport<'a> {
 /// ([`refused_for_keywords`]). The markers are never left out: an unread copy
 /// in Sent costs the user less than a message sent twice, or a draft lost to
 /// a copy that cannot say what it was made from.
-/// `source` is [`source_keyword`], for a scheduled or held send.
+/// `source` is [`source_keyword`].
 pub(super) fn import_keywords(
     draft: &Email,
     link: Keyword,
     check: &DraftCheck,
     inherit: bool,
     seen: bool,
-    source: Option<Keyword>,
+    source: Keyword,
     held: Option<HeldImport<'_>>,
 ) -> Vec<Keyword> {
     let mut keywords = vec![link, placeholder_keyword(check)];
     if seen {
         keywords.push(Keyword::parse("$seen").expect("valid standard keyword"));
     }
-    keywords.extend(source);
+    keywords.push(source);
     if let Some(held) = held {
         keywords.extend(super::held_send::hold_keywords(
             held.message_id,
@@ -530,10 +530,9 @@ fn decode_id(hex: &str) -> Option<EmailId> {
     String::from_utf8(bytes).ok().map(EmailId::new)
 }
 
-/// Whether `links` are those of a staging Email that names its draft. That of
-/// an immediate send which keeps a Sent copy does not: its move to Sent may
-/// still be running.
-pub(super) fn is_schedules(links: &[Keyword]) -> bool {
+/// A staging Email that names its draft can be restored even when
+/// the submission's move to Sent failed.
+pub(super) fn names_draft(links: &[Keyword]) -> bool {
     links
         .iter()
         .any(|link| link.as_str().starts_with(SOURCE_KEYWORD_PREFIX))

@@ -1101,7 +1101,7 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
     check_filed_cancel(report, "scheduled_send (cancel)", &seen);
 
     // Reschedule reads the submission it replaces, its Email, and the
-    // submission again, claims the (not held) Email, then cancels it. The
+    // submission again, checks for rivals, claims the Email, then cancels it. The
     // refused cancel re-reads the Email to release its claim; this scripted
     // Email shows no claim, so nothing more is written.
     let pending_row = json!({"list": [{"id": "sub-1", "identityId": "ident-1", "emailId": "m1",
@@ -1118,6 +1118,12 @@ async fn composition(account: &dyn bifrost_types::Account, wire: &Wire, report: 
             json!({"list": [email_row("m1")], "notFound": []}),
         ),
         ok("EmailSubmission/get", PRIMARY, pending_row),
+        ok(
+            "EmailSubmission/query",
+            PRIMARY,
+            json!({"queryState": "q0", "canCalculateChanges": false, "position": 0,
+                "ids": ["sub-1"], "total": 1}),
+        ),
         ok(
             "Email/set",
             PRIMARY,

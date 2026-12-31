@@ -83,7 +83,7 @@
 //! schedules other clients filed have none and their users expect the same.
 //! An Email outside Sent (another client's resend of a received message, a
 //! copy the user archived) keeps its placement, except a staging Email still
-//! in Drafts: bifrost made it for a schedule, and its move to Sent failed.
+//! in Drafts: bifrost made it for submission, and its move to Sent failed.
 //!
 //! Recovery is the sweep ([`sweep`]) of `Account::settle_sends` and of the
 //! scheduled-queue listing. A withdrawing
@@ -1128,7 +1128,7 @@ async fn finish_noting(
                     if mailboxes.contains(drafts)
                         && !seen.draft
                         && !seen.carries_hold
-                        && super::staged_send::is_schedules(&seen.links) =>
+                        && super::staged_send::names_draft(&seen.links) =>
                 {
                     Some((drafts.clone(), None))
                 }
@@ -1191,6 +1191,24 @@ async fn finish_noting(
     Unconfirmed
 }
 
+/// A bare import proves no submission. Its own request may yet destroy
+/// it after a refusal. A claim that replaced the verified digest proves
+/// acceptance because we installed it only after reading a pending row.
+async fn accepted_hold(owner: &SubmissionAccount, seen: &Scheduled) -> Result<bool, crate::Error> {
+    if !super::staged_send::names_draft(&seen.links) {
+        return Ok(false);
+    }
+    let claimed = matches!((&seen.standing, &seen.hold),
+        (Standing::Claimed(claim), Some(hold)) if claim.digest.as_ref() == Some(&hold.digest));
+    if claimed
+        || seen.carrier != Carrier::Unknown
+        || super::staged_send::filed_carrier(&seen.links) != Carrier::Unknown
+    {
+        return Ok(true);
+    }
+    super::held_send::named_by(owner, &seen.id, UndoStatus::Canceled).await
+}
+
 /// Give the user back a message whose send nobody can account for any more,
 /// after they accepted that it may have gone out or still may. An Outlook
 /// user needs to manage the message even when the provider purged the
@@ -1202,9 +1220,8 @@ async fn finish_noting(
 /// held without its claim, and every door refuses it, so it becomes an
 /// ordinary draft: claimed or not, with a hold that verifies or not. While a
 /// pending or final submission names it, it is that send's, and loses at most
-/// a claim. The draft a restamped Email replaced is left alone: nothing here
-/// proves that this Email was ever submitted, and an extra draft costs the
-/// user less than a lost one.
+/// a claim. As on a cancel, retire a proven source before returning a held
+/// message whose submission was accepted.
 pub(in crate::sync) async fn abandon(
     owner: Option<&SubmissionAccount>,
     mail: &MailAccount,
@@ -1255,6 +1272,37 @@ pub(in crate::sync) async fn abandon(
                             .remove(&FolderRole::Drafts)
                             .ok_or_else(|| super::containers::missing_role_mailbox(OP))?,
                     };
+                    // An Outlook user taking a message back expects no
+                    // automatic replay from another device. Keep the link
+                    // until the draft behind an accepted send is retired.
+                    if accepted_hold(owner, &seen).await.map_err(failed)? {
+                        let mut lost = Lost::default();
+                        let settled = settle_source(
+                            mail,
+                            &seen.links,
+                            id,
+                            Some(&drafts),
+                            &seen.state,
+                            &mut lost,
+                        )
+                        .await;
+                        match settled {
+                            Settled::Clear | Settled::Unproven => {}
+                            // Even a lost destroy answer can mean success.
+                            // Recheck the hold and any competing submission.
+                            Settled::Moved if attempts_left > 0 && !lost.throttled() => continue,
+                            Settled::Moved | Settled::Stays => {
+                                return Err(match lost.0 {
+                                    Some(error) => error
+                                        .into_builder()
+                                        .operation(OP)
+                                        .try_build()
+                                        .expect("source retirement error"),
+                                    None => super::staged_send::unsettled(OP),
+                                });
+                            }
+                        }
+                    }
                     seen.write(mail, |patch| {
                         seen.unschedule(patch);
                         if !seen.is_in(&drafts) {

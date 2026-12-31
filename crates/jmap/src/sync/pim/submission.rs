@@ -2028,7 +2028,6 @@ pub(crate) fn draft_send_at(
                     staged.id(),
                     staged.check.as_ref(),
                     live(staged).as_ref(),
-                    scheduled.is_some(),
                 )
                 .await);
             }
@@ -2101,11 +2100,13 @@ pub(crate) fn draft_send_at(
             // A payload that a cancel may return to Drafts must be able to
             // name the draft it replaces; a draft whose id does not fit in a
             // keyword goes out as stored.
-            let returnable = declined || scheduled.is_some();
+            // Even an immediate send can still be pending. An Outlook
+            // user cancelling it expects one editable draft back even
+            // when the move to Sent failed.
             let inherits = inherit
                 && crate::sync::mail_set::inherited_keywords(&draft)
                     .any(|keyword| !matches!(keyword.as_str(), DRAFT_KEYWORD | "$seen"));
-            if returnable && !super::staged_send::can_name(&draft_id) {
+            if !super::staged_send::can_name(&draft_id) {
                 staged = Some(None);
             }
             if let (Some(at), None) = (origination, &staged) {
@@ -2167,7 +2168,19 @@ pub(crate) fn draft_send_at(
                 let sent_mailbox = roles
                     .remove(&FolderRole::Sent)
                     .ok_or_else(|| missing_role_mailbox(AccountOperation::DraftSend))?;
-                on_success.submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
+                if restamped.is_some() {
+                    // Imported without $draft. A late implicit patch can
+                    // race a cancel and move the copy, but must never clear
+                    // the $draft the cancel put back on the only copy.
+                    if let Some(drafts) = &draft_mailbox
+                        && drafts != &sent_mailbox
+                    {
+                        on_success.mailbox_id(drafts, false);
+                    }
+                    on_success.mailbox_id(&sent_mailbox, true);
+                } else {
+                    on_success.submitted_to_sent(&sent_mailbox, draft_mailbox.as_ref());
+                }
             } else {
                 let drafts = draft_mailbox
                     .as_ref()
@@ -2217,9 +2230,8 @@ pub(crate) fn draft_send_at(
                         &check,
                         inherits,
                         mark_seen,
-                        returnable
-                            .then(|| super::staged_send::source_keyword(&check, &draft_id))
-                            .flatten(),
+                        super::staged_send::source_keyword(&check, &draft_id)
+                            .expect("restamping requires a representable draft id"),
                         hold,
                     ));
                     entry.received_at(jiff::Timestamp::now());
@@ -2665,14 +2677,14 @@ fn declined_schedule_receipt(
 }
 
 /// The record of the Email of a declined send the server accepted earlier and
-/// no longer lists. Nothing says any more whether it went out, so the Email
+/// cannot confirm now. Nothing says whether it went out, so the Email
 /// stays, for the user to take back or remove.
-fn unlisted_since(email: ObjectId) -> bifrost_types::StagingEmail {
+fn unconfirmed_since(email: ObjectId) -> bifrost_types::StagingEmail {
     leftover_in_drafts(
         Some(email),
         bifrost_types::StagingOutcome::NotAttempted,
-        "Message accepted for sending earlier. The server no longer says whether it went out, so its working copy stays in Drafts.",
-        "no submission of the staging Email is listed any more",
+        "Message accepted for sending earlier. Its current status is unknown, so its working copy stays in Drafts.",
+        "no readable submission of the staging Email",
     )
 }
 
@@ -2735,22 +2747,28 @@ async fn restamp_draft(
     }))
 }
 
-/// Whether `submission` is a schedule that still waits for its time, rather
-/// than a send that went out or is being handed off. `None` when that cannot
-/// be read.
+/// Only a correlated pending row for this Email can prove a future release.
+/// None means the row itself was unavailable, so leave a held copy alone.
 async fn waits_for_its_time(
     account: &SubmissionAccount,
     submission: &crate::email_submission::EmailSubmissionId,
+    staging: &EmailId,
 ) -> Option<bool> {
     let rows = account
         .call(crate::email_submission::EmailSubmissionGet::new().ids([submission.clone()]))
         .await
         .ok()?;
     match rows.answer(submission, |row| row.id() == Some(submission)) {
-        crate::core::answer::IdAnswer::Ok(row) => match row.undo_status()? {
-            UndoStatus::Pending => Some(row.send_at()? > jiff::Timestamp::now().as_second()),
-            _ => Some(false),
-        },
+        crate::core::answer::IdAnswer::Ok(row) if row.email_id() == Some(staging) => {
+            match row.undo_status()? {
+                UndoStatus::Pending => Some(
+                    row.send_at()
+                        .is_some_and(|at| at > jiff::Timestamp::now().as_second()),
+                ),
+                UndoStatus::Canceled | UndoStatus::Final => Some(false),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -2774,7 +2792,6 @@ async fn complete_staged_send(
     staging: &EmailId,
     check: Option<&super::staged_send::DraftCheck>,
     submission: Option<&crate::email_submission::EmailSubmissionId>,
-    scheduled: bool,
 ) -> bifrost_types::SendReceipt {
     use bifrost_types::{SentCopy, StagingAction, StagingEmail, StagingOutcome};
     let email = ObjectId(mail.public_id(staging.as_str()));
@@ -2799,18 +2816,16 @@ async fn complete_staged_send(
         Err(_) => None,
     };
     let declined = row.as_ref().is_some_and(super::held_send::carries_hold);
-    // Whatever this call asks, a payload without a Sent copy outlives its
-    // send until it is removed, so its submission says which it is.
-    let schedule = match submission {
-        // Its time has passed, or it was cancelled: there is no schedule left.
+    // An Outlook user expects to be able to stop the earlier schedule,
+    // even on a replay asking to send now. Only the original submission
+    // can prove a future release. If it disappeared or the read failed,
+    // acknowledge acceptance without promising a handle or retrying.
+    let waiting = match submission {
+        Some(id) => waits_for_its_time(submission_account, id, staging).await,
         None => None,
-        Some(submission) if declined => waits_for_its_time(submission_account, submission)
-            .await
-            .unwrap_or(scheduled)
-            .then_some(submission),
-        submission => submission.filter(|_| scheduled),
     };
-    let scheduled = schedule.is_some();
+    let scheduled = waiting == Some(true);
+    let schedule = submission.filter(|_| scheduled);
     // An unread role listing is not an account without a Drafts role: the
     // cleanup it would steer is reported as not run.
     let (roles, source_draft) = match roles {
@@ -2840,8 +2855,8 @@ async fn complete_staged_send(
     if declined {
         let done = match drafts {
             _ if scheduled => receipt(id, SentCopy::NotRequested, None),
-            Some(_) if source_retired && submission.is_none() => {
-                receipt(id, SentCopy::NotRequested, Some(unlisted_since(email)))
+            Some(_) if source_retired && waiting.is_none() => {
+                receipt(id, SentCopy::NotRequested, Some(unconfirmed_since(email)))
             }
             Some(drafts) if source_retired => declined_receipt(
                 super::declined::Accepted {
@@ -3904,6 +3919,30 @@ async fn reschedule_preflight(
         .await
         .map_err(read_error(Some(submission_scope.clone())))?
         .ok_or_else(|| reschedule_not_found(submission_scope.clone()))?;
+    // A resend can share its Email with an earlier final submission.
+    // The replacement check would refuse it. An Outlook user expects a
+    // failed time change to leave the original queued. Require the target
+    // alone, under the submission state read BEFORE this query, so a new
+    // rival also invalidates the guarded cancel.
+    let found = super::draft_update::live_submissions(submission_account, &email_id, 2)
+        .await
+        .map_err(read_error(None))?;
+    if found.ids().iter().any(|id| id != submission_id) {
+        return Err(crate::sync::error::reschedule_intent_conflict(
+            submission_scope.clone(),
+            false,
+        ));
+    }
+    if state.as_str().is_empty()
+        || found.position() != 0
+        || found.limit() == Some(0)
+        || found.ids().len() != 1
+        || found.total() != Some(1)
+    {
+        return Err(read_error(None)(crate::Error::MissingResponseField(
+            "a complete EmailSubmission/query listing the pending submission alone",
+        )));
+    }
     Ok(ReschedulePreflight {
         state,
         email,

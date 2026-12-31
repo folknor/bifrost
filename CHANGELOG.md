@@ -12,6 +12,8 @@ runtime. Internal work stays in the git history.
 - A huge timeout, such as `Duration::MAX`, no longer panics in the IMAP, SMTP,
   ManageSieve and HTTP clients or in the sync engine. A timeout over 30 years
   counts as 30 years.
+- An absurdly long `Retry-After`, or a hold until a date far in the future, no
+  longer panics.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
@@ -176,6 +178,15 @@ runtime. Internal work stays in the git history.
   a sent message copied from another account or server is linked to the same
   draft id. For a message bifrost 0.2 sent that cannot be told from such a copy,
   `draft_send` and `draft_update` refuse with `Unsupported`.
+- Taking back a JMAP message with `abandon_scheduled_send_claim` also removes
+  the draft it was sent from, when the server had accepted the send. A repeated
+  `draft_send` from another device could send that draft.
+- Repeating a JMAP `draft_send` reports what the first send was. It could report
+  a scheduled message as sent, or the reverse.
+- `reschedule_send` leaves a JMAP schedule as it was when another send of the
+  same message stands in the way. It could cancel the schedule.
+- Cancelling an immediate JMAP send whose move to Sent failed returns an editable
+  draft. The message was stuck in Drafts.
 
 ### bifrost-graph and bifrost-types
 
@@ -236,6 +247,16 @@ runtime. Internal work stays in the git history.
   `ConcurrencyConflict`. Without CONDSTORE the change goes out as an add and a
   remove, so two clients replacing flags at once can leave a mixture. A message
   the read finds gone reports `Skipped`.
+- Moving, copying or deleting a message that a JMAP account on the same mailbox
+  holds for a scheduled send, or is changing the schedule of, is refused with
+  `Unsupported`. A deleted one still went out. Cancel the send over JMAP
+  instead.
+- When a folder cannot be opened and a bulk change stops, the messages it had
+  not reached are reported as `StoppedBeforeDispatch`. They got no answer.
+- When a server refuses a guarded flag change for some messages only, the ones
+  it changed are reported as changed. They were reported as failed.
+- A flag patch that adds and removes the same flag under two names, such as
+  `$seen` and `\Seen`, is refused.
 
 ### bifrost-google, bifrost-jmap and bifrost-types
 
@@ -249,6 +270,22 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-types and every contact provider
 
+- `ContactOrganization::name` is now `company`, with the departments in `units`.
+  A semicolon is plain text in both. Google and Graph store one department and
+  refuse more before sending anything, naming `ContactSlot::Department`.
+- `ContactCard::notes` and `ContactCreate::notes` hold a `ContactNote`: use
+  `ContactNote::new(text)` for a new one. `ContactPatch::notes` takes a
+  `ContactNoteEdit`: `Set(note)` with the id you read, or `Clear(id)`. Clearing
+  twice no longer removes another note on CardDAV or JMAP. Lock the field when
+  `id.is_read_only()`.
+- Google and Graph have one note per contact, and its id names the place, not
+  the text. Send `expected_version` to notice that someone else changed it.
+- Graph organizations have an `id` now. Keep it on the row you send back, so a
+  department someone else added meanwhile stays.
+- Read CardDAV contacts again before editing them, also after moving one. Their
+  entry ids have changed and now include the address book.
+- A corrected CardDAV note carries an `X-BIFROST-EDIT` parameter, by which a
+  repeated update knows its own work.
 - `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
   gain `id`. To edit a contact, keep the `id` of each row you read, and use
   `None` for a row you add. A row without one is a new entry, so a cached
@@ -306,6 +343,8 @@ runtime. Internal work stays in the git history.
   storage by the part limit and borrows identity-encoded bodies.
 - Correct padding no longer reports malformed base64. A missing multipart
   close reports `UnclosedMultipart`. `Truncated` means the input byte limit.
+- A quoted-printable message no longer loses the space before a wrapped line,
+  which joined two words.
 
 ## 0.2.0
 

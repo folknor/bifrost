@@ -361,29 +361,6 @@ was not created to `CreateEvidence::Unknown`, while the other send doors treat
 a refused create beside an accepted submission as a contradiction
 (`submitted_email_id`). It takes a server that contradicts itself.
 
-## BUG-1219 - `HoldDeadline::new` panics on a wall time far in the future
-
-**Reported by:** the huge consumer timeout work (spar lateral). Read from code.
-
-`HoldDeadline::new` (`crates/net-core/src/hold.rs`) adds
-`at.duration_since(wall_now)` to an instant unchecked. It is public, and Google
-and Graph call it for `RetryHint::At`. An HTTP date ends at year 9999, which
-fits, so no server header is known to reach it. Saturate, as
-`saturating_instant_add` in `crates/types/src/error/recovery.rs` does; the
-30-year `time_limit` would end a server's hold early.
-
-## BUG-1221 - An absurd `Retry-After` can put a hold at the very end of the clock
-
-**Reported by:** the huge consumer timeout work (scout lateral). Read from code;
-the path to the timer was not traced end to end.
-
-`parse_retry_after_hint` (`crates/net-core/src/retry_after.rs`) maps a delta
-past `u64` to `Duration::MAX`, and `RetryHint::until_from` saturates it to the
-furthest instant the clock can name. Tokio rounds a deadline up to a whole
-millisecond and panics if only that overflows, and `bifrost-sync` sleeps on
-instants derived from throttle holds (`sleep_until`). It takes a broken or
-hostile server.
-
 ## BUG-1224 - A vCard 2.1 line folded at a space reads with the space lost
 
 **Reported by:** the vCard 2.1 writer work (lateral). Read from code, with the
@@ -717,100 +694,6 @@ through `get` and writes to the requested URL under that tag. A redirected PUT
 follows too, so harm takes a server that redirects the GET of an item and not
 its PUT; none is known.
 
-## BUG-1276 - A JMAP reschedule can cancel a resend it then refuses to replace
-
-**Reported by:** the JMAP filed and held sends work (spar finding). Read from
-code.
-
-`reschedule_send` (`crates/jmap/src/sync/pim/submission.rs`) looks for another
-pending or final submission of the same Email only after its cancel. When
-another client schedules an already sent Email to go out again, the final
-submission of the first send is there from the start. The reschedule then
-cancels the resend and refuses the replacement as a rival. `finish` leaves the
-message in Sent, no longer scheduled, and the error reads as if another send
-carries it. Checking before the cancel would keep the schedule; not counting a
-final submission older than it would let it move. It takes a client that resends
-a sent Email on a schedule, which bifrost does not do, and a server that keeps
-final submissions.
-
-## BUG-1278 - A repeated JMAP `draft_send` can report a scheduled message as sent, or the reverse
-
-**Reported by:** the JMAP filed and held sends work (spar finding). Read from
-code.
-
-`complete_staged_send` (`crates/jmap/src/sync/pim/submission.rs`) finishes an
-earlier send of the draft. It asks the submission whether it still waits for
-its time only when the payload declined its Sent copy. Otherwise it answers scheduled or sent by the
-arguments of the new call, although its doc says that is never done. Sending a
-draft at once while its earlier schedule is pending gives a message receipt for
-something still queued, and the reverse gives a schedule handle for a message
-already sent. Nothing goes out twice. It takes a restamped send whose draft was
-not removed, and a second call in the other mode.
-
-## BUG-1280 - IMAP moves, copies and deletes ignore the markers of a JMAP schedule
-
-**Reported by:** the IMAP marker work (scout and lateral). Read from code.
-
-The JMAP doors refuse to move or destroy a held or claimed Email, and IMAP
-`draft_discard` refuses it too. IMAP `bulk_move`, `bulk_destroy`,
-`add_to_container`, `remove_from_container`, `move_thread` and `delete_thread`
-(`crates/imap/src/account/mutate.rs`, `mail_actions.rs`) check no `$bifrost-`
-marker:
-
-- **Delete.** The message leaves the folder and still goes out, since deleting
-  it does not cancel its submission. A later cancel has nothing to give back.
-- **Move.** A held message taken out of Drafts no longer verifies, because its
-  digest names that mailbox. A cancel then leaves it held, no sweep visits it,
-  and the JMAP doors refuse it.
-- **Copy.** `UID COPY` keeps the flags, so the copy has a hold or sent marker
-  that is about the other message. Draft doors refuse it for good, and no flag
-  write can clear the marker. The comment at `created_digest`
-  (`crates/jmap/src/sync/pim/held_send.rs`) asks to be revisited if a client
-  copies such keywords.
-
-It takes one mailbox open as a JMAP and an IMAP account and a scheduled send.
-
-## BUG-1281 - A refused folder open leaves later targets of an IMAP bulk call unanswered
-
-**Reported by:** the IMAP marker work (spar finding). Read from code.
-
-`flush_mutation_groups` (`crates/imap/src/account/mutate.rs`) takes the whole
-window. When a personal folder cannot be opened for an authentication or
-authorization error, it answers that folder's targets, sends `Terminated` and
-returns. Targets of the later folders, and of later retained generations of the
-same folder, get no outcome, and neither does a guarded repeat of a message that
-triggered the flush in `produce_mutations`. The `bulk_set_flags` contract
-promises every pulled item one. `bifrost-sync` counts them as unanswered and
-reads them back, so the user sees unconfirmed changes that were never sent. They
-are known to be unsent and could be answered so. It takes a bulk write over
-several folders of which the server refuses to open one.
-
-## BUG-1282 - An IMAP STORE answered NO with MODIFIED is read as if nothing was written
-
-**Reported by:** the IMAP marker work (spar finding). Read from code and RFC
-7162.
-
-`mutation_verdict` (`crates/imap/src/account/mutate.rs`) fails every UID outside
-the MODIFIED set of a tagged NO, and its comment says the whole STORE was
-rejected. RFC 7162 section 3.1.3 has an example where the server changed some
-messages, refused one and ended with NO because others no longer exist. The
-changed ones are then reported failed. A two-sided patch never sends their
-remove half and records no partial commit, and a delete leaves them marked
-`\Deleted`. It takes a CONDSTORE server that answers a guarded `UID STORE` this
-way when a UID was expunged; most ignore such a UID.
-
-## BUG-1283 - An IMAP flag patch can add and remove the same flag
-
-**Reported by:** the IMAP marker work (spar finding). Read from code.
-
-`FlagOp::validate` (`crates/types/src/mutation.rs`) compares names as given,
-before IMAP turns `$seen`, `$answered` and `$flagged` into `\Seen`, `\Answered`
-and `\Flagged`. A patch that adds `$seen` and removes `\Seen` passes, goes out
-as `+FLAGS (\Seen)` then `-FLAGS (\Seen)`, and reports success with the message
-unread. `imap_flag_target` already calls such a patch undecidable. `admit`
-(`crates/imap/src/account/mutate/flag_plan.rs`) could refuse it. It takes a
-caller that mixes both spellings in one patch.
-
 ## BUG-1284 - The IMAP flag judge cannot confirm two replacements the write performs
 
 **Reported by:** the IMAP marker work (lateral). Read from code.
@@ -869,61 +752,6 @@ builder (`crates/graph/src/account/contacts.rs`) send the spaces as given, and
 the reader shows them back; the EWS public folder reader filters them. What
 Exchange makes of such a name was not checked. It takes a form that sends one.
 
-## BUG-1290 - Cancelling an immediate JMAP send whose Sent move failed leaves the message uneditable
-
-**Reported by:** the JMAP held and declined sends work (lateral). Read from code.
-
-A restamped `draft_send` puts its staging Email in Drafts without `$draft` and
-retires the draft. If the move to Sent then fails and the user cancels while the
-submission is pending, `finish` (`crates/jmap/src/sync/pim/schedule_claim.rs`)
-returns an Email still in Drafts only when it names its source draft
-(`is_schedules` in `staged_send.rs`). The Email of an immediate send that keeps
-its Sent copy names none (`returnable` in `draft_send_at`). The cancel answers
-`NotAttempted`, and the only copy of the message stays in Drafts, where the
-draft doors refuse it for want of `$draft`. No sweep or claim release helps,
-since it has neither hold nor claim. The content is still readable, and a flag
-write that adds `$draft` makes it a draft again.
-
-`a_cancel_returns_a_payload_that_never_reached_sent` pins the `NotAttempted`.
-One of its reasons, that the send may still remove the copy, is gone now that a
-declined send is held. The other, a move to Sent that still runs, remains. It
-takes a refused Sent move and a cancel while the server still has the message
-queued.
-
-## BUG-1291 - The implicit move to Sent can undo a cancel that came first
-
-**Reported by:** the JMAP held and declined sends work (spar finding). Read from
-RFC 8621 section 7.5, not seen.
-
-The server runs `onSuccessUpdateEmail` as a separate, unguarded `Email/set`
-after the submission. If another client lists, cancels and gets the message back
-in Drafts between the two, the move then takes off `$draft` and files the
-message in Sent. It was never sent and looks sent, and the cancel had reported
-`Restored`. The send door reads the implicit answer but not whether its
-submission was cancelled meanwhile. It takes a server that lets another client's
-requests in between the two steps, and a whole cancel within that moment.
-
-## BUG-1296 - Abandoning a held JMAP message lets a queued replay send its draft
-
-**Reported by:** the work on JMAP sends the server no longer lists (spar
-finding). Read from code.
-
-`abandon` (`crates/jmap/src/sync/pim/schedule_claim.rs`) turns a held staging
-Email no live submission names into an ordinary draft. It strips every keyword
-that ties it to the draft it was sent in place of, and leaves that draft. If the
-send's answer was lost on one device and the user takes the message back on
-another before the first device's outbox replays, the replay finds no staging
-Email and sends the draft. The user was warned that sending the message again
-may deliver it twice, but this send is automatic, and it also goes out when the
-user took the message back in order not to send it, or to change it first.
-
-It takes a lost answer, a send without a Sent copy, a submission that is
-canceled or no longer listed, and a second device used before the first one is
-back. The draft is left because "nothing proves that this Email was submitted"
-(`reference/jmap/send.md`, "Abandoning a claim"). The accepted marker does prove
-that now, so where it is present and `source_of` proves the draft, the door could
-retire the draft first, as a cancel does.
-
 ## BUG-1297 - A claimed bifrost 0.2 staging Email copied to another account blocks the draft with the same id
 
 **Reported by:** the work on what a JMAP staging Email identifies (scout
@@ -941,3 +769,76 @@ makes for its other cases without a check would close it.
 It takes a schedule of bifrost 0.2 whose cancel or reschedule was interrupted, a
 copy or a move of that Email to another account or server with its keywords, and
 a draft there with the id of the old one.
+
+## BUG-1291 - The implicit move to Sent can undo a cancel that came first
+
+**Reported by:** the JMAP held and declined sends work (spar finding). Read from
+RFC 8621 section 7.5, not seen.
+
+The server runs `onSuccessUpdateEmail` as a separate, unguarded `Email/set`
+after the submission. If another client lists, cancels and gets the message back
+in Drafts between the two, the move then files the message in Sent. It was never
+sent, and the cancel had reported `Restored`. A restamped copy keeps `$draft`
+and stays editable, but the user no longer finds it in Drafts. A message sent as
+stored loses `$draft` too and looks sent. The send door reads the implicit
+answer but not whether its submission was cancelled meanwhile. It takes a server
+that lets another client's requests in between the two steps, and a whole cancel
+within that moment.
+
+## BUG-1296 - Abandoning a held JMAP message whose send left no trace lets a queued replay send its draft
+
+**Reported by:** the work on JMAP sends the server no longer lists (spar
+finding). Narrowed by the fix that retires the draft of an accepted send.
+
+`abandon` (`crates/jmap/src/sync/pim/schedule_claim.rs`) retires the draft
+behind a held message when the accepted marker, a carrier, a claim or a listed
+cancellation proves that the server accepted the send. With none of them, an
+import that was never submitted cannot be told from an accepted send, so the
+draft stays, and the outbox of a device that lost the answer can still send it.
+It takes a lost answer, a server that has dropped the submission, and a second
+device used before the first one is back.
+
+## BUG-1298 - An IMAP flag write can mark a scheduled message as deleted
+
+**Reported by:** the IMAP marker work (lateral). Read from code.
+
+The flag doors (`admit` in `crates/imap/src/account/mutate/flag_plan.rs`, and
+`set_keyword`) let a caller add `\Deleted` to a message that a JMAP account
+holds for a scheduled send, where a delete of it is refused. A later EXPUNGE by
+any client removes the message, and it still goes out.
+
+## BUG-1299 - A wait of over 30 years ends early where the timer takes a duration
+
+**Reported by:** the clock overflow work (lateral). Read from code.
+
+Tokio's `sleep` stops at 30 years, while `sleep_until` does not. The status retry
+of `bifrost-net` with an unbounded deadline and a huge `max_absorbed_wait`, and
+the lifecycle and push retry sleeps of `bifrost-sync`, pass a duration. Paths
+that check a retained hold again after waking are safe. It takes a server that
+asks for such a wait.
+
+## BUG-1300 - An SMTP test no longer reaches the end of the clock
+
+**Reported by:** the clock overflow work (lateral).
+
+`a_send_ceiling_at_the_end_of_the_clock_still_arms_a_timer`
+(`crates/smtp/src/transport/smtp/client/async_net.rs`) gets its last instant from
+`RetryHint::until_from`, which now stops well before it. Build the instant in the
+test, as `clock_edge` in `crates/net-core/src/time_limit.rs` does.
+
+## BUG-1301 - Two edge cases of quoted-printable decoding
+
+**Reported by:** the soft line break work (lateral). Read from code.
+
+`decode_quoted_printable` (`crates/mime/src/transfer.rs`) reads a `=` followed by
+spaces and a line break as a malformed escape, where a transport added the
+spaces to a soft break. It also keeps literal spaces at the very end of the
+body, which RFC 2045 section 6.7 rule 3 has a reader delete.
+
+## BUG-1302 - Contact entry ids differ between 32-bit and 64-bit clients
+
+**Reported by:** the contact shape work (lateral). Read from code.
+
+The id hash in `crates/types/src/contact/entries.rs` takes lengths as
+`usize::to_le_bytes`. An id stored by a 64-bit client names nothing on a 32-bit
+one, so rows sent back with it count as new entries.

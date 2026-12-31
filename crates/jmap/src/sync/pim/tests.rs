@@ -3313,6 +3313,10 @@ struct SendTransport {
     stagings: Vec<String>,
     /// Whether a submission names those staging Emails.
     staging_sent: bool,
+    staged_send_at: Option<&'static str>,
+    /// Live ids and total before a guarded reschedule cancel. After it
+    /// the usual query scripts describe any newly arrived rival.
+    before_cancel: (Vec<&'static str>, usize),
     /// Another submission moves the EmailSubmission state after this client's
     /// first write to it.
     submitted_since: bool,
@@ -3441,6 +3445,8 @@ impl SendTransport {
             import_keyword_limit: None,
             stagings: Vec::new(),
             staging_sent: false,
+            staged_send_at: None,
+            before_cancel: (vec!["old-submission"], 1),
             submitted_since: false,
             repaired_blob: None,
             messages: HashMap::new(),
@@ -3628,6 +3634,23 @@ impl crate::test_wire::ServerDouble for SendTransport {
             let method = call[0].as_str().expect("method name");
             let args = &call[1];
             let call_id = call[2].as_str().expect("call id").to_string();
+            if method == "EmailSubmission/query"
+                && args["limit"] == 2
+                && args["filter"]["conditions"][1]["operator"] == "OR"
+                && self
+                    .calls("EmailSubmission/get")
+                    .last()
+                    .is_some_and(|get| get["ids"][0] == "old-submission")
+            {
+                assert_eq!(args["filter"]["conditions"][0]["emailIds"][0], "email-old");
+                assert_eq!(args["calculateTotal"], true);
+                responses.push(serde_json::json!([method, {
+                    "accountId": args["accountId"], "queryState": "before-cancel",
+                    "canCalculateChanges": false, "position": 0,
+                    "ids": self.before_cancel.0, "total": self.before_cancel.1,
+                }, call_id]));
+                continue;
+            }
             if method == "EmailSubmission/query"
                 && self
                     .queries_lost
@@ -4062,6 +4085,7 @@ impl crate::test_wire::ServerDouble for SendTransport {
                         "id": args["ids"][0],
                         "emailId": *self.asked_email.lock().unwrap(),
                         "undoStatus": self.accepted_status,
+                        "sendAt": self.staged_send_at,
                     });
                     serde_json::json!({
                         "accountId": account_id,
@@ -6249,6 +6273,78 @@ async fn a_scheduled_declined_restamped_draft_holds_its_staging_email() {
     );
 }
 
+/// The original row decides even when the repeated call asks for the
+/// opposite mode. Losing that row never creates a new schedule.
+#[tokio::test]
+async fn a_filed_replay_reports_only_the_original_future_schedule() {
+    use bifrost_types::{ScheduledSendHandle, SubmissionRef};
+    let future = Some("2100-01-01T00:00:00Z");
+    for (status, at, scheduled) in [
+        ("pending", future, true),
+        ("pending", Some("2001-01-01T00:00:00Z"), false),
+        ("pending", None, false),
+        ("final", future, false),
+        ("canceled", future, false),
+        ("unstored", future, false),
+    ] {
+        let mut transport = unlisted_staging(
+            links_for("email-old"),
+            serde_json::json!({"sent": true}),
+            None,
+        );
+        transport.staging_sent = true;
+        transport.accepted_status = status;
+        transport.staged_send_at = at;
+        let receipt = draft_send_declined(&transport, !scheduled, None)
+            .await
+            .unwrap();
+        let expected = if scheduled {
+            SubmissionRef::Scheduled(ScheduledSendHandle(pq("staged-submission")))
+        } else {
+            SubmissionRef::Message(ObjectId(pq("email-staged")))
+        };
+        assert_eq!(receipt.id, expected, "{status} {at:?}");
+        assert!(matches!(
+            receipt.sent_copy,
+            bifrost_types::SentCopy::Filed { .. }
+        ));
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+        assert!(transport.writes_to("email-staged").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_held_replay_without_a_submission_row_never_invents_a_handle() {
+    let mut transport = unlisted_staging(
+        [
+            links_for("email-old"),
+            hold_marks("email-staged", &super::held_send::Carrier::Unknown),
+        ]
+        .concat(),
+        serde_json::json!({"drafts": true}),
+        None,
+    );
+    // The query lists the submission, but the server purges it before
+    // the get. The replay requests a future send, so falling back to
+    // its arguments would give the user a handle for the vanished row.
+    transport.staging_sent = true;
+    transport.accepted_status = "unstored";
+    let receipt = draft_send_declined(&transport, true, None).await.unwrap();
+    assert!(
+        transport
+            .calls("EmailSubmission/get")
+            .iter()
+            .any(|get| get["ids"] == serde_json::json!(["staged-submission"]))
+    );
+    assert_eq!(receipt.id, message_ref("email-staged"));
+    assert_eq!(
+        leftover(receipt.staging.as_ref()),
+        Some((pq("email-staged"), StagingOutcome::NotAttempted))
+    );
+    assert!(transport.writes_to("email-staged").is_empty());
+    assert!(transport.calls("EmailSubmission/set").is_empty());
+}
+
 /// A replayed declined send completes by what the staging Email records,
 /// whatever this call asks: nothing is sent, the draft goes, then the copy
 /// once the send is final. A copy without the record is never removed.
@@ -6844,14 +6940,60 @@ async fn a_sent_payload_of_an_unproven_draft_is_kept_as_evidence() {
     assert!(transport.calls("Email/set").is_empty());
 }
 
+/// Feed the actual immediate import, without its failed Sent patch, to
+/// a second device cancelling while the submission is still pending.
+#[tokio::test]
+async fn cancelling_an_immediate_restamp_returns_the_unfiled_copy() {
+    let mut sender = declining_transport();
+    sender.implicit_answer = "refused";
+    draft_send_at(
+        crate::sync::registry::Slot::from_test(send_account(sender.clone()), send_state_map())
+            .view::<crate::core::capability::Submission>()
+            .unwrap(),
+        bifrost_types::DraftHandle(pq("source-draft")),
+        None,
+        None,
+        Some(pressed_send()),
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sender.writes_to("source-draft"), ["destroy"]);
+    let submit = sender.calls("EmailSubmission/set").remove(0);
+    let patch = &submit["onSuccessUpdateEmail"]["#submit0"];
+    assert_eq!(patch["mailboxIds/sent"], true);
+    assert!(patch.get("keywords/$draft").is_none());
+
+    let mut transport = filed_transport();
+    transport.strict_state = Some(Arc::default());
+    transport
+        .placements
+        .insert("email-old", serde_json::json!({"drafts": true}));
+    transport
+        .keyword_rows
+        .insert("email-old", staged_keywords(&sender).remove(0));
+    transport
+        .destroyed
+        .lock()
+        .unwrap()
+        .push("source-draft".into());
+    assert_eq!(
+        cancel_held_against(&transport).await.unwrap().unwrap(),
+        bifrost_types::DraftRestoration::Restored
+    );
+    let restored = transport.writes_to("email-old").pop().unwrap();
+    assert_eq!(restored["keywords/$draft"], true);
+    assert!(transport.writes_to("source-draft").is_empty());
+}
+
 /// A payload whose move to Sent failed waits in Drafts without `$draft`. It
 /// is the only copy left once its draft is retired, so a cancel returns it
-/// too. Another client's Email there is none of bifrost's, and the working
-/// copy of an immediate send may still be about to be removed by that send.
+/// too. Neither a legacy link alone nor another client's Email there
+/// names a source that a cancel can retire.
 #[tokio::test]
 async fn a_cancel_returns_a_payload_that_never_reached_sent() {
-    let immediate = vec![source_links().remove(0), placeholder()];
-    for links in [source_links(), immediate, Vec::new()] {
+    let unnamed = vec![source_links().remove(0), placeholder()];
+    for links in [source_links(), unnamed, Vec::new()] {
         let ours = links == source_links();
         let expected = if ours {
             bifrost_types::DraftRestoration::Restored
@@ -8641,6 +8783,7 @@ async fn a_restamped_draft_keeps_the_users_keywords() {
         [serde_json::json!({
             "$seen": true, "$flagged": true, "$important": true, "project-x": true,
             (link_to("email-old")): true, (placeholder()): true,
+            (links_for("email-old")[1].as_str()): true,
         })]
     );
 }
@@ -8651,22 +8794,22 @@ async fn a_restamped_draft_keeps_the_users_keywords() {
 /// the keywords did not cause is reported as itself.
 #[tokio::test]
 async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
-    let mandatory = serde_json::json!({(link_to("email-old")): true, (placeholder()): true});
+    let mandatory = keyword_row([links_for("email-old"), vec![placeholder()]].concat());
     for (refusal, limit, mismatches, sent) in [
+        (serde_json::json!({"type": "tooManyKeywords"}), 4, 0, true),
         (serde_json::json!({"type": "tooManyKeywords"}), 3, 0, true),
-        (serde_json::json!({"type": "tooManyKeywords"}), 2, 0, true),
-        (serde_json::json!({"type": "tooManyKeywords"}), 2, 2, true),
+        (serde_json::json!({"type": "tooManyKeywords"}), 3, 2, true),
         (
             serde_json::json!({"type": "invalidProperties", "properties": ["keywords/$flagged"]}),
-            2,
+            3,
             0,
             true,
         ),
         // The mandatory set is refused too, and that refusal is told.
-        (serde_json::json!({"type": "tooManyKeywords"}), 1, 0, false),
+        (serde_json::json!({"type": "tooManyKeywords"}), 2, 0, false),
         (
             serde_json::json!({"type": "invalidProperties"}),
-            2,
+            3,
             0,
             false,
         ),
@@ -8674,11 +8817,11 @@ async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
             serde_json::json!({
                 "type": "invalidProperties", "properties": ["keywords", "mailboxIds"]
             }),
-            2,
+            3,
             0,
             false,
         ),
-        (serde_json::json!({"type": "overQuota"}), 2, 0, false),
+        (serde_json::json!({"type": "overQuota"}), 3, 0, false),
     ] {
         let mut transport = SendTransport::new(false, false, false, false);
         transport.draft_keywords = Some(serde_json::json!({"$draft": true, "$flagged": true}));
@@ -8690,9 +8833,9 @@ async fn an_import_refused_for_its_keywords_is_sent_without_the_users() {
         let mut full = unflagged.clone();
         full["$flagged"] = serde_json::json!(true);
         let mut expected = vec![full; mismatches + 1];
-        if sent || limit == 1 {
+        if sent || limit == 2 {
             expected.push(unflagged);
-            if limit < 3 {
+            if limit < 4 {
                 expected.push(mandatory.clone());
             }
         }
@@ -9647,10 +9790,11 @@ async fn reschedule_cancels_before_creating_and_preserves_the_email() {
     assert!(sets[1].get("update").is_none());
 }
 
-const RESCHEDULE_SEQUENCE: [&str; 11] = [
+const RESCHEDULE_SEQUENCE: [&str; 12] = [
     "EmailSubmission/get",
     "Email/get",
     "EmailSubmission/get",
+    "EmailSubmission/query",
     "Email/set",
     "EmailSubmission/set",
     "EmailSubmission/query",
@@ -11110,9 +11254,80 @@ async fn the_sweep_returns_a_hold_whose_own_carrier_was_canceled() {
     }
 }
 
+/// A lost send answer left the original draft live beside the hold.
+#[tokio::test]
+async fn taking_back_an_accepted_hold_retires_the_replay_target_first() {
+    for (lost, canceled) in [(false, false), (true, false), (false, true)] {
+        let [(_, mut transport), _] = payloads_beside_their_draft();
+        if canceled {
+            transport.held_statuses.push("canceled");
+        } else {
+            transport.held_links.push(accepted_marker(None));
+        }
+        transport
+            .destroys_lost
+            .store(usize::from(lost), std::sync::atomic::Ordering::Relaxed);
+        let mail = send_account(transport.clone());
+        let owner = mail.view::<crate::core::capability::Submission>().unwrap();
+        assert_eq!(
+            super::schedule_claim::abandon(Some(&owner), &mail, &EmailId::new("email-old"))
+                .await
+                .unwrap(),
+            bifrost_types::AbandonedClaim::ReturnedToDrafts
+        );
+        assert_one_draft(&transport, "abandoned");
+        assert_eq!(
+            transport.calls("EmailSubmission/query").len(),
+            if canceled { 4 } else { 2 }
+        );
+        assert!(
+            draft_send(
+                crate::sync::registry::Slot::from_test(
+                    send_account(transport.clone()),
+                    send_state_map()
+                )
+                .view::<crate::core::capability::Submission>()
+                .unwrap(),
+                bifrost_types::DraftHandle(pq("source-draft")),
+                None,
+                None,
+                3600,
+            )
+            .await
+            .is_err()
+        );
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn taking_back_a_hold_keeps_the_link_on_refusal_or_a_new_submission() {
+    for rival in [false, true] {
+        let [(_, mut transport), _] = payloads_beside_their_draft();
+        transport.held_links.push(accepted_marker(None));
+        if rival {
+            transport.cleanup_rival = true;
+        } else {
+            transport.write_refused = vec!["source-draft"];
+        }
+        let mail = send_account(transport.clone());
+        let owner = mail.view::<crate::core::capability::Submission>().unwrap();
+        let result =
+            super::schedule_claim::abandon(Some(&owner), &mail, &EmailId::new("email-old")).await;
+        if rival {
+            assert_eq!(result.unwrap(), bifrost_types::AbandonedClaim::Nothing);
+        } else {
+            result.expect_err("the replay target could not be retired");
+        }
+        assert_eq!(transport.writes_to("source-draft"), ["destroy"]);
+        assert!(transport.writes_to("email-old").is_empty());
+    }
+}
+
 /// The user can take back a held message whose send nobody can account for,
 /// whatever its markers. While a submission still names it, it is that
-/// send's, and loses at most the claim. The draft it replaced is not touched.
+/// send's, and loses at most the claim. A bare import and a standalone
+/// marker without the hold digest give no authority over another draft.
 #[tokio::test]
 async fn abandoning_a_held_message_makes_it_a_draft_again() {
     use bifrost_types::AbandonedClaim;
@@ -11345,6 +11560,26 @@ fn assert_rival_refusal(error: &AccountError) {
     assert_eq!(record.steps()[0].effect(), Some(StepEffect::Cancelled));
 }
 
+/// An older final submission can share the Email of a pending resend.
+/// A shortened page must not hide it either.
+#[tokio::test]
+async fn rescheduling_a_resend_leaves_the_original_pending() {
+    for ids in [
+        vec!["old-submission", "earlier-final"],
+        vec!["old-submission"],
+    ] {
+        let mut transport = filed_transport();
+        transport.before_cancel = (ids, 2);
+        transport.submission_query_ids = vec!["earlier-final"];
+        let error = reschedule_against(&transport)
+            .await
+            .expect_err("ambiguous resend");
+        assert!(error.partial_commit().is_none());
+        assert!(transport.calls("Email/set").is_empty());
+        assert!(transport.calls("EmailSubmission/set").is_empty());
+    }
+}
+
 /// A send of the same Email that lands once the old submission is canceled
 /// (a `draft_send` whose `$draft` survived) holds the message: the
 /// replacement would send it a second time, so it is not created.
@@ -11375,7 +11610,8 @@ async fn a_rival_send_racing_the_replacement_create_is_found_on_the_retry() {
     let sets = transport.calls("EmailSubmission/set");
     assert_eq!(sets.len(), 2, "cancel, mismatched create");
     // The one after both attempts' own decides that the Email stays.
-    assert_eq!(transport.calls("EmailSubmission/query").len(), 3);
+    // Also check for rivals before the cancel.
+    assert_eq!(transport.calls("EmailSubmission/query").len(), 4);
 }
 
 /// A guarded create answered `stateMismatch` while `createdIds` lists the

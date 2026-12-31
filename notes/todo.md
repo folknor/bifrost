@@ -320,17 +320,6 @@ Not defects.
   already tells a kept start from a moved one (`keeps_start`), and each
   provider would need the same test.
 
-- **Give the shared organization a company and a list of units.**
-  `ContactOrganization.name` joins the components of a vCard ORG with `;`, so an
-  edit cannot tell the company from a department, nor a literal semicolon from a
-  separator, and `rename` (`crates/carddav/src/vcard/jobs.rs`) has to guess which
-  component a changed text belongs to. JMAP has units and Google a department of
-  their own.
-- **Give the shared note an id, as list rows have.** `notes` is one text, so a
-  form cannot tell which note it shows. CardDAV and JMAP edit only that one: a
-  clear sent twice without `expected_version` removes the next note too, and one
-  another client added in between is removed instead of the one the user saw. A
-  vCard note marked `DERIVED` refuses a clear with no sign of that on the read.
 - **Use the shared answer for an unwritten version on CardDAV.**
   `verify_unwritten_version` exists in `bifrost-dav-core`
   (`crates/dav-core/src/error.rs`), which CalDAV calls, and again as a private

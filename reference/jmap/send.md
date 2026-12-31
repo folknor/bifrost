@@ -39,7 +39,10 @@ The `onSuccessUpdateEmail` payload (`EmailPatch::submitted_to_sent`) is built
 from dotted paths, as in RFC 8621 section 7.5's example:
 `mailboxIds/{draftsId}: null`, `mailboxIds/{sentId}: true`,
 `keywords/$draft: null`. Assigning `mailboxIds` whole would drop unrelated
-memberships the message holds. With no resolvable Drafts mailbox the drafts
+memberships the message holds. A restamped import already lacks `$draft`,
+so its Sent move omits the keyword change. If the server runs the patch
+after a cancel, it can still move the copy to Sent, but the copy remains
+editable. With no resolvable Drafts mailbox the drafts
 path is omitted, and the message gains Sent and keeps what it had. Repeated
 on-success Email patch builders for one submission keep earlier entries, for
 creation-id and existing-id references alike.
@@ -472,18 +475,27 @@ more without the draft's keywords, and the receipt does not mention the loss.
 A second such refusal drops `$seen` as well, never a marker of the send: an
 unread copy in Sent costs the user less than a message sent twice.
 
-The staging Email of a scheduled or a declined send also
-[names the draft](#the-draft-behind-a-payload). A DKIM-signed draft, a call
-with no instant, or such a send whose draft id does not fit in that keyword
-(over 111 octets) submits the stored Email as it stands. There is no claim on
-the draft; every door reads the linked staging Emails instead. `draft_send`
-reads them first, and a pending or final submission naming one completes that
-earlier send (retiring the draft, never submitting again), so a lost answer
-finishes on the outbox's next replay. What that send asked for comes from the
-staging Email's own keywords, never from the repeated call's arguments: only a
-hold removes the copy, and a declined send is reported as
-scheduled while it is pending with its `sendAt` ahead. `draft_update` refuses a draft whose staging Email was sent, and
-`draft_discard` removes it as a leftover.
+Every staging Email [names its draft](#the-draft-behind-a-payload). Even an
+immediate send can wait in the queue. An Outlook user who cancels it expects
+one editable draft back even if the Sent move failed. An import needs at
+least three keywords for a filed copy and five for a held one. A DKIM-signed
+draft, a call with no instant, or a draft whose id does not fit in the source
+keyword (over 111 octets) submits the stored Email as it stands.
+
+There is no claim on the draft. Every door reads the linked staging Emails
+instead. A pending or final submission naming one lets `draft_send` complete
+the earlier send, retiring the draft without submitting again. This lets the
+outbox finish a send after losing its answer. Only a hold permits removal of
+the copy. `draft_update` refuses a draft whose staging Email was sent, and
+`draft_discard` removes the draft as a leftover.
+
+An Outlook user expects to be able to stop a future send even when the replay
+asks to send now. For held and filed copies alike, the receipt gives a
+schedule handle only when the listed submission reads back for this Email as
+`pending` with a future `sendAt`. A missing or unreadable answer leaves a
+receipt of acceptance without a schedule handle. A held copy then stays
+in Drafts. The repeated call's arguments decide neither the schedule nor
+the Sent copy.
 
 A staging Email is submitted only by the request that imported it. A repaired import (RFC 8621
 section 4.8) is what goes out. An Outlook user expects a queued message to
@@ -841,6 +853,13 @@ idempotent.
   loses a second to the network expects the message to go out, not to find it
   silently unscheduled.
 
+An Outlook user expects a failed time change to leave the original queued.
+Before claiming the Email, the preflight reads the state for the guarded
+cancel, then queries the Email's pending and final submissions. The first
+page and total must show the target alone. Another submission, even an earlier
+final send of the same Email, means `Request(PreconditionFailed)` with no
+cancel. The replacement would refuse it as a rival.
+
 The Email is [claimed](#claims-on-a-schedules-email) before the cancel, and a
 server that refuses the claim leaves the schedule as it was. The cancel has
 `ifInState` set to the state of the last submission read, so of two concurrent
@@ -1026,8 +1045,9 @@ recovery finish a withdrawal the same way, each step under a fresh read:
    provenance: a client resubmitting an old Sent message whose first
    submission was purged gets it back as a draft, and schedules other clients
    filed have no provenance. A staging Email released this way loses its tie to
-   the draft behind it, which may be sent again. A schedule's staging Email still in Drafts, whose
-   move to Sent failed, is bifrost's own and goes on to the next step.
+   the draft behind it, which may be sent again. A staging Email still in
+   Drafts that names its source goes on to the next step, including one from
+   an immediate send whose move to Sent failed.
 4. The draft [behind a restamped payload](#the-draft-behind-a-payload) is
    retired.
 5. One write puts `$draft` on, moves a filed Email from Sent to Drafts by
@@ -1048,7 +1068,7 @@ or removes the payload retires it first, on proof that the payload was
 submitted, under the Email state that proof was read at. An import whose
 submission never landed says nothing about its draft and never touches it.
 
-The payload of a schedule names its draft in
+A restamped payload names its draft in
 `$bifrost-source-<draft check>-<hex of the draft id>`, with the check of
 [Proof of an earlier send](#proof-of-an-earlier-send).
 The name counts only when it is the single one, does not name the payload
@@ -1110,10 +1130,21 @@ reschedule, and releasing a withdrawal gives up the outstanding draft
 restoration. A held one would be refused by every door without its claim too,
 hence the draft. `ReturnedToDrafts` reports that write and nothing more: a
 replacement still in flight can land after it, and the draft doors then refuse
-the Email until that send is cancelled. The
-[draft behind a payload](#the-draft-behind-a-payload) is left alone, because
-nothing proves that this Email was submitted. An extra draft costs the user
-less than a lost one.
+the Email until that send is cancelled.
+
+An Outlook user taking a held message back expects another device's outbox
+to respect that decision. Before removing the link, the client retires the
+[draft behind a payload](#the-draft-behind-a-payload) under the exact Email
+state of the hold. An accepted marker, a carrier, a claim with the verified
+hold digest or a listed cancellation proves submission. The client reads
+the hold and checks for other submissions again after retiring the draft,
+including after a lost write answer. If retirement fails, the call fails
+and leaves the link intact.
+
+The client leaves the original draft alone if it cannot verify the source
+or prove submission. The request that imported the staging Email may still
+remove that Email after a refusal. If the server lost all evidence of acceptance, the
+[replay limits](#proof-of-an-earlier-send) apply.
 
 ## Pending or final
 
