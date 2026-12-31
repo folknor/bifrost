@@ -4,7 +4,7 @@
 //! An edit touches that line alone, as on JMAP: a user who corrects or clears
 //! the note on the screen did not ask to lose one never shown.
 
-use bifrost_types::{ContactEntryId, ContactNoteEdit};
+use bifrost_types::ContactNoteEdit;
 use std::collections::HashSet;
 
 use super::entries::{Head, LineIds, ListEdit, is_derived, rewrite_text};
@@ -12,18 +12,6 @@ use super::{
     LineGroup, LineWriter, VCardVersion, VCardWriteError, insertion_point, lf_line_breaks,
     line_group_prefix, property_is, read_line,
 };
-
-// A changed vCard line gets a different id. Where another client has added a
-// note since, only our own correction marker and the requested text together
-// identify a retry. A hidden note with equal text must never stand in for the
-// user's missing note.
-const EDIT: &str = "X-BIFROST-EDIT";
-
-fn marker(id: &ContactEntryId, text: &str) -> String {
-    ContactEntryId::new(&[id.as_str(), text])
-        .as_str()
-        .to_owned()
-}
 
 const FIELD: &str = "notes";
 
@@ -48,13 +36,20 @@ pub(super) fn edit_note(
     }
     let mut ids = LineIds::new(owner);
     let mut shown = None;
-    let token = edit.id().map(|id| marker(id, &new));
-    let mut already_written = false;
-    // Whether the note the contact shows, its last one, has the text already.
-    // The user asked for no more, whichever line holds it: a server can spell
-    // the line otherwise in a listing, and saving an unedited form has to
-    // change nothing. A note that isn't shown does not count.
+    // A corrected line gets a new id, so a save made twice finds its own work
+    // by the text: the note the contact shows, its last one, has it already
+    // and the user asked for no more. A server can also spell the line
+    // otherwise in a listing, and saving an unedited form has to change
+    // nothing.
+    //
+    // A note that isn't shown does not count, since it can be another one. So
+    // the repeat conflicts when somebody added a later note in between. A
+    // parameter on our line would tell the two apart, but it would stay in the
+    // user's card, where every other client sees it. An Outlook user expects
+    // no private bookkeeping there, and that the contact changed is true.
     let mut displays_new = false;
+    // Whether a note after the one named has the text.
+    let mut new_follows = false;
     let mut matched_line: Option<&str> = None;
     // Mint in read order, including duplicate lines. A clear of the last
     // duplicate must not select the preceding one on a retry.
@@ -70,26 +65,25 @@ pub(super) fn edit_note(
             continue;
         }
         let id = ids.mint(&group.logical, &line);
-        displays_new = lf_line_breaks(&text) == new;
+        let is_new = lf_line_breaks(&text) == new;
+        displays_new = is_new;
         if edit.id().is_none_or(|target| target == &id) {
             matched_line = Some(group.logical.as_ref());
             shown = Some((index, group, line, text));
-            already_written = false;
-        } else if matched_line == Some(group.logical.as_ref()) && lf_line_breaks(&text) != new {
+            new_follows = false;
+        } else if matched_line == Some(group.logical.as_ref()) && !is_new {
             // The read always picked the last copy. A new identical line
             // would inherit this id on a retry if we removed its predecessor.
             return Err(NOTE_GONE);
         } else {
-            already_written |= token.as_deref().is_some_and(|token| {
-                line.param(EDIT).any(|value| value == token) && lf_line_breaks(&text) == new
-            });
+            new_follows |= is_new;
         }
     }
     if let Some((_, _, _, text)) = &shown {
         if lf_line_breaks(text) == new {
             return Ok(None);
         }
-    } else if new.is_empty() || already_written || displays_new {
+    } else if new.is_empty() || displays_new {
         return Ok(None);
     } else if edit.id().is_some() {
         // Never put a correction on a different note after a concurrent edit.
@@ -98,14 +92,19 @@ pub(super) fn edit_note(
 
     let mut replaced = HashSet::new();
     let mut lines = LineWriter::new(version);
-    let parameter = token.map(|token| format!("{EDIT}={token}"));
     match shown {
         None => lines.text(FIELD_NAME, FIELD, &[&new])?,
         Some((index, _, line, _)) if is_derived(&line) => {
             // The line has to stay. A new note is shown in its place only
             // when it can go after it, which a cut-off line prevents.
-            if already_written || displays_new {
+            if displays_new {
                 return Ok(None);
+            }
+            // This id still names its line after the note was added, so the
+            // equal one can be our own from an earlier save. A second copy is
+            // worse than having the user look at the contact again.
+            if new_follows {
+                return Err(NOTE_GONE);
             }
             if new.is_empty() || index >= insertion_point(groups) {
                 return Err(VCardWriteError {
@@ -113,9 +112,7 @@ pub(super) fn edit_note(
                     reason: "are a derived property, which cannot be changed",
                 });
             }
-            let name =
-                parameter.map_or_else(|| FIELD_NAME.to_owned(), |p| format!("{FIELD_NAME};{p}"));
-            lines.text(&name, FIELD, &[&new])?;
+            lines.text(FIELD_NAME, FIELD, &[&new])?;
         }
         Some((index, group, line, text)) => {
             replaced.insert(index);
@@ -124,14 +121,7 @@ pub(super) fn edit_note(
                     || FIELD_NAME.to_string(),
                     |prefix| format!("{prefix}.{FIELD_NAME}"),
                 );
-                let mut params = line
-                    .raw_params(&group.logical)
-                    .filter(|(name, _)| *name != EDIT)
-                    .collect::<Vec<_>>();
-                if let Some(parameter) = &parameter {
-                    params.push((EDIT, parameter.as_str()));
-                }
-                let head = Head::new(name, params);
+                let head = Head::new(name, line.raw_params(&group.logical).collect());
                 rewrite_text(FIELD, (&text, &new), &line, &head, &mut lines)?;
             }
         }
@@ -170,15 +160,6 @@ mod tests {
             ..ContactPatch::default()
         };
         Ok(vcard_from_patch(&current, &source, &patch)?.map(|written| {
-            let mut written = written.replace("\r\n ", "");
-            if let (Some(id), Some(text)) =
-                (current.notes.as_ref().and_then(|n| n.id.as_ref()), new)
-                && !text.is_empty()
-            {
-                let param = format!(";{}={}", super::EDIT, super::marker(id, text));
-                assert!(written.contains(&param));
-                written = written.replacen(&param, "", 1);
-            }
             written
                 .replace("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\n", "")
                 .replace("END:VCARD\r\n", "")
@@ -236,10 +217,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             corrected,
-            format!(
-                "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nNOTE:x\r\nNOTE:y\r\nNOTE;X-BIFROST-EDIT={}:changed\r\nEND:VCARD\r\n",
-                super::marker(change.notes.as_ref().unwrap().id().unwrap(), "changed")
-            )
+            "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nNOTE:x\r\nNOTE:y\r\nNOTE:changed\r\nEND:VCARD\r\n"
         );
         assert_eq!(
             vcard_from_patch(&read(&corrected), &corrected, &change),
@@ -291,16 +269,23 @@ mod tests {
             vcard_from_patch(&read("/a/1", &gone), &gone, &change),
             Ok(None)
         );
-        // So does a retry of our correction where the server drops the marker.
-        let stripped = source.replace("NOTE:old\r\n", "NOTE:new\r\n");
+        let corrected = vcard_from_patch(&read("/a/1", source), source, &change)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            vcard_from_patch(&read("/a/1", &stripped), &stripped, &change),
+            vcard_from_patch(&read("/a/1", &corrected), &corrected, &change),
             Ok(None)
+        );
+        // Somebody added a note between the save and its repeat.
+        let later = corrected.replace("END:", "NOTE:later\r\nEND:");
+        assert_eq!(
+            vcard_from_patch(&read("/a/1", &later), &later, &change),
+            Err(super::NOTE_GONE)
         );
     }
 
     #[test]
-    fn a_later_unrelated_note_does_not_swallow_a_derived_correction() {
+    fn a_repeated_correction_of_a_derived_note_adds_no_second_copy() {
         let read = |body: &str| contact_from_vcard("/ab/1".into(), None, None, body).unwrap();
         let source =
             "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nNOTE;DERIVED=true:one\r\nEND:VCARD\r\n";
@@ -310,13 +295,19 @@ mod tests {
             notes: Some(ContactNoteEdit::Set(note)),
             ..Default::default()
         };
-        let concurrent = source.replace("END:", "NOTE:two\r\nNOTE:three\r\nEND:");
-        let after = vcard_from_patch(&read(&concurrent), &concurrent, &change)
+        // A note somebody else added does not stand in the way.
+        let other = source.replace("END:", "NOTE:three\r\nEND:");
+        let after = vcard_from_patch(&read(&other), &other, &change)
             .unwrap()
             .unwrap();
         assert_eq!(read(&after).notes.unwrap().text, "two");
-        assert!(after.contains("NOTE:two\r\nNOTE:three\r\n"));
         assert_eq!(vcard_from_patch(&read(&after), &after, &change), Ok(None));
+        // One added after ours hides it.
+        let later = after.replace("END:", "NOTE:four\r\nEND:");
+        assert_eq!(
+            vcard_from_patch(&read(&later), &later, &change),
+            Err(super::NOTE_GONE)
+        );
     }
 
     #[test]

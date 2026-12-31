@@ -386,8 +386,6 @@ the company.
   Graph organization changed back under its old id counts as unchanged.
 - Read a CardDAV contact again after moving it. Its entry ids change with the
   address book.
-- A corrected CardDAV note carries an `X-BIFROST-EDIT` parameter in the stored
-  vCard. It lets a repeated update see that the note is already corrected.
 - `ContactEmail`, `ContactPhone`, `ContactAddress` and `ContactOrganization`
   gain `id`. To edit a contact, keep the `id` of each row you read, and use
   `None` for a row you add. A row without one is a new entry, so a cached

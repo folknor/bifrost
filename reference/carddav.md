@@ -469,15 +469,20 @@ client.
   only that line, even if another now follows it. A correction keeps the
   group and applicable parameters. When the target is missing, a correction
   writes nothing if the contact already shows the requested text, since the
-  user asked for no more. It conflicts otherwise, also when a note that isn't
-  shown has that text. The exception is a note which carries the correction's
-  `X-BIFROST-EDIT` parameter, a fingerprint of the old id and new text. It
-  identifies the retry after another client added a later note. If the server
-  strips the parameter, that retry conflicts. A new identical copy of the original
-  makes the target ambiguous, so a change conflicts. Line breaks compare as LF.
+  user asked for no more. That is how a repeated save finds its own work. It
+  conflicts otherwise, also when a note that isn't shown has that text. So a
+  repeat conflicts when another client added a later note in between. Nothing
+  in the card marks the correction, because an Outlook user expects no private
+  bookkeeping in a contact that other clients read. A new identical copy of the
+  original makes the target ambiguous, so a change conflicts. Line breaks
+  compare as LF.
   Empty text clears a named note. A `DERIVED` note has a read-only id.
   Clearing it fails. A change adds a separate note after it, unless a
-  cut-off line prevents that, in which case the write fails.
+  cut-off line prevents that, in which case the write fails. Its id still
+  resolves afterwards, so a repeat looks at the notes after it. If the last one
+  has the text it writes nothing, and if an earlier one has it the repeat
+  conflicts rather than add a second copy. If another client rewrote or removed
+  the added note, the repeat adds it again.
 - **N**: the create path writes the whole display name as the family part
   (N is mandatory in 3.0). A display name can be a company, a department or a
   person in any name order, so it is never split into guessed parts.
