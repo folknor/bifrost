@@ -73,9 +73,12 @@ acquisitions, and a later attach explicitly creates fresh pools. A tombstone
 prevents a stray acquire after detach from lazily recreating the account's
 semaphores. `ConcurrencyBudget::validate` requires `per_account >= 2`
 and a mutation share that leaves at least one real sync permit.
+The gate rounds the mutation share up. Each pool (global, sync and mutation)
+must fit Tokio's `Semaphore::MAX_PERMITS` after the split.
 The engine builder returns `Error::InvalidConfig` if validation fails.
 Direct construction through `BudgetGate::new` bypasses validation. The gate
-floors the global semaphore at one permit so `global: 0` cannot block all work.
+caps each pool at Tokio's limit and floors the global pool at one permit
+so `global: 0` cannot block all work.
 
 `Scheduler::pull` stays synchronous and non-blocking, returning
 `Option<WorkItem>`, so a consumer can ask whether work is available without

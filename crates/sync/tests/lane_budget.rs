@@ -135,3 +135,70 @@ fn validate_rejects_every_zero_field() {
         );
     }
 }
+
+#[test]
+fn engine_capacity_rejects_invalid_delivery_queues_before_attach() {
+    use bifrost_sync::{EngineConfig, InMemoryCheckpointStore, SyncEngine};
+    use std::sync::Arc;
+
+    for capacity in [0, tokio::sync::Semaphore::MAX_PERMITS + 1] {
+        let mut config = EngineConfig::default();
+        config.multiplexer.changes_capacity = capacity;
+        let result = SyncEngine::builder(Arc::new(InMemoryCheckpointStore::new()))
+            .config(config)
+            .build();
+        assert!(matches!(result, Err(Error::InvalidConfig(_))));
+    }
+}
+
+#[test]
+fn engine_capacity_checks_each_semaphore_after_splitting() {
+    let limit = tokio::sync::Semaphore::MAX_PERMITS;
+    let budget = ConcurrencyBudget {
+        global: limit,
+        per_account: limit * 2,
+        mutation_share_num: 2,
+        mutation_share_den: 4,
+    };
+    assert_eq!(budget.mutation_permits(), limit);
+    budget.validate().unwrap();
+    for oversized in [
+        ConcurrencyBudget {
+            global: limit + 1,
+            ..budget
+        },
+        ConcurrencyBudget {
+            mutation_share_num: 1,
+            ..budget
+        },
+        ConcurrencyBudget {
+            mutation_share_num: 3,
+            ..budget
+        },
+    ] {
+        assert!(matches!(oversized.validate(), Err(Error::InvalidConfig(_))));
+    }
+}
+
+#[test]
+fn engine_capacity_rounds_large_mutation_ratios_exactly() {
+    let budget = ConcurrencyBudget {
+        per_account: tokio::sync::Semaphore::MAX_PERMITS,
+        mutation_share_num: u32::MAX,
+        mutation_share_den: u32::MAX,
+        ..Default::default()
+    };
+    assert_eq!(budget.mutation_permits(), budget.per_account);
+    assert!(matches!(budget.validate(), Err(Error::InvalidConfig(_))));
+}
+
+#[test]
+fn engine_capacity_direct_gate_caps_oversized_pools() {
+    let gate = bifrost_sync::BudgetGate::new(ConcurrencyBudget {
+        global: usize::MAX,
+        per_account: usize::MAX,
+        mutation_share_num: 1,
+        mutation_share_den: 2,
+    });
+    gate.register(AccountId("oversized".into()));
+}

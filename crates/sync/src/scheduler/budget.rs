@@ -52,7 +52,7 @@ impl Default for ConcurrencyBudget {
 
 impl ConcurrencyBudget {
     /// The engine builder returns `Error::InvalidConfig` if a field is zero
-    /// or the split leaves either sync or mutation work without a permit.
+    /// or any global, sync or mutation pool falls outside Tokio's permit range.
     pub fn validate(&self) -> Result<(), Error> {
         if self.per_account < 2 {
             return Err(Error::InvalidConfig(
@@ -74,9 +74,18 @@ impl ConcurrencyBudget {
                 "ConcurrencyBudget: mutation_share_den must be > 0",
             ));
         }
-        if self.mutation_permits() >= self.per_account {
+        let mutation = self.mutation_permits();
+        if mutation >= self.per_account {
             return Err(Error::InvalidConfig(
                 "ConcurrencyBudget: mutation share must leave at least one sync permit",
+            ));
+        }
+        if self.global > Semaphore::MAX_PERMITS
+            || mutation > Semaphore::MAX_PERMITS
+            || self.per_account - mutation > Semaphore::MAX_PERMITS
+        {
+            return Err(Error::InvalidConfig(
+                "ConcurrencyBudget: a permit pool exceeds Semaphore::MAX_PERMITS",
             ));
         }
         Ok(())
@@ -93,11 +102,14 @@ impl ConcurrencyBudget {
         if self.per_account == 0 {
             return 0;
         }
-        let den = self.mutation_share_den.max(1) as usize;
-        let num = (self.mutation_share_num as usize).min(den);
-        // Round up: (a * num + den - 1) / den.
-        let raw = self.per_account.saturating_mul(num).saturating_add(den - 1) / den;
-        raw.max(1).min(self.per_account)
+        let den = u128::from(self.mutation_share_den.max(1));
+        let num = u128::from(self.mutation_share_num).min(den);
+        // Saturating the product can turn a 100% share into a valid split.
+        // A usize times a u32 fits in u128, and num <= den bounds the result.
+        let raw = (self.per_account as u128 * num).div_ceil(den);
+        usize::try_from(raw)
+            .expect("share fits in per_account")
+            .max(1)
     }
 
     /// Number of permits left in the sync (non-mutation) sub-pool.
@@ -143,8 +155,12 @@ enum AccountPoolsEntry {
 impl AccountPools {
     fn new(budget: ConcurrencyBudget) -> Arc<Self> {
         Arc::new(Self {
-            sync: Arc::new(Semaphore::new(budget.sync_permits())),
-            mutation: Arc::new(Semaphore::new(budget.mutation_permits())),
+            sync: Arc::new(Semaphore::new(
+                budget.sync_permits().min(Semaphore::MAX_PERMITS),
+            )),
+            mutation: Arc::new(Semaphore::new(
+                budget.mutation_permits().min(Semaphore::MAX_PERMITS),
+            )),
             retired: CancellationToken::new(),
         })
     }
@@ -166,7 +182,9 @@ impl BudgetGate {
                 // builder's `ConcurrencyBudget::validate` call. Preserve the
                 // constructor invariant here so a direct `global: 0` cannot
                 // create a gate that blocks every acquisition forever.
-                global: Arc::new(Semaphore::new(budget.global.max(1))),
+                global: Arc::new(Semaphore::new(
+                    budget.global.clamp(1, Semaphore::MAX_PERMITS),
+                )),
                 accounts: Mutex::new(HashMap::new()),
             }),
         }

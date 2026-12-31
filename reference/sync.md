@@ -165,8 +165,11 @@ The builder methods:
 - `with_bandwidth_meter(Arc<bifrost_net_core::BandwidthMeter>)`: accepts
   `net.meter()` to share the HTTP counters with the engine and the IMAP
   factory. Without a meter, `Control::bandwidth_observed` returns `None`.
-- `build()`: validates the budget, constructs the scheduler with the
-  configured lane capacity, and returns `SyncEngine`.
+- `build()` validates the budget and requires `changes_capacity` in
+  `1..=tokio::sync::Semaphore::MAX_PERMITS`. Invalid settings return
+  `Error::InvalidConfig` before any account opens. On success the builder
+  constructs the scheduler with the configured lane capacity and returns
+  `SyncEngine`.
 
 ## Counter ownership
 

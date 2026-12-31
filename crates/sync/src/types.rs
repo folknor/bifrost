@@ -112,6 +112,7 @@ pub struct MultiplexerConfig {
     /// occupy one numbered slot. Producers wait for all eligible numbered
     /// readers to dequeue or leave. Advisory events have a separate bounded
     /// allowance, and observer overflow is reported locally.
+    /// The engine builder accepts 1 through [`tokio::sync::Semaphore::MAX_PERMITS`].
     pub changes_capacity: usize,
 }
 

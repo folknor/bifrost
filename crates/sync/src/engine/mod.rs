@@ -287,6 +287,15 @@ impl SyncEngineBuilder {
 
     pub fn build(self) -> Result<SyncEngine, Error> {
         self.config.budget.validate()?;
+        // Attach creates both the observer ring and numbered semaphores
+        // after opening the account. Reject invalid capacities before I/O.
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS)
+            .contains(&self.config.multiplexer.changes_capacity)
+        {
+            return Err(Error::InvalidConfig(
+                "MultiplexerConfig: changes_capacity must be in 1..=Semaphore::MAX_PERMITS",
+            ));
+        }
         let budget_gate = BudgetGate::new(self.config.budget);
         let scheduler = Scheduler::with_lane_capacity(
             self.config.scheduler,

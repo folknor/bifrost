@@ -213,6 +213,10 @@ runtime. Internal work stays in the git history.
 
 ### bifrost-sync, bifrost-net and bifrost-types
 
+- `SyncEngineBuilder::build` returns `Error::InvalidConfig` for a zero
+  change queue or a queue or permit pool above Tokio's semaphore limit.
+  Large mutation shares now round up correctly even when multiplying the
+  numerator by the account budget would overflow.
 - `SyncEngine::clock_health` says whether JMAP, Google, Graph, CalDAV and
   CardDAV servers agree with this computer's clock. The change stream warns
   once when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.
