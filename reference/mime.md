@@ -73,14 +73,16 @@ their raw bytes where the encoding allows.
 `select_body` and `select_body_with` choose the last supported plain text
 and HTML representations in a `multipart/alternative`. A branch that supplies
 neither leaves only its files: parts with an `attachment` disposition, and
-named parts with no disposition and no Content-ID that aren't text. A user
-expects a document to be listed wherever a broken sender put it, and doesn't
-expect the images of an HTML version that isn't shown.
+named parts with no disposition and no Content-ID, except `text/calendar`
+invitations. A reader expects to find files such as CSV reports wherever
+a sender put them. When a later alternative replaces a related HTML body,
+the selector drops its images even if a sibling supplies the plain text.
 
 An alternative after another body in a `multipart/mixed` is a second message,
 not a better version of the first. A mail gateway that puts its notice before
-the original builds this. The HTML of the second alternative becomes an
-attachment, or its text if it has no HTML, like a second plain body does.
+the original builds this. Even a plain-only notice stays visible to HTML
+readers. The selector keeps the notice as the body and lists the original
+as an attachment, preferring HTML when available.
 
 The selector treats every leaf of a multipart with an `attachment` disposition
 as a file. The same rule applies to non-root resources in `multipart/related`.

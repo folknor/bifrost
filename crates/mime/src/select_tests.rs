@@ -284,3 +284,35 @@ fn a_nested_alternative_leaves_no_images_of_a_superseded_version() {
     let message = multipart("alternative", "", &[&inner, HTML]);
     assert_eq!(shown(&message), body("plain", "html", &[]));
 }
+
+#[test]
+fn select_single_format_notice_stays_separate_from_the_original() {
+    let original = multipart("alternative", "", &[PLAIN, HTML]);
+    for (notice, expected_text, expected_html) in [
+        ("Content-Type: text/plain\r\n\r\nnotice", Some("notice"), None),
+        ("Content-Type: text/html\r\n\r\nnotice", None, Some("notice")),
+    ] {
+        let message = multipart("mixed", "", &[notice, &original]);
+        let (text, html, files) = shown(&message);
+        assert_eq!(text.as_deref(), expected_text);
+        assert_eq!(html.as_deref(), expected_html);
+        assert_eq!(files, ["html"]);
+    }
+}
+
+#[test]
+fn select_named_text_files_survive_an_alternative() {
+    let csv = "Content-Type: text/csv; name=sales.csv\r\n\r\nsales";
+    let message = multipart("alternative", "", &[PLAIN, HTML, csv]);
+    assert_eq!(shown(&message), body("plain", "html", &["sales"]));
+}
+
+#[test]
+fn select_plain_sibling_does_not_revive_superseded_related_html() {
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let logo = "Content-Type: image/png\r\nContent-ID: <logo>\r\n\r\nlogo";
+    let related = multipart("related", "", &[old, logo]);
+    let mixed = multipart("mixed", "", &[PLAIN, &related, PDF]);
+    let message = multipart("alternative", "", &[&mixed, HTML]);
+    assert_eq!(shown(&message), body("plain", "html", &["pdf"]));
+}

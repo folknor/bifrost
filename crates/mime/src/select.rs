@@ -56,6 +56,17 @@ struct Formats {
     html: bool,
 }
 
+impl Formats {
+    fn supersedes(self, part: &MimePart) -> bool {
+        part.content_type.ty == "text"
+            && match part.content_type.subtype.as_str() {
+                "plain" => self.text,
+                "html" => self.html,
+                _ => false,
+            }
+    }
+}
+
 impl Selection<'_> {
     fn taken(&self) -> Formats {
         Formats {
@@ -144,7 +155,7 @@ fn keep_files<'a>(part: &'a MimePart, attached: bool, attachments: &mut Vec<&'a 
             && part.filename.is_some()
             && part.content_id.is_none()
             // A named text/calendar is one more version of the message.
-            && part.content_type.ty != "text")
+            && part.content_type.essence() != "text/calendar")
     {
         attachments.push(part);
     }
@@ -187,21 +198,15 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
                 chosen.html = chosen.html.or(branch.html);
                 chosen.attachments.append(&mut branch.attachments);
             }
-            // Of a second message beside the first, such as the original below
-            // a gateway's notice, the richest version becomes an attachment, as
-            // a second plain body does.
-            let left = if selection.html.is_none() {
-                selection.html = chosen.html;
-                None
+            // A gateway notice must stay visible even if it has only one
+            // format. Filling its missing format from the original would
+            // show different messages in plain text and HTML readers.
+            if selection.text.is_some() || selection.html.is_some() {
+                selection.attachments.extend(chosen.html.or(chosen.text));
             } else {
-                chosen.html
-            };
-            if selection.text.is_none() {
                 selection.text = chosen.text;
-            } else if chosen.html.is_none() {
-                selection.attachments.extend(chosen.text);
+                selection.html = chosen.html;
             }
-            selection.attachments.extend(left);
             selection.attachments.append(&mut chosen.attachments);
         }
         PartBody::Multipart(children) if part.content_type.subtype == "related" => {
@@ -217,6 +222,13 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
                 })
                 .unwrap_or(0);
             if let Some(child) = children.get(root) {
+                // A plain sibling can keep this branch alive even when a
+                // later alternative replaced the related HTML. Its images
+                // belong to the related root alone.
+                if !attached(child) && selection.outside.supersedes(child) {
+                    keep_files(part, false, &mut selection.attachments);
+                    return;
+                }
                 walk(child, selection, attached(child));
             }
             for (index, child) in children.iter().enumerate() {
@@ -238,19 +250,15 @@ fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment:
                 walk(child, selection, attached(child));
             }
         }
-        PartBody::Leaf(_)
-            if !force_attachment
-                && !selection.taken().text
-                && part.content_type.essence() == "text/plain" =>
-        {
-            selection.text = Some(part);
-        }
-        PartBody::Leaf(_)
-            if !force_attachment
-                && !selection.taken().html
-                && part.content_type.essence() == "text/html" =>
-        {
-            selection.html = Some(part);
+        PartBody::Leaf(_) if !force_attachment && part.content_type.ty == "text" => {
+            if selection.outside.supersedes(part) {
+                return;
+            }
+            match part.content_type.subtype.as_str() {
+                "plain" if selection.text.is_none() => selection.text = Some(part),
+                "html" if selection.html.is_none() => selection.html = Some(part),
+                _ => selection.attachments.push(part),
+            }
         }
         PartBody::Leaf(_) | PartBody::Embedded { .. } => selection.attachments.push(part),
     }
