@@ -380,6 +380,7 @@ fn is_incomplete_defect(defect: &Defect) -> bool {
         Defect::Truncated
             | Defect::UnclosedMultipart
             | Defect::TextTruncated
+            | Defect::UndecodableText
             | Defect::DepthExceeded
             | Defect::PartCountExceeded
             | Defect::HeaderBlockTooLarge

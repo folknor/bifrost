@@ -270,7 +270,10 @@ fn full_hydration_decodes_multipart_into_text_html_and_attachments() {
     )
     .expect("uid present");
     assert_eq!(message.body_text.as_deref(), Some("café"));
-    assert_eq!(message.body_html.as_deref(), Some("<b>html</b>"));
+    assert_eq!(
+        message.body_html,
+        Some(vec![bifrost_types::BodyPart::Html("<b>html</b>".into())])
+    );
     assert_eq!(message.references, ["a@test", "b@test"]);
     assert!(message.date.is_some());
     assert_eq!(message.attachments.len(), 1);

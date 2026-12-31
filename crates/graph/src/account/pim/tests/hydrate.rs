@@ -353,8 +353,13 @@ fn ews_item_projects_to_message_keyed_by_the_qualified_id() {
     assert_eq!(message.from.len(), 1);
     assert_eq!(message.from[0].address, "poster@contoso.com");
     assert_eq!(message.to[0].address, "reader@contoso.com");
-    assert_eq!(message.body_html.as_deref(), Some("<p>preview text</p>"));
-    assert_eq!(message.body_text.as_deref(), Some("preview text"));
+    assert_eq!(
+        message.body_html,
+        Some(vec![bifrost_types::BodyPart::Html(
+            "<p>preview text</p>".into()
+        )])
+    );
+    assert_eq!(message.body_text, None, "an excerpt is not the text");
     assert_eq!(
         message.memberships,
         vec![MembershipScope::Folder(
@@ -456,6 +461,26 @@ fn graph_full_hydration_reports_attachment_metadata_with_blob_source() {
     let headers =
         message_from_value(&value, HydrationProjection::Headers, None).expect("headers project");
     assert!(headers.attachments.is_empty());
+}
+
+#[test]
+fn a_body_preview_never_passes_for_the_text_of_an_html_body() {
+    let value = json!({
+        "id": "message-1",
+        "bodyPreview": "Start",
+        "body": {"contentType": "html", "content": "<p>Start and end</p>"}
+    });
+    let full = message_from_value(&value, HydrationProjection::Full, None).unwrap();
+    assert_eq!(full.body_text, None);
+    assert_eq!(
+        full.body_html,
+        Some(vec![bifrost_types::BodyPart::Html(
+            "<p>Start and end</p>".into()
+        )])
+    );
+    let preview = message_from_value(&value, HydrationProjection::Preview(3), None).unwrap();
+    assert_eq!(preview.body_text.as_deref(), Some("Sta"));
+    assert_eq!(preview.body_html, None);
 }
 
 #[test]

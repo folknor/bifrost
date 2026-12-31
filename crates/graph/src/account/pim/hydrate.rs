@@ -6,7 +6,7 @@ use crate::account::blob::blob_handle_from_graph_attachment;
 use crate::account::graph_error::GraphErrorContext;
 use bifrost_types::FlagSet;
 use bifrost_types::{
-    AccountError, AccountOperation, Address, AttachmentSource, ErrorScope, FolderId,
+    AccountError, AccountOperation, Address, AttachmentSource, BodyPart, ErrorScope, FolderId,
     HydrationProjection, Importance, MembershipScope, Message, MessageAttachment, ObjectId,
 };
 use serde_json::Value;
@@ -120,8 +120,9 @@ pub(super) async fn public_message_hydrate(
 
 /// Project an EWS `GetItem` result into the user-facing `Message` shape.
 ///
-/// EWS returns a parsed body, not MIME octets, so `body_html` carries the
-/// HTML part and `body_text` the `BodyPreview` text. Attachments ride out as
+/// EWS returns a parsed body, not MIME octets, and is asked for HTML, so
+/// `body_html` carries it. `body_text` is the `BodyPreview` excerpt, for the
+/// preview projection alone. Attachments ride out as
 /// metadata plus EWS blob handles (`GetAttachment` fetches the bytes), and
 /// the containing public folder is the item's one membership. Pure over the
 /// already-fetched item so the projection is unit-pinnable without a live EWS
@@ -140,7 +141,12 @@ pub(super) fn message_from_ews_item(
                 .map(|preview| preview.chars().take(limit).collect()),
             None,
         ),
-        _ => (item.body_preview.clone(), item.body_html.clone()),
+        _ => (
+            None,
+            item.body_html
+                .clone()
+                .map(|html| vec![BodyPart::Html(html)]),
+        ),
     };
     let attachments = if includes_attachment_metadata(projection) {
         item.attachments
@@ -246,17 +252,6 @@ pub(super) fn message_from_value(
             .and_then(Value::as_str)
             .map(|preview| preview.chars().take(limit).collect());
         body_html = None;
-    }
-    if matches!(
-        projection,
-        HydrationProjection::FullWithBlobs | HydrationProjection::Full
-    ) {
-        body_text = body_text.or_else(|| {
-            value
-                .get("bodyPreview")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        });
     }
     let attachments = if includes_attachment_metadata(projection) {
         value
@@ -383,7 +378,10 @@ pub(super) fn importance_from_graph(value: &Value) -> Importance {
     }
 }
 
-pub(super) fn body_parts_from_graph_body(body: &Value) -> (Option<String>, Option<String>) {
+/// Exchange returns the body in one form. `bodyPreview` is the start of the
+/// text, so it never stands in for the plain text of an HTML body: a user
+/// would read it as the whole message.
+pub(super) fn body_parts_from_graph_body(body: &Value) -> (Option<String>, Option<Vec<BodyPart>>) {
     let content = body
         .get("content")
         .and_then(Value::as_str)
@@ -393,7 +391,7 @@ pub(super) fn body_parts_from_graph_body(body: &Value) -> (Option<String>, Optio
         .and_then(Value::as_str)
         .unwrap_or("text");
     if content_type.eq_ignore_ascii_case("html") {
-        (None, content)
+        (None, content.map(|html| vec![BodyPart::Html(html)]))
     } else {
         (content, None)
     }

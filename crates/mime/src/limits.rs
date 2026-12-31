@@ -44,6 +44,9 @@ pub enum Defect {
     MalformedBase64,
     MalformedQuotedPrintable,
     UnknownCharset,
+    /// Some bytes of the text are invalid in its charset. The text has a
+    /// replacement character in their place.
+    UndecodableText,
     MissingHeaderSeparator,
     MalformedHeaderLine,
 }

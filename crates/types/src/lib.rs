@@ -202,8 +202,8 @@ pub use coverage::{
 
 // Threading + hydration types.
 pub use hydration::{
-    AttachmentPart, AttachmentSource, DraftPart, HydrationProjection, Importance, Message,
-    MessageAttachment, ThreadHydration,
+    AttachmentPart, AttachmentSource, BodyPart, DraftPart, HydrationProjection, Importance,
+    Message, MessageAttachment, ThreadHydration,
 };
 
 // Newtype ids.

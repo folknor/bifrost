@@ -194,6 +194,27 @@ Three unrelated attachment families share the name:
 
 `AttachmentInline` and `AttachmentSource::Inline` are not related.
 
+### Hydrated bodies
+
+On a full projection, `Message::body_text` and `Message::body_html` each hold
+the whole message or `None`. With `Message::incomplete` set, a field can hold
+only the start of the message:
+
+- **`body_text`**: `None` when some of the message exists only as HTML.
+- **`body_html`**: a list of `BodyPart`, `None` when nothing in the message is
+  HTML. Plain text without an HTML version is a `BodyPart::Plain` in its place.
+
+On a full read, never fill `body_text` with the server's excerpt: an Outlook
+user would read it as the whole message. The preview projection puts an excerpt
+there by request.
+
+Render each HTML part as a document of its own, one below the other. A gateway
+notice and the original message below it have different authors, and in one
+document a style of the sender could hide the notice.
+[Body selection](../mime.md#body-selection) states how MIME maps to the two
+fields. JMAP servers make that selection themselves, and Exchange returns one
+form.
+
 ### Removable draft parts
 
 `Message::draft_parts` lists removable stored occurrences separately from

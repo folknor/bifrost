@@ -172,30 +172,47 @@ fn hydrated_address_list(
 }
 
 // Gmail adapts payload topology only. The shared selector owns body policy.
-pub(super) fn selected_body_parts(
+fn selected_body_parts(
     payload: Option<&GmailPayload>,
     include_attachment_bytes: bool,
 ) -> (bifrost_mime::DecodedBody, bool) {
-    use bifrost_mime::{ParsedMessage, SelectOptions, select_body_with};
-
-    let Some(payload) = payload else {
+    let Some((message, incomplete)) = payload.map(gmail_mime_message) else {
         return (Default::default(), true);
     };
-    let mut incomplete = false;
-    let root = gmail_mime_part(payload, &mut incomplete);
-    let selected = select_body_with(
-        &ParsedMessage {
-            headers: root.headers.clone(),
-            root,
-            defects: Vec::new(),
-        },
-        SelectOptions {
+    let selected = bifrost_mime::select_body_with(
+        &message,
+        bifrost_mime::SelectOptions {
             include_attachment_bytes,
             ..Default::default()
         },
     );
-    incomplete |= !selected.defects.is_empty();
+    let incomplete = incomplete || !selected.defects.is_empty();
     (selected, incomplete)
+}
+
+/// The same selection for a draft that will be written back, with every
+/// version of every section.
+pub(super) fn selected_sections(
+    payload: Option<&GmailPayload>,
+) -> (bifrost_mime::DecodedSections, bool) {
+    let Some((message, incomplete)) = payload.map(gmail_mime_message) else {
+        return (Default::default(), true);
+    };
+    let selected = bifrost_mime::select_sections(&message);
+    let incomplete = incomplete || !selected.defects.is_empty();
+    (selected, incomplete)
+}
+
+/// The payload as a parsed message, and whether some of it is unavailable.
+fn gmail_mime_message(payload: &GmailPayload) -> (bifrost_mime::ParsedMessage, bool) {
+    let mut incomplete = false;
+    let root = gmail_mime_part(payload, &mut incomplete);
+    let message = bifrost_mime::ParsedMessage {
+        headers: root.headers.clone(),
+        root,
+        defects: Vec::new(),
+    };
+    (message, incomplete)
 }
 
 /// Gmail has already decoded Content-Transfer-Encoding. Preserve MIME metadata
@@ -432,13 +449,13 @@ mod tests {
             HydrationProjection::FullWithBlobs,
         ] {
             let mail = message_from_gmail(&[], &message, projection).await.unwrap();
-            assert_eq!(mail.body_text.as_deref(), Some("hi"));
-            assert_eq!(mail.attachments.len(), 4);
+            assert_eq!(mail.body_text.as_deref(), Some("hi\nmore"));
+            assert_eq!(mail.attachments.len(), 3);
             let mut files = mail
                 .attachments
                 .iter()
                 .filter(|a| !matches!(a.source, AttachmentSource::Blob(_)));
-            for expected in [b"more".as_slice(), b"pdf", b""] {
+            for expected in [b"pdf".as_slice(), b""] {
                 let file = files.next().unwrap();
                 assert_eq!(file.size, Some(expected.len() as u64));
                 if matches!(projection, HydrationProjection::Full) {

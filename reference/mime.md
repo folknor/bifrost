@@ -70,25 +70,86 @@ their raw bytes where the encoding allows.
 
 ## Body selection
 
-`select_body` and `select_body_with` choose the last supported plain text
-and HTML representations in a `multipart/alternative`. A branch that supplies
-neither leaves only its files: parts with an `attachment` disposition, and
-named parts with no disposition and no Content-ID, except `text/calendar`
-invitations. A reader expects to find files such as CSV reports wherever
-a sender put them. When a later alternative replaces a related HTML body,
-the selector drops its images even if a sibling supplies the plain text.
+The selector in `select.rs` reads a MIME tree as a list of sections that follow
+each other. Each section has a plain version, an HTML version or both:
 
-An alternative after another body in a `multipart/mixed` is a second message,
-not a better version of the first. A mail gateway that puts its notice before
-the original builds this. Even a plain-only notice stays visible to HTML
-readers. The selector keeps the notice as the body and lists the original
-as an attachment, preferring HTML when available.
+- **`multipart/mixed`**: the sections of its children, in order. Unknown
+  multipart types count as mixed.
+- **`multipart/alternative`**: one section, with the last child that is complete
+  as plain text and the last child that has HTML (RFC 2046 section 5.1.4).
+- **`multipart/related`**: the sections of its root.
+- **`multipart/signed`**: the sections of its first child.
+- **`multipart/encrypted`**: none.
 
-The selector treats every leaf of a multipart with an `attachment` disposition
-as a file. The same rule applies to non-root resources in `multipart/related`.
-A reader expects the preview to show the message itself, even when an attached
-document contains text. A disposition on the root multipart, or a `name` on any
-multipart, hides nothing, since it would leave the user a blank message.
+A mail gateway that puts its notice before the original message builds a mixed
+of a plain part and an alternative. An Outlook user behind such a gateway
+expects to read the notice and the message below it. Showing the message alone
+would hide the warning. Showing the notice alone would turn every external mail
+into a banner with an attachment. A mailing list footer follows the same rule.
+
+### What a reader gets
+
+`select_body` and `select_body_with` return two forms of the whole message:
+
+- **`DecodedBody::text`**: the plain versions, joined with a line break. It is
+  `None` when a section has no plain version. A partial text would pass for the
+  whole message, and the reader could not tell that something is missing.
+- **`DecodedBody::html`**: a list of `BodyPart`, present when a section has
+  HTML. A section without HTML contributes its plain text.
+
+The HTML parts stay separate documents because they can have different authors.
+In one joined document, a style rule of the sender could hide the gateway's
+notice, and an unclosed element would swallow the rest. Render each part on its
+own. `BodyPart::to_html` turns a single part into HTML.
+
+`max_body_bytes` and `max_text_bytes` bound each form as a whole. A cut reports
+`TextTruncated` and can leave an HTML list that ends before its first HTML part.
+
+### What an editor gets
+
+`select_sections` returns the same selection as `BodySection` values, without a
+display limit. It keeps a plain version that `DecodedBody::text` leaves out
+because another section has none. An editor that writes the message back would
+otherwise delete text the sender wrote.
+
+Refuse to write the message back when `DecodedSections::defects` is not empty.
+It has every defect of the parts that are kept and of the multiparts around
+them, such as a missing header separator or bytes that are invalid in the
+declared charset. Of a version that is gone, only a cut counts, since a file can
+be missing there.
+
+A version that a later alternative replaced is gone in both. Its parts say
+nothing about the version that replaced it, so a fragment of it never becomes
+the plain text of the newer HTML.
+
+### Files and resources
+
+A plain or HTML part with a file name, or with an `attachment` disposition, is
+never part of the body. Whether it is listed follows the rules below, as for
+any other part outside the body.
+
+Files stay wherever a sender put them, such as a CSV report inside an
+alternative that a later one replaced. A file is one of these:
+
+- a part with an `attachment` disposition, or any part below a multipart that
+  has one
+- a named part with no disposition and no Content-ID, except a `text/calendar`
+  invitation
+
+Every other part outside the body belongs to the versions it stands beside,
+such as an image, or a named text part with an `inline` disposition. The
+resources of a `multipart/related` belong to its HTML, or to its plain text
+when the root has no HTML. They are listed when their version is part of a
+section, and go when a later alternative replaces it. When an alternative has
+no body at all, they are listed too, so that the user sees they are there.
+Text inside a related resource is never the message.
+
+`DecodedBody::attachments` has each occurrence once, in message order. Two
+documents can use one Content-ID, and the list does not say which one a part
+belongs to.
+
+A disposition on the root multipart, or a `name` on any multipart, hides
+nothing, since it would leave the user a blank message.
 
 ## Address parsing
 
@@ -285,6 +346,15 @@ carries a caller-chosen `SendRequest::message_id`, which
 grammar with the UTF-8 extension from RFC 6532 section 3.2. Supply a dot-atom
 before `@` and a dot-atom or no-fold literal after it. The send journal uses
 that spelling to find the message after an ambiguous send.
+
+`ComposedMessage::body` is a list of `BodySection`. Sections and attachments
+stand side by side in the `multipart/mixed`. A section with both versions is a
+`multipart/alternative`, and one with nothing in it is not written. When its
+HTML version has several parts, they form a mixed of their own, and a plain part
+among them is written as HTML. As `text/plain` it would read back as a section
+with a text version, and the next edit would treat it as one. Inside an
+alternative, the algorithm RFC 8621 section 4.1.4 suggests to JMAP servers also
+drops the HTML that follows a plain part, so a recipient would miss the message.
 
 `References` is written by `write_references`: each entry as exactly one
 `<id>` (a bare `a@b` is bracketed, `reference_id` strips one matched pair from
@@ -588,6 +658,7 @@ from these readers as is, with no second RFC 2047 pass.
 ```
 crates/mime/src/
   lib.rs        public surface
+  body.rs       BodySection, the body model of composers and draft editors
   charset.rs    legacy charset decoding (encoding_rs)
   entity.rs     outbound transfer encoding, framing and boundaries
   header.rs     HeaderMap, address-list parsing, submission envelope, dates

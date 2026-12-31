@@ -8,6 +8,7 @@ use crate::encoding::decode_base64url_nopad;
 use crate::headers::references_from_header;
 use crate::types::{GmailHeader, GmailMessage, GmailPayload};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bifrost_mime::BodySection;
 use bifrost_types::{
     AccountError, AccountFuture, AccountStream, Address, Application, AttachmentHandle,
     AttachmentInline, DraftHandle, DraftPatch, ErrorScope, IdentityId, ObjectId,
@@ -17,7 +18,7 @@ use bifrost_types::{
 use bytes::Bytes;
 use std::sync::Arc;
 
-use super::hydrate::{header_from, message_headers, selected_body_parts};
+use super::hydrate::{header_from, message_headers, selected_sections};
 
 pub(crate) fn send_message(
     client: Arc<GmailClient>,
@@ -329,7 +330,7 @@ async fn document_from_message(
     let cc = checked_draft_address_list(headers, "Cc")?;
     let bcc = checked_draft_address_list(headers, "Bcc")?;
     let reply_to = checked_draft_address_list(headers, "Reply-To")?;
-    let (body, incomplete) = selected_body_parts(message.payload.as_ref(), true);
+    let (body, incomplete) = selected_sections(message.payload.as_ref());
     // A draft PUT replaces the whole message. A partial read must never
     // turn an unrelated edit into deletion of the unavailable content.
     if incomplete {
@@ -357,8 +358,7 @@ async fn document_from_message(
         bcc,
         reply_to,
         subject: header_from(headers, "Subject"),
-        body_text: body.text,
-        body_html: body.html,
+        body: body.sections,
         attachments_inline,
         attachments_uploaded: Vec::new(),
         in_reply_to: header_from(headers, "In-Reply-To"),
@@ -489,8 +489,7 @@ struct MailDocument {
     bcc: Vec<Address>,
     reply_to: Vec<Address>,
     subject: Option<String>,
-    body_text: Option<String>,
-    body_html: Option<String>,
+    body: Vec<BodySection>,
     attachments_inline: Vec<AttachmentInline>,
     attachments_uploaded: Vec<AttachmentHandle>,
     in_reply_to: Option<String>,
@@ -511,8 +510,7 @@ impl MailDocument {
             bcc: request.bcc,
             reply_to: request.reply_to,
             subject: request.subject,
-            body_text: request.body_text,
-            body_html: request.body_html,
+            body: BodySection::compose(request.body_text, request.body_html),
             attachments_inline: request.attachments_inline,
             attachments_uploaded: request.attachments_uploaded,
             in_reply_to: request.in_reply_to,
@@ -533,8 +531,7 @@ impl MailDocument {
             bcc: patch.bcc.unwrap_or_default(),
             reply_to: patch.reply_to.unwrap_or_default(),
             subject: patch.subject.flatten(),
-            body_text: patch.body_text.flatten(),
-            body_html: patch.body_html.flatten(),
+            body: BodySection::compose(patch.body_text.flatten(), patch.body_html.flatten()),
             attachments_inline: patch.attachments_inline.unwrap_or_default(),
             attachments_uploaded: patch.attachments_uploaded.unwrap_or_default(),
             in_reply_to: patch.in_reply_to.flatten(),
@@ -571,12 +568,11 @@ impl MailDocument {
         if let Some(subject) = patch.subject {
             self.subject = subject;
         }
-        if let Some(body_text) = patch.body_text {
-            self.body_text = body_text;
-        }
-        if let Some(body_html) = patch.body_html {
-            self.body_html = body_html;
-        }
+        self.body = patched_body(
+            std::mem::take(&mut self.body),
+            patch.body_text,
+            patch.body_html,
+        );
         if let Some(attachments_inline) = patch.attachments_inline {
             self.attachments_inline = attachments_inline;
         }
@@ -603,6 +599,44 @@ impl MailDocument {
                 .map_or_else(|| default_address.to_string(), |id| id.0.clone());
             self.from = Some(Address::bare(address));
         }
+    }
+}
+
+/// The stored body with a patch of either form applied. A new value replaces
+/// the whole form, so the user finds what they typed and no leftover section
+/// beside it. A cleared form goes from every section, but plain text that an
+/// HTML reader sees stays, since the user did not clear that.
+fn patched_body(
+    mut stored: Vec<BodySection>,
+    text: Option<Option<String>>,
+    html: Option<Option<String>>,
+) -> Vec<BodySection> {
+    match (text, html) {
+        (None, None) => stored,
+        (None, Some(Some(html))) => BodySection::compose(BodySection::plain(&stored), Some(html)),
+        (Some(Some(text)), None) => vec![BodySection {
+            html: BodySection::rich(&stored),
+            text: Some(text),
+        }],
+        (Some(None), None) => {
+            if stored.iter().all(|section| section.html.is_none()) {
+                return Vec::new();
+            }
+            for section in &mut stored {
+                if section.html.is_some() {
+                    section.text = None;
+                }
+            }
+            stored
+        }
+        (None, Some(None)) => {
+            for section in &mut stored {
+                section.html = None;
+            }
+            stored.retain(|section| section.text.is_some());
+            stored
+        }
+        (Some(text), Some(html)) => BodySection::compose(text, html),
     }
 }
 
@@ -649,8 +683,7 @@ fn render_message(
         bcc: &doc.bcc,
         reply_to: &doc.reply_to,
         subject: doc.subject.as_deref(),
-        body_text: doc.body_text.as_deref(),
-        body_html: doc.body_html.as_deref(),
+        body: &doc.body,
         attachments_inline: &doc.attachments_inline,
         in_reply_to: doc.in_reply_to.as_deref(),
         references: &doc.references,
@@ -1008,6 +1041,159 @@ mod tests {
         assert_eq!(
             saved.attachments[0].data.as_deref(),
             Some(b"pdf".as_slice())
+        );
+    }
+
+    /// A subject edit keeps every version of every section, also a plain one
+    /// that no reader is shown because a later section has HTML only.
+    #[tokio::test]
+    async fn a_subject_edit_keeps_every_section_of_the_body() {
+        let part = |mime: &str, text: &str| {
+            serde_json::json!({
+                "mimeType": mime, "body": {"data": URL_SAFE_NO_PAD.encode(text)}
+            })
+        };
+        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
+        "mimeType":"multipart/mixed","parts":[
+            part("text/plain", "notice"),
+            {"mimeType":"multipart/alternative","parts":[
+                part("text/plain", "plain"), part("text/html", "html")
+            ]},
+            part("text/html", "more")
+        ]}}})
+        .to_string()
+        .leak();
+        let (client, script) =
+            scripted_client(vec![ok_json(draft.as_bytes()), ok_json(draft.as_bytes())]);
+        let mut patch = DraftPatch::default();
+        patch.subject = Some(Some("new".into()));
+        let _updated = draft_update(client, "sender@test".into(), DraftHandle("d".into()), patch)
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(script.requests()[1].body.as_deref().unwrap()).unwrap();
+        let raw = URL_SAFE_NO_PAD
+            .decode(body["message"]["raw"].as_str().unwrap())
+            .unwrap();
+        let saved = bifrost_mime::select_sections(&bifrost_mime::parse_message(&raw));
+        let html = |text: &str| Some(vec![bifrost_types::BodyPart::Html(text.into())]);
+        assert_eq!(
+            saved.sections,
+            [
+                BodySection {
+                    text: Some("notice\r\n".into()),
+                    html: None
+                },
+                BodySection {
+                    text: Some("plain\r\n".into()),
+                    html: html("html\r\n")
+                },
+                BodySection {
+                    text: None,
+                    html: html("more\r\n")
+                },
+            ]
+        );
+        assert!(saved.attachments.is_empty());
+    }
+
+    /// Bytes that are invalid in the declared charset read as a replacement
+    /// character. Writing that back would destroy what the draft holds.
+    #[tokio::test]
+    async fn text_that_cannot_be_decoded_prevents_draft_replacement() {
+        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
+        "mimeType":"multipart/mixed","parts":[
+            {"mimeType":"text/plain","body":{"data": URL_SAFE_NO_PAD.encode("Introduction")}},
+            {"mimeType":"text/plain","body":{"data": URL_SAFE_NO_PAD.encode(b"A\xffB")}}
+        ]}}})
+        .to_string()
+        .leak();
+        let (client, script) =
+            scripted_client(vec![ok_json(draft.as_bytes()), ok_json(draft.as_bytes())]);
+        let mut patch = DraftPatch::default();
+        patch.subject = Some(Some("new".into()));
+        let result =
+            draft_update(client, "sender@test".into(), DraftHandle("d".into()), patch).await;
+        assert!(result.is_err());
+        assert_eq!(script.requests().len(), 1);
+    }
+
+    /// A save in between must not change what a later edit does.
+    #[test]
+    fn a_save_leaves_the_sections_as_they_were_for_the_next_edit() {
+        let stored = b"Content-Type: multipart/alternative; boundary=a\r\n\r\n\
+            --a\r\nContent-Type: text/calendar\r\n\r\ninvite\r\n\
+            --a\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nIntroduction\r\n\
+            --b\r\nContent-Type: text/html\r\n\r\nExplanation\r\n--b--\r\n--a--\r\n";
+        let sections =
+            |raw: &[u8]| bifrost_mime::select_sections(&bifrost_mime::parse_message(raw)).sections;
+        let before = sections(stored);
+        let doc = MailDocument {
+            body: before.clone(),
+            ..Default::default()
+        };
+        let saved = render_message(&doc, "sender@test", None).unwrap();
+        let after = sections(&URL_SAFE_NO_PAD.decode(saved).unwrap());
+        assert_eq!(BodySection::rich(&before).unwrap().len(), 2);
+        assert_eq!(BodySection::rich(&after).unwrap().len(), 2);
+        for body in [before, after] {
+            assert_eq!(patched_body(body, None, Some(None)), []);
+        }
+    }
+
+    #[test]
+    fn a_body_patch_replaces_or_clears_one_whole_form() {
+        use bifrost_types::BodyPart;
+        let section = |text: Option<&str>, html: Option<&str>| BodySection {
+            text: text.map(Into::into),
+            html: html.map(|html| vec![BodyPart::Html(html.into())]),
+        };
+        let stored = vec![section(Some("notice"), None), section(Some("p"), Some("h"))];
+        let set = |value: &str| Some(Some(value.to_owned()));
+        let clear = Some(None);
+        for (text, html, expected) in [
+            (None, None, stored.clone()),
+            (None, set("H"), vec![section(Some("notice\np"), Some("H"))]),
+            (
+                set("T"),
+                None,
+                vec![BodySection {
+                    text: Some("T".into()),
+                    html: Some(vec![
+                        BodyPart::Plain("notice".into()),
+                        BodyPart::Html("h".into()),
+                    ]),
+                }],
+            ),
+            (set("T"), set("H"), vec![section(Some("T"), Some("H"))]),
+            (
+                clear.clone(),
+                None,
+                vec![section(Some("notice"), None), section(None, Some("h"))],
+            ),
+            (
+                None,
+                clear.clone(),
+                vec![section(Some("notice"), None), section(Some("p"), None)],
+            ),
+            (clear.clone(), set("H"), vec![section(None, Some("H"))]),
+            (set("T"), clear.clone(), vec![section(Some("T"), None)]),
+            (clear.clone(), clear.clone(), vec![]),
+        ] {
+            assert_eq!(
+                patched_body(stored.clone(), text.clone(), html.clone()),
+                expected,
+                "{text:?} {html:?}"
+            );
+        }
+        let plain_only = vec![section(Some("a"), None)];
+        assert_eq!(patched_body(plain_only, clear, None), []);
+        // An incomplete plain text never becomes the text of the new HTML.
+        let mixed = vec![section(Some("a"), None), section(None, Some("b"))];
+        assert_eq!(
+            patched_body(mixed, None, set("H")),
+            [section(None, Some("H"))]
         );
     }
 

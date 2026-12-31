@@ -27,6 +27,7 @@ use base64::Engine;
 #[cfg(test)]
 use base64::engine::general_purpose::STANDARD;
 
+use crate::body::BodySection;
 use crate::entity::{
     EncodingInput, EntityBody, MediaTypeEncodings, MimeEntity, OutboundEncoding,
     canonicalize_text_crlf, choose_encoding, contains_delimiter, encode_payload, encoding_fits,
@@ -135,6 +136,7 @@ pub fn send_request_to_rfc5322(
         str::to_owned,
     );
 
+    let body = BodySection::compose(request.body_text.clone(), request.body_html.clone());
     let mut composed = ComposedMessage {
         date: Some(date),
         from: Some(&from),
@@ -143,8 +145,7 @@ pub fn send_request_to_rfc5322(
         bcc: &request.bcc,
         reply_to: &request.reply_to,
         subject: request.subject.as_deref(),
-        body_text: request.body_text.as_deref(),
-        body_html: request.body_html.as_deref(),
+        body: &body,
         attachments_inline: &request.attachments_inline,
         in_reply_to: request.in_reply_to.as_deref(),
         references: &request.references,
@@ -208,8 +209,8 @@ pub struct ComposedMessage<'a> {
     pub bcc: &'a [Address],
     pub reply_to: &'a [Address],
     pub subject: Option<&'a str>,
-    pub body_text: Option<&'a str>,
-    pub body_html: Option<&'a str>,
+    /// The body, in reading order. Empty writes an empty text body.
+    pub body: &'a [BodySection],
     pub attachments_inline: &'a [AttachmentInline],
     pub in_reply_to: Option<&'a str>,
     pub references: &'a [String],
@@ -383,28 +384,45 @@ impl MimeEntity for RenderEntity {
 }
 
 fn build_entity(msg: &ComposedMessage<'_>) -> Result<RenderEntity, AccountError> {
-    if msg.attachments_inline.is_empty() {
-        return Ok(body_entity(msg));
+    let mut children: Vec<RenderEntity> = msg.body.iter().filter_map(section_entity).collect();
+    if children.is_empty() {
+        children.push(text_entity("text/plain", ""));
     }
-    let mut children = vec![body_entity(msg)];
     for attachment in msg.attachments_inline {
         children.push(attachment_entity(attachment)?);
     }
-    Ok(multipart_entity("mixed", children))
+    Ok(one_or_multipart("mixed", children))
 }
 
-fn body_entity(msg: &ComposedMessage<'_>) -> RenderEntity {
-    match (msg.body_text, msg.body_html) {
-        (Some(text), Some(html)) => multipart_entity(
-            "alternative",
-            vec![
-                text_entity("text/plain", text),
-                text_entity("text/html", html),
-            ],
-        ),
-        (Some(text), None) => text_entity("text/plain", text),
-        (None, Some(html)) => text_entity("text/html", html),
-        (None, None) => text_entity("text/plain", ""),
+/// `children` must not be empty.
+fn one_or_multipart(subtype: &str, mut children: Vec<RenderEntity>) -> RenderEntity {
+    if children.len() == 1 {
+        children.remove(0)
+    } else {
+        multipart_entity(subtype, children)
+    }
+}
+
+/// One section, or `None` if it has nothing in it.
+fn section_entity(section: &BodySection) -> Option<RenderEntity> {
+    let (text, html) = section.versions();
+    let text = text.map(|text| text_entity("text/plain", text));
+    // The parts of an HTML version are all written as HTML, the plain ones
+    // too. As text/plain in a multipart/mixed, such a part would come back as
+    // a section with a text version, which it is not. Inside a
+    // multipart/alternative, the body lists that RFC 8621 section 4.1.4
+    // suggests to JMAP servers would also drop every HTML part after it, and a
+    // recipient would miss the message itself.
+    let html = html.map(|parts| {
+        let parts = parts
+            .iter()
+            .map(|part| text_entity("text/html", &part.to_html()))
+            .collect();
+        one_or_multipart("mixed", parts)
+    });
+    match (text, html) {
+        (Some(text), Some(html)) => Some(multipart_entity("alternative", vec![text, html])),
+        (text, html) => text.or(html),
     }
 }
 
@@ -739,6 +757,7 @@ pub(crate) fn malformed(detail: &str) -> AccountError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bifrost_types::BodyPart;
     use bytes::Bytes;
 
     /// `SendRequest` is `#[non_exhaustive]`, so tests outside bifrost-types
@@ -1580,8 +1599,7 @@ mod tests {
                 bcc: &[],
                 reply_to: &[],
                 subject: None,
-                body_text: Some(input),
-                body_html: None,
+                body: &BodySection::compose(Some(input.into()), None),
                 attachments_inline: &[],
                 in_reply_to: None,
                 references: &[],
@@ -1600,8 +1618,7 @@ mod tests {
                 bcc: &[],
                 reply_to: &[],
                 subject: None,
-                body_text: Some(input),
-                body_html: Some(input),
+                body: &BodySection::compose(Some(input.into()), Some(input.into())),
                 attachments_inline: &[],
                 in_reply_to: None,
                 references: &[],
@@ -1615,6 +1632,80 @@ mod tests {
                 [expected, expected],
                 "nested {input:?}"
             );
+        }
+    }
+
+    /// Every section keeps its versions, and no plain part ends up in a
+    /// multipart/mixed inside a multipart/alternative.
+    #[test]
+    fn body_sections_are_written_side_by_side() {
+        fn shape(part: &crate::MimePart) -> String {
+            match &part.body {
+                crate::PartBody::Multipart(children) => format!(
+                    "{}({})",
+                    part.content_type.subtype,
+                    children.iter().map(shape).collect::<Vec<_>>().join(",")
+                ),
+                _ => part.content_type.subtype.clone(),
+            }
+        }
+        let html = |text: &str| BodyPart::Html(text.into());
+        let section = |text: Option<&str>, html: Option<Vec<BodyPart>>| BodySection {
+            text: text.map(Into::into),
+            html,
+        };
+        let notice = section(Some("notice"), None);
+        let original = section(Some("plain"), Some(vec![html("html")]));
+        let nested = section(
+            Some("all"),
+            Some(vec![BodyPart::Plain("a < b".into()), html("html")]),
+        );
+        let empty = [section(None, None), section(None, Some(Vec::new()))];
+        for (body, expected) in [
+            (
+                vec![notice.clone(), original],
+                "mixed(plain,alternative(plain,html))",
+            ),
+            (vec![nested], "alternative(plain,mixed(html,html))"),
+            (
+                vec![section(
+                    None,
+                    Some(vec![BodyPart::Plain("a".into()), html("b")]),
+                )],
+                "mixed(html,html)",
+            ),
+            ([&empty[..], &[notice]].concat(), "plain"),
+            (empty.to_vec(), "plain"),
+        ] {
+            let raw = render_rfc5322(&ComposedMessage {
+                date: None,
+                from: None,
+                to: &[],
+                cc: &[],
+                bcc: &[],
+                reply_to: &[],
+                subject: None,
+                body: &body,
+                attachments_inline: &[],
+                in_reply_to: None,
+                references: &[],
+                message_id: None,
+                include_bcc_header: false,
+                disposition_notification_to: None,
+            })
+            .expect("renders");
+            let message = crate::parse_message(&raw);
+            assert_eq!(shape(&message.root), expected);
+            if expected.contains("(plain,mixed(html,html))") {
+                assert_eq!(
+                    decoded_text_parts(&raw),
+                    [
+                        "all\r\n",
+                        "<div style=\"white-space: pre-wrap\">a &lt; b</div>\r\n",
+                        "html\r\n"
+                    ]
+                );
+            }
         }
     }
 

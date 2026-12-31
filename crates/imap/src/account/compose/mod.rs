@@ -914,6 +914,10 @@ fn draft_patch_to_rfc5322(patch: &DraftPatch) -> Result<Vec<u8>, AccountError> {
     let empty_strings: Vec<String> = Vec::new();
     let empty_attachments: Vec<bifrost_types::AttachmentInline> = Vec::new();
 
+    let body = bifrost_mime::BodySection::compose(
+        patch.body_text.clone().flatten(),
+        patch.body_html.clone().flatten(),
+    );
     let composed = bifrost_mime::ComposedMessage {
         // Provisional save-time stamp so a stored draft is a conforming
         // message; `draft_send` replaces it with the send time.
@@ -924,8 +928,7 @@ fn draft_patch_to_rfc5322(patch: &DraftPatch) -> Result<Vec<u8>, AccountError> {
         bcc: patch.bcc.as_deref().unwrap_or(&empty_addresses),
         reply_to: patch.reply_to.as_deref().unwrap_or(&empty_addresses),
         subject: patch.subject.as_ref().and_then(Option::as_deref),
-        body_text: patch.body_text.as_ref().and_then(Option::as_deref),
-        body_html: patch.body_html.as_ref().and_then(Option::as_deref),
+        body: &body,
         attachments_inline: patch
             .attachments_inline
             .as_deref()

@@ -7,6 +7,7 @@
 //! driven engine read path) - the hydration primitives are
 //! one-shot, request-response, and shaped for a UI consumer.
 
+use std::borrow::Cow;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -59,6 +60,41 @@ pub enum AttachmentSource {
     Inline(Bytes),
     /// Metadata only; this provider cannot offer an openable blob.
     None,
+}
+
+/// One part of a body as an HTML reader sees it, see [`Message::body_html`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyPart {
+    /// Text the sender supplied without an HTML version.
+    Plain(String),
+    /// An HTML document as the sender wrote it, unmodified and untrusted.
+    Html(String),
+}
+
+impl BodyPart {
+    /// This part as an HTML document of its own: HTML as it is, plain text
+    /// escaped with its line breaks kept. Joining the results of several
+    /// parts into one document lets one part restyle or hide another.
+    pub fn to_html(&self) -> Cow<'_, str> {
+        match self {
+            Self::Html(html) => Cow::Borrowed(html),
+            Self::Plain(text) => {
+                let mut html = String::with_capacity(text.len() + 48);
+                html.push_str("<div style=\"white-space: pre-wrap\">");
+                for character in text.chars() {
+                    match character {
+                        '&' => html.push_str("&amp;"),
+                        '<' => html.push_str("&lt;"),
+                        '>' => html.push_str("&gt;"),
+                        other => html.push(other),
+                    }
+                }
+                html.push_str("</div>");
+                Cow::Owned(html)
+            }
+        }
+    }
 }
 
 /// One user-facing inbound message attachment.
@@ -204,12 +240,23 @@ pub struct Message {
     /// `$important` keyword (present -> `High`, absent -> `Normal`);
     /// Gmail has no importance field and is always `Normal`.
     pub importance: Importance,
-    /// Plain-text body. `None` when not requested by the projection
-    /// or when the message has no text/plain part.
+    /// The whole message as plain text. `None` when not requested, and when
+    /// some of the message exists only as HTML: a user who reads plain text
+    /// must not get a part of the message that looks like all of it. Take
+    /// the text from `body_html` then, as for any HTML-only mail.
+    ///
+    /// [`HydrationProjection::Preview`] puts an excerpt here instead.
     pub body_text: Option<String>,
-    /// HTML body. `None` when not requested or when the message has
-    /// no text/html part.
-    pub body_html: Option<String>,
+    /// The whole message for an HTML reader, in reading order. `None` when
+    /// not requested, and when nothing in the message is HTML.
+    ///
+    /// Show the parts one below the other, each as a document of its own. A
+    /// mail gateway's notice and the message below it have different authors,
+    /// and in one joined document a style of the sender could hide the notice.
+    ///
+    /// When `incomplete` is set the list may end early, even before its first
+    /// HTML part.
+    pub body_html: Option<Vec<BodyPart>>,
     /// Decoded attachment metadata and, where available, content source.
     pub attachments: Vec<MessageAttachment>,
     /// The stored parts of a draft that `draft_update` can remove by

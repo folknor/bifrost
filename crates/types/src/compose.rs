@@ -714,6 +714,19 @@ pub fn validate_scheduled(
 /// because no reading of the HTML can prove it unused; it is removed by
 /// naming it in [`DraftEdit::remove_parts`]. Two new parts with one
 /// Content-ID are refused.
+///
+/// On `draft_update`, a new `body_html` or `body_text` is the whole body in
+/// that form. It replaces everything hydration showed in the field of that
+/// name, also when the draft had several parts there: a user who edits what the
+/// client displayed expects that text, and no second copy of a part of it, to be
+/// the message. The providers differ in the rest:
+///
+/// - Gmail keeps the other form, as long as it covers the whole message.
+///   Clearing one form keeps what the other shows.
+/// - JMAP does the same for a body of one text, one HTML document or both, and
+///   refuses to rebuild any other.
+/// - Graph stores one form. HTML wins over text, and a patch of either field
+///   replaces the stored body.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct DraftPatch {

@@ -342,9 +342,10 @@ through `pim::hydrate::ews_read_folder`.
 `GetItem` returns a parsed HTML body and not RFC 822; `FlagsOnly` with
 version `Unavailable`, because the caller-versioned flag door refuses public
 items; and one blob handle per attachment. The typed `Message` projection
-keeps the folder-qualified id, maps `BodyPreview` and the HTML body, tags the
-folder as the only membership, and has `Importance::Normal` and no
-`thread_id`, which EWS's message shape does not report.
+keeps the folder-qualified id, maps the HTML body on full reads and
+`BodyPreview` on preview reads, tags the folder as the only membership, and has
+`Importance::Normal` and no `thread_id`, which EWS's message shape does not
+report.
 
 ### Flags over EWS
 

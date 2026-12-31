@@ -24,6 +24,12 @@ Code that has to change. The sections below have the details.
   `AbandonedClaim`. `StagingAction::Destroy` is gone.
 - **Clock warnings.** `WarningKind::ClockSkew` has fields, and
   `BackfillConfig::clock_skew_warn` moved to `EngineConfig::clock`.
+- **Message bodies.** `Message::body_html` is a list of `BodyPart`, and so is
+  `DecodedBody::html` in bifrost-mime. Show the parts one below the other, each
+  as a document of its own: `BodyPart::to_html()` gives the HTML of one.
+  `body_text` is `None` when a part of the message is HTML only, so take the
+  text from `body_html` then. `ComposedMessage` has `body` in place of
+  `body_text` and `body_html`: use `BodySection::compose(text, html)`.
 - **MIME.** `MimePart` and `MimeLimits` have new fields. A match on
   `Defect::Truncated` that should also catch an unclosed multipart needs
   `Defect::UnclosedMultipart`.
@@ -69,6 +75,28 @@ them again before editing the attendees, or those guests are removed.
   until it expires, or fail with a retryable error.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
+
+### bifrost-types and every mail provider
+
+- A message below a mail gateway's notice shows with the notice, on IMAP and
+  Gmail as on JMAP. In plain text the notice hid it. In HTML it hid the notice.
+  The same goes for a mailing list footer, and for text on both sides of an
+  attachment.
+- On a full read, `Message::body_text` is the text of the whole message or
+  `None`. With `incomplete` set it can end early. JMAP put HTML markup there when
+  a message had no plain text, and Graph the first lines of an HTML message. A
+  `Preview` read still returns an excerpt, which JMAP now keeps within the limit.
+- `Message::body_html` on JMAP is `None` for a message without HTML. It held the
+  plain text, unescaped.
+- `Message::incomplete` is set on JMAP when the server cut a body, could not
+  decode it or left it out. IMAP, Gmail and JMAP set it when some bytes of the
+  text are invalid in its charset.
+- Images that a JMAP server counts as part of the body are listed as
+  attachments.
+- A Gmail draft with several body sections keeps all of them when you edit
+  something else. A new `body_html` or `body_text` in a `DraftPatch` replaces
+  everything shown in that field. A draft with text that is invalid in its
+  charset is not saved, since that would destroy the text.
 
 ### bifrost-types and every calendar provider
 
@@ -475,8 +503,13 @@ them again before editing the attendees, or those guests are removed.
   an HTML version that isn't shown are no longer listed.
 - A file that a sender put inside the `multipart/alternative` of the text and
   HTML is listed as an attachment. It was missing.
-- A second message in one mail, such as the original below a gateway's notice,
-  is listed as an attachment. Its text was missing.
+- Several bodies in one mail, such as a gateway's notice and the original below
+  it, are one body. `DecodedBody::html` has them all when one of them is HTML,
+  and `DecodedBody::text` when all of them have plain text. The byte limits
+  bound each of the two as a whole.
+- `select_sections` returns the body for an editor that writes it back.
+- `Defect::UndecodableText` reports text with bytes that are invalid in its
+  charset.
 - Inspect defects, transfer recovery, header separation, multipart closure
   and the original media type on each `MimePart`. Struct literals need
   `defects`, `decoded_len` and `original_content_type`.

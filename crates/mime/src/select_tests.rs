@@ -5,7 +5,7 @@ fn select_alternative_prefers_last_representation() {
     let message = crate::parse_message(b"Content-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\nplain\r\n--x\r\nContent-Type: text/html\r\n\r\n<b>html</b>\r\n--x--\r\n");
     let selected = select_body(&message);
     assert_eq!(selected.text.as_deref(), Some("plain"));
-    assert_eq!(selected.html.as_deref(), Some("<b>html</b>"));
+    assert_eq!(selected.html, documents(&["<b>html</b>"]));
 }
 
 /// The common "HTML with inline images" shape: the richest alternative is a
@@ -16,7 +16,7 @@ fn select_alternative_recurses_into_a_nested_related_alternative() {
     let message = crate::parse_message(b"Content-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nplain\r\n--alt\r\nContent-Type: multipart/related; boundary=rel\r\n\r\n--rel\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:asset\">\r\n--rel\r\nContent-Type: image/png\r\nContent-ID: <asset>\r\n\r\ndata\r\n--rel--\r\n--alt--\r\n");
     let selected = select_body(&message);
     assert_eq!(selected.text.as_deref(), Some("plain"));
-    assert_eq!(selected.html.as_deref(), Some("<img src=\"cid:asset\">"));
+    assert_eq!(selected.html, documents(&["<img src=\"cid:asset\">"]));
     assert_eq!(selected.attachments.len(), 1);
     assert!(selected.attachments[0].inline);
 }
@@ -50,7 +50,7 @@ fn select_text_part_with_filename_is_an_attachment() {
 fn select_related_start_part_is_body_rest_are_attachments() {
     let message = crate::parse_message(b"Content-Type: multipart/related; boundary=x; start=<root>\r\n\r\n--x\r\nContent-Type: image/png\r\nContent-ID: <asset>\r\n\r\ndata\r\n--x\r\nContent-Type: text/html\r\nContent-ID: <root>\r\n\r\n<img src=\"cid:asset\">\r\n--x--\r\n");
     let selected = select_body(&message);
-    assert_eq!(selected.html.as_deref(), Some("<img src=\"cid:asset\">"));
+    assert_eq!(selected.html, documents(&["<img src=\"cid:asset\">"]));
     assert_eq!(selected.attachments.len(), 1);
     assert!(selected.attachments[0].inline);
 }
@@ -135,7 +135,7 @@ fn select_alternative_discards_superseded_related_body_and_assets() {
           --a\r\nContent-Type: text/html\r\n\r\nnew\r\n--a--\r\n",
     );
     let selected = select_body(&message);
-    assert_eq!(selected.html.as_deref(), Some("new"));
+    assert_eq!(selected.html, documents(&["new"]));
     assert!(selected.attachments.is_empty());
 }
 
@@ -148,7 +148,7 @@ fn select_alternative_in_related_resource_cannot_supply_body() {
           --a\r\nContent-Type: text/plain\r\n\r\nresource\r\n--a--\r\n--r--\r\n",
     );
     let selected = select_body(&message);
-    assert_eq!(selected.html.as_deref(), Some("root"));
+    assert_eq!(selected.html, documents(&["root"]));
     assert!(selected.text.is_none());
     assert_eq!(selected.attachments.len(), 1);
     assert_eq!(
@@ -183,21 +183,41 @@ fn multipart(subtype: &str, headers: &str, children: &[&str]) -> String {
     out
 }
 
+type Shown = (Option<String>, Option<Vec<BodyPart>>, Vec<String>);
+
 /// The text, the HTML and the bytes of each attachment.
-fn shown(message: &str) -> (Option<String>, Option<String>, Vec<String>) {
+fn shown(message: &str) -> Shown {
     let selected = select_body(&crate::parse_message(message.as_bytes()));
-    let files = selected
-        .attachments
-        .iter()
-        .map(|file| String::from_utf8_lossy(file.data.as_deref().unwrap()).into_owned())
-        .collect();
-    (selected.text, selected.html, files)
+    (selected.text, selected.html, bytes(&selected.attachments))
 }
 
-fn body(text: &str, html: &str, files: &[&str]) -> (Option<String>, Option<String>, Vec<String>) {
+fn bytes(files: &[DecodedAttachment]) -> Vec<String> {
+    files
+        .iter()
+        .map(|file| String::from_utf8_lossy(file.data.as_deref().unwrap()).into_owned())
+        .collect()
+}
+
+fn documents(html: &[&str]) -> Option<Vec<BodyPart>> {
+    Some(
+        html.iter()
+            .map(|html| BodyPart::Html((*html).into()))
+            .collect(),
+    )
+}
+
+fn plain_part(text: &str) -> BodyPart {
+    BodyPart::Plain(text.into())
+}
+
+fn html_part(html: &str) -> BodyPart {
+    BodyPart::Html(html.into())
+}
+
+fn body(text: &str, html: &str, files: &[&str]) -> Shown {
     (
         Some(text.to_owned()),
-        Some(html.to_owned()),
+        documents(&[html]),
         files.iter().map(ToString::to_string).collect(),
     )
 }
@@ -250,29 +270,288 @@ fn a_file_in_an_alternative_that_supplies_no_body_is_kept() {
     assert_eq!(shown(&message), body("plain", "html", &[]));
 }
 
-/// A gateway's notice, itself an alternative, set before the original message.
+const NOTICE: &str = "Content-Type: text/plain\r\n\r\nnotice";
+
+/// A mail gateway's plain notice, then the original message.
 #[test]
-fn a_second_message_beside_the_first_becomes_an_attachment() {
-    let notice = multipart(
-        "alternative",
-        "",
-        &[
-            "Content-Type: text/plain\r\n\r\nnotice",
-            "Content-Type: text/html\r\n\r\n<p>notice",
-        ],
-    );
-    let rich = multipart("mixed", "", &[HTML, PDF]);
-    for (original, files) in [
-        (multipart("alternative", "", &[PLAIN, HTML]), &["html"][..]),
+fn a_gateway_notice_and_the_original_are_one_body() {
+    let original = multipart("alternative", "", &[PLAIN, HTML]);
+    let message = multipart("mixed", "", &[NOTICE, &original, PDF]);
+    assert_eq!(
+        shown(&message),
         (
-            multipart("alternative", "", &[PLAIN, &rich]),
-            &["html", "pdf"],
+            Some("notice\nplain".into()),
+            Some(vec![plain_part("notice"), html_part("html")]),
+            vec!["pdf".into()]
+        )
+    );
+    // A footer below the message, as mailing lists add it.
+    let message = multipart("mixed", "", &[&original, NOTICE]);
+    assert_eq!(
+        shown(&message),
+        (
+            Some("plain\nnotice".into()),
+            Some(vec![html_part("html"), plain_part("notice")]),
+            vec![]
+        )
+    );
+}
+
+#[test]
+fn two_alternatives_in_a_row_are_one_body() {
+    let html_notice = "Content-Type: text/html\r\n\r\n<p>notice";
+    let notice = multipart("alternative", "", &[NOTICE, html_notice]);
+    let rich = multipart("mixed", "", &[HTML, PDF]);
+    let original = multipart("alternative", "", &[PLAIN, &rich]);
+    let message = multipart("mixed", "", &[&notice, &original]);
+    assert_eq!(
+        shown(&message),
+        (
+            Some("notice\nplain".into()),
+            documents(&["<p>notice", "html"]),
+            vec!["pdf".into()]
+        )
+    );
+}
+
+/// A partial plain text would pass for the whole message. The editor still
+/// gets it, as the version of the one section it belongs to.
+#[test]
+fn a_section_without_plain_text_leaves_the_message_without() {
+    let original = multipart("alternative", "", &[PLAIN, HTML]);
+    let more = "Content-Type: text/html\r\n\r\nmore";
+    let message = multipart("mixed", "", &[&original, more]);
+    assert_eq!(
+        shown(&message),
+        (None, documents(&["html", "more"]), vec![])
+    );
+    let sections = select_sections(&crate::parse_message(message.as_bytes())).sections;
+    assert_eq!(
+        sections,
+        [
+            BodySection {
+                text: Some("plain".into()),
+                html: documents(&["html"])
+            },
+            BodySection {
+                text: None,
+                html: documents(&["more"])
+            }
+        ]
+    );
+}
+
+#[test]
+fn a_part_goes_where_the_version_that_owns_it_goes() {
+    let image =
+        |name: &str| format!("Content-Type: image/png\r\nContent-ID: <{name}>\r\n\r\n{name}");
+    let (one, two) = (image("one"), image("two"));
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let related = |root: &str, image: &str| multipart("related", "", &[root, image]);
+    let mixed = |parts: &[&str]| multipart("mixed", "", parts);
+    let alternative = |parts: &[&str]| multipart("alternative", "", parts);
+    for (message, expected) in [
+        (
+            alternative(&[&mixed(&[PLAIN, PDF]), &related(HTML, &one)]),
+            body("plain", "html", &["pdf", "one"]),
         ),
-        (multipart("alternative", "", &[PLAIN]), &["plain"]),
+        (
+            alternative(&[&related(&alternative(&[PLAIN, old]), &one), HTML]),
+            body("plain", "html", &[]),
+        ),
+        (
+            mixed(&[&related(old, &one), &related(HTML, &two)]),
+            (
+                None,
+                documents(&["old", "html"]),
+                vec!["one".into(), "two".into()],
+            ),
+        ),
+        // The text stands in for a missing HTML version, chart included.
+        (
+            mixed(&[&related(PLAIN, &one), HTML]),
+            (
+                None,
+                Some(vec![plain_part("plain"), html_part("html")]),
+                vec!["one".into()],
+            ),
+        ),
+        // The same where only the chosen HTML version still has the chart.
+        (
+            alternative(&[PLAIN, &mixed(&[&related(NOTICE, &one), HTML])]),
+            (
+                Some("plain".into()),
+                Some(vec![plain_part("notice"), html_part("html")]),
+                vec!["one".into()],
+            ),
+        ),
+        // An image that both chosen versions own is listed once.
+        (
+            alternative(&[&mixed(&[&alternative(&[PLAIN, HTML]), &one])]),
+            body("plain", "html", &["one"]),
+        ),
+        // Two sections, and an image owned by a plain version not shown.
+        (
+            mixed(&[&alternative(&[&mixed(&[PLAIN, &one]), old]), HTML]),
+            (None, documents(&["old", "html"]), vec!["one".into()]),
+        ),
+        // With no body at all, the user still sees that there is something.
+        (alternative(&[&one]), (None, None, vec!["one".into()])),
     ] {
-        let message = multipart("mixed", "", &[&notice, &original]);
-        assert_eq!(shown(&message), body("notice", "<p>notice", files));
+        assert_eq!(shown(&message), expected, "{message}");
     }
+}
+
+#[test]
+fn identical_files_are_listed_once_each() {
+    let message = multipart("mixed", "", &[PLAIN, PDF, PDF]);
+    assert_eq!(shown(&message).2, ["pdf", "pdf"]);
+}
+
+/// Many sections beside many images must not multiply.
+#[test]
+fn resources_are_held_once_for_all_sections_of_their_root() {
+    let image = "Content-Type: image/png\r\nContent-ID: <a>\r\n\r\na";
+    let message = multipart(
+        "related",
+        "",
+        &[&multipart("mixed", "", &[HTML, HTML, HTML]), image, image],
+    );
+    let parsed = crate::parse_message(message.as_bytes());
+    let content = root_content(&parsed);
+    let owned: usize = content
+        .sections
+        .iter()
+        .filter_map(|section| section.html.as_ref())
+        .map(|version| version.owned.len())
+        .sum();
+    assert_eq!(owned, 2);
+    assert_eq!(content.html().unwrap().owned.len(), 2);
+}
+
+#[test]
+fn undecodable_text_is_reported() {
+    for (charset, expected) in [("utf-8", "A\u{fffd}B"), ("shift_jis", "A\u{fffd}B")] {
+        let mut raw = format!("Content-Type: text/plain; charset={charset}\r\n\r\nA").into_bytes();
+        raw.extend_from_slice(b"\xffB");
+        let selected = select_body(&crate::parse_message(&raw));
+        assert_eq!(selected.text.as_deref(), Some(expected), "{charset}");
+        assert_eq!(selected.defects, [Defect::UndecodableText], "{charset}");
+    }
+}
+
+#[test]
+fn a_notice_that_spells_a_cid_makes_no_image_inline() {
+    let notice = "Content-Type: text/plain\r\n\r\ncid:logo";
+    let image = "Content-Type: image/png\r\nContent-ID: <logo>\r\n\r\nlogo";
+    let message = multipart("mixed", "", &[notice, HTML, image]);
+    let selected = select_body(&crate::parse_message(message.as_bytes()));
+    assert!(!selected.attachments[0].inline);
+}
+
+/// Each form has the limit to itself, and all its parts share it.
+#[test]
+fn the_body_limit_bounds_each_form_as_a_whole() {
+    let select = |message: &str, limit: usize| {
+        select_body_with(
+            &crate::parse_message(message.as_bytes()),
+            SelectOptions {
+                max_body_bytes: Some(limit),
+                ..SelectOptions::default()
+            },
+        )
+    };
+    let long = "Content-Type: text/plain\r\n\r\n12345678";
+    let short = "Content-Type: text/html\r\n\r\nH";
+    let footer = "Content-Type: text/plain\r\n\r\nABCDE";
+    let first = multipart("alternative", "", &[long, short]);
+    let message = multipart("mixed", "", &[&first, footer]);
+    let cut = select(&message, 10);
+    assert_eq!(cut.text.as_deref(), Some("12345678\nA"));
+    assert_eq!(cut.html, Some(vec![html_part("H"), plain_part("ABCDE")]));
+    assert_eq!(cut.defects, [Defect::TextTruncated]);
+    // The limit falls on the end of a part, and the next one is left out.
+    let cut = select(&message, 8);
+    assert_eq!(cut.text.as_deref(), Some("12345678"));
+    assert_eq!(cut.defects, [Defect::TextTruncated]);
+    assert_eq!(select(&message, 14).defects, []);
+    // The HTML may be cut before the first HTML part.
+    let message = multipart("mixed", "", &[long, HTML]);
+    let cut = select(&message, 8);
+    assert_eq!(cut.text, None);
+    assert_eq!(cut.html, Some(vec![plain_part("12345678")]));
+    assert_eq!(cut.defects, [Defect::TextTruncated]);
+}
+
+#[test]
+fn an_editor_gets_the_text_past_the_display_limit() {
+    let long = "x".repeat(MimeLimits::default().max_text_bytes + 1);
+    let message = crate::parse_message(long_message(&long).as_bytes());
+    assert_eq!(select_body(&message).defects, [Defect::TextTruncated]);
+    let edited = select_sections(&message);
+    assert_eq!(edited.sections[0].text.as_ref().unwrap().len(), long.len());
+    assert!(edited.defects.is_empty());
+}
+
+fn long_message(text: &str) -> String {
+    format!("Content-Type: text/plain\r\n\r\n{text}")
+}
+
+/// An editor learns of everything it would lose by writing the message back,
+/// and is not stopped by damage to a version it does not keep.
+#[test]
+fn an_editor_learns_what_the_parser_lost() {
+    let raw = b"Content-Type: text/plain\r\n\r\nabcdef";
+    let limits = MimeLimits {
+        max_input_bytes: raw.len() - 3,
+        ..MimeLimits::default()
+    };
+    let cut = select_sections(&crate::parse_message_with_limits(raw, limits));
+    assert_eq!(cut.defects, [Defect::Truncated]);
+
+    let damaged = |ty: &str| {
+        format!("Content-Type: {ty}\r\nContent-Transfer-Encoding: base64\r\n\r\nYWJj!YWJj")
+    };
+    let edited = |message: &str| select_sections(&crate::parse_message(message.as_bytes()));
+    for part in [damaged("text/plain"), damaged("application/pdf")] {
+        let message = multipart("mixed", "", &[HTML, &part]);
+        assert_eq!(edited(&message).defects, [Defect::MalformedBase64]);
+    }
+    let message = multipart("alternative", "", &[&damaged("text/html"), HTML]);
+    assert_eq!(edited(&message).defects, []);
+
+    // The damage is on the multipart, and its child reads as whole.
+    let container = "Content-Type: multipart/mixed; boundary=x\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nLS14DQoN!CmFiYw0KLS14LS0NCg==";
+    let selected = edited(container);
+    assert_eq!(selected.sections[0].text.as_deref(), Some("abc"));
+    assert_eq!(selected.defects, [Defect::MalformedBase64]);
+    let message = multipart("alternative", "", &[container, PLAIN]);
+    assert_eq!(edited(&message).defects, []);
+
+    // Without a blank line, the text reads as a header and the body as empty.
+    let headers_only = "Content-Type: text/plain\r\nPlease approve the invoice\r\n";
+    assert!(
+        edited(headers_only)
+            .defects
+            .contains(&Defect::MissingHeaderSeparator)
+    );
+
+    // A forwarded message goes back as the bytes it came in.
+    let forwarded = "Content-Type: message/rfc822\r\n\r\n\
+        Content-Type: multipart/mixed; boundary=open\r\n\r\n--open\r\n\r\nabc\r\n";
+    let message = multipart("mixed", "", &[PLAIN, forwarded]);
+    assert_eq!(edited(&message).defects, []);
+}
+
+/// One part shown in both forms reports what is wrong with it once.
+#[test]
+fn a_shared_part_reports_its_defects_once() {
+    let notice = "Content-Type: text/plain; charset=nonsense\r\n\r\nnotice";
+    let original = multipart("alternative", "", &[PLAIN, HTML]);
+    let message = multipart("mixed", "", &[notice, &original]);
+    let selected = select_body(&crate::parse_message(message.as_bytes()));
+    assert_eq!(selected.defects, [Defect::UnknownCharset]);
 }
 
 #[test]
@@ -283,21 +562,6 @@ fn a_nested_alternative_leaves_no_images_of_a_superseded_version() {
     let inner = multipart("alternative", "", &[PLAIN, &related]);
     let message = multipart("alternative", "", &[&inner, HTML]);
     assert_eq!(shown(&message), body("plain", "html", &[]));
-}
-
-#[test]
-fn select_single_format_notice_stays_separate_from_the_original() {
-    let original = multipart("alternative", "", &[PLAIN, HTML]);
-    for (notice, expected_text, expected_html) in [
-        ("Content-Type: text/plain\r\n\r\nnotice", Some("notice"), None),
-        ("Content-Type: text/html\r\n\r\nnotice", None, Some("notice")),
-    ] {
-        let message = multipart("mixed", "", &[notice, &original]);
-        let (text, html, files) = shown(&message);
-        assert_eq!(text.as_deref(), expected_text);
-        assert_eq!(html.as_deref(), expected_html);
-        assert_eq!(files, ["html"]);
-    }
 }
 
 #[test]
@@ -314,5 +578,8 @@ fn select_plain_sibling_does_not_revive_superseded_related_html() {
     let related = multipart("related", "", &[old, logo]);
     let mixed = multipart("mixed", "", &[PLAIN, &related, PDF]);
     let message = multipart("alternative", "", &[&mixed, HTML]);
-    assert_eq!(shown(&message), body("plain", "html", &["pdf"]));
+    // The older version is the text followed by the old HTML, so the text
+    // alone is no version of the message.
+    let expected = (None, documents(&["html"]), vec!["pdf".to_owned()]);
+    assert_eq!(shown(&message), expected);
 }

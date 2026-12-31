@@ -230,6 +230,20 @@ message, thread, container and attachment ids with the owning account. An
 empty native `threadId` is no thread, so an Outlook user opening a lone
 search match sees a message without a conversation.
 
+Bodies come from the server's own selection, `textBody` and `htmlBody`, read by
+part type under the [body contract](../types/mail.md#hydrated-bodies). RFC 8621
+section 4.1.4 puts a part with one form in both lists, so an HTML part in
+`textBody` leaves `body_text` empty, and `htmlBody` without HTML leaves
+`body_html` empty. Types are checked before values. A missing, truncated or
+badly decoded value marks the message incomplete when it belongs to a field the
+message fills. A value that only an empty field would use is not checked, since
+the user misses nothing. `Email.preview` stands in for the text in the preview
+projection alone, within the caller's limit.
+
+Full projections add body-list items that are neither plain text nor HTML to
+the attachments, once per `partId`. A server leaves an inline image out of
+`attachments` when both lists have it, and the user would not learn of it.
+
 Blob and raw-message reads select one slot for both the `Email/get` and the
 download leg. `open_raw_rfc822` correlates `Email/get` with the requested
 message:

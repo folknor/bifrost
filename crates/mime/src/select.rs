@@ -1,13 +1,34 @@
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use bifrost_types::BodyPart;
 use bytes::Bytes;
 
+use super::body::{BodySection, needs_line_break};
 use super::limits::{Defect, MimeLimits};
 use super::parse::{MimePart, ParsedMessage, PartBody};
 
+/// A message as a reader shows it.
 #[derive(Debug, Clone, Default)]
 pub struct DecodedBody {
+    /// The whole message as plain text, or `None` when a part of it has no
+    /// plain version.
     pub text: Option<String>,
-    pub html: Option<String>,
+    /// The whole message for an HTML reader, or `None` when nothing in it is
+    /// HTML. Each part is a document of its own, see
+    /// [`bifrost_types::Message::body_html`].
+    pub html: Option<Vec<BodyPart>>,
     pub attachments: Vec<DecodedAttachment>,
+    pub defects: Vec<Defect>,
+}
+
+/// A message as an editor needs it, to write it back.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedSections {
+    pub sections: Vec<BodySection>,
+    pub attachments: Vec<DecodedAttachment>,
+    /// Empty if the parser and the decoder read all of these without a guess.
+    /// Otherwise, writing them back can lose something the sender wrote.
     pub defects: Vec<Defect>,
 }
 
@@ -25,7 +46,9 @@ pub struct DecodedAttachment {
 #[derive(Debug, Clone, Copy)]
 pub struct SelectOptions {
     pub include_attachment_bytes: bool,
+    /// Bounds the plain text and the HTML each as a whole.
     pub max_body_bytes: Option<usize>,
+    /// `max_text_bytes` bounds the same two as `max_body_bytes`.
     pub limits: MimeLimits,
 }
 
@@ -39,39 +62,107 @@ impl Default for SelectOptions {
     }
 }
 
-// Decide which alternatives contribute before decoding text or copying files.
-// A discarded branch must leave no inline resources or text decoding defects.
-#[derive(Default)]
-struct Selection<'a> {
-    text: Option<&'a MimePart>,
-    html: Option<&'a MimePart>,
-    /// The formats a later sibling of an enclosing alternative supplies.
-    outside: Formats,
-    attachments: Vec<&'a MimePart>,
+/// One version of some content: the text parts to show in order, and the other
+/// parts that go where it goes, such as the images of an HTML version.
+#[derive(Clone, Default)]
+struct Version<'a> {
+    parts: Vec<&'a MimePart>,
+    owned: Vec<&'a MimePart>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Formats {
-    text: bool,
-    html: bool,
-}
-
-impl Formats {
-    fn supersedes(self, part: &MimePart) -> bool {
-        part.content_type.ty == "text"
-            && match part.content_type.subtype.as_str() {
-                "plain" => self.text,
-                "html" => self.html,
-                _ => false,
-            }
+impl<'a> Version<'a> {
+    fn extend(&mut self, other: &Self) {
+        self.parts.extend(&other.parts);
+        self.owned.extend(&other.owned);
     }
 }
 
-impl Selection<'_> {
-    fn taken(&self) -> Formats {
-        Formats {
-            text: self.outside.text || self.text.is_some(),
-            html: self.outside.html || self.html.is_some(),
+/// One stretch of the message, in the versions the sender supplied.
+#[derive(Default)]
+struct Section<'a> {
+    text: Option<Version<'a>>,
+    html: Option<Version<'a>>,
+}
+
+/// What a part of the MIME tree contributes to the message.
+#[derive(Default)]
+struct Content<'a> {
+    sections: Vec<Section<'a>>,
+    /// Files the sender attached. They stay wherever a sender put them.
+    files: Vec<&'a MimePart>,
+    /// Parts that are neither text to show nor a file. They stay as long as
+    /// some version of the content beside them does.
+    loose: Vec<&'a MimePart>,
+}
+
+impl<'a> Content<'a> {
+    fn append(&mut self, mut other: Self) {
+        self.sections.append(&mut other.sections);
+        self.files.append(&mut other.files);
+        self.loose.append(&mut other.loose);
+    }
+
+    /// All of it as plain text. A partial text would pass for the whole
+    /// message, and a reader could not tell that something is missing.
+    fn text(&self) -> Option<Version<'a>> {
+        if self.sections.is_empty() {
+            return None;
+        }
+        let mut whole = Version::default();
+        for section in &self.sections {
+            whole.extend(section.text.as_ref()?);
+        }
+        whole.owned.extend(&self.loose);
+        Some(whole)
+    }
+
+    /// All of it for an HTML reader, who can read plain text too. A section
+    /// taken as plain text keeps what that version owns.
+    fn html(&self) -> Option<Version<'a>> {
+        if self.sections.iter().all(|section| section.html.is_none()) {
+            return None;
+        }
+        let mut whole = Version::default();
+        for section in &self.sections {
+            if let Some(version) = section.html.as_ref().or(section.text.as_ref()) {
+                whole.extend(version);
+            }
+        }
+        whole.owned.extend(&self.loose);
+        Some(whole)
+    }
+
+    /// Everything to list beside the body, each occurrence once, in the order
+    /// of the message. A plain version that is not shown, because another
+    /// section has none, still counts: an editor keeps it.
+    fn attachments(&self, root: &'a MimePart) -> Vec<&'a MimePart> {
+        let versions = self
+            .sections
+            .iter()
+            .flat_map(|section| section.text.iter().chain(&section.html))
+            .flat_map(|version| &version.owned);
+        let listed: HashSet<*const MimePart> = versions
+            .chain(&self.files)
+            .chain(&self.loose)
+            .map(|part| std::ptr::from_ref::<MimePart>(part))
+            .collect();
+        let mut ordered = Vec::with_capacity(listed.len());
+        in_message_order(root, &listed, &mut ordered);
+        ordered
+    }
+}
+
+fn in_message_order<'a>(
+    part: &'a MimePart,
+    listed: &HashSet<*const MimePart>,
+    ordered: &mut Vec<&'a MimePart>,
+) {
+    if listed.contains(&std::ptr::from_ref(part)) {
+        ordered.push(part);
+    }
+    if let PartBody::Multipart(children) = &part.body {
+        for child in children {
+            in_message_order(child, listed, ordered);
         }
     }
 }
@@ -81,42 +172,158 @@ pub fn select_body(message: &ParsedMessage) -> DecodedBody {
 }
 
 pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> DecodedBody {
-    let mut selection = Selection::default();
-    let truncated = message.defects.iter().any(is_truncation);
-    // The disposition of a root multipart describes the message itself. Hiding
-    // the whole text of a mail behind it would show the user a blank one.
-    let root = &message.root;
-    walk(
-        root,
-        &mut selection,
-        !root.is_multipart() && root.is_attachment(),
-    );
-    let mut limits = options.limits;
+    let content = root_content(message);
+    let mut decoder = Decoder::new(&options.limits);
+    let mut limit = options.limits.max_text_bytes;
     if let Some(max) = options.max_body_bytes {
-        limits.max_text_bytes = limits.max_text_bytes.min(max);
+        limit = limit.min(max);
     }
-    let mut defects = Vec::new();
-    let mut decode = |part: &MimePart| part.text_with(&limits, &mut defects);
-    let text = selection.text.and_then(&mut decode);
-    let html = selection.html.and_then(decode);
-    let attachments = selection
-        .attachments
-        .into_iter()
-        .map(|part| {
-            attachment(
-                part,
-                html.as_deref(),
-                options.include_attachment_bytes,
-                truncated,
-            )
-        })
-        .collect();
+    // The two forms have a budget each, so that a long text cannot cut the
+    // HTML. A part that neither form shows is never decoded.
+    let text = content
+        .text()
+        .map(|version| decoder.joined(&version.parts, limit));
+    let html = content
+        .html()
+        .map(|version| decoder.documents(&version.parts, limit));
+    let attachments = attachments(
+        message,
+        &content,
+        html.as_deref().unwrap_or_default(),
+        options.include_attachment_bytes,
+    );
     DecodedBody {
         text,
         html,
         attachments,
+        defects: decoder.defects,
+    }
+}
+
+/// The same selection for an editor that writes the message back. It keeps
+/// every version of every section, and cuts no text to a display limit.
+pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
+    let content = root_content(message);
+    let mut decoder = Decoder::new(&MimeLimits::default());
+    let mut sections = Vec::with_capacity(content.sections.len());
+    for section in &content.sections {
+        sections.push(BodySection {
+            text: section
+                .text
+                .as_ref()
+                .map(|version| decoder.joined(&version.parts, usize::MAX)),
+            html: section
+                .html
+                .as_ref()
+                .map(|version| decoder.documents(&version.parts, usize::MAX)),
+        });
+    }
+    let html: Vec<BodyPart> = sections
+        .iter()
+        .filter_map(|section| section.html.clone())
+        .flatten()
+        .collect();
+    let attachments = attachments(message, &content, &html, true);
+    let kept: HashSet<*const MimePart> = content
+        .sections
+        .iter()
+        .flat_map(|section| section.text.iter().chain(&section.html))
+        .flat_map(|version| version.parts.iter().copied())
+        .chain(content.attachments(&message.root))
+        .map(std::ptr::from_ref::<MimePart>)
+        .collect();
+    let mut defects = decoder.defects;
+    parser_defects(&message.root, true, &kept, &mut defects);
+    DecodedSections {
+        sections,
+        attachments,
         defects,
     }
+}
+
+/// Decodes each selected part once, however many forms of the body show it.
+struct Decoder {
+    limits: MimeLimits,
+    decoded: HashMap<*const MimePart, Rc<str>>,
+    defects: Vec<Defect>,
+}
+
+impl Decoder {
+    fn new(limits: &MimeLimits) -> Self {
+        Self {
+            limits: MimeLimits {
+                max_text_bytes: usize::MAX,
+                ..*limits
+            },
+            decoded: HashMap::new(),
+            defects: Vec::new(),
+        }
+    }
+
+    fn text(&mut self, part: &MimePart) -> Rc<str> {
+        let text = self
+            .decoded
+            .entry(std::ptr::from_ref(part))
+            .or_insert_with(|| {
+                part.text_with(&self.limits, &mut self.defects)
+                    .unwrap_or_default()
+                    .into()
+            });
+        Rc::clone(text)
+    }
+
+    fn joined(&mut self, parts: &[&MimePart], limit: usize) -> String {
+        let mut whole = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            let text = self.text(part);
+            if index > 0 && needs_line_break(&whole) {
+                if whole.len() == limit {
+                    self.defects.push(Defect::TextTruncated);
+                    break;
+                }
+                whole.push('\n');
+            }
+            let kept = prefix(&text, limit - whole.len());
+            let cut = kept.len() < text.len();
+            whole.push_str(kept);
+            if cut {
+                self.defects.push(Defect::TextTruncated);
+                break;
+            }
+        }
+        whole
+    }
+
+    fn documents(&mut self, parts: &[&MimePart], limit: usize) -> Vec<BodyPart> {
+        let mut documents = Vec::with_capacity(parts.len());
+        let mut left = limit;
+        for part in parts {
+            let text = self.text(part);
+            let kept = prefix(&text, left);
+            let cut = kept.len() < text.len();
+            left -= kept.len();
+            if !(cut && kept.is_empty()) {
+                documents.push(if part.content_type.subtype == "html" {
+                    BodyPart::Html(kept.to_owned())
+                } else {
+                    BodyPart::Plain(kept.to_owned())
+                });
+            }
+            if cut {
+                self.defects.push(Defect::TextTruncated);
+                break;
+            }
+        }
+        documents
+    }
+}
+
+fn prefix(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn is_truncation(defect: &Defect) -> bool {
@@ -130,6 +337,28 @@ fn is_truncation(defect: &Defect) -> bool {
     )
 }
 
+/// What the parser had to guess or cut to read the parts in `kept`. A multipart
+/// is decoded before its children are, so its defects are theirs too. A part
+/// that is gone with its version matters only if something was cut there: that
+/// can be a file, and files stay. A forwarded message keeps its bytes, so
+/// nothing inside it counts. Returns whether anything kept is in `part`.
+fn parser_defects(
+    part: &MimePart,
+    root: bool,
+    kept: &HashSet<*const MimePart>,
+    defects: &mut Vec<Defect>,
+) -> bool {
+    let mut keeps = kept.contains(&std::ptr::from_ref(part));
+    if let PartBody::Multipart(children) = &part.body {
+        for child in children {
+            keeps |= parser_defects(child, false, kept, defects);
+        }
+    }
+    let counts = |defect: &&Defect| root || keeps || is_truncation(defect);
+    defects.extend(part.defects.iter().filter(counts).cloned());
+    keeps
+}
+
 /// Whether the sender attached this part instead of writing it as the message.
 /// A name alone does not attach a multipart, since a sender can put a `name` on
 /// the container that holds the message.
@@ -141,14 +370,143 @@ fn attached(part: &MimePart) -> bool {
     }
 }
 
-/// The files of a branch that supplies no body. An Outlook user expects a
+fn root_content(message: &ParsedMessage) -> Content<'_> {
+    // The disposition of a root multipart describes the message itself. Hiding
+    // the whole text of a mail behind it would show the user a blank one.
+    content(&message.root, true)
+}
+
+fn content(part: &MimePart, root: bool) -> Content<'_> {
+    let mut found = Content::default();
+    let children = match &part.body {
+        PartBody::Multipart(children) => children,
+        PartBody::Leaf(_) if !attached(part) && part.content_type.ty == "text" => {
+            let version = Some(Version {
+                parts: vec![part],
+                owned: Vec::new(),
+            });
+            match part.content_type.subtype.as_str() {
+                "plain" => found.sections.push(Section {
+                    text: version,
+                    html: None,
+                }),
+                "html" => found.sections.push(Section {
+                    text: None,
+                    html: version,
+                }),
+                _ => without_body(part, false, &mut found),
+            }
+            return found;
+        }
+        PartBody::Leaf(_) | PartBody::Embedded { .. } => {
+            without_body(part, false, &mut found);
+            return found;
+        }
+    };
+    if !root && attached(part) {
+        without_body(part, true, &mut found);
+        return found;
+    }
+    match part.content_type.subtype.as_str() {
+        // RFC 1847 section 2.2 gives multipart/encrypted a control part
+        // and ciphertext. Neither can supply a preview.
+        "encrypted" => without_body(part, false, &mut found),
+        "alternative" => {
+            // RFC 2046 section 5.1.4 prefers the last supported version. The
+            // older ones go, with everything that is theirs alone.
+            let mut chosen = Section::default();
+            let mut loose = Vec::new();
+            for child in children {
+                let mut version = content(child, false);
+                found.files.append(&mut version.files);
+                if version.sections.is_empty() {
+                    loose.append(&mut version.loose);
+                    continue;
+                }
+                chosen.text = version.text().or(chosen.text);
+                chosen.html = version.html().or(chosen.html);
+            }
+            if chosen.text.is_some() || chosen.html.is_some() {
+                found.sections.push(chosen);
+            } else {
+                // Nothing to show instead of these, so the user gets to see
+                // that they are there.
+                found.loose = loose;
+            }
+        }
+        "related" => {
+            let start = part
+                .content_type
+                .param("start")
+                .map(|value| value.trim_matches(['<', '>']));
+            let main = start
+                .and_then(|id| {
+                    children
+                        .iter()
+                        .position(|child| child.content_id.as_deref() == Some(id))
+                })
+                .unwrap_or(0);
+            let mut resources = Content::default();
+            for (index, child) in children.iter().enumerate() {
+                if index == main {
+                    found = content(child, false);
+                } else {
+                    // The text of a resource is not the message, even in a
+                    // multipart/alternative of its own.
+                    without_body(child, false, &mut resources);
+                }
+            }
+            found.files.append(&mut resources.files);
+            give_resources(&mut found, resources.loose);
+        }
+        "signed" => {
+            for (index, child) in children.iter().enumerate() {
+                if index == 0 {
+                    found = content(child, false);
+                } else {
+                    without_body(child, false, &mut found);
+                }
+            }
+        }
+        // The children of a multipart/mixed follow each other. A mail gateway
+        // puts its notice before the original message this way, and mailing
+        // lists put a footer after it. An Outlook user expects to read both,
+        // one below the other, and not to open an attachment for the message
+        // or to miss the warning above it.
+        _ => {
+            for child in children {
+                found.append(content(child, false));
+            }
+        }
+    }
+    found
+}
+
+/// The resources of a multipart/related belong to the HTML that shows them.
+/// Without HTML they belong to the text, and without a body to nobody. The
+/// sections of one root stay or go together, so one of them speaks for all.
+fn give_resources<'a>(content: &mut Content<'a>, resources: Vec<&'a MimePart>) {
+    let sections = &mut content.sections;
+    let owner = match sections.iter().position(|section| section.html.is_some()) {
+        Some(index) => sections[index].html.as_mut(),
+        None => sections
+            .first_mut()
+            .and_then(|section| section.text.as_mut()),
+    };
+    match owner {
+        Some(version) => version.owned.extend(resources),
+        None => content.loose.extend(resources),
+    }
+}
+
+/// Everything below a part that supplies no body. An Outlook user expects a
 /// document somebody attached to be there, wherever a broken sender put it, and
 /// does not expect the images of a version of the message they never see.
-fn keep_files<'a>(part: &'a MimePart, attached: bool, attachments: &mut Vec<&'a MimePart>) {
+fn without_body<'a>(part: &'a MimePart, attached: bool, found: &mut Content<'a>) {
     let attached = attached || part.disposition == "attachment";
     if let PartBody::Multipart(children) = &part.body {
         for child in children {
-            keep_files(child, attached, attachments);
+            without_body(child, attached, found);
         }
     } else if attached
         || (part.disposition.is_empty()
@@ -157,116 +515,29 @@ fn keep_files<'a>(part: &'a MimePart, attached: bool, attachments: &mut Vec<&'a 
             // A named text/calendar is one more version of the message.
             && part.content_type.essence() != "text/calendar")
     {
-        attachments.push(part);
+        found.files.push(part);
+    } else {
+        found.loose.push(part);
     }
 }
 
-fn walk<'a>(part: &'a MimePart, selection: &mut Selection<'a>, force_attachment: bool) {
-    match &part.body {
-        // A preview must never come from an attached document or a related
-        // resource, even when it contains its own multipart/alternative.
-        // RFC 1847 section 2.2 gives multipart/encrypted a control part
-        // and ciphertext. Neither can supply a preview.
-        PartBody::Multipart(children)
-            if force_attachment || part.content_type.subtype == "encrypted" =>
-        {
-            for child in children {
-                walk(child, selection, true);
-            }
-        }
-        PartBody::Multipart(children) if part.content_type.subtype == "alternative" => {
-            // RFC 2046 section 5.1.4 prefers the last supported representation.
-            // Choose without regard to what stands before this alternative in a
-            // multipart/mixed: that is other content, not a better version.
-            // What an enclosing alternative chose does count, or its superseded
-            // HTML would leave its images here.
-            let mut chosen = Selection {
-                outside: selection.outside,
-                ..Selection::default()
-            };
-            for child in children.iter().rev() {
-                let mut branch = Selection {
-                    outside: chosen.taken(),
-                    ..Selection::default()
-                };
-                walk(child, &mut branch, attached(child));
-                if branch.text.is_none() && branch.html.is_none() {
-                    keep_files(child, false, &mut chosen.attachments);
-                    continue;
-                }
-                chosen.text = chosen.text.or(branch.text);
-                chosen.html = chosen.html.or(branch.html);
-                chosen.attachments.append(&mut branch.attachments);
-            }
-            // A gateway notice must stay visible even if it has only one
-            // format. Filling its missing format from the original would
-            // show different messages in plain text and HTML readers.
-            if selection.text.is_some() || selection.html.is_some() {
-                selection.attachments.extend(chosen.html.or(chosen.text));
-            } else {
-                selection.text = chosen.text;
-                selection.html = chosen.html;
-            }
-            selection.attachments.append(&mut chosen.attachments);
-        }
-        PartBody::Multipart(children) if part.content_type.subtype == "related" => {
-            let start = part
-                .content_type
-                .param("start")
-                .map(|value| value.trim_matches(['<', '>']));
-            let root = start
-                .and_then(|id| {
-                    children
-                        .iter()
-                        .position(|child| child.content_id.as_deref() == Some(id))
-                })
-                .unwrap_or(0);
-            if let Some(child) = children.get(root) {
-                // A plain sibling can keep this branch alive even when a
-                // later alternative replaced the related HTML. Its images
-                // belong to the related root alone.
-                if !attached(child) && selection.outside.supersedes(child) {
-                    keep_files(part, false, &mut selection.attachments);
-                    return;
-                }
-                walk(child, selection, attached(child));
-            }
-            for (index, child) in children.iter().enumerate() {
-                if index != root {
-                    walk(child, selection, true);
-                }
-            }
-        }
-        PartBody::Multipart(children) if part.content_type.subtype == "signed" => {
-            if let Some((first, rest)) = children.split_first() {
-                walk(first, selection, attached(first));
-                for child in rest {
-                    walk(child, selection, true);
-                }
-            }
-        }
-        PartBody::Multipart(children) => {
-            for child in children {
-                walk(child, selection, attached(child));
-            }
-        }
-        PartBody::Leaf(_) if !force_attachment && part.content_type.ty == "text" => {
-            if selection.outside.supersedes(part) {
-                return;
-            }
-            match part.content_type.subtype.as_str() {
-                "plain" if selection.text.is_none() => selection.text = Some(part),
-                "html" if selection.html.is_none() => selection.html = Some(part),
-                _ => selection.attachments.push(part),
-            }
-        }
-        PartBody::Leaf(_) | PartBody::Embedded { .. } => selection.attachments.push(part),
-    }
+fn attachments(
+    message: &ParsedMessage,
+    content: &Content<'_>,
+    html: &[BodyPart],
+    include_bytes: bool,
+) -> Vec<DecodedAttachment> {
+    let truncated = message.defects.iter().any(is_truncation);
+    content
+        .attachments(&message.root)
+        .into_iter()
+        .map(|part| attachment(part, html, include_bytes, truncated))
+        .collect()
 }
 
 fn attachment(
     part: &MimePart,
-    html: Option<&str>,
+    html: &[BodyPart],
     include_bytes: bool,
     truncated: bool,
 ) -> DecodedAttachment {
@@ -276,14 +547,15 @@ fn attachment(
             include_bytes.then(|| Bytes::copy_from_slice(bytes)),
         ),
         PartBody::Embedded { raw, .. } => (raw.len(), include_bytes.then(|| raw.clone())),
-        PartBody::Multipart(_) => unreachable!("walk expands multipart attachments"),
+        PartBody::Multipart(_) => unreachable!("only leaves are listed"),
     };
     // A cid reference only fills in for an absent disposition.
     let inline = part.disposition == "inline"
         || (part.disposition.is_empty()
-            && html
-                .zip(part.content_id.as_deref())
-                .is_some_and(|(body, id)| contains_cid(body, id)));
+            && part.content_id.as_deref().is_some_and(|id| {
+                html.iter()
+                    .any(|part| matches!(part, BodyPart::Html(body) if contains_cid(body, id)))
+            }));
     DecodedAttachment {
         filename: part.filename.clone(),
         content_type: part.content_type.essence(),

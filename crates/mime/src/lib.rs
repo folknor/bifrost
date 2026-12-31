@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod body;
 mod charset;
 pub mod entity;
 mod header;
@@ -32,6 +33,7 @@ pub use address::{
     AddrSpec, parse_addr_spec, parse_address_list, parse_address_list_checked,
     parse_mailbox_list_strict,
 };
+pub use body::BodySection;
 pub use header::{HeaderMap, HeaderSplit, first_message_id, split_header_block};
 pub use limits::{Defect, MimeLimits};
 pub use params::{
@@ -45,7 +47,10 @@ pub use render::{
     ComposedMessage, RenderedMessage, SubmissionEnvelope, format_rfc5322_date, generate_message_id,
     message_id_domain, render_rfc5322, send_request_to_rfc5322,
 };
-pub use select::{DecodedAttachment, DecodedBody, SelectOptions, select_body, select_body_with};
+pub use select::{
+    DecodedAttachment, DecodedBody, DecodedSections, SelectOptions, select_body, select_body_with,
+    select_sections,
+};
 pub use transfer::TransferEncoding;
 pub use wire::{
     InvalidWireMessage, Unclassifiable, WireRequirements, scan_wire_requirements,
