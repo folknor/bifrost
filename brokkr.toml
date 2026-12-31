@@ -199,12 +199,12 @@ resolve = "alone"
 
 # A parallel lane runs no doctests, so they get an entry of their own.
 # `cargo test --doc` ignores a manifest's `doctest = false`, so this names only
-# the crates whose examples are meant to run: dav-core, for the compile-fail
-# example that pins DavDispatch's private transport, and imap, whose manifest
-# turns doctests on. Add a crate here when it gains a runnable example.
+# the crates whose examples are meant to run. SMTP's network examples are
+# compile-only, while its message and stub examples run in process.
+# Add a crate here when it gains a runnable example.
 [[check]]
 name = "doctests"
-packages = ["bifrost-dav-core", "bifrost-imap"]
+packages = ["bifrost-dav-core", "bifrost-imap", "bifrost-smtp"]
 doc_only = true
 resolve = "group"
 
