@@ -1,5 +1,6 @@
 use crate::account::pim::drafts::{
-    draft_discard, draft_send, draft_update, graph_attachment_from_inline, message_from_draft_patch,
+    draft_discard, draft_send, draft_update, graph_attachment_from_inline,
+    message_from_draft_patch, message_from_send_request,
 };
 use crate::account::{GraphAccount, PushMode};
 use crate::client::{GraphClient, ScriptedRestResponse};
@@ -91,6 +92,42 @@ fn an_explicitly_cleared_draft_field_still_emits_its_clear() {
     assert_eq!(message.get("from"), Some(&Value::Null));
     assert_eq!(message.get("cc"), None);
     assert_eq!(message.get("ccRecipients"), Some(&json!([])));
+}
+
+#[test]
+fn a_supplied_body_is_never_lost_to_a_cleared_one() {
+    let set = |text: &str| Some(Some(text.to_string()));
+    let clear = Some(None);
+    for (html, text, expected) in [
+        (set("<p>h</p>"), set("t"), Some(("HTML", "<p>h</p>"))),
+        (set("<p>h</p>"), clear.clone(), Some(("HTML", "<p>h</p>"))),
+        (set("<p>h</p>"), None, Some(("HTML", "<p>h</p>"))),
+        (clear.clone(), set("t"), Some(("Text", "t"))),
+        (None, set("t"), Some(("Text", "t"))),
+        (clear.clone(), clear.clone(), Some(("HTML", ""))),
+        (clear.clone(), None, Some(("HTML", ""))),
+        (None, clear.clone(), Some(("Text", ""))),
+        (None, None, None),
+    ] {
+        let patch = draft_patch(|patch| {
+            patch.body_html = html.clone();
+            patch.body_text = text.clone();
+        });
+        let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)
+            .expect("patch builds");
+        let expected =
+            expected.map(|(kind, content)| json!({ "contentType": kind, "content": content }));
+        assert_eq!(message.get("body"), expected.as_ref(), "{html:?} {text:?}");
+    }
+
+    // A send names both forms, so a plain text mail comes with its HTML unset.
+    let mut request = bifrost_types::SendRequest::default();
+    request.body_text = Some("See you at noon".to_string());
+    let message = message_from_send_request(&request).expect("request builds");
+    assert_eq!(
+        message["body"],
+        json!({ "contentType": "Text", "content": "See you at noon" })
+    );
 }
 
 #[tokio::test]

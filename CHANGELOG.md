@@ -401,6 +401,8 @@ them again before editing the attendees, or those guests are removed.
 
 ### bifrost-graph
 
+- A message or draft with only plain text is sent and saved with its text. A send
+  went out empty, as did a draft update that set the text and cleared the HTML.
 - `cancel_scheduled_send` puts the message back in Drafts and reports
   `Withdrawn` when Exchange deleted it well before it was due. Otherwise
   `CancelSendReceipt::WithdrawalUnconfirmed` says what became of the draft.

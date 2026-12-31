@@ -446,11 +446,14 @@ pub(super) fn insert_recipient_list(
 }
 
 pub(super) fn insert_body(map: &mut Map<String, Value>, patch: &DraftPatch, include_empty: bool) {
+    // Graph has one body. A supplied form always wins over a cleared one: a
+    // send names both, so a plain text mail arrives here with its HTML cleared,
+    // and its recipient must not get an empty message.
     let body = match (&patch.body_html, &patch.body_text) {
         (Some(Some(html)), _) => Some(("HTML", html.clone())),
-        (Some(None), _) => Some(("HTML", String::new())),
         (_, Some(Some(text))) => Some(("Text", text.clone())),
-        (_, Some(None)) => Some(("Text", String::new())),
+        (Some(None), _) => Some(("HTML", String::new())),
+        (None, Some(None)) => Some(("Text", String::new())),
         _ if include_empty => Some(("Text", String::new())),
         _ => None,
     };
