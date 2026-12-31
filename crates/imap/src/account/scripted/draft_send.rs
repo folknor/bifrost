@@ -313,6 +313,7 @@ async fn draft_discard_on_a_bare_server_retries_a_failed_post_send_discard() {
             ),
         )
         .await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
         let line = read_line(&mut server).await;
         assert!(line.contains("UID STORE"), "expected UID STORE, got {line}");
         respond(&mut server, &format!("{} OK stored\r\n", tag_of(&line))).await;

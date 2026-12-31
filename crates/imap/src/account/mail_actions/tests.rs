@@ -70,6 +70,9 @@ async fn result_mutations_share_modseq_conflicts_and_committed_subsets() {
                 "* 2 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen \\Deleted)\r\n* OK [UIDVALIDITY 7] epoch\r\n* OK [HIGHESTMODSEQ 100] modseq\r\n{} OK selected\r\n",
                 tag_of(&select),
             )).await;
+            if delete {
+                crate::account::test_support::ordinary_flags(&mut server, &[1, 2]).await;
+            }
             let store = read_line(&mut server).await;
             assert!(store.contains("UID STORE"), "{store}");
             assert!(store.contains("UNCHANGEDSINCE 99"), "{store}");
@@ -174,6 +177,7 @@ async fn result_copy_preserves_live_epoch_commit_beside_stale_target() {
             "* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[2]).await;
         let copy = read_line(&mut server).await;
         assert!(copy.contains("UID COPY 2 "), "{copy}");
         respond(&mut server, &format!("{} OK copied\r\n", tag_of(&copy))).await;
@@ -261,6 +265,7 @@ async fn partial_commit_copy_messages_second_folder_failure_keeps_first() {
             .trim_matches('"')
             .to_owned();
         respond(&mut server,&format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&select))).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
         let copy = read_line(&mut server).await;
         assert!(copy.contains("UID COPY"));
         respond(&mut server, &format!("{} OK copied\r\n", tag_of(&copy))).await;
@@ -337,6 +342,15 @@ async fn composed_failure(delete: bool) -> AccountError {
             let line = read_line(&mut server).await;
             if line.contains("SELECT") {
                 respond(&mut server,&format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&line))).await;
+            } else if line.contains("UID FETCH") {
+                respond(
+                    &mut server,
+                    &format!(
+                        "* 1 FETCH (UID 1 FLAGS ())\r\n{} OK flags\r\n",
+                        tag_of(&line)
+                    ),
+                )
+                .await;
             } else if line.contains("UID COPY") || line.contains("NOOP") {
                 respond(&mut server, &format!("{} OK copied\r\n", tag_of(&line))).await;
             } else {
@@ -426,6 +440,15 @@ async fn bare_server_move_thread_refuses_expunge(deleted_reply: &'static str) {
             let line = read_line(&mut server).await;
             if line.contains("SELECT") {
                 respond(&mut server,&format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Deleted)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&line))).await;
+            } else if line.contains("UID FETCH") {
+                respond(
+                    &mut server,
+                    &format!(
+                        "* 1 FETCH (UID 1 FLAGS ())\r\n{} OK flags\r\n",
+                        tag_of(&line)
+                    ),
+                )
+                .await;
             } else if line.contains("UID COPY") || line.contains("NOOP") {
                 respond(&mut server, &format!("{} OK copied\r\n", tag_of(&line))).await;
             } else if line.contains("UID STORE") {
@@ -511,5 +534,63 @@ fn partial_commit_lone_uncertain_write_leg_is_recorded() {
         folder_progress_error(progress(unsent, Some(StepEffect::Copied)))
             .partial_commit()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_thread_copy_records_only_the_live_unmarked_sibling() {
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+    let mut parts = scripted_account_parts(conn, 1);
+    parts.capabilities.pim_methods.add_to_container = true;
+    parts.capabilities.pim_methods.remove_from_container = true;
+    let account = ImapAccount::new(parts);
+    let thread = encode_thread_id(
+        &MailboxName::new("INBOX").unwrap(),
+        crate::types::UidValidity::new(7).unwrap(),
+        &crate::types::set::UidSet::from_numbers([1, 2, 3]),
+    );
+    let script = async {
+        let select = read_line(&mut server).await;
+        respond(&mut server,&format!("* 2 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Seen)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&select))).await;
+        let fetch = read_line(&mut server).await;
+        assert!(fetch.contains("UID FETCH 1:3"), "{fetch}");
+        respond(&mut server, &format!("* 1 FETCH (UID 1 FLAGS ($bifrost-held))\r\n* 2 FETCH (UID 3 FLAGS ())\r\n{} OK flags\r\n", tag_of(&fetch))).await;
+        let copy = read_line(&mut server).await;
+        assert!(copy.contains("UID COPY 3 "), "{copy}");
+        respond(&mut server, &format!("{} OK copied\r\n", tag_of(&copy))).await;
+    };
+    let change = move_thread(
+        account,
+        thread,
+        ContainerId("Archive".into()),
+        Some(ContainerId("INBOX".into())),
+    );
+    let (result, ()) = tokio::join!(change, script);
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &AccountErrorKind::Unsupported(AccountOperation::AddToContainer)
+    );
+    let record = error.partial_commit().unwrap();
+    assert_eq!(record.primary().effect, None);
+    let [copy] = record.steps() else {
+        panic!("{record:?}");
+    };
+    assert_eq!(copy.effect(), Some(StepEffect::Copied));
+    let skipped = ErrorScope::Message {
+        id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:2".into()),
+    };
+    assert!(
+        copy.targets()
+            .refs
+            .iter()
+            .all(|target| target.scope != skipped)
+    );
+    assert_eq!(copy.targets().refs.len(), 2);
+    assert_eq!(
+        copy.targets().refs[0].scope,
+        ErrorScope::Message {
+            id: bifrost_types::ObjectId("imap4:5:INBOX:1:7:3".into())
+        }
     );
 }

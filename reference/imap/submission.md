@@ -59,7 +59,7 @@ default From and save-to-Sent policy.
     one post-acceptance cleanup window, not reset between filing and the
     discard. Only waits that send nothing are dropped on expiry (IMAP pool
     checkout, a retained selection's mutation turn). Every discard command
-    (SELECT, STORE, `UID EXPUNGE`, or the guarded SEARCH, EXPUNGE and probe)
+    (SELECT, FETCH, STORE, `UID EXPUNGE`, or the guarded SEARCH, EXPUNGE and probe)
     instead runs with its command timeout shortened to what is left, and a
     spent budget sends nothing, so the guarded fallback never sends an
     EXPUNGE its SEARCH did not answer for. An expiry is never an error: it
@@ -298,6 +298,9 @@ another client's can strip one. IMAP can only check markers the server
 exposes at fetch time. It cannot query JMAP submissions. An unmarked message in Drafts remains eligible
 even without `\Draft`. Standalone `draft_discard` fetches UID and FLAGS
 before [removal](mail.md#removal-and-the-plain-expunge-fallback).
+Standalone and post-send discard both check
+[send markers](mail.md#scheduled-sends-and-membership-changes) on the
+write selection too.
 `draft_update` is unsupported.
 
 ### Draft send

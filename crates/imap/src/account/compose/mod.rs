@@ -441,7 +441,7 @@ pub(super) fn draft_send_with_clock(
         // The Sent-filing deadline bounds the discard too, without dropping
         // a command mid-flight: pool checkout (and a retained selection's
         // mutation turn) is dropped on expiry, before anything is sent, and
-        // every command (SELECT, STORE, UID EXPUNGE or the guarded SEARCH,
+        // every command (SELECT, FETCH, STORE, UID EXPUNGE or the guarded SEARCH,
         // EXPUNGE and probe) runs with its timeout shortened to what is left,
         // a spent one sending nothing. The fallback's order is untouched: a
         // SEARCH cut short or never sent sends no EXPUNGE. An expiry is the

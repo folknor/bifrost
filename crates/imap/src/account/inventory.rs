@@ -1716,16 +1716,7 @@ pub(crate) fn imap_flag_target(
     }
     // Translate only the request: a literal server keyword `$seen` is not
     // evidence that the system flag `\Seen` was stored.
-    let normalize = |flags: &FlagSet| {
-        flags
-            .iter()
-            .map(|flag| {
-                crate::types::Flag::from_neutral_keyword(flag)
-                    .as_imap_str()
-                    .to_owned()
-            })
-            .collect()
-    };
+    use super::mutate::normalized_flags as normalize;
     let op = match op {
         FlagOp::Add(flags) => FlagOp::Add(normalize(flags)),
         FlagOp::Remove(flags) => FlagOp::Remove(normalize(flags)),

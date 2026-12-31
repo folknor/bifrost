@@ -537,6 +537,7 @@ async fn draft_discard_cut_short_in_the_guarded_search_never_expunges() {
             let line = read_line(&mut server).await;
             assert!(line.contains("SELECT"), "expected SELECT, got {line}");
             respond(&mut server, &draft_selected(tag_of(&line))).await;
+            crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
             let line = read_line(&mut server).await;
             assert!(line.contains("UID STORE"), "expected UID STORE, got {line}");
             respond(&mut server, &format!("{} OK stored\r\n", tag_of(&line))).await;

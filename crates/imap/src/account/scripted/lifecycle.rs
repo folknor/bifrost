@@ -170,6 +170,11 @@ async fn a_group_after_an_abandoning_timeout_settles_unsent_without_waiting() {
             respond(&mut server, &format!(
                 "{SELECT_PREAMBLE}* 2 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 4] ok\r\n* OK [HIGHESTMODSEQ 900] ok\r\n{} OK [READ-WRITE] selected\r\n",
                 tag_of(&select))).await;
+            if destroy {
+                let fetch = read_line(&mut server).await;
+                assert!(fetch.contains("UID FETCH 2:3"), "{fetch}");
+                respond(&mut server, &format!("* 1 FETCH (UID 2 FLAGS () MODSEQ (900))\r\n* 2 FETCH (UID 3 FLAGS () MODSEQ (901))\r\n{} OK flags\r\n", tag_of(&fetch))).await;
+            }
             let store = read_line(&mut server).await;
             assert!(
                 store.contains("UID STORE 2 (UNCHANGEDSINCE 900)"),

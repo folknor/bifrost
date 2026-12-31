@@ -571,6 +571,7 @@ pub(super) async fn draft_send_through(script: DraftScript) -> DraftSent {
         let line = read_line(&mut server).await;
         assert!(line.contains("SELECT"), "expected SELECT, got {line}");
         respond(&mut server, &selected(tag_of(&line))).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
         let line = read_line(&mut server).await;
         assert!(line.contains("UID STORE"), "expected UID STORE, got {line}");
         respond(&mut server, &format!("{} {store_reply}\r\n", tag_of(&line))).await;

@@ -94,6 +94,7 @@ async fn mutation_cache(kind: crate::account::mutate::MutationKind, change_at_se
     let old = account.folders.get(&inbox()).unwrap();
     seed(&old, 1, 10);
     let destroy = matches!(kind, crate::account::mutate::MutationKind::Destroy);
+    let membership = !matches!(kind, crate::account::mutate::MutationKind::Flags(_));
     let two_stores = matches!(&kind, crate::account::mutate::MutationKind::Flags(FlagOp::Patch { add, remove }) if !add.is_empty() && !remove.is_empty());
     let script = async {
         let select = read_line(&mut server).await;
@@ -102,6 +103,9 @@ async fn mutation_cache(kind: crate::account::mutate::MutationKind, change_at_se
             seed(&account.folders.get(&inbox()).unwrap(), 1, 90);
         }
         selection(&mut server, &select).await;
+        if membership {
+            crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
+        }
         let command = read_line(&mut server).await;
         if command.contains("STORE") {
             assert!(command.contains("UNCHANGEDSINCE 10"), "{command}");
@@ -181,6 +185,9 @@ async fn revoked_read_or_copy(copy: bool, preflight: bool) {
             select
         } else {
             selection(&mut server, &select).await;
+            if copy {
+                crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
+            }
             read_line(&mut server).await
         };
         account.folders.apply_mailbox_event(deleted(folder.clone()));
@@ -469,6 +476,7 @@ async fn incarnation_copy_retains_destination_owner() {
     let script = async {
         let select = read_line(&mut server).await;
         selection(&mut server, &select).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
         let copy = read_line(&mut server).await;
         account.folders.apply_mailbox_event(deleted(shared_box()));
         account.folders.replace_personal(vec![MailboxInfo {

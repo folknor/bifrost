@@ -118,6 +118,7 @@ async fn partial_commit_draft_discard_expunge_failure_marks_deleted() {
         crate::account::scripted_tests::serve_discard_preflight(&mut server, "\\Draft").await;
         let line = read_line(&mut server).await;
         respond(&mut server,&format!("* 1 EXISTS\r\n* 0 RECENT\r\n* FLAGS (\\Deleted)\r\n* OK [UIDVALIDITY 7] epoch\r\n{} OK selected\r\n",tag_of(&line))).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1]).await;
         let line = read_line(&mut server).await;
         assert!(line.contains("UID STORE"));
         respond(&mut server, &format!("{} OK stored\r\n", tag_of(&line))).await;

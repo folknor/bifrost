@@ -986,3 +986,26 @@ pub(crate) fn scripted_connector(
 pub(crate) fn refusing_connector() -> super::pool::Connector {
     scripted_connector(Vec::new()).0
 }
+
+/// Answer the membership check in transcripts concerned with later legs.
+pub(crate) async fn ordinary_flags(server: &mut tokio::io::DuplexStream, uids: &[u32]) {
+    use crate::connection::test_support::{read_line, respond, tag_of};
+    let fetch = read_line(server).await;
+    assert!(
+        fetch.contains("UID FETCH") && fetch.contains("FLAGS"),
+        "{fetch}"
+    );
+    let version = if fetch.contains("MODSEQ") {
+        " MODSEQ (100)"
+    } else {
+        ""
+    };
+    for (seq, uid) in (1..).zip(uids) {
+        respond(
+            server,
+            &format!("* {seq} FETCH (UID {uid} FLAGS (){version})\r\n"),
+        )
+        .await;
+    }
+    respond(server, &format!("{} OK flags\r\n", tag_of(&fetch))).await;
+}

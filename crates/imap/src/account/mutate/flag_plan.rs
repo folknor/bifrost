@@ -1,5 +1,4 @@
-//! What a caller's `FlagOp` becomes on the wire, and how a replacement keeps
-//! bifrost's own markers.
+//! Plan flag writes and check for send markers before changing membership.
 //!
 //! A `$bifrost-` keyword states a fact about the message it is on. bifrost's
 //! JMAP doors write them, and one mailbox can be open over both protocols: a
@@ -7,9 +6,9 @@
 //! Outlook user whose scheduled message is then sent as a draft has sent it
 //! twice. So no caller names one ([`admit`]), and a `FlagOp::Set`, the only
 //! operation that touches flags it does not name, reads each target's flags
-//! first.
+//! first. Membership changes share that read ([`blocks_membership`]).
 //!
-//! The read decides how each target is written:
+//! For a replacement, the read decides how each target is written:
 //!
 //! - With a MODSEQ, the replacement stays one STORE that lists the target's
 //!   own markers beside the requested flags, guarded by a MODSEQ no newer than
@@ -84,10 +83,27 @@ fn canonical(mut flags: Vec<Flag>) -> Vec<Flag> {
     flags
 }
 
+/// Admission and read-back compare requests in the same wire vocabulary.
+pub(in crate::account) fn normalized_flags(flags: &FlagSet) -> FlagSet {
+    flags
+        .iter()
+        .map(|flag| Flag::from_neutral_keyword(flag).as_imap_str().to_owned())
+        .collect()
+}
+
 /// Refuse a caller flag operation no target can be given: an invalid one, or
 /// one naming a marker. Both bulk doors run this before any target.
 pub(super) fn admit(op: &FlagOp) -> Result<(), AccountError> {
-    op.validate_for_account(Protocol::Imap)?;
+    // The two sides must be disjoint in the vocabulary STORE uses.
+    if let FlagOp::Patch { add, remove } = op {
+        FlagOp::Patch {
+            add: normalized_flags(add),
+            remove: normalized_flags(remove),
+        }
+        .validate_for_account(Protocol::Imap)?;
+    } else {
+        op.validate_for_account(Protocol::Imap)?;
+    }
     let names_marker = match op {
         FlagOp::Add(flags) | FlagOp::Remove(flags) | FlagOp::Set(flags) => names_marker(flags),
         FlagOp::Patch { add, remove } => names_marker(add) || names_marker(remove),
@@ -150,8 +166,41 @@ fn replacement(
 /// One target's flags and the MODSEQ read with them.
 type ReadFlags<'a> = (&'a [Flag], Option<ModSeq>);
 
-/// Where the targets of one folder's replacement are selected.
-pub(super) struct ReplacementScope<'a> {
+// Match JMAP membership checks. Deleting a held message cannot cancel
+// delivery, moving it can break verification, and claims protect recovery.
+// An Outlook user expects to file, delete and copy ordinary Sent mail.
+// Links and acceptance can corroborate an earlier send of the source
+// draft, but neither enrolls the copy in recovery or locks it as a draft.
+// A digest alone, a staging placeholder and unknown keywords are also
+// no evidence of a hold or claim. Reserve them against flag edits only.
+// COPY must also avoid creating an unusable draft by cloning consumed.
+// Discard rechecks that same draft rule in case another client sent it.
+// COPY and MOVE have no UNCHANGEDSINCE, and even a guarded Deleted
+// STORE cannot lock the subsequent EXPUNGE.
+fn blocks_membership(
+    kind: &super::MutationKind,
+    operation: AccountOperation,
+    flags: &[Flag],
+) -> bool {
+    use bifrost_types::compose::draft_markers;
+
+    let draft_rule =
+        operation == AccountOperation::DraftDiscard || matches!(kind, super::MutationKind::Copy(_));
+    flags.iter().any(|flag| {
+        let keyword = flag.as_imap_str();
+        if draft_rule {
+            draft_markers::blocks_draft(keyword)
+        } else {
+            keyword.eq_ignore_ascii_case(draft_markers::HOLD_KEYWORD)
+                || draft_markers::is_operation_marker(keyword)
+        }
+    })
+}
+
+type Prepared = (DecodedObjectId, Option<ModSeq>, Option<ModSeq>);
+
+/// The selection used to check a folder window before a write.
+pub(super) struct FlagReadScope<'a> {
     pub(super) account: &'a ImapAccount,
     pub(super) conn: &'a PooledConn,
     pub(super) walk: &'a FolderWalk,
@@ -160,7 +209,7 @@ pub(super) struct ReplacementScope<'a> {
     pub(super) operation: AccountOperation,
 }
 
-impl ReplacementScope<'_> {
+impl FlagReadScope<'_> {
     /// Read the targets' flags and group them by the STORE each needs, those
     /// without a caller guard first. A target that gets no STORE is answered
     /// here, into `results` or the bulk output.
@@ -177,52 +226,14 @@ impl ReplacementScope<'_> {
         output: &mut MutationOutput<'_>,
         results: &mut Vec<ItemOutcome<MutationSuccess>>,
     ) -> Vec<FlagGroup> {
-        let ids = |submissions: Vec<DecodedSubmission>| submissions.into_iter().map(|(id, _)| id);
-        let uids: Vec<_> = submissions.iter().map(|(id, _)| id.uid).collect();
-        let Some(operand) = UidSetExpr::from_uids(uids.iter().copied()) else {
+        let Some((mut submissions, read)) = self.prepare(submissions, output, results).await else {
             return Vec::new();
-        };
-        if !output.ready().await {
-            output.stopped_on(ids(submissions), self.conn);
-            return Vec::new();
-        }
-        // Taken before the read: the cache can only advance meanwhile.
-        let mut submissions: Vec<_> = submissions
-            .into_iter()
-            .map(|(id, caller)| {
-                let cached = match caller {
-                    Some(_) => None,
-                    None => self.walk.modseq(self.uidvalidity, id.uid.get()),
-                };
-                (id, caller, cached)
-            })
-            .collect();
-        let read = match unusable_checkout_error(self.conn, self.operation, &self.walk.name) {
-            Some(error) => Err(error),
-            None => {
-                let fence = output.fence(self.account);
-                let read = self.read_flags(&operand, &uids);
-                let read = match &fence {
-                    Some(fence) => fence.scope(false, read).await,
-                    None => read.await,
-                };
-                // Also after a read that completed: a target answered below
-                // without a STORE never meets the fence of a first leg.
-                if fence.is_some_and(|fence| fence.rejected()) || !output.ready().await {
-                    output.stopped_on(submissions.into_iter().map(|(id, ..)| id), self.conn);
-                    return Vec::new();
-                }
-                read.map_err(|error| self.unsent(error))
-            }
         };
         let mut answered = Vec::new();
         let mut groups: Vec<FlagGroup> = Vec::new();
         submissions.sort_by_key(|(_, caller, _)| caller.is_some());
         for (id, caller, cached) in submissions {
-            let row = match &read {
-                Ok(rows) => self.target_flags(rows, &id, caller.is_some()),
-                Err(error) => Err(error.clone()),
-            };
+            let row = self.target_flags(&read, &id, caller.is_some());
             let (observed, observed_at) = match row {
                 Ok(Some(row)) => row,
                 Ok(None) => {
@@ -264,6 +275,115 @@ impl ReplacementScope<'_> {
         }
         output.wire_outcomes(results, answered, self.conn);
         groups
+    }
+
+    /// Check one window on the checkout that will issue the write. SELECT
+    /// FLAGS describes the mailbox, not the keywords of each message.
+    pub(super) async fn membership(
+        &self,
+        submissions: Vec<DecodedSubmission>,
+        kind: &super::MutationKind,
+        highest: Option<ModSeq>,
+        output: &mut MutationOutput<'_>,
+        results: &mut Vec<ItemOutcome<MutationSuccess>>,
+    ) -> Vec<DecodedSubmission> {
+        let Some((submissions, read)) = self.prepare(submissions, output, results).await else {
+            return Vec::new();
+        };
+        let mut admitted = Vec::new();
+        let mut answered = Vec::new();
+        for (id, caller, cached) in submissions {
+            debug_assert!(caller.is_none());
+            match self.target_flags(&read, &id, false) {
+                Ok(Some((flags, observed))) if !blocks_membership(kind, self.operation, flags) => {
+                    // SELECT's high water precedes the read, so even cold
+                    // targets with different MODSEQs can share one STORE.
+                    // A newer row (e.g. a retained selection) can guard
+                    // itself. Never advance a cache guard for this write.
+                    let guard = match (cached, highest.max(observed)) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    admitted.push((id, guard));
+                }
+                Ok(Some(_)) => {
+                    let error = AccountError::unsupported(self.operation, Protocol::Imap)
+                        .into_builder()
+                        .unsupported_reason(UnsupportedReason::RequestShape)
+                        .text(bifrost_types::DiagnosticText::support_only(
+                            "message carries a send hold, operation claim or consumed draft marker",
+                        ))
+                        .scope(bifrost_types::ErrorScope::Message { id: id.id.clone() })
+                        .try_build()
+                        .expect("message-scoped marker refusal");
+                    answered.push(ItemOutcome::Failed(BatchFailure::new(id.id, error)));
+                }
+                Ok(None) => answered.push(ItemOutcome::Succeeded(BatchSuccess::new(
+                    id.id,
+                    MutationSuccess::Skipped,
+                ))),
+                Err(error) => answered.push(ItemOutcome::Failed(BatchFailure::new(id.id, error))),
+            }
+        }
+        output.wire_outcomes(results, answered, self.conn);
+        admitted
+    }
+
+    async fn prepare(
+        &self,
+        submissions: Vec<DecodedSubmission>,
+        output: &mut MutationOutput<'_>,
+        results: &mut Vec<ItemOutcome<MutationSuccess>>,
+    ) -> Option<(Vec<Prepared>, super::super::get::RequestedRows)> {
+        let ids = |submissions: Vec<DecodedSubmission>| submissions.into_iter().map(|(id, _)| id);
+        let uids: Vec<_> = submissions.iter().map(|(id, _)| id.uid).collect();
+        let operand = UidSetExpr::from_uids(uids.iter().copied())?;
+        if !output.ready().await {
+            output.stopped_on(ids(submissions), self.conn);
+            return None;
+        }
+        // Taken before the read: the cache can only advance meanwhile.
+        let submissions: Vec<_> = submissions
+            .into_iter()
+            .map(|(id, caller)| {
+                let cached = if caller.is_none()
+                    && !matches!(
+                        self.operation,
+                        AccountOperation::BulkMove | AccountOperation::AddToContainer
+                    ) {
+                    self.walk.modseq(self.uidvalidity, id.uid.get())
+                } else {
+                    None
+                };
+                (id, caller, cached)
+            })
+            .collect();
+        let read = match unusable_checkout_error(self.conn, self.operation, &self.walk.name) {
+            Some(error) => Err(error),
+            None => {
+                let fence = output.fence(self.account);
+                let read = self.read_flags(&operand, &uids);
+                let read = match &fence {
+                    Some(fence) => fence.scope(false, read).await,
+                    None => read.await,
+                };
+                // Also after a read that completed: a target answered below
+                // without a STORE never meets the fence of a first leg.
+                if fence.is_some_and(|fence| fence.rejected()) || !output.ready().await {
+                    output.stopped_on(submissions.into_iter().map(|(id, ..)| id), self.conn);
+                    return None;
+                }
+                read.map_err(|error| self.unsent(error))
+            }
+        };
+        match read {
+            Ok(rows) => Some((submissions, rows)),
+            Err(error) => {
+                let ids = submissions.into_iter().map(|(id, ..)| id).collect();
+                output.wire_outcomes(results, super::failed_all(ids, error), self.conn);
+                None
+            }
+        }
     }
 
     async fn read_flags(
@@ -395,6 +515,28 @@ mod tests {
             ))
         );
         assert_eq!(plan(&[], &["$bifrost-held"]).1, None);
+    }
+
+    #[test]
+    fn a_patch_cannot_add_and_remove_the_same_wire_flag() {
+        for (neutral, system) in [
+            ("$SEEN", r"\Seen"),
+            ("$Answered", r"\ANSWERED"),
+            ("$flagged", r"\Flagged"),
+        ] {
+            for (a, b) in [(neutral, system), (system, neutral)] {
+                let op = FlagOp::Patch {
+                    add: FlagSet::from([a.to_owned()]),
+                    remove: FlagSet::from([b.to_owned()]),
+                };
+                assert!(matches!(
+                    admit(&op).unwrap_err().kind(),
+                    bifrost_types::AccountErrorKind::Request(
+                        bifrost_types::RequestErrorKind::Malformed
+                    )
+                ));
+            }
+        }
     }
 
     #[test]

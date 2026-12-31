@@ -89,8 +89,9 @@ impl ModSeqCache {
     /// UID order is arrival order in IMAP, and mutations overwhelmingly
     /// target recent mail, so "highest UID" is the cheap stand-in for
     /// "most likely to be asked for" - no access-order bookkeeping on a
-    /// cache whose whole point is being free to maintain. A miss costs an
-    /// unprotected STORE, which is the documented cold-cache behaviour.
+    /// cache whose whole point is being free to maintain. A miss leaves
+    /// named edits unguarded unless the caller supplied a version. Deletes
+    /// and replacements also check flags before writing.
     fn prune(&mut self) {
         if self.by_uid.len() <= MODSEQ_CACHE_CAPACITY {
             return;

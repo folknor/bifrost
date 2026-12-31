@@ -30,7 +30,7 @@ use super::{DecodedObjectId, ImapAccount, UidSet, batch, decode_object_id};
 mod flag_plan;
 
 use flag_plan::StorePlan;
-pub(super) use flag_plan::marker_refusal;
+pub(super) use flag_plan::{marker_refusal, normalized_flags};
 
 // IMAP has no request token that a server can use to deduplicate these
 // commands. Uncertain outcomes are reconciled through the per-UID result
@@ -170,7 +170,8 @@ pub(super) type Submission = Result<
     BatchFailure<bifrost_types::ObjectId>,
 >;
 
-/// A decoded target paired with its caller guard, as a folder group holds it.
+/// A decoded target and its guard. On input only flags have caller
+/// guards. After membership admission a delete has its internal guard.
 type DecodedSubmission = (DecodedObjectId, Option<crate::types::ModSeq>);
 
 #[derive(Clone)]
@@ -393,6 +394,7 @@ async fn produce_mutations(
                             &mut grouped,
                             &kind,
                             move_destination.as_ref(),
+                            Some(decoded.id.clone()),
                             &mut output,
                         )
                         .await
@@ -426,6 +428,7 @@ async fn produce_mutations(
                 &mut grouped,
                 &kind,
                 move_destination.as_ref(),
+                None,
                 &mut output,
             )
             .await
@@ -444,6 +447,7 @@ async fn produce_mutations(
         &mut grouped,
         &kind,
         move_destination.as_ref(),
+        None,
         &mut output,
     )
     .await
@@ -569,46 +573,60 @@ async fn flush_mutation_groups(
     grouped: &mut HashMap<String, (MailboxName, Vec<DecodedSubmission>)>,
     kind: &MutationKind,
     move_destination: Option<&MailboxName>,
+    repeat: Option<bifrost_types::ObjectId>,
     output: &mut BulkOutput,
 ) -> Result<(), ()> {
-    for (folder, ids) in sorted_mutation_groups(std::mem::take(grouped)) {
-        for (_, ids) in super::by_generation(ids, |(id, _)| id.held) {
-            if !output.ready().await || !account.bulk_admission.try_admit(&output.stop) {
-                if output.tx.is_closed() {
+    let mut groups = sorted_mutation_groups(std::mem::take(grouped))
+        .into_iter()
+        .flat_map(|(folder, ids)| {
+            super::by_generation(ids, |(id, _)| id.held).map(move |(_, ids)| (folder.clone(), ids))
+        });
+    while let Some((folder, ids)) = groups.next() {
+        if !output.ready().await || !account.bulk_admission.try_admit(&output.stop) {
+            if output.tx.is_closed() {
+                return Err(());
+            }
+            output.stopped(ids.into_iter().map(|(id, _)| id), 0);
+            continue;
+        }
+        match run_folder_mutation_with(
+            account,
+            &folder,
+            ids,
+            kind,
+            move_destination,
+            mutation_operation(kind),
+            MutationOutput::Bulk(output),
+        )
+        .await
+        {
+            Ok(_) if output.tx.is_closed() => return Err(()),
+            Ok(_) => {}
+            Err(FolderMutationFailure {
+                error,
+                unaccounted,
+                bytes_in,
+            }) => {
+                let outcomes = unaccounted
+                    .into_iter()
+                    .map(|id| ItemOutcome::from_submission_error(id.id, (*error).clone()))
+                    .collect();
+                if !output.outcomes(outcomes, bytes_in) {
                     return Err(());
                 }
-                output.stopped(ids.into_iter().map(|(id, _)| id), 0);
-                continue;
-            }
-            match run_folder_mutation_with(
-                account,
-                &folder,
-                ids,
-                kind,
-                move_destination,
-                mutation_operation(kind),
-                MutationOutput::Bulk(output),
-            )
-            .await
-            {
-                Ok(_) if output.tx.is_closed() => return Err(()),
-                Ok(_) => {}
-                Err(FolderMutationFailure {
-                    error,
-                    unaccounted,
-                    bytes_in,
-                }) => {
-                    let outcomes = unaccounted
-                        .into_iter()
-                        .map(|id| ItemOutcome::from_submission_error(id.id, (*error).clone()))
+                if stream_terminating(&error) {
+                    // The whole window was pulled, including the repeat
+                    // that forced this flush. None of the remaining writes
+                    // started. Answer before termination so sync has no
+                    // missing handoff to reconcile.
+                    let stopped = groups
+                        .flat_map(|(_, ids)| ids.into_iter().map(|(id, _)| id.id))
+                        .chain(repeat)
+                        .map(BulkMutationOutcome::StoppedBeforeDispatch)
                         .collect();
-                    if !output.outcomes(outcomes, bytes_in) {
-                        return Err(());
-                    }
-                    if stream_terminating(&error) {
-                        let _ = output.tx.send(SyncEvent::Terminated(*error));
-                        return Err(());
-                    }
+                    output.publish(stopped, 0);
+                    let _ = output.tx.send(SyncEvent::Terminated(*error));
+                    return Err(());
                 }
             }
         }
@@ -1011,7 +1029,7 @@ async fn run_folder_mutation_with(
         );
         let groups = match op {
             FlagOp::Set(flags) => {
-                flag_plan::ReplacementScope {
+                flag_plan::FlagReadScope {
                     account,
                     conn: &conn,
                     walk: &walk,
@@ -1054,14 +1072,19 @@ async fn run_folder_mutation_with(
         );
         return Ok(results);
     }
-    // Only flags can carry a caller guard.
-    let valid: Vec<DecodedObjectId> = valid
-        .into_iter()
-        .map(|(id, guard)| {
-            debug_assert!(guard.is_none(), "caller guard on a non-flag mutation");
-            id
-        })
-        .collect();
+    let valid = flag_plan::FlagReadScope {
+        account,
+        conn: &conn,
+        walk: &walk,
+        uidvalidity,
+        has_modseq: has_modseq && matches!(kind, MutationKind::Destroy),
+        operation,
+    }
+    .membership(valid, kind, selected.modseq(), &mut output, &mut results)
+    .await;
+    if valid.is_empty() {
+        return Ok(results);
+    }
     if matches!(kind, MutationKind::Destroy) {
         results.extend(
             run_destroy_mutation_groups(
@@ -1078,6 +1101,7 @@ async fn run_folder_mutation_with(
         );
         return Ok(results);
     }
+    let valid: Vec<_> = valid.into_iter().map(|(id, _)| id).collect();
     if !output.ready().await {
         output.stopped_on(valid, &conn);
         return Ok(results);
@@ -1256,13 +1280,13 @@ async fn run_destroy_mutation_groups(
     conn: &super::PooledConn,
     walk: &super::FolderWalk,
     uidvalidity: crate::types::UidValidity,
-    ids: Vec<DecodedObjectId>,
+    ids: Vec<DecodedSubmission>,
     operation: AccountOperation,
     held: Option<super::envelope::HeldGeneration>,
     output: &mut MutationOutput<'_>,
 ) -> Vec<ItemOutcome<MutationSuccess>> {
     let mut results = Vec::new();
-    for (unchanged_since, ids) in partition_by_modseq(walk, uidvalidity, ids) {
+    for (unchanged_since, ids) in group_by_guard(ids) {
         if !output.ready().await {
             output.stopped_on(ids, conn);
             continue;
@@ -1683,8 +1707,7 @@ async fn run_patch_mutation_group(
 /// The verdict for one UID of a two-sided patch group.
 ///
 /// A UID the guarded add did not apply to is decided entirely by that first
-/// STORE (a `MODIFIED` conflict, or the whole-command rejection that
-/// `PendingRetry`/`Failed` carry). Only a UID the add did apply to reaches
+/// STORE (conflict, refusal or missing evidence). Only a UID the add applied to reaches
 /// the unguarded remove, and only there can the second STORE's answer make
 /// it `Succeeded(Applied)`. Any other answer there fails a leg after the add
 /// half committed, so the failure carries that add half as a record
@@ -1712,7 +1735,10 @@ fn store_applied_uid(uid: u32, outcome: &StoreWireOutcome) -> bool {
     match outcome {
         StoreWireOutcome::Applied => true,
         StoreWireOutcome::Modified(modified) => !modified.contains(uid),
-        StoreWireOutcome::PendingRetry(_) | StoreWireOutcome::Failed => false,
+        StoreWireOutcome::Partial { modified, applied } => {
+            !modified.contains(uid) && applied.contains(uid)
+        }
+        StoreWireOutcome::Failed => false,
     }
 }
 
@@ -1729,10 +1755,19 @@ fn partition_by_modseq(
     uidvalidity: crate::types::UidValidity,
     ids: Vec<DecodedObjectId>,
 ) -> Vec<(Option<crate::types::ModSeq>, Vec<DecodedObjectId>)> {
+    group_by_guard(ids.into_iter().map(|id| {
+        let guard = walk.modseq(uidvalidity, id.uid.get());
+        (id, guard)
+    }))
+}
+
+fn group_by_guard(
+    ids: impl IntoIterator<Item = DecodedSubmission>,
+) -> Vec<(Option<crate::types::ModSeq>, Vec<DecodedObjectId>)> {
     let mut protected: BTreeMap<crate::types::ModSeq, Vec<DecodedObjectId>> = BTreeMap::new();
     let mut unprotected = Vec::new();
-    for id in ids {
-        if let Some(modseq) = walk.modseq(uidvalidity, id.uid.get()) {
+    for (id, guard) in ids {
+        if let Some(modseq) = guard {
             protected.entry(modseq).or_default().push(id);
         } else {
             unprotected.push(id);
@@ -1805,7 +1840,7 @@ fn store_permission_error(
 enum StoreWireOutcome {
     Applied,
     Modified(UidSet),
-    PendingRetry(UidSet),
+    Partial { modified: UidSet, applied: UidSet },
     Failed,
 }
 
@@ -1821,7 +1856,19 @@ impl StoreWireOutcome {
         match (tagged_ok, modified_uids(result.code.as_ref())) {
             (true, None) => Self::Applied,
             (true, Some(modified)) => Self::Modified(modified),
-            (false, Some(modified)) => Self::PendingRetry(modified),
+            // RFC 7162 section 3.1.3, example 11 uses STORE, not UID
+            // STORE (RFC 3501 section 6.4.8 ignores missing UIDs). For
+            // this NO, success still requires its own MODSEQ FETCH even
+            // for .SILENT. Never infer success from the complement, or
+            // use a sequence number or an unsolicited FLAGS update.
+            (false, Some(modified)) => Self::Partial {
+                modified,
+                applied: UidSet::from_numbers(result.fetches.iter().filter_map(|row| {
+                    row.mod_seq
+                        .filter(|m| m.get() != 0 && row.flags.is_none())?;
+                    row.uid
+                })),
+            },
             (false, None) => Self::Failed,
         }
     }
@@ -1879,21 +1926,13 @@ fn mutation_verdict(
                 Verdict::Succeeded(MutationSuccess::Applied)
             }
         }
-        // Tagged-NO STORE carrying `[MODIFIED ...]`: the server
-        // explicitly rejected the command and named the conflicting
-        // UIDs. This is a *server-acknowledged* conflict - a complete
-        // response crossed the wire, so there is no transmission
-        // ambiguity. Per the error model the conflicting UIDs are
-        // therefore `Failed(ConcurrencyConflict)` (deriving
-        // `Retry::AfterStateRefresh`), NOT `Uncertain` (which is the
-        // analogue of an in-flight transport drop and queues for
-        // read-back). The remaining UIDs were not committed because the
-        // whole STORE was rejected.
-        StoreWireOutcome::PendingRetry(modified) => {
+        StoreWireOutcome::Partial { modified, .. } => {
             if modified.contains(uid) {
                 Verdict::Failed(concurrency_conflict_error(operation, folder))
+            } else if store_applied_uid(uid, outcome) {
+                Verdict::Succeeded(MutationSuccess::Applied)
             } else {
-                Verdict::Failed(store_failed_error(operation, folder))
+                mutation_error_verdict(&super::error::unanswered_store(operation, folder))
             }
         }
         StoreWireOutcome::Failed => Verdict::Failed(store_failed_error(operation, folder)),
@@ -2297,7 +2336,10 @@ mod tests {
                 crate::types::response::StatusKind::No,
                 Some(code)
             )),
-            StoreWireOutcome::PendingRetry(UidSet::from_numbers([2, 3]))
+            StoreWireOutcome::Partial {
+                modified: UidSet::from_numbers([2, 3]),
+                applied: UidSet::from_numbers([])
+            }
         );
         assert_eq!(
             StoreWireOutcome::from_store_result(&result(
@@ -2309,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_retry_conflict_is_failed_not_uncertain() {
+    fn tagged_no_distinguishes_conflict_from_an_unanswered_uid() {
         // A tagged-NO STORE carrying `[MODIFIED ...]` is a
         // server-acknowledged conflict with no transmission ambiguity:
         // the conflicting UIDs must surface as `Failed(ConcurrencyConflict)`
@@ -2328,7 +2370,10 @@ mod tests {
                 crate::types::Uid::new(5).expect("valid protocol test value"),
             ),
         ];
-        let outcome = StoreWireOutcome::PendingRetry(UidSet::from_numbers([2]));
+        let outcome = StoreWireOutcome::Partial {
+            modified: UidSet::from_numbers([2]),
+            applied: UidSet::from_numbers([]),
+        };
         let outcomes =
             TargetBatch::new(ids).settle(AccountOperation::UpdateFlags, &folder, |target| {
                 let verdict = mutation_verdict(
@@ -2339,11 +2384,8 @@ mod tests {
                 );
                 target.seal(verdict)
             });
-        // Every item is Failed - none Uncertain, none Succeeded.
-        assert!(
-            outcomes.iter().all(|o| matches!(o, ItemOutcome::Failed(_))),
-            "PendingRetry conflict must surface as Failed, never Uncertain"
-        );
+        assert!(matches!(&outcomes[0], ItemOutcome::Failed(_)));
+        assert!(matches!(&outcomes[1], ItemOutcome::Uncertain(_)));
         // The conflicting UID (2) carries ConcurrencyConflict.
         let has_conflict = outcomes.iter().any(|o| {
             matches!(o, ItemOutcome::Failed(f) if matches!(
@@ -2373,7 +2415,10 @@ mod tests {
         assert!(
             applied_uids_after_store(
                 &[1, 2, 3, 4],
-                &StoreWireOutcome::PendingRetry(UidSet::from_numbers([2, 4])),
+                &StoreWireOutcome::Partial {
+                    modified: UidSet::from_numbers([2, 4]),
+                    applied: UidSet::from_numbers([])
+                },
             )
             .is_empty()
         );

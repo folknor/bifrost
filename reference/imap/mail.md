@@ -272,28 +272,25 @@ reconciled by the engine's read-back.
 
 ### MODSEQ guards
 
-`bulk_set_flags` and `bulk_destroy` partition targets by cached MODSEQ: hits
-go out under `STORE UNCHANGEDSINCE <modseq>`, misses as unprotected STORE,
-protected batches first so their success updates the cache. The cache is
-populated by inventory, get, changes and push IDLE FETCH events, and cleared
-by successful flag mutations, expunges, VANISHED, moves, and folder delete
-and rename. A tolerated zero MODSEQ or zero UIDVALIDITY is ignored: neither
-can guard a STORE, and the cache must not turn them into failures. It is
-bounded per folder (50,000 entries, pruned to 40,000) keeping the highest
-UIDs, the cheap stand-in for most likely to be mutated; a miss costs an
-unprotected STORE. A replacement is the exception:
-[it reads its own guard](#bifrosts-markers-and-flag-replacement).
+Flag writes and deletes group equal guards into one `STORE UNCHANGEDSINCE`,
+with cache-guarded groups first. Without a caller version, named edits
+use the cached MODSEQ when available and otherwise send an unguarded STORE.
+Flag replacements and deletes also use the observations described below.
 
-The cache is opportunistic: cold means unprotected, and entries can advance
-through push or reads ahead of the consumer, so it is not caller-version
-protection. MODIFIED response sets stay compact; classification tests only
+Inventory, get, changes and push IDLE FETCH events populate the cache.
+Successful flag mutations, expunges, VANISHED, moves, folder deletion and
+rename clear entries. The cache ignores zero MODSEQ and zero UIDVALIDITY
+because neither can guard a STORE. Above 50,000 entries in a folder, it
+keeps the 40,000 highest UIDs as an estimate of which messages you are
+most likely to change.
+
+The cache is opportunistic. Push or reads can advance entries ahead of
+the consumer, so the cache gives no caller-version protection.
+MODIFIED response sets stay compact. Classification tests only
 the submitted UIDs, and since MODIFIED neither includes the mailbox maximum
 nor keeps endpoint order, a `*` bound maps to the whole UID space.
 
-`STORE UNCHANGEDSINCE` rejecting with `MODIFIED` is
-`ItemOutcome::Failed { kind: ConcurrencyConflict }`, never
-`Succeeded(Skipped)`: cold-cache STOREs carry no guard, so "already in this
-state" cannot be observed without a SELECT and FETCH that defeat it. The
+Each UID in `MODIFIED` gets `Failed(ConcurrencyConflict)`. The
 shared `AccountOperation::skips_absent_target` needs confirmed absence, which
 tagged OK on UID STORE, COPY or MOVE cannot give (nonexistent UIDs are
 ignored, and absence from MODIFIED proves nothing), so IMAP keeps
@@ -311,7 +308,25 @@ the whole result, so the status cannot be dropped. Guarded STORE access
 refusals are classified before the result is flattened into per-UID
 conflicts.
 
+An OK with `MODIFIED` accepts the rest of the operand. A NO with
+`MODIFIED` can report partial success. RFC 7162 section 3.1.3 example 11
+uses sequence numbers. RFC 9051 section 6.4.9 requires UID STORE to ignore
+a missing UID. If a conditional UID STORE returns that NO, IMAP uses
+the required MODSEQ response for each successful silent write. Only a
+requested UID outside `MODIFIED` with a positive MODSEQ and no FLAGS in
+that row qualifies. FLAGS can be another client's update. Only confirmed
+writes clear the cached guard and continue to patch removal or EXPUNGE.
+
+Any other unlisted UID gets `Uncertain(PartialResponse)`. Sync can read
+back and reassert an unsatisfied unversioned change. A reasserted delete
+checks the markers again. A caller version leaves the outcome unconfirmed
+because read-back cannot prove the precondition held.
+
 ### Flag operations
+
+Both flag doors validate patch overlap after converting neutral names to
+wire flags. Adding `$seen` and removing `\Seen`, in either direction or any
+ASCII case, terminates with `Request(Malformed)` before the first target.
 
 - A two-sided `FlagOp::Patch` (non-empty add and remove) is two STOREs, with
   every id accounted per UID across both. The guard is on the add STORE; UIDs
@@ -351,7 +366,7 @@ would send it twice. `Flag::is_bifrost_marker` is the one predicate.
   can report the message as `Updated`.
 - **Replacement**: `FlagOp::Set` is the only operation that touches flags it
   does not name, so it first reads the flags of a folder group's targets with
-  one `UID FETCH` (`mutate/flag_plan.rs`). Other operations send no read.
+  one `UID FETCH` (`mutate/flag_plan.rs`). Named flag edits send no read.
 
 The read decides how each target of a replacement is written:
 
@@ -376,6 +391,66 @@ even after a refusal for lack of rights: the folder could be selected, so the
 refusal says nothing about the next folder's messages. The read is preparation: after a stop every target is
 `StoppedBeforeDispatch`, but a read already on the wire is finished first,
 since abandoning it would cost a retained selection its session.
+
+### Scheduled sends and membership changes
+
+IMAP checks the [JMAP send markers](../jmap/send.md#reserved-keywords)
+before changing membership. An enterprise Outlook user expects deleting a
+scheduled message to stop delivery. An IMAP delete cannot cancel a submission, and
+moving a hold can invalidate its mailbox digest. IMAP refuses these writes
+so the user can manage the schedule through JMAP.
+
+| Marker, ignoring ASCII case | MOVE and ordinary removal | COPY |
+|---|---|---|
+| `$bifrost-held` | Refuse | Refuse |
+| Rescheduling, withdrawing, cancelling, withdrawn or dispatching | Refuse throughout recovery, even between submissions | Refuse |
+| `$bifrost-consumed` alone | Allow filing and deleting the retired draft | Refuse |
+| `$bifrost-hold-...` digest without the fixed hold | Allow | Allow |
+| Sent-for, source, staged or accepted | Allow | Allow |
+| Unknown `$bifrost-` keyword | Allow | Allow |
+
+Any refusal wins. A user expects to file, delete and copy ordinary Sent
+mail. Even an immediate restamped send can leave sent-for, source and
+accepted on the filed message. A digest alone does not establish a hold,
+and a newer client may put an unfamiliar keyword on ordinary mail.
+Flag edits still protect the whole namespace.
+
+A user expects a usable copy. `add_to_container` refuses the markers that
+would lock the copy against draft operations, including consumed. A copied
+link or acceptance neither locks the copy nor puts it in the recovery
+sweep. It can still count as [evidence for the source draft](../jmap/send.md#proof-of-an-earlier-send).
+JMAP can recognize an earlier acceptance from a matching copy or delay
+editing or discarding the source while a linked import may still submit.
+
+`bulk_move` uses the MOVE rule
+even when the server needs the COPY, STORE and EXPUNGE fallback. Both
+`bulk_destroy` and `remove_from_container` use the removal rule.
+`move_thread` and `delete_thread` check each leg they use, including COPY
+to Trash and removal in Trash. A failed copy stops the subsequent removal.
+Draft discard checks again at removal and refuses consumed too.
+
+One `UID FETCH` reads FLAGS per folder and selection generation in each
+mutation window. The read shares the flag replacement rules for stops,
+unreadable flags and vanished UIDs. A personal folder's `NO [NOPERM]` on
+SELECT terminates the bulk stream. Once SELECT succeeds, a refusal on the
+FLAGS read fails the affected items and the worker continues. A user
+expects changes in other folders to proceed when only this read was denied.
+
+Each protected UID gets message-scoped
+`Unsupported(RequestShape)`, a terminal refusal. Eligible siblings proceed.
+A skipped UID adds no committed effect to a PIM failure record.
+
+On a MODSEQ selection a delete guards its `+FLAGS.SILENT (\Deleted)`
+with SELECT's HIGHESTMODSEQ or a newer MODSEQ read with that UID's flags.
+An older cached guard still wins. Cold targets can share one STORE even
+when their individual MODSEQs differ.
+A conflict excludes that UID from EXPUNGE.
+
+The check covers only markers the server exposes. Filed schedules can
+have no markers, and IMAP cannot query EmailSubmission. A marker added
+after FETCH can race COPY, MOVE (including its fallback) or an unguarded
+delete. Even a guarded STORE can test only the affected flag on a server
+with per-flag versions. EXPUNGE itself has no version guard.
 
 ### Caller versions
 
@@ -510,11 +585,16 @@ Batch shape has no meaning downstream: the engine keys outcomes by
 `ObjectId` and `BatchOutcome`'s push-order index. Every submitted id is
 answered exactly once across the three lanes.
 
-A recoverable folder preparation failure produces one per-item outcome per
-affected target, restamped `Unsent` relative to the mutation, and the worker
-continues to the next folder; shared-folder denials become scoped
-`ScopeRevoked`. Account-wide authorization loss or a schema or capability
-break while opening the folder publishes the affected verdicts before ending `Terminated`.
+A recoverable folder preparation failure gives each affected target an
+`Unsent` error and the worker continues. A shared-folder denial becomes
+`ScopeRevoked`. Authentication, personal authorization, schema and capability
+failures while opening a folder end the stream.
+
+IMAP answers the failed group with its error. Before `Terminated`, it reports
+`StoppedBeforeDispatch` for every other target already pulled but still
+waiting. This includes later retained generations, later folders and the
+guarded repeat that closed the window. Sync counts each answer and avoids
+read-back for work known to be unsent.
 
 ## PIM primitives
 
@@ -546,7 +626,7 @@ EXPUNGE are shared. COPY uses that engine's target admission and
 source-destination error mapping and leaves the source MODSEQ cache intact.
 Every error keeps the calling PIM operation.
 
-Preparation failures (checkout, SELECT, UIDVALIDITY read) are stamped
+Preparation failures (checkout, SELECT, UIDVALIDITY or FLAGS read) are stamped
 `Unsent` relative to the operation (`folder_preflight_err`,
 `mutation_preflight_error`): the SELECT's own evidence (a tagged NO is
 `Acknowledged`) is about the SELECT, and publishing it would reconcile a

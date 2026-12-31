@@ -1443,6 +1443,30 @@ pub(super) fn store_failed_error(
         .expect("valid account error classification")
 }
 
+pub(super) fn unanswered_store(operation: AccountOperation, folder: &MailboxName) -> AccountError {
+    AccountErrorBuilder::new(PrimaryCause::Protocol {
+        kind: ProtocolErrorKind::PartialResponse,
+        wire: WireCause::MalformedResponse {
+            protocol: Protocol::Imap,
+            detail: Some(DiagnosticText::support_only(
+                "conditional STORE did not account for UID",
+            )),
+        },
+    })
+    .context(ERROR_CONTEXT)
+    // Even an absolute flag edit cannot replay a possibly spent
+    // precondition. Direct PIM records and bulk read-back both need
+    // uncertain application despite the acknowledged command.
+    .idempotency_override(false)
+    .operation(operation)
+    .scope(ErrorScope::Cursor(super::folder_scope(folder)))
+    .push_cause(Cause::Attempt(AttemptCause::new(
+        TransmissionState::Acknowledged,
+    )))
+    .try_build()
+    .expect("valid partial STORE response")
+}
+
 pub(super) fn finish_partial(
     error: AccountError,
     record: bifrost_types::PartialCommitBuilder,

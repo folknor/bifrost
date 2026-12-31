@@ -624,7 +624,11 @@ async fn result_mutation(
             for outcome in outcomes {
                 let (item, error) = match outcome {
                     ItemOutcome::Succeeded(success) => {
-                        succeeded.push(success.item);
+                        // A missing UID satisfied the request without a
+                        // write. No copy or deletion belongs in the record.
+                        if success.output == bifrost_types::MutationSuccess::Applied {
+                            succeeded.push(success.item);
+                        }
                         continue;
                     }
                     ItemOutcome::Failed(failed) => (failed.item, failed.error),

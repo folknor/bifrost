@@ -977,6 +977,7 @@ async fn a_refused_native_move_still_wakes_on_its_removals() {
             "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[3]).await;
         let moving = read_line(&mut server).await;
         assert!(
             moving.contains("UID MOVE 3 "),
@@ -1043,6 +1044,7 @@ async fn move_fallback_wakes_on(untagged: &'static str, expunged: &'static str) 
             "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[3]).await;
         let copy = read_line(&mut server).await;
         assert!(copy.contains("UID COPY 3 "), "expected COPY, got {copy}");
         respond(
@@ -1157,6 +1159,7 @@ async fn destroy_storing(
             "* FLAGS (\\Seen \\Deleted)\r\n* 7 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 10] ok\r\n{} OK [READ-WRITE] done\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, uids).await;
         let store = read_line(&mut server).await;
         assert!(store.contains(" UID STORE "), "expected STORE, got {store}");
         respond(
@@ -1373,6 +1376,7 @@ async fn bulk_stop_during_move(capabilities: &str, fallback: bool) {
             "* FLAGS (\\Seen \\Deleted)\r\n* 3 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 4] ok\r\n{} OK [READ-WRITE] done\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[3]).await;
         let first_leg = read_line(&mut server).await;
         let expected = if fallback {
             "UID COPY 3 "
@@ -1565,6 +1569,7 @@ async fn bulk_stop_publishes_store_conflict_before_expunge_verdict() {
             "{SELECT_PREAMBLE}* 2 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n{} OK [READ-WRITE] selected\r\n",
             tag_of(&select),
         )).await;
+        crate::account::test_support::ordinary_flags(&mut server, &[1, 2]).await;
         let store = read_line(&mut server).await;
         assert!(
             store.contains("UID STORE 1:2 (UNCHANGEDSINCE 99)"),
@@ -1897,4 +1902,313 @@ async fn caller_flag_doors_refuse_a_marker_by_name() {
         );
     }
     drop(server);
+}
+
+#[tokio::test]
+async fn terminal_select_answers_later_generations_folders_and_the_repeat() {
+    use bifrost_types::{
+        Account, BulkMutationOutcome, BulkStop, FlagOp, FlagSet, ItemOutcome, MailMutationTarget,
+        ServerVersion, SyncEvent,
+    };
+    use futures::StreamExt;
+
+    let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE")).await;
+    let account = Arc::new(scripted_account(conn, 1));
+    let epoch = crate::types::UidValidity::new(5).unwrap();
+    let uid = crate::types::Uid::new(1).unwrap();
+    let first = crate::account::encode_object_id(&inbox(), epoch, uid);
+    let held = crate::account::envelope::held_object_id(
+        &inbox(),
+        crate::account::envelope::HeldGeneration::new(2).unwrap(),
+        epoch,
+        uid,
+    );
+    let later = crate::account::encode_object_id(
+        &crate::types::MailboxName::new("Later").unwrap(),
+        epoch,
+        uid,
+    );
+    let targets =
+        [first.clone(), held.clone(), later.clone(), first.clone()].map(|id| MailMutationTarget {
+            id,
+            expected_version: Some(ServerVersion::ModSeq(12)),
+        });
+    let stream = account.bulk_set_flags_if_version(
+        Box::pin(futures::stream::iter(targets)),
+        BulkStop::default(),
+        FlagOp::Add(FlagSet::from(["$seen".into()])),
+    );
+    let script = async {
+        let select = read_line(&mut server).await;
+        assert!(select.contains("SELECT \"INBOX\""), "{select}");
+        respond(
+            &mut server,
+            &format!("{} NO [NOPERM] refused\r\n", tag_of(&select)),
+        )
+        .await;
+    };
+    let (events, ()) = tokio::join!(stream.collect::<Vec<_>>(), script);
+    let [
+        SyncEvent::Batch(failed),
+        SyncEvent::Batch(rest),
+        SyncEvent::Terminated(_),
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}");
+    };
+    assert!(matches!(failed.items.as_slice(),
+        [BulkMutationOutcome::Outcome(ItemOutcome::Failed(f))] if f.item == first));
+    assert!(matches!(rest.items.as_slice(), [
+        BulkMutationOutcome::StoppedBeforeDispatch(a),
+        BulkMutationOutcome::StoppedBeforeDispatch(b),
+        BulkMutationOutcome::StoppedBeforeDispatch(c),
+    ] if a == &held && b == &later && c == &first));
+}
+
+#[tokio::test]
+async fn membership_checks_one_window_and_writes_only_eligible_uids() {
+    check_membership_window("$bifrost-future $bifrost-hold-abc $bifrost-staged-152f17ac7a38f5d2")
+        .await;
+}
+
+#[tokio::test]
+async fn an_immediate_restamped_sent_message_can_be_moved_copied_and_deleted() {
+    // Account "a", draft "d", no user keywords. Acceptance replaces
+    // staged with accepted and keeps both links and the Seen flag.
+    check_membership_window(concat!(
+        "\\Seen ",
+        "$bifrost-sent-for-57382b8b01cb298283b1ff3484a0cabf537f8934fe802c942b9094e658e06ce6 ",
+        "$bifrost-source-152f17ac7a38f5d2-64 ",
+        "$bifrost-accepted-152f17ac7a38f5d2",
+    ))
+    .await;
+}
+
+async fn check_membership_window(eligible_flags: &str) {
+    use crate::account::mutate::{MutationKind, mutation_stream};
+    use bifrost_types::{FolderId, ItemOutcome, MembershipScope, MutationSuccess, SyncEvent};
+    use futures::StreamExt;
+
+    for kind in [
+        MutationKind::Move(MembershipScope::Folder(FolderId("Archive".into()))),
+        MutationKind::Copy(crate::types::MailboxName::new("Archive").unwrap()),
+        MutationKind::Destroy,
+    ] {
+        let (conn, mut server) =
+            driver_pair(&preauth_greeting("IMAP4rev1 MOVE UIDPLUS CONDSTORE")).await;
+        let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+        let epoch = crate::types::UidValidity::new(5).unwrap();
+        let ids = (1..=8)
+            .map(|uid| {
+                crate::account::encode_object_id(
+                    &inbox(),
+                    epoch,
+                    crate::types::Uid::new(uid).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let stream = mutation_stream(
+            account,
+            Box::pin(futures::stream::iter(ids.clone())),
+            kind.clone(),
+        );
+        let script = async {
+            let select = read_line(&mut server).await;
+            respond(&mut server, &format!(
+                "{SELECT_PREAMBLE}* 7 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n{} OK selected\r\n", tag_of(&select))).await;
+            let fetch = read_line(&mut server).await;
+            assert!(fetch.contains("UID FETCH 1:8 (UID FLAGS"), "{fetch}");
+            respond(
+                &mut server,
+                &format!(
+                    "* 1 FETCH (UID 1 FLAGS ($BIFROST-HELD) MODSEQ (1))\r\n\
+                 * 2 FETCH (UID 2 FLAGS ($bifrost-dispatching-a) MODSEQ (2))\r\n\
+                 * 3 FETCH (UID 3 FLAGS ($bifrost-rescheduling) MODSEQ (3))\r\n\
+                 * 4 FETCH (UID 4 MODSEQ (4))\r\n\
+                 * 5 FETCH (UID 5 FLAGS ($Bifrost-Consumed) MODSEQ (5))\r\n\
+                 * 6 FETCH (UID 6 FLAGS () MODSEQ (6))\r\n\
+                 * 7 FETCH (UID 7 FLAGS ({eligible_flags}) MODSEQ (7))\r\n{} OK flags\r\n",
+                    tag_of(&fetch)
+                ),
+            )
+            .await;
+            let write = read_line(&mut server).await;
+            match kind {
+                MutationKind::Copy(_) => assert!(write.contains("UID COPY 6:7 "), "{write}"),
+                MutationKind::Move(_) => assert!(write.contains("UID MOVE 5:7 "), "{write}"),
+                MutationKind::Destroy => {
+                    // A marker arrived on 6 after FETCH. The cold targets
+                    // shared a guard and the refusal must survive EXPUNGE.
+                    assert!(
+                        write.contains("UID STORE 5:7 (UNCHANGEDSINCE 100)"),
+                        "{write}"
+                    );
+                    respond(&mut server, &format!("* 6 FETCH (UID 6 MODSEQ (101) FLAGS ($bifrost-held))\r\n{} OK [MODIFIED 6] conflict\r\n",tag_of(&write))).await;
+                    let expunge = read_line(&mut server).await;
+                    assert!(expunge.contains("UID EXPUNGE 5,7\r\n"), "{expunge}");
+                    respond(&mut server, &format!("{} OK gone\r\n", tag_of(&expunge))).await;
+                    return;
+                }
+                MutationKind::Flags(_) => unreachable!(),
+            }
+            respond(&mut server, &format!("{} OK done\r\n", tag_of(&write))).await;
+        };
+        let (events, ()) = tokio::join!(stream.collect::<Vec<_>>(), script);
+        let mut seen = std::collections::HashMap::new();
+        for event in events {
+            match event {
+                SyncEvent::Done(_) => {}
+                SyncEvent::Batch(batch) => {
+                    for item in batch.items {
+                        let (id, verdict) = match item {
+                            ItemOutcome::Failed(f) => (
+                                f.item,
+                                match f.error.kind() {
+                                    AccountErrorKind::ConcurrencyConflict => "conflict",
+                                    AccountErrorKind::Protocol(
+                                        bifrost_types::ProtocolErrorKind::MissingField,
+                                    ) => "missing",
+                                    AccountErrorKind::Unsupported(_) => "protected",
+                                    other => panic!("{other:?}"),
+                                },
+                            ),
+                            ItemOutcome::Succeeded(s) => (
+                                s.item,
+                                match s.output {
+                                    MutationSuccess::Skipped => "gone",
+                                    MutationSuccess::Applied => "applied",
+                                    other => panic!("{other:?}"),
+                                },
+                            ),
+                            other => panic!("{other:?}"),
+                        };
+                        assert!(seen.insert(id, verdict).is_none());
+                    }
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let consumed = if matches!(kind, MutationKind::Copy(_)) {
+            "protected"
+        } else {
+            "applied"
+        };
+        let raced = if matches!(kind, MutationKind::Destroy) {
+            "conflict"
+        } else {
+            "applied"
+        };
+        assert_eq!(seen.len(), ids.len());
+        assert_eq!(
+            ids.iter().map(|id| seen[id]).collect::<Vec<_>>(),
+            [
+                "protected",
+                "protected",
+                "protected",
+                "missing",
+                consumed,
+                raced,
+                "applied",
+                "gone"
+            ]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_modified_continues_only_the_acknowledged_silent_store_subset() {
+    use crate::account::mutate::{MutationKind, mutation_stream};
+    use bifrost_types::{FlagOp, FlagSet, ItemOutcome, StepEffect, SyncEvent};
+    use futures::StreamExt;
+
+    for destroy in [false, true] {
+        let (conn, mut server) =
+            driver_pair(&preauth_greeting("IMAP4rev1 CONDSTORE UIDPLUS")).await;
+        let account = scripted_sync_account(conn, 1, false, None, inbox_registry());
+        let epoch = crate::types::UidValidity::new(5).unwrap();
+        let entry = account.folders.get(&inbox()).unwrap();
+        let ids = [11, 12, 13].map(|uid| {
+            entry
+                .record_modseq(epoch, uid, crate::types::ModSeq::new(90).unwrap())
+                .unwrap();
+            crate::account::encode_object_id(&inbox(), epoch, crate::types::Uid::new(uid).unwrap())
+        });
+        let kind = if destroy {
+            MutationKind::Destroy
+        } else {
+            MutationKind::Flags(FlagOp::Patch {
+                add: FlagSet::from(["$seen".into()]),
+                remove: FlagSet::from(["$flagged".into()]),
+            })
+        };
+        let stream = mutation_stream(account, Box::pin(futures::stream::iter(ids.clone())), kind);
+        let script = async {
+            let select = read_line(&mut server).await;
+            respond(&mut server, &format!("{SELECT_PREAMBLE}* 3 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [HIGHESTMODSEQ 100] ok\r\n{} OK selected\r\n",tag_of(&select))).await;
+            if destroy {
+                crate::account::test_support::ordinary_flags(&mut server, &[11, 12, 13]).await;
+            }
+            let store = read_line(&mut server).await;
+            assert!(
+                store.contains("UID STORE 11:13 (UNCHANGEDSINCE 90)"),
+                "{store}"
+            );
+            respond(
+                &mut server,
+                &format!(
+                    "* 3 FETCH (UID 13 MODSEQ (101))\r\n\
+                 * 2 FETCH (UID 12 MODSEQ (102))\r\n\
+                 * 1 FETCH (UID 11 MODSEQ (103) FLAGS (\\Seen))\r\n\
+                 {} NO [MODIFIED 12] incomplete\r\n",
+                    tag_of(&store)
+                ),
+            )
+            .await;
+            let next = read_line(&mut server).await;
+            assert!(
+                next.contains(if destroy {
+                    "UID EXPUNGE 13\r\n"
+                } else {
+                    "UID STORE 13 -FLAGS.SILENT"
+                }),
+                "{next}"
+            );
+            respond(
+                &mut server,
+                &format!("{} NO [NOPERM] refused\r\n", tag_of(&next)),
+            )
+            .await;
+        };
+        let (events, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(stream.collect::<Vec<_>>(), script)
+        })
+        .await
+        .expect("the confirmed subset must get its second command");
+        let [
+            SyncEvent::Batch(first),
+            SyncEvent::Batch(last),
+            SyncEvent::Done(_),
+        ] = events.as_slice()
+        else {
+            panic!("{events:?}");
+        };
+        assert!(
+            matches!(first.items.as_slice(), [ItemOutcome::Uncertain(u), ItemOutcome::Failed(f)]
+            if u.item == ids[0] && f.item == ids[1] && f.error.kind() == &AccountErrorKind::ConcurrencyConflict)
+        );
+        let [ItemOutcome::Failed(f)] = last.items.as_slice() else {
+            panic!("{last:?}");
+        };
+        assert_eq!(f.item, ids[2]);
+        assert_eq!(
+            f.error.partial_commit().unwrap().steps()[0].effect(),
+            Some(if destroy {
+                StepEffect::MarkedDeleted
+            } else {
+                StepEffect::Updated
+            })
+        );
+        assert_eq!(entry.modseq(epoch, 13), None);
+        assert!(entry.modseq(epoch, 12).is_some());
+    }
 }
