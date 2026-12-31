@@ -202,3 +202,29 @@ fn engine_capacity_direct_gate_caps_oversized_pools() {
     });
     gate.register(AccountId("oversized".into()));
 }
+
+#[tokio::test(start_paused = true)]
+async fn engine_capacity_direct_gate_refuses_an_empty_pool_without_parking() {
+    use bifrost_sync::{BudgetGate, Scheduler, SchedulerConfig};
+    use std::time::Duration;
+
+    let budget = ConcurrencyBudget {
+        per_account: tokio::sync::Semaphore::MAX_PERMITS,
+        mutation_share_num: u32::MAX,
+        mutation_share_den: u32::MAX,
+        ..Default::default()
+    };
+    let scheduler = Scheduler::new(SchedulerConfig::default(), BudgetGate::new(budget));
+    let account = AccountId("mutation-only".into());
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        scheduler.admit(account.clone(), Priority::Normal, WorkKind::Sync),
+    )
+    .await
+    .expect("no permit can ever be released into this pool");
+    assert!(matches!(result, Err(Error::InvalidConfig(_))));
+    let _permit = scheduler
+        .admit(account, Priority::Normal, WorkKind::Mutation)
+        .await
+        .expect("the configured mutation pool remains usable");
+}

@@ -292,6 +292,9 @@ the company.
   accepted `changes_capacity` works too: the observer ring stops at 1,048,576
   events. Large mutation shares now round up correctly even when multiplying the
   numerator by the account budget would overflow.
+- If you construct `BudgetGate` directly and assign zero permits to an
+  account pool, `Scheduler::admit` returns `Error::InvalidConfig` for that
+  pool instead of waiting forever.
 - `SyncEngine::clock_health` says whether JMAP, Google, Graph, CalDAV and
   CardDAV servers agree with this computer's clock. The change stream warns
   once when they don't. `WarningKind::ClockSkew` now has a `source` and an `offset`.

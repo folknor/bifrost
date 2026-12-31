@@ -262,6 +262,8 @@ impl Scheduler {
     /// is refused rather than displacing an older waiter) or when the
     /// scheduler is shutting down. Only lane saturation is transient;
     /// forgotten accounts and broken budget state retain their typed failure.
+    /// A directly constructed gate with zero permits for this kind of work
+    /// returns `Error::InvalidConfig` because no release can unblock it.
     pub async fn admit(
         &self,
         account: AccountId,

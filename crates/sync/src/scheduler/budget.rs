@@ -140,8 +140,8 @@ struct BudgetInner {
 }
 
 struct AccountPools {
-    sync: Arc<Semaphore>,
-    mutation: Arc<Semaphore>,
+    sync: Option<Arc<Semaphore>>,
+    mutation: Option<Arc<Semaphore>>,
     retired: CancellationToken,
 }
 
@@ -154,21 +154,23 @@ enum AccountPoolsEntry {
 
 impl AccountPools {
     fn new(budget: ConcurrencyBudget) -> Arc<Self> {
+        // A direct caller can bypass validation. An empty pool can never
+        // gain a permit, so distinguish it from a busy pool at construction.
+        let pool = |size: usize| {
+            (size > 0).then(|| Arc::new(Semaphore::new(size.min(Semaphore::MAX_PERMITS))))
+        };
         Arc::new(Self {
-            sync: Arc::new(Semaphore::new(
-                budget.sync_permits().min(Semaphore::MAX_PERMITS),
-            )),
-            mutation: Arc::new(Semaphore::new(
-                budget.mutation_permits().min(Semaphore::MAX_PERMITS),
-            )),
+            sync: pool(budget.sync_permits()),
+            mutation: pool(budget.mutation_permits()),
             retired: CancellationToken::new(),
         })
     }
 
     fn retire(&self) {
         self.retired.cancel();
-        self.sync.close();
-        self.mutation.close();
+        for pool in self.sync.iter().chain(&self.mutation) {
+            pool.close();
+        }
     }
 }
 
@@ -190,7 +192,7 @@ impl BudgetGate {
         }
     }
 
-    /// The budget this gate enforces.
+    /// The requested budget before the gate clamps permit counts.
     #[must_use]
     pub fn config(&self) -> ConcurrencyBudget {
         self.inner.budget
@@ -248,11 +250,13 @@ impl BudgetGate {
     ) -> Result<BudgetPermit, Error> {
         let pools = self.account_pools(account)?;
         let inner_sem = match kind {
-            WorkKind::Sync | WorkKind::PushReconcile | WorkKind::Backfill => {
-                Arc::clone(&pools.sync)
-            }
-            WorkKind::Mutation => Arc::clone(&pools.mutation),
-        };
+            WorkKind::Sync | WorkKind::PushReconcile | WorkKind::Backfill => &pools.sync,
+            WorkKind::Mutation => &pools.mutation,
+        }
+        .clone()
+        .ok_or(Error::InvalidConfig(
+            "ConcurrencyBudget: requested account pool has no permits",
+        ))?;
         let inner = tokio::select! {
             acquired = inner_sem.acquire_owned() => acquired
                 .map_err(|_| Error::Admission(crate::AdmissionFailure::AccountPoolClosed))?,
@@ -444,14 +448,15 @@ mod tests {
                 async move { waiting_gate.acquire(&waiting_account, WorkKind::Sync).await },
             );
         let pools = gate.account_pools(&account).expect("registered pools");
+        let sync = pools.sync.as_ref().expect("configured sync pool");
         for _ in 0..8 {
-            if pools.sync.available_permits() == 0 {
+            if sync.available_permits() == 0 {
                 break;
             }
             tokio::task::yield_now().await;
         }
         assert_eq!(
-            pools.sync.available_permits(),
+            sync.available_permits(),
             0,
             "the waiter must hold the account permit while it waits globally"
         );

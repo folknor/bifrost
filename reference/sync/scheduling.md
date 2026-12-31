@@ -78,7 +78,9 @@ must fit Tokio's `Semaphore::MAX_PERMITS` after the split.
 The engine builder returns `Error::InvalidConfig` if validation fails.
 Direct construction through `BudgetGate::new` bypasses validation. The gate
 caps each pool at Tokio's limit and floors the global pool at one permit
-so `global: 0` cannot block all work.
+so `global: 0` cannot block all work. If the split assigns zero permits to
+an account pool, `Scheduler::admit` returns `Error::InvalidConfig` for work
+in that pool. The other pool remains usable if it has permits.
 
 `Scheduler::pull` stays synchronous and non-blocking, returning
 `Option<WorkItem>`, so a consumer can ask whether work is available without
