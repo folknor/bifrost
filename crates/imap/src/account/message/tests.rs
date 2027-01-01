@@ -334,7 +334,40 @@ fn truncated_fetch_marks_the_message_incomplete() {
     .expect("uid present");
     assert!(message.incomplete);
     assert_eq!(message.attachments.len(), 1);
-    assert!(message.attachments[0].truncated);
+    assert!(message.attachments[0].damaged);
+}
+
+/// An excerpt is what the caller asked for, whatever shape of message it was
+/// taken from.
+#[test]
+fn a_preview_is_not_reported_as_an_incomplete_message() {
+    let cut = "Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\nlong text";
+    for (raw, projection, incomplete) in [
+        (cut, HydrationProjection::Preview(4), false),
+        ("\r\nlong text", HydrationProjection::Preview(4), false),
+        (cut, HydrationProjection::Full, true),
+    ] {
+        let preview = matches!(projection, HydrationProjection::Preview(_));
+        let fetch = crate::types::FetchResponse {
+            uid: Some(2),
+            body_sections: vec![crate::types::fetch::BodySection {
+                section: String::new(),
+                origin: preview.then_some(0),
+                data: Some(raw.as_bytes().to_vec().into()),
+            }],
+            ..Default::default()
+        };
+        let message = fetch_to_message(
+            &MailboxName::new("INBOX").expect("valid mailbox"),
+            crate::types::UidValidity::new(9).expect("valid protocol test value"),
+            fetch,
+            projection,
+        )
+        .expect("uid present");
+        let text = if preview { "long" } else { "long text" };
+        assert_eq!(message.body_text.as_deref(), Some(text));
+        assert_eq!(message.incomplete, incomplete, "{raw}");
+    }
 }
 
 /// A forwarded message is one file: damage inside it is no damage to the mail,
@@ -366,7 +399,7 @@ fn a_forward_is_one_whole_file() {
     .expect("uid present");
     assert!(!message.incomplete);
     assert_eq!(message.attachments.len(), 2);
-    assert!(message.attachments.iter().all(|file| !file.truncated));
+    assert!(message.attachments.iter().all(|file| !file.damaged));
 }
 
 #[tokio::test]

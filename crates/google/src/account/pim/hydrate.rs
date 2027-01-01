@@ -90,20 +90,18 @@ async fn message_from_gmail(
     context: &error::GmailErrorContext,
 ) -> Result<Message, AccountError> {
     let headers = message_headers(message);
-    let (body, mut incomplete) = match projection {
-        HydrationProjection::Headers => (DecodedBody::default(), false),
-        HydrationProjection::Preview(limit) => (
-            DecodedBody {
-                text: Some(message.snippet.chars().take(limit).collect()),
-                ..Default::default()
-            },
-            false,
-        ),
+    let body = match projection {
+        HydrationProjection::Headers => DecodedBody::default(),
+        HydrationProjection::Preview(limit) => DecodedBody {
+            text: Some(message.snippet.chars().take(limit).collect()),
+            ..Default::default()
+        },
         _ => {
             let with_bytes = matches!(projection, HydrationProjection::FullWithBlobs);
             selected_body(client, message, with_bytes, context).await?
         }
     };
+    let mut incomplete = body.incomplete;
     let attachments = body
         .attachments
         .into_iter()
@@ -123,7 +121,7 @@ async fn message_from_gmail(
                 _ => AttachmentSource::None,
             },
             content_type: Some(file.content_type),
-            truncated: file.truncated,
+            damaged: file.damaged,
         })
         .collect();
     let flags = flags::flag_set(&message.label_ids, labels);
@@ -182,17 +180,21 @@ fn hydrated_address_list(
     addresses
 }
 
-/// What a reader sees of the message, and whether some of it is missing. The
-/// shared selector owns the policy, and Gmail supplies the tree and the bytes.
+/// What a reader sees of the message. The shared selector owns the policy, and
+/// Gmail supplies the tree and the bytes. What Gmail does not supply makes it
+/// incomplete too.
 async fn selected_body(
     client: &GmailClient,
     message: &GmailMessage,
     include_attachment_bytes: bool,
     context: &error::GmailErrorContext,
-) -> Result<(DecodedBody, bool), AccountError> {
+) -> Result<DecodedBody, AccountError> {
     let Some((mut parsed, mut incomplete)) = message.payload.as_ref().map(gmail_mime_message)
     else {
-        return Ok((Default::default(), true));
+        return Ok(DecodedBody {
+            incomplete: true,
+            ..Default::default()
+        });
     };
     loop {
         let missing = bifrost_mime::missing_body_mut(&mut parsed);
@@ -218,15 +220,15 @@ async fn selected_body(
             };
         }
     }
-    let selected = bifrost_mime::select_body_with(
+    let mut selected = bifrost_mime::select_body_with(
         &parsed,
         bifrost_mime::SelectOptions {
             include_attachment_bytes,
             ..Default::default()
         },
     );
-    let incomplete = incomplete || !selected.defects.is_empty();
-    Ok((selected, incomplete))
+    selected.incomplete |= incomplete;
+    Ok(selected)
 }
 
 async fn fetch_part(
@@ -285,7 +287,7 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
         .collect::<String>();
     let headers = HeaderMap::parse(header_block.as_bytes());
     let content_type = gmail_content_type(&headers, &part.mime_type);
-    let mut disposition = headers
+    let disposition = headers
         .get("Content-Disposition")
         .unwrap_or_default()
         .split(';')
@@ -324,12 +326,6 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
         }
         PartBody::Multipart(inside)
     } else {
-        if is_multipart {
-            // Gmail did not read the parts of this one, and any of them can be a
-            // file. It stays as a file itself, whatever version is shown.
-            *incomplete = true;
-            disposition = "attachment".to_owned();
-        }
         gmail_leaf(part, incomplete)
     };
     MimePart {
@@ -897,7 +893,7 @@ mod tests {
         assert_eq!(attachment.content_id.as_deref(), Some("chart-image"));
         assert!(attachment.inline);
         assert_eq!(attachment.size, Some(42));
-        assert!(!attachment.truncated);
+        assert!(!attachment.damaged);
         assert!(matches!(
             &attachment.source,
             bifrost_types::AttachmentSource::Blob(_)

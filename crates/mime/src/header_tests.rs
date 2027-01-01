@@ -430,3 +430,34 @@ fn a_lone_bare_message_id_is_offered_for_wrapping() {
         assert_eq!(bare(raw), None, "{raw}");
     }
 }
+
+/// Healthy mail names the transfer encoding in the list of signed fields.
+#[test]
+fn a_signature_that_lists_the_transfer_encoding_hides_no_label() {
+    for (header, hidden) in [
+        (
+            "DKIM-Signature: v=1; h=from:to:\r\n Content-Transfer-Encoding:date; b=x",
+            false,
+        ),
+        (
+            "ARC-Message-Signature: i=1; h =\r\n\tcontent-transfer-encoding:date; b=x",
+            false,
+        ),
+        (
+            "DKIM-Signature: h=from:to; b=x\r\n Content-Transfer-Encoding: base64",
+            true,
+        ),
+        (
+            "X-Company-Signature: gateway\r\n Content-Transfer-Encoding: base64",
+            true,
+        ),
+        (
+            "Subject: h=from:\r\n Content-Transfer-Encoding: base64",
+            true,
+        ),
+    ] {
+        let message = crate::parse_message(format!("{header}\r\n\r\nx").as_bytes());
+        let reported = message.defects.contains(&Defect::FoldedTransferEncoding);
+        assert_eq!(reported, hidden, "{header}");
+    }
+}

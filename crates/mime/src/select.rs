@@ -22,9 +22,10 @@ pub struct DecodedBody {
     pub attachments: Vec<DecodedAttachment>,
     /// Defects of the text shown, from its charset or its limit.
     pub defects: Vec<Defect>,
-    /// The text is cut or has invalid bytes, or the parser lost a part or the
-    /// end of one. A forwarded message that is damaged inside is still a whole
-    /// file, so that does not count.
+    /// Some of the message may be missing or wrong: the text is cut or cannot
+    /// be read for certain, a file is `damaged`, or the parser may have missed a
+    /// part. A forwarded message that is damaged inside is still a whole file,
+    /// so that does not count.
     pub incomplete: bool,
 }
 
@@ -48,9 +49,9 @@ pub struct DecodedAttachment {
     /// `None` if the provider of a [`PartBody::External`] does not say.
     pub size: Option<u64>,
     pub content: AttachmentContent,
-    /// The end of this part may be missing, or its header was too large to read
-    /// how it is encoded.
-    pub truncated: bool,
+    /// The bytes may not be those of the file the sender attached: the end may
+    /// be missing, or the transfer encoding is damaged or unclear.
+    pub damaged: bool,
 }
 
 /// Where the bytes of a listed part are.
@@ -155,9 +156,9 @@ impl<'a> Content<'a> {
     }
 
     /// Everything to list beside the body, each occurrence once, in the order
-    /// of the message, and whether it is cut. A plain version that is not shown, because another
+    /// of the message. A plain version that is not shown, because another
     /// section has none, still counts: an editor keeps it.
-    fn attachments(&self, root: &'a MimePart) -> Vec<(&'a MimePart, bool)> {
+    fn attachments(&self, root: &'a MimePart) -> Vec<&'a MimePart> {
         let versions = self
             .sections
             .iter()
@@ -169,27 +170,47 @@ impl<'a> Content<'a> {
             .map(|part| std::ptr::from_ref::<MimePart>(part))
             .collect();
         let mut ordered = Vec::with_capacity(listed.len());
-        // The parser records the input limit on the root. Below a multipart, the
-        // missing delimiter shows which part the limit cut.
-        let cut = root.defects.contains(&Defect::Truncated);
-        in_message_order(root, cut, false, &listed, &mut ordered);
+        in_message_order(root, &listed, &mut ordered);
         ordered
     }
 }
 
-/// `cut` says that no delimiter ends the part. `unread` says that a header
-/// around it was too large: it could name an encoding that changes every part
-/// inside.
 fn in_message_order<'a>(
     part: &'a MimePart,
-    cut: bool,
-    unread: bool,
     listed: &HashSet<*const MimePart>,
-    ordered: &mut Vec<(&'a MimePart, bool)>,
+    ordered: &mut Vec<&'a MimePart>,
 ) {
-    let unread = unread || part.defects.contains(&Defect::HeaderBlockTooLarge);
     if listed.contains(&std::ptr::from_ref(part)) {
-        ordered.push((part, cut || unread));
+        ordered.push(part);
+    }
+    if let PartBody::Multipart(children) = &part.body {
+        for child in children {
+            in_message_order(child, listed, ordered);
+        }
+    }
+}
+
+/// The parts whose bytes may not be what the sender put there.
+fn damaged_parts(root: &MimePart) -> HashSet<*const MimePart> {
+    let mut damaged = HashSet::new();
+    // The parser records the input limit on the root. Below a multipart, the
+    // missing delimiter shows which part the limit cut.
+    let cut = root.defects.contains(&Defect::Truncated);
+    collect_damaged(root, cut, false, &mut damaged);
+    damaged
+}
+
+/// `cut` says that no delimiter ends the part. `doubt` says that a multipart
+/// around it is in doubt: its bytes are the ones this part was read from.
+fn collect_damaged(
+    part: &MimePart,
+    cut: bool,
+    doubt: bool,
+    damaged: &mut HashSet<*const MimePart>,
+) {
+    let doubt = doubt || in_doubt(part);
+    if cut || doubt {
+        damaged.insert(std::ptr::from_ref(part));
     }
     if let PartBody::Multipart(children) = &part.body {
         // A delimiter ends every child but the last. With too many parts it ends
@@ -199,7 +220,7 @@ fn in_message_order<'a>(
             && !part.defects.contains(&Defect::PartCountExceeded);
         for (index, child) in children.iter().enumerate() {
             let cut = open && index + 1 == children.len();
-            in_message_order(child, cut, unread, listed, ordered);
+            collect_damaged(child, cut, doubt, damaged);
         }
     }
 }
@@ -267,25 +288,28 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
     }
     // The two forms have a budget each, so that a long text cannot cut the
     // HTML. A part that neither form shows is never decoded.
-    let text = content
-        .text()
-        .and_then(|version| decoder.joined(&version.parts, limit));
-    let html = content
-        .html()
-        .and_then(|version| decoder.documents(&version.parts, limit));
+    let (text, html) = (content.text(), content.html());
+    let damaged = damaged_parts(&message.root);
+    let damaged_text = [&text, &html]
+        .into_iter()
+        .flatten()
+        .flat_map(|version| &version.parts)
+        .any(|part| damaged.contains(&std::ptr::from_ref::<MimePart>(part)));
+    let text = text.and_then(|version| decoder.joined(&version.parts, limit));
+    let html = html.and_then(|version| decoder.documents(&version.parts, limit));
     let attachments = attachments(
         message,
         &content,
         html.as_deref().unwrap_or_default(),
         options.include_attachment_bytes,
     );
-    let incomplete = is_cut(&message.root)
-        || decoder.defects.iter().any(|defect| {
-            matches!(
-                defect,
-                Defect::TextTruncated | Defect::UndecodableText | Defect::MissingBody
-            )
-        });
+    // An unknown charset counts too: the text shows, perhaps in the wrong
+    // characters. A JMAP server reports that the same way (RFC 8621 section
+    // 4.1.4), and a user expects the same warning in every account.
+    let incomplete = may_miss_parts(&message.root)
+        || damaged_text
+        || attachments.iter().any(|file| file.damaged)
+        || !decoder.defects.is_empty();
     DecodedBody {
         text,
         html,
@@ -311,7 +335,7 @@ pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
         content
             .attachments(&message.root)
             .into_iter()
-            .map(|(part, _)| std::ptr::from_ref(part)),
+            .map(std::ptr::from_ref),
     );
     parser_defects(&message.root, true, &kept, &mut defects);
     DecodedSections {
@@ -474,11 +498,58 @@ fn is_truncation(defect: &Defect) -> bool {
     )
 }
 
-/// Whether the parser lost something of this entity or of the parts inside it,
-/// forwarded messages aside.
-fn is_cut(part: &MimePart) -> bool {
+/// Whether the bytes of this part may be wrong, apart from a missing end. The
+/// same goes for everything that was read from them.
+///
+/// Malformed quoted-printable is left out. The decoder keeps such an escape as
+/// it is written, and the usual cause is a footer with a bare `=` in a URL that
+/// a mailing list added to healthy text. A warning on all of those would teach
+/// the user to ignore it. Base64 is different: a character that is skipped is
+/// gone, and it shifts the ones after it.
+fn in_doubt(part: &MimePart) -> bool {
+    let has = |defect| part.defects.contains(&defect);
+    // With no blank line after the header, a line that is no field is the start
+    // of the content. One that reads as a field cannot be told from a header,
+    // and a part of fields alone is legal and empty (RFC 2046 section 5.1.1).
+    let content_in_header = has(Defect::MissingHeaderSeparator) && has(Defect::MalformedHeaderLine);
+    content_in_header
+        || part.defects.iter().any(|defect| {
+            matches!(
+                defect,
+                Defect::HeaderBlockTooLarge
+                    | Defect::ConflictingTransferEncoding
+                    | Defect::FoldedTransferEncoding
+                    | Defect::UnknownTransferEncoding
+                    | Defect::MalformedBase64
+            )
+        })
+}
+
+fn is_container(part: &MimePart) -> bool {
+    // An unknown transfer encoding replaces the type of a multipart too.
+    part.declared_content_type().ty == "multipart"
+}
+
+/// A multipart that was not taken apart, such as one without a usable boundary. It can
+/// hold a file, so it is listed as one itself, whichever version is shown.
+fn is_unread_container(part: &MimePart) -> bool {
+    let has_content = match &part.body {
+        PartBody::Multipart(_) => return false,
+        PartBody::Leaf(bytes) => !bytes.is_empty(),
+        PartBody::Embedded { .. } | PartBody::External { .. } => true,
+    };
+    is_container(part) && (has_content || in_doubt(part))
+}
+
+/// Whether this entity or something inside it can have had parts that were not
+/// found. That matters even in a version that is not shown, since a file stays
+/// wherever a sender put it. Forwarded messages are files of their own.
+fn may_miss_parts(part: &MimePart) -> bool {
     part.defects.iter().any(is_truncation)
-        || matches!(&part.body, PartBody::Multipart(children) if children.iter().any(is_cut))
+        || is_unread_container(part)
+        || (is_container(part) && in_doubt(part))
+        || matches!(&part.body, PartBody::Multipart(children)
+            if children.iter().any(may_miss_parts))
 }
 
 /// What the parser had to guess or cut to read the parts in `kept`. A multipart
@@ -633,11 +704,7 @@ pub(crate) fn related_root(part: &MimePart, children: &[MimePart]) -> usize {
 
 /// The parts behind `attachments` of [`select_sections`], in the same order.
 pub(crate) fn listed_parts(message: &ParsedMessage) -> Vec<&MimePart> {
-    root_content(message)
-        .attachments(&message.root)
-        .into_iter()
-        .map(|(part, _)| part)
-        .collect()
+    root_content(message).attachments(&message.root)
 }
 
 /// The resources of a multipart/related belong to the HTML that shows them.
@@ -667,6 +734,7 @@ fn without_body<'a>(part: &'a MimePart, attached: bool, found: &mut Content<'a>)
             without_body(child, attached, found);
         }
     } else if attached
+        || is_unread_container(part)
         || (part.disposition.is_empty()
             && part.filename.is_some()
             && part.content_id.is_none()
@@ -686,13 +754,14 @@ fn attachments(
     include_bytes: bool,
 ) -> Vec<DecodedAttachment> {
     let parts = content.attachments(&message.root);
+    let damaged = damaged_parts(&message.root);
     // A reference only fills in for an absent disposition. Without such a part
     // there is no need to read the HTML.
     let undecided = |part: &MimePart| part.disposition.is_empty() && part.content_id.is_some();
-    let shown = if parts.iter().any(|(part, _)| undecided(part)) {
+    let shown = if parts.iter().any(|part| undecided(part)) {
         let known = parts
             .iter()
-            .filter_map(|(part, _)| part.content_id.as_deref())
+            .filter_map(|part| part.content_id.as_deref())
             .collect();
         cid::shown(html, &known)
     } else {
@@ -700,14 +769,16 @@ fn attachments(
     };
     parts
         .into_iter()
-        .map(|(part, truncated)| {
-            let inline = part.disposition == "inline"
-                || (part.disposition.is_empty()
-                    && part
-                        .content_id
-                        .as_deref()
-                        .is_some_and(|id| shown.contains(id)));
-            attachment(part, inline, include_bytes, truncated)
+        .map(|part| {
+            let referenced = || {
+                let id = part.content_id.as_deref();
+                part.disposition.is_empty() && id.is_some_and(|id| shown.contains(id))
+            };
+            // A client can hide inline parts, and nothing shows a container.
+            let inline =
+                !is_unread_container(part) && (part.disposition == "inline" || referenced());
+            let damaged = damaged.contains(&std::ptr::from_ref(part));
+            attachment(part, inline, include_bytes, damaged)
         })
         .collect()
 }
@@ -716,7 +787,7 @@ fn attachment(
     part: &MimePart,
     inline: bool,
     include_bytes: bool,
-    truncated: bool,
+    damaged: bool,
 ) -> DecodedAttachment {
     let inside = |size: usize, bytes: &dyn Fn() -> Bytes| {
         let content = if include_bytes {
@@ -739,7 +810,7 @@ fn attachment(
         inline,
         size,
         content,
-        truncated,
+        damaged,
     }
 }
 

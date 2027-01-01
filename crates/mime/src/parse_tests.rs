@@ -426,15 +426,16 @@ fn part_integrity_split_bounds_storage_and_still_finds_close() {
 
 #[test]
 fn part_integrity_uses_decoded_length_before_container_expansion() {
-    for (body, outcome) in [
-        ("====", TransferOutcome::Lost),
-        ("YQ==!", TransferOutcome::Recovered),
+    for (body, outcome, closed) in [
+        ("====", TransferOutcome::Lost, Some(false)),
+        // Text without any delimiter is kept, not read as a multipart.
+        ("YQ==!", TransferOutcome::Recovered, None),
     ] {
         let raw = format!(
             "Content-Type: multipart/mixed; boundary=b\nContent-Transfer-Encoding: base64\n\n{body}"
         );
         let parsed = parse_message(raw.as_bytes());
         assert_eq!(parsed.root.transfer_outcome(), outcome);
-        assert_eq!(parsed.root.multipart_closed(), Some(false));
+        assert_eq!(parsed.root.multipart_closed(), closed);
     }
 }

@@ -140,7 +140,10 @@ lacks its body. An empty body and attachment list would look like the real
 message, so an enterprise user expects an error instead. PIM `Headers`
 requests no body, and missing FLAGS stay tolerated for PIM reads. `Full`
 exposes text, HTML and attachment metadata; `FullWithBlobs` has decoded
-attachment bytes inline because IMAP has no redeemable per-part handle.
+attachment bytes inline because IMAP has no redeemable per-part handle. Both set
+`Message::incomplete` from the shared selector (`reference/mime.md`, "What a
+reader gets"). `Preview` leaves it unset: the parser sees the start of the
+message only, and the damage it finds there is the cut of the fetch.
 
 ### Merging FETCH rows
 

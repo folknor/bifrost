@@ -396,7 +396,8 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
     let mut incomplete = false;
     let (body_text, body_html) = match projection {
         HydrationProjection::Preview(limit) => {
-            let text = plain_body(&email, limit, &mut incomplete)
+            // `Message::incomplete` says nothing about an excerpt.
+            let text = plain_body(&email, limit, &mut false)
                 .or_else(|| Some(prefix(email.preview()?, limit).to_string()));
             (text, None)
         }
@@ -610,7 +611,7 @@ pub(super) fn attachment_from_part(part: &EmailBodyPart) -> Option<MessageAttach
         inline: part.content_disposition() == Some("inline"),
         size: part.size(),
         source: attachment_source(part)?,
-        truncated: false,
+        damaged: false,
     })
 }
 
@@ -751,7 +752,8 @@ mod body_tests {
             HydrationProjection::Preview(7),
         );
         assert_eq!(preview.body_text.as_deref(), Some("a < b\np"));
-        assert!(preview.incomplete);
+        // The caller asked for an excerpt.
+        assert!(!preview.incomplete);
     }
 
     #[test]

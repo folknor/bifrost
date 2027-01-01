@@ -720,46 +720,65 @@ does not end as it does for a login that cannot be used. It takes a token source
 that starts to return such a token, and a bulk change over several folders with
 no usable connection left in the pool.
 
-## BUG-1306 - A file whose transfer encoding cannot be decoded is listed as whole and empty
+## BUG-1310 - A Gmail file name is handed on with path separators and control characters
 
-**Reported by:** the per-part truncation work (spar finding). Read from code.
+**Reported by:** the Gmail external part work (scout and lateral). Read from code.
 
-Take a closed `multipart/mixed` with an `application/pdf` part that has
-`Content-Transfer-Encoding: base64` and the body `A`. The part reports
-`MalformedBase64` and `transfer_outcome` is `Lost`, but
-`DecodedAttachment::truncated`, `DecodedBody::incomplete` and so the IMAP
-`Message::incomplete` stay false (`crates/mime/src/select.rs`). The user opens an
-empty file without a warning. The per-part work left transfer damage out of both
-flags and did not settle this case. Recovered base64 has the same silence, which
-is an older, deliberate choice.
+`gmail_mime_part` (`crates/google/src/account/pim/hydrate.rs`) takes Gmail's
+`filename` as it is, and nothing cleans it on the way to
+`MessageAttachment::filename`. The shared parser runs `sanitize_filename` (`crates/mime/src/parse.rs`),
+which removes control characters, `/` and `\`, so the same mail reads `../a.pdf`
+on Gmail and `..a.pdf` on IMAP, and a consumer that joins the name to a folder
+can write outside it. A draft save compares the names too: `alike`
+(`crates/mime/src/edit.rs`) holds the requested name against the one parsed from
+the raw message, so a file sent back unchanged under Gmail's spelling is taken
+for a new one, cut and written again. It takes a sender who puts such a name in
+a mail. Whether Gmail cleans names itself was not checked.
 
-## BUG-1307 - A multipart without a boundary, or a header without a blank line, loses content without a warning
+## BUG-1311 - A JMAP draft edit keeps header fields that the edit makes false
 
-**Reported by:** the per-part truncation work (lateral). Read from code.
+**Reported by:** the Gmail raw draft edit work (scout and lateral). Read from code.
 
-A `multipart/*` without a boundary parameter becomes a leaf with
-`MissingBoundary` (`crates/mime/src/parse.rs`), and the selector lists it as one
-part. Its text and files cannot be reached, and `DecodedBody::incomplete` is
-false, since `is_truncation` (`crates/mime/src/select.rs`) leaves the defect out.
-A header without a blank line after it (`MissingHeaderSeparator`) can empty a
-part the same way.
+`upload_spliced` (`crates/jmap/src/sync/pim/draft_update.rs`) drops the patched
+fields, Date and Message-ID from the stored draft and keeps the rest, and the
+body rebuild (`carried_top_level_headers` in `draft_edit.rs`) does the same. A
+subject edit of a draft with a `DKIM-Signature` keeps the signature, which no
+longer holds. A new From keeps the `Sender` of the old author and a
+`Disposition-Notification-To` that asks for receipts at the old address. Gmail
+handles all three (`edit_headers` in
+`crates/google/src/account/pim/draft_edit.rs`). It takes a draft that another
+client stored with such a field.
 
-## BUG-1308 - Gmail and IMAP disagree on what makes a message incomplete
+## BUG-1312 - A replayed Gmail draft save can overwrite a newer one
 
-**Reported by:** the per-part truncation work (lateral). Read from code.
+**Reported by:** the Gmail raw draft edit work (scout and lateral). Read from code.
 
-`selected_body` (`crates/google/src/account/pim/hydrate.rs`) counts any
-selector defect, so text in an unknown charset sets `Message::incomplete` on
-Gmail. IMAP reads `DecodedBody::incomplete`, which leaves `UnknownCharset` out.
-The same mail gets a warning on one provider only. `reference/google/mail.md`
-"Message hydration" states the Gmail rule.
+`update_draft` (`crates/google/src/gmail/api.rs`) sends the PUT with
+`ReplayPolicy::Idempotent`. If the first PUT lands, its answer is lost and
+another client saves the draft before the retry, the retry replaces that save
+and reports success. Graph sends its draft update once for this reason
+(`reference/graph/mail-writes.md` "Replay policy"). It takes a lost answer and a
+second client within the retry window.
 
-## BUG-1309 - Whether an IMAP preview is marked incomplete depends on the shape of the message
+## BUG-1313 - Graph `draft_discard` reports an error for a draft that is already gone
 
-**Reported by:** the per-part truncation work (scout lateral). Read from code.
+**Reported by:** the Graph draft handle work (scout and spar finding). Read from
+code.
 
-A `Preview` hydration fetches only the first bytes of a message, and the parser
-is not told so (`fetch_to_message_in`, `crates/imap/src/account/message.rs`). A
-multipart cut by the prefix has no closing delimiter and is reported incomplete.
-A single-part message cut the same way has no defect and is not, unless its text
-also passes the display limit.
+`draft_discard` (`crates/graph/src/account/pim/drafts.rs`) turns every refused
+DELETE into an error, a 404 included. "Absent mutation subjects" in
+`reference/types/mutation.md` (`AccountOperation::skips_absent_target`) has a
+discard of an absent draft skipped, and asks adapters to apply that where they
+establish absence. A fix keeps an ambiguous 404 an error, as the bulk writes do
+with `skips_absent_message`, and evicts the cached validator. It takes a draft
+deleted or sent in Outlook before the user discards it here.
+
+## BUG-1314 - A Graph bulk write answer can give one message another's validator
+
+**Reported by:** the Graph draft handle work (spar finding). Read from code.
+
+`update_etag_cache_from_responses` (`crates/graph/src/account/mutate.rs`) takes
+the validator from the body of a `$batch` write answer without comparing the
+body's `id` with the message of that leg. By-id reads and batch hydration refuse
+such a body. The next flag change of that message then sends a wrong `If-Match`
+and gets a 412. It takes a server that answers a leg with the wrong message.

@@ -32,8 +32,10 @@ pub enum Defect {
     Truncated,
     /// The parser found no closing delimiter for this multipart.
     UnclosedMultipart,
+    /// Transfer encoding fields that decode the body differently.
     ConflictingTransferEncoding,
-    /// A continuation line resembles a transfer encoding field.
+    /// A continuation line resembles a transfer encoding field. The list of
+    /// signed fields in a DKIM signature does not count.
     FoldedTransferEncoding,
     DepthExceeded,
     PartCountExceeded,

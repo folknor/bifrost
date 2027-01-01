@@ -421,3 +421,20 @@ fn a_message_with_damaged_framing_is_refused() {
         Err(EditError::Stored(_))
     ));
 }
+
+/// A multipart without a boundary can hold a file, whichever version is shown.
+/// Another body alone would drop it, and a list of files says what becomes of it.
+#[test]
+fn a_body_edit_drops_no_multipart_that_was_not_taken_apart() {
+    let raw = "From: a@x\r\nContent-Type: multipart/alternative; boundary=m\r\n\r\n\
+        --m\r\nContent-Type: multipart/mixed\r\n\r\nreport\r\n--m\r\n\r\nhi\r\n--m--\r\n";
+    let body = BodySection::compose(Some("new".to_owned()), None);
+    assert!(matches!(
+        replace_body(raw.as_bytes(), &body, None),
+        Err(EditError::Stored(_))
+    ));
+    let edited = replace_body(raw.as_bytes(), &body, Some(&[pdf("b.pdf", b"new")])).unwrap();
+    let files = listed(&edited);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].filename, "b.pdf");
+}

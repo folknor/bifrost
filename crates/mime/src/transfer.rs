@@ -24,6 +24,11 @@ impl TransferEncoding {
             _ => Self::Unknown,
         }
     }
+
+    /// Whether the body is the content as it stands.
+    pub(crate) fn is_identity(self) -> bool {
+        matches!(self, Self::SevenBit | Self::EightBit | Self::Binary)
+    }
 }
 
 pub(super) fn decode_transfer<'a>(

@@ -584,12 +584,12 @@ fn select_plain_sibling_does_not_revive_superseded_related_html() {
     assert_eq!(shown(&message), expected);
 }
 
-/// The name and `truncated` of each listed file.
+/// The name and `damaged` of each listed file.
 fn cut_files(message: &ParsedMessage) -> Vec<(String, bool)> {
     let list = |files: Vec<DecodedAttachment>| {
         files
             .into_iter()
-            .map(|file| (file.filename.unwrap_or_default(), file.truncated))
+            .map(|file| (file.filename.unwrap_or_default(), file.damaged))
             .collect::<Vec<_>>()
     };
     let files = list(select_body(message).attachments);
@@ -610,7 +610,7 @@ fn open(subtype: &str, children: &[&str]) -> String {
 
 /// A user who opens a file is warned about that file, and about no other.
 #[test]
-fn only_the_part_that_was_cut_is_truncated() {
+fn only_the_part_that_was_cut_is_damaged() {
     let (one, two, three) = (file("one"), file("two"), file("three"));
     let whole = multipart("mixed", "", &[&one, &two]);
     let inner = open("mixed", &[&one, &two]);
@@ -708,9 +708,9 @@ fn a_text_loss_makes_the_body_incomplete() {
     assert!(select_body(&crate::parse_message(invalid)).incomplete);
     let long = "x".repeat(MimeLimits::default().max_text_bytes + 1);
     assert!(select_body(&crate::parse_message(long_message(&long).as_bytes())).incomplete);
-    // Everything of this one shows, if perhaps in the wrong characters.
+    // The characters can be the wrong ones, and a JMAP server says so too.
     let unknown = b"Content-Type: text/plain; charset=nonsense\r\n\r\nA";
-    assert!(!select_body(&crate::parse_message(unknown)).incomplete);
+    assert!(select_body(&crate::parse_message(unknown)).incomplete);
 }
 
 #[test]
@@ -882,4 +882,117 @@ fn text_that_was_not_loaded_is_reported_and_never_empty() {
     let selected = select_body(&message);
     assert_eq!((selected.text, selected.html), (None, None));
     assert_eq!(select_sections(&message).defects, [Defect::MissingBody]);
+}
+
+/// The bytes of each listed file with its `damaged`, and `incomplete`.
+fn warnings(message: &str) -> (Vec<(String, bool)>, bool) {
+    let selected = select_body(&crate::parse_message(message.as_bytes()));
+    let damaged = selected.attachments.iter().map(|file| file.damaged);
+    let files = bytes(&selected.attachments)
+        .into_iter()
+        .zip(damaged)
+        .collect();
+    (files, selected.incomplete)
+}
+
+fn encoded(ty: &str, encoding: &str, body: &str) -> String {
+    format!("Content-Type: {ty}\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n{body}")
+}
+
+/// An empty or garbled file must not look like the one the sender attached, and
+/// the file beside it is fine.
+#[test]
+fn a_file_with_a_doubtful_encoding_is_damaged() {
+    let pdf = "application/pdf; name=a.pdf";
+    let two = "Content-Type: application/pdf\r\nContent-Transfer-Encoding: 7bit\r\n\
+        Content-Transfer-Encoding: base64\r\n\r\nYWJj";
+    for (part, content, damaged) in [
+        (encoded(pdf, "base64", "A"), "", true),
+        (encoded(pdf, "base64", "YWJj!YWJj"), "abcabc", true),
+        (encoded(pdf, "x-vendor", "YWJj"), "YWJj", true),
+        (two.to_owned(), "YWJj", true),
+        // The content went to the header, as it has no blank line before it.
+        (
+            "Content-Type: application/pdf\r\nJVBERi0x".to_owned(),
+            "",
+            true,
+        ),
+        // These are whole, or keep all that the sender wrote.
+        (encoded(pdf, "base64", ""), "", false),
+        (encoded(pdf, "base64", "YWJj"), "abc", false),
+        (encoded(pdf, "quoted-printable", "?id=x"), "?id=x", false),
+        ("Content-Type: application/pdf\r\n".to_owned(), "", false),
+        (
+            "Content-Type: application/pdf\r\nContent-Transfer-Encoding: 7bit\r\n\
+             Content-Transfer-Encoding: 8bit\r\n\r\nabc"
+                .to_owned(),
+            "abc",
+            false,
+        ),
+    ] {
+        let message = multipart("mixed", "", &[PLAIN, &part, PDF]);
+        let files = vec![(content.to_owned(), damaged), ("pdf".to_owned(), false)];
+        assert_eq!(warnings(&message), (files, damaged), "{message}");
+    }
+}
+
+/// A file was read from the bytes of every multipart around it.
+#[test]
+fn a_doubtful_container_puts_what_is_inside_in_doubt() {
+    let labels = "\r\nContent-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: base64";
+    let inner = multipart("mixed", labels, &[PDF]);
+    let message = multipart("mixed", "", &[PLAIN, &inner, PDF]);
+    let files = vec![("pdf".to_owned(), true), ("pdf".to_owned(), false)];
+    assert_eq!(warnings(&message), (files, true));
+    // It could have held a file, even if nothing of it is shown.
+    let old = multipart("mixed", labels, &[PLAIN]);
+    let message = multipart("alternative", "", &[&old, PLAIN, HTML]);
+    assert_eq!(warnings(&message), (vec![], true));
+}
+
+#[test]
+fn text_with_a_doubtful_encoding_makes_the_body_incomplete() {
+    for (encoding, body, incomplete) in [
+        ("base64", "A", true),
+        ("base64", "UGF5!IDEwMA==", true),
+        ("x-vendor", "hi", true),
+        ("quoted-printable", "https://lists.example/?id=x", false),
+    ] {
+        let part = encoded("text/plain", encoding, body);
+        assert_eq!(warnings(&part).1, incomplete, "{part}");
+        // A version that a newer one replaced is text nobody is shown.
+        let message = multipart("alternative", "", &[&part, PLAIN, HTML]);
+        assert!(!warnings(&message).1, "{message}");
+    }
+}
+
+/// It can hold a file, so the user gets to see that it is there.
+#[test]
+fn a_multipart_that_was_not_taken_apart_stays_as_a_file() {
+    let content = "--a\r\n\r\nreport\r\n--a--";
+    for (header, damaged) in [
+        ("multipart/mixed", false),
+        ("multipart/mixed; boundary=other", false),
+        ("multipart/mixed\r\nContent-Disposition: inline", false),
+        ("multipart/mixed\r\nContent-ID: <x>", false),
+        (
+            "multipart/mixed; boundary=a\r\nContent-Transfer-Encoding: x-vendor",
+            true,
+        ),
+    ] {
+        let part = format!("Content-Type: {header}\r\n\r\n{content}");
+        let html = "Content-Type: text/html\r\n\r\n<img src=cid:x>";
+        for message in [
+            part.clone(),
+            multipart("alternative", "", &[PLAIN, &part]),
+            multipart("alternative", "", &[&part, html]),
+        ] {
+            let expected = (vec![(content.to_owned(), damaged)], true);
+            assert_eq!(warnings(&message), expected, "{message}");
+            let selected = select_body(&crate::parse_message(message.as_bytes()));
+            assert!(!selected.attachments[0].inline, "{message}");
+        }
+    }
+    // There is nothing in this one to miss.
+    assert!(!warnings("Content-Type: multipart/mixed\r\n\r\n").1);
 }

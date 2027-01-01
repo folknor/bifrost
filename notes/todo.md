@@ -363,6 +363,18 @@ Narrow edge cases, audits with no known defect, and design work.
   submissions. It takes an account that lost its Submission capability between
   the send and the edit, and a draft that could not be retired.
 
+- **Graph `draft_discard` on a native handle can stop a queued send.**
+  Exchange keeps a scheduled message as a draft under the same id. A lookup
+  handle to a queued message is refused because a DELETE would stop the send
+  (`reference/graph/mail-writes.md` "Partial commitment of sends"), while a
+  native handle, such as the retry handle after an uncertain `/send` or the
+  handle a caller held before scheduling, is deleted without a check
+  (`admit_draft` in `crates/graph/src/account/pim/drafts.rs`). Deleting a
+  scheduled message in Drafts is also how an Outlook user stops it, so settle
+  whether the native door should refuse like the lookup door or is right as it
+  is, and say why at `admit_draft`. A check costs up to two reads per discard.
+  The Exchange behaviour is not verified live.
+
 - **Stale citation in the CardDAV reference.** `reference/carddav.md` "Contact
   doors" names `partition_hydrated_vcards` as what sends an unreadable card to
   `failed_ids`. That function is test-only; the listing goes through dav-core's

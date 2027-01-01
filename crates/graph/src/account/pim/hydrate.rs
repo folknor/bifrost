@@ -343,7 +343,7 @@ pub(super) fn message_attachment_from_graph_attachment(
             .unwrap_or(false),
         size: attachment.get("size").and_then(Value::as_u64),
         source: AttachmentSource::Blob(handle),
-        truncated: false,
+        damaged: false,
     })
 }
 
@@ -363,7 +363,7 @@ pub(super) fn message_attachment_from_ews_attachment(
         source: AttachmentSource::Blob(crate::account::blob::blob_handle_from_ews_attachment(
             message_id, attachment,
         )),
-        truncated: false,
+        damaged: false,
     }
 }
 

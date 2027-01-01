@@ -237,8 +237,9 @@ section 4.1.4 puts a part with one form in both lists, so an HTML part in
 `body_html` empty. Types are checked before values. A missing, truncated or
 badly decoded value marks the message incomplete when it belongs to a field the
 message fills. A value that only an empty field would use is not checked, since
-the user misses nothing. `Email.preview` stands in for the text in the preview
-projection alone, within the caller's limit.
+the user misses nothing. The preview projection
+[never marks the message](../types/mail.md#hydration-and-blobs). `Email.preview`
+stands in for the text there alone, within the caller's limit.
 
 Full projections add body-list items that are neither plain text nor HTML to
 the attachments, once per `partId`. A server leaves an inline image out of

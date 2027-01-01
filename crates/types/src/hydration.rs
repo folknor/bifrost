@@ -109,9 +109,11 @@ pub struct MessageAttachment {
     pub inline: bool,
     pub size: Option<u64>,
     pub source: AttachmentSource,
-    /// The end of this file may be missing. Says nothing about the other files
-    /// of the message.
-    pub truncated: bool,
+    /// The bytes may not be those of the file the sender attached, for example
+    /// because its end is missing. Says nothing about the other files of the
+    /// message. Only IMAP sets it: the other providers do not report such
+    /// damage.
+    pub damaged: bool,
 }
 
 /// A reference to one stored part occurrence of a draft, for removing it with
@@ -273,7 +275,14 @@ pub struct Message {
     pub in_reply_to: Option<String>,
     /// References header values.
     pub references: Vec<String>,
-    /// Body or attachment content is known to be incomplete.
+    /// Some of the message may be missing or wrong, so warn the user before
+    /// they rely on it. Set for text that is cut or cannot be read for certain,
+    /// a file or an address that is lost, and a file that is
+    /// [`damaged`](MessageAttachment::damaged).
+    ///
+    /// Says nothing about the excerpt of [`HydrationProjection::Preview`]. The
+    /// caller asked for a part of the text, and most providers do not tell
+    /// whether an excerpt is all of it.
     pub incomplete: bool,
 }
 

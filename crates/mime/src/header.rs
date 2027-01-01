@@ -680,7 +680,9 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
             if let Some(previous) = map.entries.last_mut().filter(|_| can_continue) {
                 // A display reader still unfolds this line. A caller saving
                 // a file needs to know its transfer label may be hidden.
-                if let Some(colon) = line.iter().position(|&b| b == b':') {
+                if let Some(colon) = line.iter().position(|&b| b == b':')
+                    && !lists_signed_fields(previous)
+                {
                     map.folded_encoding |= line[..colon]
                         .trim_ascii()
                         .eq_ignore_ascii_case(b"Content-Transfer-Encoding");
@@ -722,6 +724,18 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
         can_continue = true;
     }
     map
+}
+
+/// Whether the next line of `entry` starts at a field name in the `h=` list of a
+/// DKIM signature or one of its kind (RFC 6376 section 3.5). Healthy mail names
+/// Content-Transfer-Encoding there.
+fn lists_signed_fields(entry: &HeaderEntry) -> bool {
+    let tag = entry.value.rsplit(';').next().unwrap_or_default().trim();
+    entry.lower.ends_with("-signature")
+        && tag.ends_with([':', '='])
+        && tag
+            .strip_prefix('h')
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
 }
 
 fn append_header_text(entry: &mut HeaderEntry, bytes: &[u8]) {

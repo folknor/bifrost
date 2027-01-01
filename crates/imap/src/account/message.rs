@@ -292,7 +292,11 @@ fn fetch_to_message_in(
             },
         )
     });
-    let incomplete = decoded.as_ref().is_some_and(|body| body.incomplete);
+    // A preview parses the start of the message, so the damage it finds is its
+    // own cut, and depends on the structure of the mail. The user sees an excerpt
+    // either way, and the full read tells what is wrong.
+    let incomplete = !matches!(projection, HydrationProjection::Preview(_))
+        && decoded.as_ref().is_some_and(|body| body.incomplete);
     // Unlike inventory and hydration, a PIM read is a one-off display answer
     // that writes no cached flag state, so a reply missing FLAGS still shows
     // the message (with no flags) rather than hiding it: an enterprise user
@@ -357,7 +361,7 @@ fn fetch_to_message_in(
                                 }
                                 _ => AttachmentSource::None,
                             },
-                            truncated: attachment.truncated,
+                            damaged: attachment.damaged,
                         })
                         .collect()
                 })

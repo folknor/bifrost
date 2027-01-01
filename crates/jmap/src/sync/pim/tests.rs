@@ -2253,7 +2253,7 @@ fn rebase_foreign_requalifies_message_memberships_and_blob_ids() {
                     encoding: BlobEncoding::Raw8Bit,
                 },
             }),
-            truncated: false,
+            damaged: false,
         },
         MessageAttachment {
             filename: None,
@@ -2262,7 +2262,7 @@ fn rebase_foreign_requalifies_message_memberships_and_blob_ids() {
             inline: false,
             size: Some(6),
             source: AttachmentSource::Inline(Bytes::from_static(b"inline")),
-            truncated: false,
+            damaged: false,
         },
     ];
 
@@ -2343,7 +2343,7 @@ fn attachment_from_part_fills_cid_and_disposition() {
     assert_eq!(attachment.content_id.as_deref(), Some("logo@example.test"));
     assert!(attachment.inline);
     assert_eq!(attachment.size, Some(42));
-    assert!(!attachment.truncated);
+    assert!(!attachment.damaged);
     assert!(matches!(
         attachment.source,
         AttachmentSource::Blob(BlobHandle { id, size: Some(42), content_type: Some(content_type), .. })

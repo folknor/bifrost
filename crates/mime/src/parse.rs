@@ -223,10 +223,15 @@ fn parse_entity(
     let encoding = {
         let mut labels = headers.get_all("Content-Transfer-Encoding").map(str::trim);
         let first = labels.next().unwrap_or("7bit");
-        if labels.any(|label| !label.eq_ignore_ascii_case(first)) {
+        let encoding = TransferEncoding::from_token(first);
+        // Labels such as 7bit and 8bit differ and leave the bytes alike.
+        if labels.any(|label| {
+            !label.eq_ignore_ascii_case(first)
+                && !(encoding.is_identity() && TransferEncoding::from_token(label).is_identity())
+        }) {
             defects.push(Defect::ConflictingTransferEncoding);
         }
-        TransferEncoding::from_token(first)
+        encoding
     };
     let (disposition, disposition_params) = headers
         .get("Content-Disposition")
@@ -277,6 +282,10 @@ fn parse_entity(
                 if !closed {
                     defects.push(Defect::UnclosedMultipart);
                 }
+                // No line is a delimiter of this boundary. The parts may be
+                // there under another one, so the bytes stay as they are, for
+                // the user to open as a file.
+                let unopened = !closed && segments.is_empty() && !decoded.trim_ascii().is_empty();
                 let child_default = if content_type.subtype == "digest" {
                     ContentType::message_rfc822()
                 } else {
@@ -298,7 +307,11 @@ fn parse_entity(
                         true,
                     ));
                 }
-                PartBody::Multipart(children)
+                if unopened {
+                    PartBody::Leaf(decoded.into_owned())
+                } else {
+                    PartBody::Multipart(children)
+                }
             }
         } else {
             defects.push(Defect::MissingBoundary);

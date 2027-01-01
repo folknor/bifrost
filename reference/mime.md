@@ -49,14 +49,17 @@ Quoted-printable decoding preserves spaces and tabs before a soft break
 literal spaces and tabs immediately before a hard line break as transport
 padding (RFC 2045 section 6.7, rule 3).
 
-The parser decodes with the first transfer field. Different labels yield
-`ConflictingTransferEncoding`. A continuation line resembling a transfer
-field yields `FoldedTransferEncoding`. The parser still unfolds it into
-the previous field. `has_header_separator()` distinguishes an empty part
+The parser decodes with the first transfer field. Labels that decode the
+body differently yield `ConflictingTransferEncoding`, so `7bit` beside `8bit`
+does not. A continuation line resembling a transfer field yields
+`FoldedTransferEncoding`, except in the `h=` list of a DKIM signature, where
+healthy mail names that field. The parser still unfolds the line into the
+previous field. `has_header_separator()` distinguishes an empty part
 from a block of headers without a separating blank line.
 
 `multipart_closed()` reports whether an expanded multipart has a closing
-delimiter. `UnclosedMultipart` marks its absence. The last child may be
+delimiter. `UnclosedMultipart` marks its absence. A multipart with content and
+no delimiter line at all has that defect too, and stays a leaf. The last child may be
 incomplete unless `PartCountExceeded` on that multipart means the parser
 omitted later siblings. `Truncated` marks the input byte limit on the root.
 Check `HeaderBlockTooLarge` before relying on a part's headers.
@@ -105,10 +108,22 @@ own. `BodyPart::to_html` turns a single part into HTML.
 `max_body_bytes` and `max_text_bytes` bound each form as a whole. A cut reports
 `TextTruncated` and can leave an HTML list that ends before its first HTML part.
 
-`DecodedBody::incomplete` says that the user does not see the whole message:
-the text is cut or has bytes that are invalid in its charset, or the parser lost
-a part or the end of one. Damage inside a forwarded message does not count. The
-forward is a file, and it reports its own damage when the user opens it.
+`DecodedBody::incomplete` tells the user that some of the message may be missing
+or wrong. It is set in these cases:
+
+- The text is cut, is not loaded, has bytes that are invalid in its charset, or
+  has an unknown charset. A JMAP server reports the last one as an encoding
+  problem (RFC 8621 section 4.1.4), and a user expects the same mail to have the
+  same warning in every account.
+- A text part that is shown, or a listed file, is
+  [damaged](#damaged-files).
+- The parser can have missed a part: a multipart is not closed, was not taken
+  apart or is in doubt itself, or a limit was reached. This counts in a version
+  that is not shown too, since a file could have been there.
+
+Damage to the text of a version that is not shown does not count, and neither
+does damage inside a forwarded message. The forward is a file, and it reports its
+own damage when the user opens it.
 
 ### What an editor gets
 
@@ -140,6 +155,10 @@ alternative that a later one replaced. A file is one of these:
   has one
 - a named part with no disposition and no Content-ID, except a `text/calendar`
   invitation
+- a multipart with content that was not taken apart. It has no boundary or no line
+  that is a delimiter of it, an unknown transfer encoding, or a depth or count
+  over the limit, or a provider did not read it. Since it can hold a file, it is
+  never inline, whatever its disposition.
 
 Every other part outside the body belongs to the versions it stands beside,
 such as an image, or a named text part with an `inline` disposition. The
@@ -153,17 +172,33 @@ Text inside a related resource is never the message.
 documents can use one Content-ID, and the list does not say which one a part
 belongs to.
 
+#### Damaged files
+
 A user who opens a damaged file expects a warning, and none on the files beside
-it. `DecodedAttachment::truncated` is true in these cases only:
+it. `DecodedAttachment::damaged` is true in these cases only:
 
 - No delimiter ends the part. It is the last child of an unclosed multipart, or
   the whole message at the input limit. With `PartCountExceeded` on the
   multipart a left out part follows, and its delimiter ends the last child.
-- `HeaderBlockTooLarge` is on the part or on a multipart around it. The lost
-  end of the header could name a transfer encoding, so the bytes can be wrong.
+- The part or a multipart around it is in doubt, so the bytes can be wrong:
+  - `MalformedBase64`: a skipped character is gone and shifts the ones after it,
+    and a file can come out empty.
+  - `UnknownTransferEncoding`, `ConflictingTransferEncoding` or
+    `FoldedTransferEncoding`: the bytes can still be encoded.
+  - `HeaderBlockTooLarge`: the lost end of the header could name an encoding.
+  - `MissingHeaderSeparator` with `MalformedHeaderLine`: the content follows the
+    header without a blank line, and the parser took it for a part of the header.
+    Content that reads as a header field is not noticed. Without a malformed line
+    the part is an empty one, which needs no blank line (RFC 2046 section 5.1.1).
 
-A container that the parser did not expand, or a forwarded message that is
-damaged inside, is no case of its own.
+`MalformedQuotedPrintable` does not count, for a file or for text. The decoder
+keeps a malformed escape as it is written. The usual cause is a URL with a bare
+`=` in a footer that a mailing list added to healthy text, and a user who is
+warned about all of those stops reading the warning. `transfer_outcome()` is
+there for a stricter consumer.
+
+A container that the parser did not take apart, or a forwarded message that is
+damaged inside, is no case of its own. Its bytes are all there.
 
 #### Parts a provider keeps elsewhere
 

@@ -179,10 +179,15 @@ engine-side `BlobHandle` shape. User-facing `Message::attachments` uses
 - **`AttachmentSource::None`**: metadata from a provider with no redeemable
   attachment handle.
 
-`Message::incomplete` marks a parser-limited body or attachment, so
-consumers do not present a prefix as a complete message.
-`MessageAttachment::truncated` is the same for one file, so a user is warned
-about the file that is damaged and not about the ones beside it.
+`Message::incomplete` says that some of the message may be missing or wrong, so
+that you can warn the user before they rely on it. The pages for IMAP, Gmail and
+JMAP state what sets it, and Graph never does. `MessageAttachment::damaged` is the same for one file, so a user is
+warned about that file and not about the ones beside it. Only IMAP sets it. The
+other providers decode files themselves and report no damage.
+
+On the preview projection `incomplete` says nothing about the excerpt. The caller
+asked for a part of the text, and Gmail and Exchange do not tell whether the
+excerpt is all of it.
 
 Three unrelated attachment families share the name:
 

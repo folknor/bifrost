@@ -425,7 +425,7 @@ fn ews_full_hydration_reports_attachment_metadata_with_blob_source() {
     assert!(attachment.inline);
     assert_eq!(attachment.size, Some(2048));
     assert!(matches!(&attachment.source, AttachmentSource::Blob(_)));
-    assert!(!attachment.truncated);
+    assert!(!attachment.damaged);
 }
 
 #[test]
@@ -456,7 +456,7 @@ fn graph_full_hydration_reports_attachment_metadata_with_blob_source() {
         assert!(attachment.inline);
         assert_eq!(attachment.size, Some(512));
         assert!(matches!(&attachment.source, AttachmentSource::Blob(_)));
-        assert!(!attachment.truncated);
+        assert!(!attachment.damaged);
     }
 
     let headers =

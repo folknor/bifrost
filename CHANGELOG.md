@@ -32,6 +32,8 @@ Code that has to change. The sections below have the details.
   `body_text` and `body_html`: use `BodySection::compose(text, html)`.
 - **Files in a MIME message.** `DecodedAttachment` has `content`, an
   `AttachmentContent`, in place of `data`, and `size` is an `Option`.
+- **Damaged files.** `truncated` is `damaged` on `MessageAttachment` and
+  `DecodedAttachment`.
 - **MIME.** `MimePart` and `MimeLimits` have new fields. A match on
   `Defect::Truncated` that should also catch an unclosed multipart needs
   `Defect::UnclosedMultipart`.
@@ -115,12 +117,22 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   plain text, unescaped.
 - `Message::incomplete` is set on JMAP when the server cut a body, could not
   decode it or left it out. IMAP, Gmail and JMAP set it when some bytes of the
-  text are invalid in its charset.
+  text are invalid in its charset, and IMAP now sets it for an unknown charset as
+  the other two do.
+- A `Preview` read no longer sets `Message::incomplete` for its excerpt. IMAP did
+  for a message with several parts, and JMAP when the text was cut.
 - Images that a JMAP server counts as part of the body are listed as
   attachments.
-- `MessageAttachment::truncated` is set on IMAP for the file that may be cut, not
-  for all files of the message. A forwarded message that is damaged inside no longer
-  sets it, nor `Message::incomplete`.
+- `MessageAttachment::damaged`, which was `truncated`, is set on IMAP for the file
+  that may be cut, not for all files of the message. A forwarded message that is
+  damaged inside no longer sets it, nor `Message::incomplete`.
+- IMAP also sets `damaged` and `incomplete` for a file with broken base64, an
+  unknown or contradictory transfer encoding, or content that ended up in its
+  header. Such a file could open empty without a warning. Damaged text in the
+  message sets `incomplete`.
+- A multipart without a boundary sets `incomplete` on IMAP, and is listed as a file
+  whichever version of the text is shown. It could go missing. One whose boundary
+  matches no line is listed as a file too.
 - `MessageAttachment::inline` on IMAP and Gmail is set for a part without a
   disposition only when the HTML shows it. A longer Content-ID that starts the
   same, or an id in a comment or a link, could hide a file that nothing shows.
@@ -584,7 +596,11 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   and `DecodedBody::text` when all of them have plain text. The byte limits
   bound each of the two as a whole.
 - `select_sections` returns the body for an editor that writes it back.
-- `DecodedBody::incomplete` says whether the user sees the whole message.
+- `DecodedBody::incomplete` says whether some of the message may be missing or
+  wrong, and `DecodedAttachment::damaged` the same of one file.
+- `ConflictingTransferEncoding` is no longer reported for labels that decode
+  alike, such as `7bit` and `8bit`, nor `FoldedTransferEncoding` for the signed
+  fields listed in a DKIM signature.
 - `Defect::UndecodableText` reports text with bytes that are invalid in its
   charset.
 - `PartBody::External` stands for a part whose bytes a provider keeps elsewhere,

@@ -388,7 +388,7 @@ fn copy_files(
     }
     let mut defects = Vec::new();
     // No sender may encode a multipart, but the parser reads one that is.
-    let content = if is_identity(part.encoding) {
+    let content = if part.encoding.is_identity() {
         Cow::Borrowed(split.body)
     } else {
         decode_transfer(part.encoding, body, &mut defects)
@@ -698,7 +698,7 @@ fn rewrite(
     }
     // A signature covers what it signs, and a transfer encoded multipart has no
     // delimiter lines to cut at.
-    if part.content_type.subtype == "signed" || !is_identity(part.encoding) {
+    if part.content_type.subtype == "signed" || !part.encoding.is_identity() {
         return Ok(None);
     }
     let body = split_header_block(raw).body;
@@ -732,13 +732,6 @@ fn rewrite(
     };
     out.extend_from_slice(&body[offset(body, last) + last.len()..]);
     Ok(Some(Rewritten::New(out)))
-}
-
-fn is_identity(encoding: TransferEncoding) -> bool {
-    matches!(
-        encoding,
-        TransferEncoding::SevenBit | TransferEncoding::EightBit | TransferEncoding::Binary
-    )
 }
 
 /// Where `part`, a slice of `whole`, starts in it.
@@ -798,7 +791,7 @@ fn replace_payload(raw: &[u8], file: &AttachmentInline) -> Result<Option<Vec<u8>
 fn append(raw: &[u8], root: &MimePart, entities: &[RenderEntity]) -> Option<Vec<u8>> {
     if !root.is_multipart()
         || root.content_type.subtype != "mixed"
-        || !is_identity(root.encoding)
+        || !root.encoding.is_identity()
         || entities
             .iter()
             .any(|entity| entity.domain() != Domain::SevenBit)

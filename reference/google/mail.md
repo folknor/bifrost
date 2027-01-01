@@ -256,8 +256,7 @@ kind enters the tree as `PartBody::External` and follows the same rules.
   lists the parts inside. If Gmail supplies those without the message itself,
   they are all listed as files.
 - **Unread containers**: a multipart with content whose parts Gmail does not list
-  stays as a file, whatever version of the message is shown, since it can hold
-  one.
+  enters the tree as a leaf, and the selector keeps it as a file.
 
 Hydration fetches the external text that the selector shows, one request per
 part. A failure that a retry, a login or an administrator can fix fails the
@@ -265,8 +264,8 @@ read. After any other failure, a 404 included, the user reads the rest, with an
 older version of the lost part if there is one.
 
 `Message::incomplete` is set by a missing payload, a part whose bytes are
-missing or malformed, a forwarded message or a container as above, and any
-selector defect.
+missing or malformed, a forwarded message as above, and what the selector
+reports (`reference/mime.md`, "What a reader gets").
 
 ## Blobs
 
