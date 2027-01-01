@@ -259,14 +259,15 @@ kind enters the tree as `PartBody::External` and follows the same rules.
 - **Unread containers**: a multipart with content whose parts Gmail does not list
   enters the tree as a leaf, and the selector keeps it as a file.
 
-Hydration fetches the external text that the selector shows, one request per
-part. A failure that a retry, a login or an administrator can fix fails the
-read. After any other failure, a 404 included, the user reads the rest, with an
-older version of the lost part if there is one.
+Hydration fetches the external text that the selector shows, one part after the
+other. A failure that a retry, a login or an administrator can fix fails the
+read. After any other failure, a 404 included, the part is
+`PartBody::Unavailable`, and the user reads an older version or the rest
+(`reference/mime.md`, "Lost versions").
 
-`Message::incomplete` is set by a missing payload, a part whose bytes are
-missing or malformed, a forwarded message as above, and what the selector
-reports (`reference/mime.md`, "What a reader gets").
+`Message::incomplete` is set by a missing payload, a forwarded message as above,
+and what the selector reports (`reference/mime.md`, "What a reader gets"), which
+includes a part whose bytes are missing or malformed.
 
 ## Blobs
 

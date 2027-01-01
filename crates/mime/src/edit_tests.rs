@@ -413,6 +413,21 @@ fn files_beside_another_body_follow_the_list() {
     assert!(text(&edited).contains("Content-Location: logo.png"));
 }
 
+/// The last encoded line of the container ends in a soft break, and its line
+/// break belongs to the delimiter after it.
+#[test]
+fn a_file_in_a_container_that_ends_in_a_soft_break_is_kept() {
+    let raw = "From: a@x\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\
+        Content-Type: multipart/mixed; boundary=i\r\n\
+        Content-Transfer-Encoding: quoted-printable\r\n\r\n\
+        --i\r\nContent-Type: text/csv; name=3Da.csv\r\n\r\nx\r\n--i--=\r\n--m--\r\n";
+    let body = BodySection::compose(Some("new".to_owned()), None);
+    let edited = replace_body(raw.as_bytes(), &body, None).unwrap();
+    let files = listed(&edited);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].data.as_ref(), b"x");
+}
+
 #[test]
 fn a_message_with_damaged_framing_is_refused() {
     let unclosed = "From: a@x\r\nContent-Type: multipart/mixed; boundary=m\r\n\r\n--m\r\n\r\nhi";

@@ -44,10 +44,18 @@ and the effective type is `application/octet-stream`.
 `declared_content_type()` preserves the type before that substitution,
 including the `message/rfc822` default in a multipart digest.
 
-Quoted-printable decoding preserves spaces and tabs before a soft break
-(`=\r\n` or `=\n`) so words stay separate across wrapped lines. It drops
-literal spaces and tabs immediately before a hard line break as transport
-padding (RFC 2045 section 6.7, rule 3).
+Quoted-printable decoding goes line by line. Only LF and CRLF end a line, and
+the end of the body ends the last one.
+
+1. Literal spaces and tabs at the end of the line go, as padding that a relay
+   added (RFC 2045 section 6.7, rule 3).
+2. If the line now ends with `=`, that is a soft break: the next line continues
+   this one. Spaces and tabs before the `=` stay, so words stay separate. A user
+   who is sent `USD 1,200.50` reads one amount, also if a relay padded the wrapped
+   line.
+3. At the end of the body, step 2 takes a line break after the `=`. The one that
+   belongs to the next delimiter counts. Without any, the body was cut or never
+   encoded, and the `=` stays as a malformed escape.
 
 The parser decodes with the first transfer field. Labels that decode the
 body differently yield `ConflictingTransferEncoding`, so `7bit` beside `8bit`
@@ -79,7 +87,8 @@ each other. Each section has a plain version, an HTML version or both:
 - **`multipart/mixed`**: the sections of its children, in order. Unknown
   multipart types count as mixed.
 - **`multipart/alternative`**: one section, with the last child that is complete
-  as plain text and the last child that has HTML (RFC 2046 section 5.1.4).
+  as plain text and the last child that has HTML (RFC 2046 section 5.1.4). An
+  older child can stand in for a [lost one](#lost-versions).
 - **`multipart/related`**: the sections of its root.
 - **`multipart/signed`**: the sections of its first child.
 - **`multipart/encrypted`**: none.
@@ -89,6 +98,27 @@ of a plain part and an alternative. An Outlook user behind such a gateway
 expects to read the notice and the message below it. Showing the message alone
 would hide the warning. Showing the notice alone would turn every external mail
 into a banner with an attachment. A mailing list footer follows the same rule.
+
+### Lost versions
+
+A text part is lost if it is [damaged](#damaged-files) and its bytes hold nothing
+but ASCII white space and NUL, or if it is `PartBody::Unavailable`. The versions of an
+alternative say the same, so an Outlook user expects to read an older one with a
+warning, and not a blank page.
+
+- A version with a lost part gives way to the last older version of its form that
+  has text and no lost part. If there is none, its form is absent, and an HTML
+  reader gets the plain text. This goes for the version as a whole: what is left
+  of it can be a mere footer, and it would hide the message.
+- If that leaves neither form with text, the newest versions stay, with what is
+  left of them.
+- Damaged text that is not blank stays. One stray character in the base64 of a
+  long HTML mail is no reason to show the plain text instead.
+- Blank text that is not damaged stays too. The sender wrote it.
+
+The lost version still counts until a later version of its form replaces it. It
+makes the body incomplete, its defects reach an editor, and its images are listed
+beside those of the version that stands in.
 
 ### What a reader gets
 
@@ -117,6 +147,8 @@ or wrong. It is set in these cases:
   same warning in every account.
 - A text part that is shown, or a listed file, is
   [damaged](#damaged-files).
+- A version is [lost](#lost-versions) and another one stands in for it, or a part
+  is `PartBody::Unavailable`.
 - The parser can have missed a part: a multipart is not closed, was not taken
   apart or is in doubt itself, or a limit was reached. This counts in a version
   that is not shown too, since a file could have been there.
@@ -226,16 +258,22 @@ Load the text before selecting:
 
 1. Ask `missing_body_mut`, or `missing_sections_mut` for an editor. They return
    the parts to load, and never a version that nobody is shown.
-2. Put the bytes in each as a `Leaf`. If they cannot be had, put an empty
-   `Multipart` there and remember that the message is incomplete.
+2. Put the bytes in each as a `Leaf`, or `PartBody::Unavailable` if they cannot
+   be had.
 3. Ask again until nothing is missing. An older version can take over from a
-   lost one, and its text can be external too.
+   [lost one](#lost-versions), and its text can be external too. If you ask after
+   each part, you load nothing that a loss you know of has made useless.
 
 A reader is asked for the whole text, also past the display limit.
 
 Text that was not loaded reports `MissingBody`. The plain form is then `None`,
 and the HTML form leaves the part out. A listed file has its id in
 `AttachmentContent::External`.
+
+`PartBody::Unavailable` keeps the place of a part, such as the root of a
+`multipart/related`. It reports `MissingBody` where it is text of the message, and
+both forms leave it out. It is never listed as a file, since only a file that is
+empty may look like one.
 
 #### Inline parts
 

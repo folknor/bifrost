@@ -29,6 +29,11 @@ pub enum PartBody {
         id: String,
         size: Option<u64>,
     },
+    /// A part whose bytes cannot be had, in the same kind of tree. It keeps the
+    /// place of the part. Selection prefers an older version of the text over one
+    /// that lacks this part, marks the message incomplete, and lists no file for
+    /// it, since a user would take an empty one for what the sender attached.
+    Unavailable,
 }
 
 /// Result of transfer decoding alone, independent of MIME framing and limits.
@@ -114,7 +119,7 @@ impl MimePart {
                 }
             }
             PartBody::Embedded { message, .. } => out.extend_from_slice(&message.defects),
-            PartBody::Leaf(_) | PartBody::External { .. } => {}
+            PartBody::Leaf(_) | PartBody::External { .. } | PartBody::Unavailable => {}
         }
     }
 
@@ -210,13 +215,14 @@ fn parse_entity(
     // Let the header scanner see the blank line of a legal empty part.
     // For nonempty parts the delimiter owns one final line break. Keep
     // the same trimming for the final child of an unclosed multipart.
-    let body = if framed {
+    let content = if framed {
         body.strip_suffix(b"\r\n")
             .or_else(|| body.strip_suffix(b"\n"))
             .unwrap_or(body)
     } else {
         body
     };
+    let ended = content.len() < body.len();
     let mut content_type = headers
         .get("Content-Type")
         .map(parse_content_type)
@@ -251,7 +257,7 @@ fn parse_entity(
         .map(|value| value.trim().trim_matches(['<', '>']).to_owned())
         .filter(|value| !value.is_empty());
     let description = headers.get_decoded("Content-Description");
-    let decoded = decode_transfer(encoding, body, &mut defects);
+    let decoded = decode_transfer(encoding, content, ended, &mut defects);
     let decoded_len = Some(decoded.len());
     // Only identity decodings still refer to an enclosing embedded message.
     let backing = backing.filter(|_| matches!(decoded, Cow::Borrowed(_)));

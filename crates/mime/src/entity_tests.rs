@@ -94,6 +94,7 @@ fn encode_payload_never_rewrites_line_endings() {
         crate::transfer::decode_transfer(
             crate::TransferEncoding::QuotedPrintable,
             &qp,
+            false,
             &mut defects
         )
         .as_ref(),
@@ -101,8 +102,13 @@ fn encode_payload_never_rewrites_line_endings() {
     );
     let b64 = encode_payload(input, OutboundEncoding::Base64);
     assert_eq!(
-        crate::transfer::decode_transfer(crate::TransferEncoding::Base64, &b64, &mut defects)
-            .as_ref(),
+        crate::transfer::decode_transfer(
+            crate::TransferEncoding::Base64,
+            &b64,
+            false,
+            &mut defects
+        )
+        .as_ref(),
         input
     );
 }

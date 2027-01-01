@@ -451,3 +451,27 @@ fn part_integrity_uses_decoded_length_before_container_expansion() {
         assert_eq!(parsed.root.multipart_closed(), closed);
     }
 }
+
+/// The line break before a delimiter belongs to the delimiter, and it still ends
+/// the line. Without one the text was cut, perhaps in an escape.
+#[test]
+fn a_soft_break_can_be_the_last_line_of_a_part() {
+    let part = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\
+        Content-Transfer-Encoding: quoted-printable\r\n\r\nabc=";
+    for (end, expected, defects) in [
+        ("\r\n--b--\r\n", "abc", vec![]),
+        ("\r\n", "abc", vec![Defect::UnclosedMultipart]),
+        (
+            "",
+            "abc=",
+            vec![Defect::UnclosedMultipart, Defect::MalformedQuotedPrintable],
+        ),
+    ] {
+        let message = parse_message(format!("{part}{end}").as_bytes());
+        let PartBody::Multipart(children) = &message.root.body else {
+            panic!("{message:?}");
+        };
+        assert_eq!(children[0].text().as_deref(), Some(expected));
+        assert_eq!(message.defects, defects);
+    }
+}

@@ -418,7 +418,7 @@ fn resources_are_held_once_for_all_sections_of_their_root() {
         &[&multipart("mixed", "", &[HTML, HTML, HTML]), image, image],
     );
     let parsed = crate::parse_message(message.as_bytes());
-    let content = root_content(&parsed);
+    let content = root_content(&parsed, &damaged_parts(&parsed.root));
     let owned: usize = content
         .sections
         .iter()
@@ -775,7 +775,7 @@ fn load(message: &mut ParsedMessage, missing: Missing, lost: &[&str]) -> Vec<Str
             };
             asked.push(id.clone());
             part.body = if lost.contains(&id.as_str()) {
-                PartBody::Multipart(Vec::new())
+                PartBody::Unavailable
             } else {
                 PartBody::Leaf(id.clone().into_bytes())
             };
@@ -995,4 +995,178 @@ fn a_multipart_that_was_not_taken_apart_stays_as_a_file() {
     }
     // There is nothing in this one to miss.
     assert!(!warnings("Content-Type: multipart/mixed\r\n\r\n").1);
+}
+
+/// A part whose text did not survive.
+fn lost(ty: &str) -> String {
+    encoded(ty, "base64", "A")
+}
+
+fn picture(name: &str) -> String {
+    format!("Content-Type: image/png\r\nContent-ID: <{name}>\r\n\r\n{name}")
+}
+
+/// An HTML reader sees the plain text with a warning, and no blank mail.
+#[test]
+fn a_whole_older_version_stands_in_for_a_lost_one() {
+    let (html, plain) = (lost("text/html"), lost("text/plain"));
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let blank = |ty: &str| format!("Content-Type: {ty}\r\n\r\n");
+    let (blank_plain, blank_html) = (blank("text/plain"), blank("text/html"));
+    let alternative = |parts: &[&str]| multipart("alternative", "", parts);
+    let mixed = |parts: &[&str]| multipart("mixed", "", parts);
+    let text = |text: &str| Some(text.to_owned());
+    let cut = open("alternative", &[PLAIN, "Content-Type: text/html\r\n\r\n"]);
+    let sender_blank = alternative(&[PLAIN, &blank_html]);
+    for (message, expected, incomplete) in [
+        (alternative(&[PLAIN, &html]), (text("plain"), None), true),
+        (cut, (text("plain"), None), true),
+        (
+            alternative(&[PLAIN, old, &html]),
+            (text("plain"), documents(&["old"])),
+            true,
+        ),
+        (
+            alternative(&[&plain, HTML]),
+            (None, documents(&["html"])),
+            true,
+        ),
+        // A footer is not the message.
+        (
+            alternative(&[PLAIN, &mixed(&[&html, old])]),
+            (text("plain"), None),
+            true,
+        ),
+        (
+            mixed(&[&alternative(&[PLAIN, &html]), HTML]),
+            (None, Some(vec![plain_part("plain"), html_part("html")])),
+            true,
+        ),
+        // Blank text beside HTML is common in advertising, and no stand-in.
+        (
+            alternative(&[&blank_plain, &mixed(&[&html, old])]),
+            (text(""), documents(&["", "old"])),
+            true,
+        ),
+        (
+            alternative(&[PLAIN, &blank_html, &html]),
+            (text("plain"), None),
+            true,
+        ),
+        // The blank plain version is newer, and it is not the one that is lost.
+        (
+            alternative(&[PLAIN, &blank_plain, &html]),
+            (text(""), documents(&[""])),
+            true,
+        ),
+        // White space in UTF-16.
+        (
+            alternative(&[
+                PLAIN,
+                &encoded("text/html; charset=utf-16le", "base64", "IAA=!"),
+            ]),
+            (text("plain"), None),
+            true,
+        ),
+        // Nothing is lost here: the sender wrote it like that.
+        (sender_blank, (text("plain"), documents(&[""])), false),
+        // Most of it is there.
+        (
+            alternative(&[PLAIN, &encoded("text/html", "base64", "YWJj!")]),
+            (text("plain"), documents(&["abc"])),
+            true,
+        ),
+        // With nothing else to show, the loss stays what it was.
+        (html.clone(), (None, documents(&[""])), true),
+    ] {
+        let selected = select_body(&crate::parse_message(message.as_bytes()));
+        assert_eq!((selected.text, selected.html), expected, "{message}");
+        assert_eq!(selected.incomplete, incomplete, "{message}");
+    }
+}
+
+/// The warning and the pictures of a lost version last until a newer version of
+/// the same form replaces it, whatever is between them.
+#[test]
+fn a_lost_version_is_remembered_until_it_is_replaced() {
+    let html = lost("text/html");
+    let (one, two) = (picture("one"), picture("two"));
+    let newer = "Content-Type: text/plain\r\n\r\nnewer";
+    let alternative = |parts: &[&str]| multipart("alternative", "", parts);
+    let related = |root: &str, image: &str| multipart("related", "", &[root, image]);
+    let inside = alternative(&[PLAIN, &related(&html, &one)]);
+    let around = related(&alternative(&[PLAIN, &html]), &one);
+    let old = related("Content-Type: text/html\r\n\r\n<img src=cid:one>", &two);
+    for (message, files, incomplete) in [
+        (inside.clone(), vec!["one"], true),
+        (around.clone(), vec!["one"], true),
+        (alternative(&[&inside, HTML]), vec![], false),
+        (alternative(&[&around, HTML]), vec![], false),
+        (alternative(&[&inside, newer]), vec!["one"], true),
+        (alternative(&[&around, newer]), vec!["one"], true),
+        (
+            multipart("mixed", "", &[HTML, &inside, NOTICE]),
+            vec!["one"],
+            true,
+        ),
+        // The pictures of both, since either can be what the old one shows.
+        (
+            alternative(&[&old, &related(&html, &one)]),
+            vec!["two", "one"],
+            true,
+        ),
+        // Only the newest lost version counts, as if it were not lost.
+        (
+            alternative(&[PLAIN, &related(&html, &two), &related(&html, &one)]),
+            vec!["one"],
+            true,
+        ),
+    ] {
+        let parsed = crate::parse_message(message.as_bytes());
+        let selected = select_body(&parsed);
+        assert_eq!(bytes(&selected.attachments), files, "{message}");
+        assert_eq!(selected.incomplete, incomplete, "{message}");
+        // An editor must not write the rest back as if it were all.
+        let edited = select_sections(&parsed);
+        assert_eq!(bytes(&edited.attachments), files, "{message}");
+        let refused = if incomplete {
+            vec![Defect::MalformedBase64]
+        } else {
+            vec![]
+        };
+        assert_eq!(edited.defects, refused, "{message}");
+        assert_eq!(read_sections(&parsed).1, refused, "{message}");
+    }
+}
+
+#[test]
+fn a_part_that_cannot_be_had_is_reported_and_not_listed() {
+    let message = multipart("mixed", "", &[PLAIN, NOTICE, PDF]);
+    let mut message = crate::parse_message(message.as_bytes());
+    let PartBody::Multipart(children) = &mut message.root.body else {
+        panic!("{message:?}");
+    };
+    children[2].body = PartBody::Unavailable;
+    let selected = select_body(&message);
+    assert!(selected.attachments.is_empty() && selected.incomplete);
+    assert_eq!(selected.defects, []);
+
+    let PartBody::Multipart(children) = &mut message.root.body else {
+        panic!("{message:?}");
+    };
+    children[0].body = PartBody::Unavailable;
+    let selected = select_body(&message);
+    assert_eq!(selected.text.as_deref(), Some("notice"));
+    assert!(selected.attachments.is_empty() && selected.incomplete);
+    assert_eq!(selected.defects, [Defect::MissingBody]);
+
+    let message = multipart("alternative", "", &[PLAIN, HTML]);
+    let mut message = crate::parse_message(message.as_bytes());
+    externalize(&mut message.root);
+    let asked = load(&mut message, missing_sections_mut, &["html"]);
+    assert_eq!(asked, ["plain", "html"]);
+    assert_eq!(select_body(&message).defects, [Defect::MissingBody]);
+    let edited = select_sections(&message);
+    assert_eq!(edited.sections[0].text.as_deref(), Some("plain"));
+    assert_eq!(edited.defects, [Defect::MissingBody]);
 }

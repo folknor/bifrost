@@ -673,22 +673,6 @@ draft stays, and the outbox of a device that lost the answer can still send it.
 It takes a lost answer, a server that has dropped the submission, and a second
 device used before the first one is back.
 
-## BUG-1301 - Two edge cases of quoted-printable decoding
-
-**Reported by:** the soft line break work (lateral) and the MIME damage warning
-work (spar finding). Read from code.
-
-`decode_quoted_printable` (`crates/mime/src/transfer.rs`) reads a `=` followed by
-spaces and a line break as a malformed escape, where a transport added the
-spaces to a soft break. It also keeps literal spaces at the very end of the
-body, which RFC 2045 section 6.7 rule 3 has a reader delete.
-
-The first one changes what the text says. `USD 1,200= ` followed by `.50` on the
-next line shows as two lines, so the amount reads wrong. The defect reported for
-it, `MalformedQuotedPrintable`, sets no damage warning on purpose, so the fix is
-for the decoder to read the padded break itself. It takes a relay that pads
-lines.
-
 ## BUG-1303 - A request can carry a caller's Authorization header and the account bearer
 
 **Reported by:** the Authorization framing work (spar finding). Read from code.
@@ -736,17 +720,6 @@ the validator from the body of a `$batch` write answer without comparing the
 body's `id` with the message of that leg. By-id reads and batch hydration refuse
 such a body. The next flag change of that message then sends a wrong `If-Match`
 and gets a 412. It takes a server that answers a leg with the wrong message.
-
-## BUG-1315 - A lost newest version of the text beats a good older one
-
-**Reported by:** the MIME damage warning work (lateral). Read from code.
-
-In a `multipart/alternative` with good plain text and then a `text/html` part
-whose base64 decodes to nothing (a body of `A`), `content`
-(`crates/mime/src/select.rs`) still takes the HTML, so an HTML reader shows a
-blank mail. `Message::incomplete` is set. On Gmail a version whose bytes cannot
-be had gives way to the older one. It takes a damaged newest version beside a
-good one.
 
 ## BUG-1316 - A multipart boundary found only on the closing line loses the content silently
 
@@ -817,3 +790,119 @@ refused, but an update that only clears a threading value sends property DELETEs
 with no PATCH, and nothing is reported about those. The comment at `open_draft`
 says that neither door can take a queued message away, which does not answer
 either case. A check would cost up to three reads per call.
+
+## BUG-1327 - Graph drops an address entry without `address` and does not mark the message incomplete
+
+**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
+from code.
+
+`address_from_recipient` (`crates/graph/src/account/pim/hydrate.rs`) answers
+nothing for a sender, recipient or Reply-To entry with no `address` string, the
+list readers filter it out, and `Message::incomplete` is always false on Graph.
+The contract of `incomplete` counts a lost address, so a user can reply to all
+without learning that somebody is left out. `reference/types/mail.md` says Graph
+never sets the flag, which a fix has to correct. It takes an Exchange recipient
+with a name only, such as an unresolved one in a draft.
+
+## BUG-1328 - A reply cannot tell an absent Reply-To from one that cannot be read
+
+**Reported by:** the IMAP preview and recipients work (spar finding). Read from
+code; all providers.
+
+Both are an empty `Message::reply_to`, and `Message::incomplete` does not say
+which field lost something. A client that falls back to From can then answer
+somebody the sender did not want to have the reply. It takes `Reply-To: payroll`
+in a mail from somebody else.
+
+## BUG-1329 - A JMAP preview is blank for a blank plain version beside good HTML
+
+**Reported by:** the IMAP preview and recipients work (lateral). Read from code.
+
+`plain_body` (`crates/jmap/src/sync/pim/message.rs`) answers with the blank
+text, so `Email.preview` never stands in on `HydrationProjection::Preview`. IMAP
+takes the text of the HTML there. Advertising mail often has an empty
+`text/plain` part, and a message list then shows nothing for it.
+
+## BUG-1330 - The bulk IMAP `Headers` read asks for an item that IMAP4rev2 removed
+
+**Reported by:** the IMAP preview and recipients work (lateral). Read from code.
+
+`Projection::Headers` on `get_stream` fetches `RFC822.HEADER`
+(`FetchSelection::attributes`, `crates/imap/src/account/hydration.rs`). RFC 9051
+removed that item, so a server that speaks IMAP4rev2 only can answer BAD.
+`BODY.PEEK[HEADER]` exists in both revisions. No such server has been tried.
+
+## BUG-1331 - The preview limit counts characters on some providers and bytes on others
+
+**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
+from code.
+
+`HydrationProjection::Preview` says N bytes. Gmail and Graph, REST and EWS, take
+`chars().take(limit)`, while IMAP and JMAP cut at bytes. A caller that sizes a
+buffer or a column by the limit gets up to four times as much on the first two.
+It takes text that is not ASCII.
+
+## BUG-1332 - IMAP `Projection::Preview` returns raw MIME where decoded text is promised
+
+**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
+from code; the other providers' `get_stream` was not checked.
+
+`Projection::Preview` (`crates/types/src/mutation.rs`) is documented as headers
+and N bytes of decoded `text/plain`. IMAP's `get_stream` returns the undecoded
+start of the MIME message, at least 64 KiB of it whatever N is. A consumer that
+follows the doc shows headers, boundaries and transfer encoding as the preview.
+
+## BUG-1333 - Gmail's `snippet` may reach the preview with HTML escapes
+
+**Reported by:** the IMAP preview and recipients work (scout and lateral).
+Unverified against a live server.
+
+`message_from_gmail` (`crates/google/src/account/pim/hydrate.rs`) puts `snippet`
+into `body_text` as it is. Gmail is reported to escape HTML characters in it
+(`&#39;`), which the user would see. Nothing in the repository establishes that,
+so check a live answer first.
+
+## BUG-1334 - IMAP `draft_send` can report a live draft as gone
+
+**Reported by:** the draft discard and lookup work (scout and lateral). Read
+from code.
+
+`fetch_draft` (`crates/imap/src/account/compose/mod.rs`) keeps the rows that
+name the draft's UID and answers `NotFound(Message)` when there is none, also
+beside a row without a UID, which may be the draft's own. Hydration, raw reads
+and the read before a write treat that as unknown
+(`RequestedRows::unattributed`). It takes a server that leaves the mandatory UID
+out of a FETCH row.
+
+## BUG-1335 - The Graph draft lookup never follows a next link
+
+**Reported by:** the draft discard and lookup work (lateral). Read from code;
+needs a live probe.
+
+`find_send_draft` (`crates/graph/src/account/pim/send.rs`) takes a page with a
+next link, holding one message or none, for `Protocol(ContractViolation)`. Graph
+paging allows short and empty pages, so such a draft could never be found by its
+lookup handle. Whether Exchange pages this filtered query like that is not
+known. It takes a send whose create lost its answer.
+
+## BUG-1336 - A copy of a Graph draft may make its lookup handle ambiguous for good
+
+**Reported by:** the draft discard and lookup work (lateral). Read from code;
+needs a live probe.
+
+`find_send_draft` (`crates/graph/src/account/pim/send.rs`) treats two messages
+with one draft token as a broken contract. If Outlook copies the extended
+properties when a user copies a draft, the token goes with them: Graph broke
+nothing, and neither copy can be sent, edited or discarded by the handle. That
+Outlook copies the property is not checked. It takes a send whose create lost
+its answer and a copy of its draft.
+
+## BUG-1337 - A Gmail draft error does not name the draft
+
+**Reported by:** the draft discard and lookup work (scout and lateral). Read
+from code.
+
+`GmailErrorContext::draft` (`crates/google/src/account/error.rs`) sets the
+resource and no scope, where message and thread errors have theirs, so a failed
+draft update, send or discard does not say which draft. `ErrorScope` has no
+draft scope; Graph and IMAP use the message scope with the handle.

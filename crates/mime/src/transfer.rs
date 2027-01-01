@@ -31,9 +31,12 @@ impl TransferEncoding {
     }
 }
 
+/// `ended` says that a line break follows `body`. Below a multipart, that one
+/// belongs to the next delimiter and not to the body.
 pub(super) fn decode_transfer<'a>(
     encoding: TransferEncoding,
     body: &'a [u8],
+    ended: bool,
     defects: &mut Vec<Defect>,
 ) -> std::borrow::Cow<'a, [u8]> {
     match encoding {
@@ -47,7 +50,7 @@ pub(super) fn decode_transfer<'a>(
             body.into()
         }
         TransferEncoding::Base64 => decode_base64(body, defects).into(),
-        TransferEncoding::QuotedPrintable => decode_quoted_printable(body, defects).into(),
+        TransferEncoding::QuotedPrintable => decode_quoted_printable(body, ended, defects).into(),
     }
 }
 
@@ -98,60 +101,66 @@ const FORGIVING_BASE64: base64::engine::GeneralPurpose = base64::engine::General
         .with_decode_allow_trailing_bits(true),
 );
 
-/// Decode quoted-printable per RFC 2045 section 6.7. Rule 3 drops literal
-/// spaces and tabs immediately before a hard break. Keep them before a
-/// soft break because the `=` still follows them on the encoded line.
-/// Emit malformed escapes literally.
-fn decode_quoted_printable(body: &[u8], defects: &mut Vec<Defect>) -> Vec<u8> {
+/// Decode quoted-printable line by line (RFC 2045 section 6.7).
+///
+/// Blanks at the end of an encoded line were added on the way, so they go (rule
+/// 3). This comes first: a relay that pads the line `USD 1,200=` must not turn
+/// its soft break into a line break in the middle of the amount. An `=` that is
+/// last then joins the line with the next one, and blanks before it are text.
+///
+/// Without a line break after it, as in a body that was cut, an `=` at the very
+/// end can be the start of an escape or the end of a URL. It is kept and reported
+/// like any other malformed escape. Only LF and CRLF end a line.
+fn decode_quoted_printable(body: &[u8], ended: bool, defects: &mut Vec<Defect>) -> Vec<u8> {
     let mut output = Vec::with_capacity(body.len());
-    let mut pending = Vec::new();
-    let mut i = 0;
     let mut malformed = false;
-    while i < body.len() {
-        match body[i] {
-            b' ' | b'\t' => {
-                pending.push(body[i]);
-                i += 1;
+    for line in body.split_inclusive(|byte| *byte == b'\n') {
+        let text = line
+            .strip_suffix(b"\r\n")
+            .or_else(|| line.strip_suffix(b"\n"))
+            .unwrap_or(line);
+        let line_break = &line[text.len()..];
+        let blanks = text
+            .iter()
+            .rev()
+            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        let text = &text[..text.len() - blanks];
+        match text.strip_suffix(b"=") {
+            Some(text) if ended || !line_break.is_empty() => {
+                malformed |= decode_escapes(text, &mut output);
             }
-            b'\r' | b'\n' => {
-                pending.clear();
-                output.push(body[i]);
-                i += 1;
-            }
-            b'=' if i + 1 < body.len() && body[i + 1] == b'\n' => {
-                output.append(&mut pending);
-                i += 2;
-            }
-            b'=' if i + 2 < body.len() && body[i + 1] == b'\r' && body[i + 2] == b'\n' => {
-                output.append(&mut pending);
-                i += 3;
-            }
-            b'=' => {
-                output.append(&mut pending);
-                if i + 2 < body.len()
-                    && let (Some(high), Some(low)) =
-                        (hex_digit(body[i + 1]), hex_digit(body[i + 2]))
-                {
-                    output.push(high << 4 | low);
-                    i += 3;
-                } else {
-                    malformed = true;
-                    output.push(body[i]);
-                    i += 1;
-                }
-            }
-            byte => {
-                output.append(&mut pending);
-                output.push(byte);
-                i += 1;
+            _ => {
+                malformed |= decode_escapes(text, &mut output);
+                output.extend_from_slice(line_break);
             }
         }
     }
-    output.append(&mut pending);
     if malformed {
         defects.push(Defect::MalformedQuotedPrintable);
     }
     output
+}
+
+/// Keeps a malformed escape as it is written, and returns whether there was one.
+fn decode_escapes(text: &[u8], output: &mut Vec<u8>) -> bool {
+    let mut malformed = false;
+    let mut rest = text;
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = tail;
+        if byte != b'=' {
+            output.push(byte);
+        } else if let [high, low, tail @ ..] = tail
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            output.push(high << 4 | low);
+            rest = tail;
+        } else {
+            malformed = true;
+            output.push(byte);
+        }
+    }
+    malformed
 }
 
 #[cfg(test)]

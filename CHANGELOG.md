@@ -646,7 +646,9 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - `PartBody::External` stands for a part whose bytes a provider keeps elsewhere,
   in a tree you build yourself. `missing_body_mut` and `missing_sections_mut`
   say which ones to load as text, and `Defect::MissingBody` reports that one was
-  not.
+  not. Put `PartBody::Unavailable` where the bytes cannot be had.
+- When nothing is left of the newest version of the text, an older one is shown
+  with `incomplete` set. An HTML reader saw a blank mail.
 - Inspect defects, transfer recovery, header separation, multipart closure
   and the original media type on each `MimePart`. Struct literals need
   `defects`, `decoded_len` and `original_content_type`.
@@ -655,7 +657,8 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - Correct padding no longer reports malformed base64. A missing multipart
   close reports `UnclosedMultipart`. `Truncated` means the input byte limit.
 - A quoted-printable message no longer loses the space before a wrapped line,
-  which joined two words.
+  which joined two words. Spaces that a relay added after a wrapped line no
+  longer break it in two.
 
 ### bifrost-smtp
 

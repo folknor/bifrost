@@ -512,7 +512,8 @@ fn copy_files(
     let content = if part.encoding.is_identity() {
         Cow::Borrowed(split.body)
     } else {
-        decode_transfer(part.encoding, body, &mut defects)
+        let ended = body.len() < split.body.len();
+        decode_transfer(part.encoding, body, ended, &mut defects)
     };
     let segments = multipart_segments(&content, &part.content_type);
     if !defects.is_empty() || segments.len() != children.len() {

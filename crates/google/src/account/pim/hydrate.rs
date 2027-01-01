@@ -177,15 +177,14 @@ fn hydrated_address_list(
 }
 
 /// What a reader sees of the message. The shared selector owns the policy, and
-/// Gmail supplies the tree and the bytes. What Gmail does not supply makes it
-/// incomplete too.
+/// Gmail supplies the tree and the bytes.
 async fn selected_body(
     client: &GmailClient,
     message: &GmailMessage,
     include_attachment_bytes: bool,
     context: &error::GmailErrorContext,
 ) -> Result<DecodedBody, AccountError> {
-    let Some((mut parsed, mut incomplete)) = message.payload.as_ref().map(|payload| {
+    let Some((mut parsed, incomplete)) = message.payload.as_ref().map(|payload| {
         let draft = message.label_ids.iter().any(|label| label == "DRAFT");
         gmail_mime_message(payload, draft)
     }) else {
@@ -194,29 +193,25 @@ async fn selected_body(
             ..Default::default()
         });
     };
-    loop {
-        let missing = bifrost_mime::missing_body_mut(&mut parsed);
-        if missing.is_empty() {
+    // One part at a time: when one is lost, an older version can take over, and
+    // the other parts of the lost version are not needed.
+    while let Some(part) = bifrost_mime::missing_body_mut(&mut parsed)
+        .into_iter()
+        .next()
+    {
+        let PartBody::External { id, size } = &part.body else {
             break;
-        }
-        for part in missing {
-            let PartBody::External { id, size } = &part.body else {
-                continue;
-            };
-            part.body = match fetch_part(client, &message.id, id, *size, context).await {
-                Ok(bytes) => PartBody::Leaf(bytes),
-                // The user reads the rest and is told that something is
-                // missing, as for any other damaged part. That includes a 404,
-                // which here says nothing about the thread being read. What a
-                // retry, a login or an administrator can fix is an error, since
-                // the whole message is still to be had.
-                Err(error) if error.recovery().is_item_local() => {
-                    incomplete = true;
-                    unavailable()
-                }
-                Err(error) => return Err(error),
-            };
-        }
+        };
+        part.body = match fetch_part(client, &message.id, id, *size, context).await {
+            Ok(bytes) => PartBody::Leaf(bytes),
+            // The user reads the rest and is told that something is missing, as
+            // for any other damaged part. That includes a 404, which here says
+            // nothing about the thread being read. What a retry, a login or an
+            // administrator can fix is an error, since the whole message is
+            // still to be had.
+            Err(error) if error.recovery().is_item_local() => PartBody::Unavailable,
+            Err(error) => return Err(error),
+        };
     }
     let mut selected = bifrost_mime::select_body_with(
         &parsed,
@@ -256,14 +251,8 @@ fn decode_part(data: &str, size: Option<u64>) -> crate::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Keeps a part in its position (notably the root of multipart/related), but
-/// gives the selector no leaf to emit. Only a real empty file should produce a
-/// zero-byte attachment.
-fn unavailable() -> PartBody {
-    PartBody::Multipart(Vec::new())
-}
-
-/// The payload as a parsed message, and whether some of it is unavailable.
+/// The payload as a parsed message, and whether a forwarded message in it is
+/// unavailable.
 fn gmail_mime_message(payload: &GmailPayload, draft: bool) -> (bifrost_mime::ParsedMessage, bool) {
     let mut tree = Tree {
         draft,
@@ -281,7 +270,8 @@ fn gmail_mime_message(payload: &GmailPayload, draft: bool) -> (bifrost_mime::Par
 struct Tree {
     /// Whether the message can be edited.
     draft: bool,
-    /// Whether some of it is unavailable.
+    /// Whether a forwarded message is unavailable. The selector cannot tell, as
+    /// the parts inside take its place.
     incomplete: bool,
 }
 
@@ -338,7 +328,7 @@ fn gmail_mime_part(part: &GmailPayload, tree: &mut Tree) -> MimePart {
         }
         PartBody::Multipart(inside)
     } else {
-        gmail_leaf(part, tree)
+        gmail_leaf(part)
     };
     MimePart {
         defects: Vec::new(),
@@ -362,7 +352,7 @@ fn gmail_children(part: &GmailPayload, tree: &mut Tree) -> Vec<MimePart> {
         .collect()
 }
 
-fn gmail_leaf(part: &GmailPayload, tree: &mut Tree) -> PartBody {
+fn gmail_leaf(part: &GmailPayload) -> PartBody {
     if let Some(body) = &part.body {
         if let Some(id) = &body.attachment_id {
             return PartBody::External {
@@ -377,8 +367,7 @@ fn gmail_leaf(part: &GmailPayload, tree: &mut Tree) -> PartBody {
             return PartBody::Leaf(bytes);
         }
     }
-    tree.incomplete = true;
-    unavailable()
+    PartBody::Unavailable
 }
 
 /// Gmail built the tree with the type it states, so that one counts. The
@@ -572,6 +561,48 @@ mod tests {
             let mail = mail.unwrap();
             assert_eq!(fetched, ["new", "old"]);
             assert_eq!(mail.body_html, Some(vec![BodyPart::Html("old".into())]));
+            assert!(mail.incomplete);
+        }
+    }
+
+    /// The footer alone would pass for the message, and the rest of the version it
+    /// is in is not needed.
+    #[tokio::test]
+    async fn a_version_with_a_lost_part_gives_way_as_a_whole() {
+        let page = multipart(
+            "mixed",
+            &[
+                part("text/html", external("page")),
+                part("text/html", external("footer")),
+            ],
+        );
+        let version = |body| multipart("alternative", &[part("text/plain", body), page.clone()]);
+        let original = version(external("plain"));
+        let notice = part("text/html", serde_json::json!({"data": "aGk"}));
+        for (payload, asked, html) in [
+            (
+                version(serde_json::json!({"data": "aGk"})),
+                vec!["page"],
+                None,
+            ),
+            // Nobody asks for the plain text until the HTML is lost.
+            (
+                multipart("mixed", &[notice, original]),
+                vec!["page", "plain"],
+                Some(vec![
+                    BodyPart::Html("hi".into()),
+                    BodyPart::Plain("hi".into()),
+                ]),
+            ),
+        ] {
+            let whole = html.is_none();
+            let answers = vec![refusal(404), answer("hi")];
+            let (mail, fetched) =
+                hydrate_with(answers, &message(payload), HydrationProjection::Full).await;
+            let mail = mail.unwrap();
+            assert_eq!(fetched, asked);
+            assert_eq!(mail.body_text.as_deref(), whole.then_some("hi"));
+            assert_eq!(mail.body_html, html);
             assert!(mail.incomplete);
         }
     }

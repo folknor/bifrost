@@ -99,6 +99,77 @@ impl<'a> Version<'a> {
         self.parts.extend(&other.parts);
         self.owned.extend(&other.owned);
     }
+
+    fn is_lossy(&self, damaged: &PartIds) -> bool {
+        self.parts.iter().any(|part| is_lost(part, damaged))
+    }
+
+    /// Whether a reader gets something from it, and all of it. A part that is not
+    /// loaded yet counts, since asking again after the load settles it.
+    fn is_usable(&self, damaged: &PartIds) -> bool {
+        !self.is_lossy(damaged) && self.parts.iter().any(|part| !is_blank(part))
+    }
+}
+
+type PartIds = HashSet<*const MimePart>;
+
+fn is_blank(part: &MimePart) -> bool {
+    // The NUL is the other half of white space in UTF-16.
+    let white = |byte: &u8| byte.is_ascii_whitespace() || *byte == 0;
+    match &part.body {
+        PartBody::Leaf(bytes) => bytes.iter().all(white),
+        PartBody::Unavailable => true,
+        _ => false,
+    }
+}
+
+/// Whether nothing is left of a text. A blank one that is not damaged is what
+/// the sender wrote. One that is damaged and still says something is shown with
+/// a warning, since a stray character in the base64 of a long HTML mail, or a cut
+/// at its end, is no reason to show the plain text instead.
+fn is_lost(part: &MimePart, damaged: &PartIds) -> bool {
+    matches!(part.body, PartBody::Unavailable)
+        || (is_blank(part) && damaged.contains(&std::ptr::from_ref(part)))
+}
+
+/// One form of a multipart/alternative, while its children are read in order.
+#[derive(Default)]
+struct Form<'a> {
+    newest: Option<Version<'a>>,
+    /// The last usable version before the newest.
+    older: Option<Version<'a>>,
+    /// See [`Content::lost`].
+    lost: Option<Version<'a>>,
+}
+
+impl<'a> Form<'a> {
+    /// `lost` is what the child itself had to pass over.
+    fn add(&mut self, version: Option<Version<'a>>, lost: Option<Version<'a>>, damaged: &PartIds) {
+        if let Some(version) = version {
+            self.lost = version.is_lossy(damaged).then(|| version.clone());
+            if let Some(before) = self.newest.replace(version)
+                && before.is_usable(damaged)
+            {
+                self.older = Some(before);
+            }
+        }
+        extend_version(&mut self.lost, lost);
+    }
+
+    /// The version to show if a lossy one may not be.
+    fn readable(&self, damaged: &PartIds) -> Option<&Version<'a>> {
+        self.newest
+            .as_ref()
+            .filter(|version| !version.is_lossy(damaged))
+            .or(self.older.as_ref())
+    }
+}
+
+fn extend_version<'a>(version: &mut Option<Version<'a>>, more: Option<Version<'a>>) {
+    match version {
+        Some(version) => version.extend(&more.unwrap_or_default()),
+        None => *version = more,
+    }
 }
 
 /// One stretch of the message, in the versions the sender supplied.
@@ -117,10 +188,17 @@ struct Content<'a> {
     /// Parts that are neither text to show nor a file. They stay as long as
     /// some version of the content beside them does.
     loose: Vec<&'a MimePart>,
+    /// By form, the lost versions that no later version replaced. Another one is
+    /// shown in their place. The user still has to learn of the loss, an editor
+    /// must not write the rest back as if it were all, and the images are still
+    /// there to open.
+    lost: Section<'a>,
 }
 
 impl<'a> Content<'a> {
     fn append(&mut self, mut other: Self) {
+        extend_version(&mut self.lost.text, other.lost.text);
+        extend_version(&mut self.lost.html, other.lost.html);
         self.sections.append(&mut other.sections);
         self.files.append(&mut other.files);
         self.loose.append(&mut other.loose);
@@ -163,6 +241,7 @@ impl<'a> Content<'a> {
         let versions = self
             .sections
             .iter()
+            .chain([&self.lost])
             .flat_map(|section| section.text.iter().chain(&section.html))
             .flat_map(|version| &version.owned);
         let listed: HashSet<*const MimePart> = versions
@@ -192,7 +271,7 @@ fn in_message_order<'a>(
 }
 
 /// The parts whose bytes may not be what the sender put there.
-fn damaged_parts(root: &MimePart) -> HashSet<*const MimePart> {
+fn damaged_parts(root: &MimePart) -> PartIds {
     let mut damaged = HashSet::new();
     // The parser records the input limit on the root. Below a multipart, the
     // missing delimiter shows which part the limit cut.
@@ -203,12 +282,7 @@ fn damaged_parts(root: &MimePart) -> HashSet<*const MimePart> {
 
 /// `cut` says that no delimiter ends the part. `doubt` says that a multipart
 /// around it is in doubt: its bytes are the ones this part was read from.
-fn collect_damaged(
-    part: &MimePart,
-    cut: bool,
-    doubt: bool,
-    damaged: &mut HashSet<*const MimePart>,
-) {
+fn collect_damaged(part: &MimePart, cut: bool, doubt: bool, damaged: &mut PartIds) {
     let doubt = doubt || in_doubt(part);
     if cut || doubt {
         damaged.insert(std::ptr::from_ref(part));
@@ -227,19 +301,21 @@ fn collect_damaged(
 }
 
 /// The external parts that [`select_body_with`] needs as text, in the order of
-/// the message. Replace the body of each with its bytes. If the bytes of one
-/// cannot be had, put an empty [`PartBody::Multipart`] there: it keeps the place
-/// of the part and supplies nothing. An older version can take over then, with
-/// external parts of its own, so ask again until none are left.
+/// the message. Replace the body of each with its bytes, or with
+/// [`PartBody::Unavailable`] if they cannot be had. An older version can take
+/// over then, with external parts of its own, so ask again until none are left.
+/// Ask after each part to load none that a loss has made useless.
 pub fn missing_body_mut(message: &mut ParsedMessage) -> Vec<&mut MimePart> {
-    let content = root_content(message);
+    let damaged = damaged_parts(&message.root);
+    let content = root_content(message, &damaged);
     let missing = external([content.text(), content.html()].iter().flatten());
     parts_mut(&mut message.root, &missing)
 }
 
 /// The same for [`select_sections`], which needs every version it keeps.
 pub fn missing_sections_mut(message: &mut ParsedMessage) -> Vec<&mut MimePart> {
-    let content = root_content(message);
+    let damaged = damaged_parts(&message.root);
+    let content = root_content(message, &damaged);
     let versions = content
         .sections
         .iter()
@@ -281,7 +357,8 @@ pub fn select_body(message: &ParsedMessage) -> DecodedBody {
 }
 
 pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> DecodedBody {
-    let content = root_content(message);
+    let damaged = damaged_parts(&message.root);
+    let content = root_content(message, &damaged);
     let mut decoder = Decoder::new(&options.limits);
     let mut limit = options.limits.max_text_bytes;
     if let Some(max) = options.max_body_bytes {
@@ -290,17 +367,23 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
     // The two forms have a budget each, so that a long text cannot cut the
     // HTML. A part that neither form shows is never decoded.
     let (text, html) = (content.text(), content.html());
-    let damaged = damaged_parts(&message.root);
-    let damaged_text = [&text, &html]
+    let damaged_text = [&text, &html, &content.lost.text, &content.lost.html]
         .into_iter()
         .flatten()
         .flat_map(|version| &version.parts)
         .any(|part| damaged.contains(&std::ptr::from_ref::<MimePart>(part)));
     let text = text.and_then(|version| decoder.joined(&version.parts, limit));
     let html = html.and_then(|version| decoder.documents(&version.parts, limit));
+    for version in [&content.lost.text, &content.lost.html]
+        .into_iter()
+        .flatten()
+    {
+        decoder.available(&version.parts);
+    }
     let attachments = attachments(
         message,
         &content,
+        &damaged,
         html.as_deref().unwrap_or_default(),
         options.include_attachment_bytes,
     );
@@ -328,7 +411,7 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
 /// every mail in the list to show how it begins. A part of the message is fine
 /// here, since nobody takes an excerpt for all of it.
 pub fn select_excerpt(message: &ParsedMessage, limit: usize) -> Option<String> {
-    let content = root_content(message);
+    let content = root_content(message, &damaged_parts(&message.root));
     if content.sections.is_empty() {
         return None;
     }
@@ -377,14 +460,15 @@ pub fn select_excerpt(message: &ParsedMessage, limit: usize) -> Option<String> {
 /// The same selection for an editor that writes the message back. It keeps
 /// every version of every section, and cuts no text to a display limit.
 pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
-    let content = root_content(message);
+    let damaged = damaged_parts(&message.root);
+    let content = root_content(message, &damaged);
     let (sections, mut defects) = decode_sections(&content);
     let html: Vec<BodyPart> = sections
         .iter()
         .filter_map(|section| section.html.clone())
         .flatten()
         .collect();
-    let attachments = attachments(message, &content, &html, true);
+    let attachments = attachments(message, &content, &damaged, &html, true);
     let mut kept = text_parts(&content);
     kept.extend(
         content
@@ -403,7 +487,7 @@ pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
 /// The sections of [`select_sections`], with the defects that concern them and
 /// not the files.
 pub(crate) fn read_sections(message: &ParsedMessage) -> (Vec<BodySection>, Vec<Defect>) {
-    let content = root_content(message);
+    let content = root_content(message, &damaged_parts(&message.root));
     let (sections, mut defects) = decode_sections(&content);
     let root = !listed_parts(message)
         .iter()
@@ -430,11 +514,13 @@ fn decode_sections(content: &Content<'_>) -> (Vec<BodySection>, Vec<Defect>) {
     (sections, decoder.defects)
 }
 
-/// The parts that some version of some section shows.
-fn text_parts(content: &Content<'_>) -> HashSet<*const MimePart> {
+/// The parts that some version of some section shows, or would show if they were
+/// not lost.
+fn text_parts(content: &Content<'_>) -> PartIds {
     content
         .sections
         .iter()
+        .chain([&content.lost])
         .flat_map(|section| section.text.iter().chain(&section.html))
         .flat_map(|version| version.parts.iter().copied())
         .map(std::ptr::from_ref::<MimePart>)
@@ -478,14 +564,19 @@ impl Decoder {
         }
     }
 
-    /// `None` if a part is not loaded: the rest would pass for the whole.
+    /// `None` if a part is not loaded: the rest would pass for the whole. Of a
+    /// part that cannot be had, no more will come, so the user reads the rest.
     fn joined(&mut self, parts: &[&MimePart], limit: usize) -> Option<String> {
         if parts.iter().any(|part| is_external(part)) {
             self.report_missing();
             return None;
         }
         let mut whole = String::new();
-        for (index, part) in parts.iter().enumerate() {
+        let available = self.available(parts);
+        if available.is_empty() {
+            return None;
+        }
+        for (index, part) in available.iter().enumerate() {
             let text = self.text(part);
             if index > 0 && needs_line_break(&whole) {
                 if whole.len() == limit {
@@ -505,11 +596,21 @@ impl Decoder {
         Some(whole)
     }
 
+    /// The parts whose bytes can be had. Reports the others.
+    fn available<'a>(&mut self, parts: &[&'a MimePart]) -> Vec<&'a MimePart> {
+        let mut available = parts.to_vec();
+        available.retain(|part| !matches!(part.body, PartBody::Unavailable));
+        if available.len() < parts.len() {
+            self.report_missing();
+        }
+        available
+    }
+
     /// Leaves out a part that is not loaded. `None` if nothing is left.
     fn documents(&mut self, parts: &[&MimePart], limit: usize) -> Option<Vec<BodyPart>> {
         let mut documents = Vec::with_capacity(parts.len());
         let mut left = limit;
-        for part in parts {
+        for part in self.available(parts) {
             if is_external(part) {
                 self.report_missing();
                 continue;
@@ -589,7 +690,7 @@ fn is_container(part: &MimePart) -> bool {
 /// hold a file, so it is listed as one itself, whichever version is shown.
 fn is_unread_container(part: &MimePart) -> bool {
     let has_content = match &part.body {
-        PartBody::Multipart(_) => return false,
+        PartBody::Multipart(_) | PartBody::Unavailable => return false,
         PartBody::Leaf(bytes) => !bytes.is_empty(),
         PartBody::Embedded { .. } | PartBody::External { .. } => true,
     };
@@ -601,6 +702,7 @@ fn is_unread_container(part: &MimePart) -> bool {
 /// wherever a sender put it. Forwarded messages are files of their own.
 fn may_miss_parts(part: &MimePart) -> bool {
     part.defects.iter().any(is_truncation)
+        || matches!(part.body, PartBody::Unavailable)
         || is_unread_container(part)
         || (is_container(part) && in_doubt(part))
         || matches!(&part.body, PartBody::Multipart(children)
@@ -612,12 +714,7 @@ fn may_miss_parts(part: &MimePart) -> bool {
 /// that is gone with its version matters only if something was cut there: that
 /// can be a file, and files stay. A forwarded message keeps its bytes, so
 /// nothing inside it counts. Returns whether anything kept is in `part`.
-fn parser_defects(
-    part: &MimePart,
-    root: bool,
-    kept: &HashSet<*const MimePart>,
-    defects: &mut Vec<Defect>,
-) -> bool {
+fn parser_defects(part: &MimePart, root: bool, kept: &PartIds, defects: &mut Vec<Defect>) -> bool {
     let mut keeps = kept.contains(&std::ptr::from_ref(part));
     if let PartBody::Multipart(children) = &part.body {
         for child in children {
@@ -626,6 +723,12 @@ fn parser_defects(
     }
     let counts = |defect: &&Defect| root || keeps || is_truncation(defect);
     defects.extend(part.defects.iter().filter(counts).cloned());
+    if keeps
+        && matches!(part.body, PartBody::Unavailable)
+        && !defects.contains(&Defect::MissingBody)
+    {
+        defects.push(Defect::MissingBody);
+    }
     keeps
 }
 
@@ -640,17 +743,17 @@ fn attached(part: &MimePart) -> bool {
     }
 }
 
-fn root_content(message: &ParsedMessage) -> Content<'_> {
+fn root_content<'a>(message: &'a ParsedMessage, damaged: &PartIds) -> Content<'a> {
     // The disposition of a root multipart describes the message itself. Hiding
     // the whole text of a mail behind it would show the user a blank one.
-    content(&message.root, true)
+    content(&message.root, true, damaged)
 }
 
-fn content(part: &MimePart, root: bool) -> Content<'_> {
+fn content<'a>(part: &'a MimePart, root: bool, damaged: &PartIds) -> Content<'a> {
     let mut found = Content::default();
     let children = match &part.body {
         PartBody::Multipart(children) => children,
-        PartBody::Leaf(_) | PartBody::External { .. }
+        PartBody::Leaf(_) | PartBody::External { .. } | PartBody::Unavailable
             if !attached(part) && part.content_type.ty == "text" =>
         {
             let version = Some(Version {
@@ -670,7 +773,10 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
             }
             return found;
         }
-        PartBody::Leaf(_) | PartBody::Embedded { .. } | PartBody::External { .. } => {
+        PartBody::Leaf(_)
+        | PartBody::Embedded { .. }
+        | PartBody::External { .. }
+        | PartBody::Unavailable => {
             without_body(part, false, &mut found);
             return found;
         }
@@ -685,19 +791,38 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
         "encrypted" => without_body(part, false, &mut found),
         "alternative" => {
             // RFC 2046 section 5.1.4 prefers the last supported version. The
-            // older ones go, with everything that is theirs alone.
-            let mut chosen = Section::default();
+            // older ones go, with everything that is theirs alone. They all say
+            // the same, so an older one that is whole stands in for one with a
+            // lost part. An Outlook user expects to read the mail and to be
+            // warned, not a blank page or a footer with the message missing.
+            let (mut text, mut html) = (Form::default(), Form::default());
             let mut loose = Vec::new();
             for child in children {
-                let mut version = content(child, false);
+                let mut version = content(child, false, damaged);
                 found.files.append(&mut version.files);
                 if version.sections.is_empty() {
                     loose.append(&mut version.loose);
                     continue;
                 }
-                chosen.text = version.text().or(chosen.text);
-                chosen.html = version.html().or(chosen.html);
+                text.add(version.text(), version.lost.text.take(), damaged);
+                html.add(version.html(), version.lost.html.take(), damaged);
             }
+            let readable = [text.readable(damaged), html.readable(damaged)];
+            // With nothing better to show, the newest versions stay, and what is
+            // left of them.
+            let chosen = if readable.iter().flatten().any(|it| it.is_usable(damaged)) {
+                let [text, html] = readable.map(Option::<&Version<'_>>::cloned);
+                Section { text, html }
+            } else {
+                Section {
+                    text: text.newest,
+                    html: html.newest,
+                }
+            };
+            found.lost = Section {
+                text: text.lost,
+                html: html.lost,
+            };
             if chosen.text.is_some() || chosen.html.is_some() {
                 found.sections.push(chosen);
             } else {
@@ -711,7 +836,7 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
             let mut resources = Content::default();
             for (index, child) in children.iter().enumerate() {
                 if index == main {
-                    found = content(child, false);
+                    found = content(child, false, damaged);
                 } else {
                     // The text of a resource is not the message, even in a
                     // multipart/alternative of its own.
@@ -724,7 +849,7 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
         "signed" => {
             for (index, child) in children.iter().enumerate() {
                 if index == 0 {
-                    found = content(child, false);
+                    found = content(child, false, damaged);
                 } else {
                     without_body(child, false, &mut found);
                 }
@@ -737,7 +862,7 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
         // or to miss the warning above it.
         _ => {
             for child in children {
-                found.append(content(child, false));
+                found.append(content(child, false, damaged));
             }
         }
     }
@@ -759,16 +884,18 @@ pub(crate) fn related_root(part: &MimePart, children: &[MimePart]) -> usize {
 
 /// The parts behind `attachments` of [`select_sections`], in the same order.
 pub(crate) fn listed_parts(message: &ParsedMessage) -> Vec<&MimePart> {
-    root_content(message).attachments(&message.root)
+    root_content(message, &damaged_parts(&message.root)).attachments(&message.root)
 }
 
-/// The resources of a multipart/related belong to the HTML that shows them.
-/// Without HTML they belong to the text, and without a body to nobody. The
-/// sections of one root stay or go together, so one of them speaks for all.
+/// The resources of a multipart/related belong to the HTML that shows them, also
+/// if that is lost and its plain text stands in for it. Without HTML they belong
+/// to the text, and without a body to nobody. The sections of one root stay or go
+/// together, so one of them speaks for all.
 fn give_resources<'a>(content: &mut Content<'a>, resources: Vec<&'a MimePart>) {
     let sections = &mut content.sections;
     let owner = match sections.iter().position(|section| section.html.is_some()) {
         Some(index) => sections[index].html.as_mut(),
+        None if content.lost.html.is_some() => content.lost.html.as_mut(),
         None => sections
             .first_mut()
             .and_then(|section| section.text.as_mut()),
@@ -788,6 +915,8 @@ fn without_body<'a>(part: &'a MimePart, attached: bool, found: &mut Content<'a>)
         for child in children {
             without_body(child, attached, found);
         }
+    } else if matches!(part.body, PartBody::Unavailable) {
+        // Only a real empty file may look like one.
     } else if attached
         || is_unread_container(part)
         || (part.disposition.is_empty()
@@ -805,11 +934,11 @@ fn without_body<'a>(part: &'a MimePart, attached: bool, found: &mut Content<'a>)
 fn attachments(
     message: &ParsedMessage,
     content: &Content<'_>,
+    damaged: &PartIds,
     html: &[BodyPart],
     include_bytes: bool,
 ) -> Vec<DecodedAttachment> {
     let parts = content.attachments(&message.root);
-    let damaged = damaged_parts(&message.root);
     // A reference only fills in for an absent disposition. Without such a part
     // there is no need to read the HTML.
     let undecided = |part: &MimePart| part.disposition.is_empty() && part.content_id.is_some();
@@ -856,7 +985,9 @@ fn attachment(
         PartBody::Leaf(bytes) => inside(bytes.len(), &|| Bytes::copy_from_slice(bytes)),
         PartBody::Embedded { raw, .. } => inside(raw.len(), &|| raw.clone()),
         PartBody::External { id, size } => (*size, AttachmentContent::External(id.clone())),
-        PartBody::Multipart(_) => unreachable!("only leaves are listed"),
+        PartBody::Multipart(_) | PartBody::Unavailable => {
+            unreachable!("only leaves with content are listed")
+        }
     };
     DecodedAttachment {
         filename: part.filename.clone(),
