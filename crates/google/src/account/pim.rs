@@ -49,3 +49,24 @@ fn unsupported(op: bifrost_types::AccountOperation) -> AccountError {
 fn account_error_for(error: crate::Error, ctx: error::GmailErrorContext) -> AccountError {
     error::into_account_error(error, ctx)
 }
+
+/// Settle the DELETE of one object that its path names by id. A miss of that
+/// object is success where the operation skips an absent subject: an Outlook
+/// user expects what was deleted elsewhere to be gone, without an error.
+///
+/// Only for a request with no other operand. A label modify answers the same
+/// 404 for a missing label, which has to stay an error.
+fn settle_delete(
+    deleted: crate::Result<()>,
+    ctx: error::GmailErrorContext,
+) -> Result<(), AccountError> {
+    let operation = ctx.operation;
+    let subject = ctx.resource_kind();
+    deleted
+        .map_err(|error| account_error_for(error, ctx))
+        .or_else(|error| {
+            let gone = operation.skips_absent_target()
+                && subject.is_some_and(|kind| error.permits_absence_inference(kind));
+            if gone { Ok(()) } else { Err(error) }
+        })
+}

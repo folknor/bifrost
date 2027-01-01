@@ -301,7 +301,6 @@ async fn draft_discard_on_a_bare_server_retries_a_failed_post_send_discard() {
         ..scripted_account_parts(conn, 1)
     });
     let script = tokio::spawn(async move {
-        serve_discard_preflight(&mut server, "\\Draft").await;
         let line = read_line(&mut server).await;
         assert!(line.contains("SELECT"), "expected SELECT, got {line}");
         respond(
@@ -410,7 +409,8 @@ async fn protected_draft_discard_stops_before_store() {
         let mut parts = scripted_account_parts(conn, 1);
         parts.capabilities.pim_methods.draft_discard = true;
         let script = tokio::spawn(async move {
-            serve_discard_preflight(&mut server, flags).await;
+            let row = format!("* 1 FETCH (UID 1 FLAGS ({flags}))\r\n");
+            serve_discard_read(&mut server, &row).await;
             server
         });
         let error =
@@ -426,5 +426,42 @@ async fn protected_draft_discard_stops_before_store() {
             error.unsupported_reason(),
             Some(bifrost_types::UnsupportedReason::RequestShape)
         );
+    }
+}
+
+/// Discarding a draft the FLAGS read proves gone is done without a write. A
+/// row without its UID may be the draft itself, so beside one the draft is not
+/// called gone, and nothing is written either.
+#[tokio::test(start_paused = true)]
+async fn discarding_a_vanished_draft_is_done_and_an_unnamed_row_proves_nothing() {
+    for (rows, done) in [
+        ("", true),
+        ("* 2 FETCH (UID 4 FLAGS (\\Seen))\r\n", true),
+        ("* 1 FETCH (FLAGS (\\Draft))\r\n", false),
+        ("* 1 FETCH (UID 1)\r\n", false),
+    ] {
+        let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1 UIDPLUS")).await;
+        let mut parts = scripted_account_parts(conn, 1);
+        parts.capabilities.pim_methods.draft_discard = true;
+        let script = tokio::spawn(async move {
+            serve_discard_read(&mut server, rows).await;
+            server
+        });
+        // A write would wait for an answer the script never gives, and fail.
+        let result =
+            crate::account::compose::draft_discard(ImapAccount::new(parts), scripted_draft()).await;
+        let _server = script.await.unwrap();
+        if done {
+            result.expect("nothing is left to discard");
+            continue;
+        }
+        let error = result.expect_err("the draft may still be there");
+        assert_eq!(
+            error.kind(),
+            &AccountErrorKind::Protocol(bifrost_types::ProtocolErrorKind::MissingField),
+            "{rows}"
+        );
+        assert_eq!(error.operation(), Some(AccountOperation::DraftDiscard));
+        assert!(error.partial_commit().is_none());
     }
 }

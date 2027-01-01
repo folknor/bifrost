@@ -1378,7 +1378,10 @@ pub trait Account: Send + Sync {
         edit: crate::DraftEdit,
     ) -> AccountFuture<Result<crate::DraftUpdated, AccountError>>;
 
-    /// Discard (delete) a draft without sending.
+    /// Discard (delete) a draft without sending. A draft that no longer
+    /// exists is done, whether it was deleted or sent elsewhere, so `Ok` does
+    /// not say that it was never sent. A handle that now names a sent message
+    /// is refused with `Unsupported` where the provider can tell.
     ///
     /// It does not stop a send. A provider that keeps a scheduled message as
     /// the draft it was refuses it with `Unsupported`; use

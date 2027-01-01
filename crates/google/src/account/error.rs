@@ -108,6 +108,11 @@ impl GmailErrorContext {
         bifrost_types::AccountErrorContext::new(provider_for(self), protocol_for(self))
     }
 
+    /// What a miss of this request's own object is a miss of.
+    pub(super) fn resource_kind(&self) -> Option<ResourceKind> {
+        self.resource.and_then(GmailResource::to_resource_kind)
+    }
+
     pub(crate) fn base(operation: AccountOperation) -> Self {
         Self {
             surface: crate::quota::ApiSurface::Gmail,

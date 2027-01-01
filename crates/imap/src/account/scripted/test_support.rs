@@ -430,27 +430,18 @@ where
     }
 }
 
-/// Answer the standalone discard's eligibility read without a message body.
-pub(in crate::account) async fn serve_discard_preflight(
-    server: &mut tokio::io::DuplexStream,
-    flags: &str,
-) {
+/// Answer the standalone discard's write selection of Drafts and its one
+/// FLAGS read with `rows`.
+pub(super) async fn serve_discard_read(server: &mut tokio::io::DuplexStream, rows: &str) {
     let line = read_line(server).await;
-    assert!(line.contains("EXAMINE"), "{line}");
+    assert!(line.contains("SELECT"), "{line}");
     respond(server, &draft_selected(tag_of(&line))).await;
     let line = read_line(server).await;
     assert!(
         line.contains("UID FETCH 1") && line.contains("FLAGS") && !line.contains("BODY"),
         "{line}"
     );
-    respond(
-        server,
-        &format!(
-            "* 1 FETCH (UID 1 FLAGS ({flags}))\r\n{} OK fetched\r\n",
-            tag_of(&line)
-        ),
-    )
-    .await;
+    respond(server, &format!("{rows}{} OK fetched\r\n", tag_of(&line))).await;
 }
 
 /// Answer `draft_send`'s preflight: EXAMINE Drafts, then the draft FETCH

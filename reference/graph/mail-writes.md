@@ -586,9 +586,22 @@ an opaque lookup handle scoped to the owning mailbox. `draft_send`,
 `draft_update` and `draft_discard` all take it, since a user may want to
 correct or delete the draft instead of sending it again. `admit_draft`
 resolves it for the three doors: it queries for the token, needs exactly one
-message with no further page, and reads that message's state by id. A miss can
-be retried with the same handle. It is never proof of absence, and a lookup
-never creates a draft. What the state decides:
+message with no further page, and reads that message's state by id. What the
+answer to the query means:
+
+| Answer | Result |
+|---|---|
+| One message with an id, no further page | the state decides, below |
+| No message, no further page | `ConcurrencyConflict`, `Unsent`: call again with the same handle |
+| Anything else | `Protocol(ContractViolation)` |
+
+Both errors are scoped to the lookup handle. A miss is never proof of absence,
+and a lookup never creates a draft. The draft may not show in a query yet, or
+the create never landed and every retry misses. Graph's answer does not tell
+the two apart, so limit the retries, then show the user a draft that could not
+be found and keep the handle. Judge each attempt by its own error: a later
+`draft_send` that finds the draft can itself end uncertain, and that one is not
+retried without a look. What the state decides:
 
 | State | `draft_send`, `draft_update` by a lookup handle | `draft_discard` by any handle |
 |---|---|---|

@@ -66,10 +66,10 @@ evidence:
 |---|---|
 | Label `batchModify`, single message or thread modify | Error: the 404 may name a missing label operand, and singleton bisection can't tell |
 | `batchDelete` | No per-id answer, so no subject is known absent |
-| Thread `DELETE` | `DeleteThread` absorbs `NotFound(Thread)` as `Ok(())`, with no committed write recorded |
+| Thread `DELETE`, draft `DELETE` | `settle_delete` absorbs `NotFound` of that thread or draft as `Ok(())`, with no committed write recorded |
 
-An Outlook user expects a vanished thread gone from view, but a missing
-destination reported as an error.
+An Outlook user expects a vanished thread or draft gone from view, but a
+missing destination reported as an error.
 
 ## Labels and settings
 

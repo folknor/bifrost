@@ -804,29 +804,6 @@ called `a/b.pdf` shows as `ab.pdf`, and a search for `ab.pdf` does not find it.
 message, without a reason. It takes a sender who puts a separator or a control
 character in a name.
 
-## BUG-1323 - Gmail `draft_discard` reports an error for a draft that is already gone
-
-**Reported by:** the Gmail draft save work and the Graph draft discard work
-(scout laterals). Read from code.
-
-`draft_discard` (`crates/google/src/account/pim/compose.rs`) returns every error
-of the DELETE, a 404 included. `AccountOperation::skips_absent_target` and
-"Absent mutation subjects" in `reference/types/mutation.md` have the discard of
-an absent draft skipped, and the table under "Absent targets" in
-`reference/google/mail.md` has no row for it. It takes a draft deleted or sent
-elsewhere before the user discards it here.
-
-## BUG-1324 - IMAP `draft_discard` reports an error for a draft that is already gone
-
-**Reported by:** the Graph draft discard work (scout lateral). Read from code.
-
-For a vanished UID, `fetch_draft`
-(`crates/imap/src/account/compose/mod.rs`) ends in `draft_not_found`, which
-`draft_discard` returns, against the same skip rule as BUG-1323. The FLAGS read
-it makes is the read `reference/imap/mail.md` accepts as proof of absence. A fix
-must leave `draft_send` reporting the vanished draft. It takes a draft deleted
-or sent elsewhere before the user discards it here.
-
 ## BUG-1325 - Graph `draft_send` and `draft_update` by a native handle do not see a queued send
 
 **Reported by:** the Graph draft discard work (spar finding). Read from code;
@@ -840,13 +817,3 @@ refused, but an update that only clears a threading value sends property DELETEs
 with no PATCH, and nothing is reported about those. The comment at `open_draft`
 says that neither door can take a queued message away, which does not answer
 either case. A check would cost up to three reads per call.
-
-## BUG-1326 - A Graph draft lookup that finds nothing yet reads as a broken contract
-
-**Reported by:** the Graph draft discard work (spar finding). Read from code.
-
-`find_send_draft` (`crates/graph/src/account/pim/send.rs`) answers a miss with
-`Protocol(ContractViolation)`, the same as an ambiguous or malformed answer.
-`reference/graph/mail-writes.md` says a miss can be retried with the same handle,
-and the error does not tell a caller so. It takes a send whose create lost its
-answer, and a draft not yet visible to `$filter`.

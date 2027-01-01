@@ -5,7 +5,7 @@ use super::error::{folder_preflight_err, op_err, pim_malformed, restamp, stamp_i
 use super::mail_actions::{delete_messages, folder_progress_error};
 use super::message_targets::pim_operand;
 use super::{DecodedObjectId, ImapAccount, decode_object_id};
-use crate::types::{FetchAttr, FetchResponse, Flag};
+use crate::types::{FetchResponse, Flag};
 use bifrost_types::compose::draft_markers;
 use bifrost_types::compose::{
     Address, CorrelationToken, DraftDiscardFailure, DraftHandle, DraftPatch, RecipientNotAccepted,
@@ -350,8 +350,7 @@ pub(super) fn draft_send_with_clock(
         let preflight = async {
             require_draft_folder(&account, &decoded, AccountOperation::DraftSend).await?;
             let walk = account.begin_walk(&decoded.folder);
-            let (mut fetch, flags) =
-                fetch_draft(&account, &walk, &decoded, AccountOperation::DraftSend).await?;
+            let (mut fetch, flags) = fetch_draft(&account, &walk, &decoded).await?;
             let body = super::hydration::decode_body(&mut fetch).ok_or_else(|| {
                 folder_preflight_err(&walk, AccountOperation::DraftSend)(crate::Error::Provider(
                     crate::error::ProviderFailure::Missing(
@@ -744,14 +743,14 @@ fn sent_copy_warning(err: &dyn std::fmt::Display, what: &str) -> bifrost_types::
     .with_protocol_detail(DiagnosticText::support_only(err.to_string()))
 }
 
-/// Read current flags before either draft action. Send also needs the exact
-/// RFC 5322 bytes, which hydration would turn into a parsed projection.
+/// Read what `draft_send` submits: the draft's flags and its exact RFC 5322
+/// bytes, which hydration would turn into a parsed projection.
 async fn fetch_draft(
     account: &ImapAccount,
     walk: &super::FolderWalk,
     decoded: &DecodedObjectId,
-    op: AccountOperation,
 ) -> Result<(FetchResponse, Vec<Flag>), AccountError> {
+    let op = AccountOperation::DraftSend;
     // An interrupted read leaves the outbox free to retry the same send:
     // SMTP submission starts only after this preflight succeeds.
     let err = folder_preflight_err(walk, op);
@@ -783,20 +782,11 @@ async fn fetch_draft(
     let uids = operand
         .uid_set()
         .ok_or_else(|| pim_malformed(op, "draft object id has no UID"))?;
-    let responses = if op == AccountOperation::DraftSend {
-        conn.connection()
-            .uid_fetch_full_messages(uids, DRAFT_FETCH_BUDGET, account.command_timeout())
-            .await
-    } else {
-        conn.connection()
-            .uid_fetch(
-                uids.as_sequence_set(),
-                &[FetchAttr::Uid, FetchAttr::Flags],
-                account.command_timeout(),
-            )
-            .await
-    }
-    .map_err(err)?;
+    let responses = conn
+        .connection()
+        .uid_fetch_full_messages(uids, DRAFT_FETCH_BUDGET, account.command_timeout())
+        .await
+        .map_err(err)?;
     // The walk selected the Drafts folder on this session, so a row naming
     // another UID is another client's change there: it wakes the folder and
     // is never the draft.
@@ -811,15 +801,15 @@ async fn fetch_draft(
             super::get::merge_fetch_response(&mut held, later);
             held
         })
-        .ok_or_else(|| super::error::draft_not_found(&decoded.id, op))?;
+        .ok_or_else(|| super::error::draft_not_found(&decoded.id))?;
     let flags = fetch.flags.take().ok_or_else(|| {
         err(crate::Error::Provider(
             crate::error::ProviderFailure::Missing("draft FLAGS not returned by FETCH".into()),
         ))
     })?;
-    // Deleting a scheduled message does not cancel its submission. A user
-    // opening the same mailbox over IMAP expects no second send and no loss
-    // of the scheduled message, even if another writer restored `\Draft`.
+    // A JMAP submission may hold this message. A user opening the same
+    // mailbox over IMAP expects no second send, even if another writer
+    // restored `\Draft`.
     if flags
         .iter()
         .any(|flag| draft_markers::blocks_draft(flag.as_imap_str()))
@@ -872,6 +862,11 @@ async fn require_draft_folder(
     }
 }
 
+/// Remove a draft. The removal reads the message's flags on the selection it
+/// writes to, and that read decides everything: a message held for a send is
+/// refused, and one proven gone is done, since an Outlook user discarding a
+/// draft deleted or sent elsewhere has nothing left to do. A separate check
+/// before it would be a second copy of those rules, out of date by the write.
 pub(crate) fn draft_discard(
     account: ImapAccount,
     draft: DraftHandle,
@@ -883,8 +878,6 @@ pub(crate) fn draft_discard(
         )?;
         let id = decode_object_id(&ObjectId(draft.0), AccountOperation::DraftDiscard)?;
         require_draft_folder(&account, &id, AccountOperation::DraftDiscard).await?;
-        let walk = account.begin_walk(&id.folder);
-        fetch_draft(&account, &walk, &id, AccountOperation::DraftDiscard).await?;
         delete_messages(&account, vec![id], AccountOperation::DraftDiscard)
             .await
             .map(|_| ())

@@ -1,7 +1,7 @@
 //! Gmail compose operations.
 
 use super::super::error;
-use super::{account_error_for, unsupported};
+use super::{account_error_for, settle_delete, unsupported};
 use crate::client::GmailClient;
 use crate::encoding::decode_base64url_nopad;
 use crate::types::{GmailDraft, GmailHeader};
@@ -199,12 +199,10 @@ pub(crate) fn draft_discard(
     draft: DraftHandle,
 ) -> AccountFuture<Result<(), AccountError>> {
     Box::pin(async move {
-        client.delete_draft(&draft.0).await.map_err(|e| {
-            account_error_for(
-                e,
-                error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftDiscard),
-            )
-        })
+        settle_delete(
+            client.delete_draft(&draft.0).await,
+            error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftDiscard),
+        )
     })
 }
 
@@ -847,6 +845,83 @@ mod tests {
             Some(bifrost_types::AccountOperation::DraftUpdate)
         );
         assert!(script.requests().is_empty());
+    }
+
+    /// Both permanent DELETEs take a 404 for the absence of what they name,
+    /// and any other refusal stays an error of their own operation.
+    #[tokio::test]
+    async fn deleting_what_is_already_gone_is_done() {
+        use bifrost_types::{AccountErrorKind, AccountOperation};
+
+        for (status, reason, done) in [
+            (404, "notFound", true),
+            (404, "unknownReason", true),
+            (404, "insufficientPermissions", false),
+            (403, "forbidden", false),
+            (500, "backendError", false),
+        ] {
+            for operation in [
+                AccountOperation::DraftDiscard,
+                AccountOperation::DeleteThread,
+            ] {
+                let body = serde_json::json!({"error": {
+                    "code": status,
+                    "message": "no",
+                    "errors": [{"reason": reason, "message": "no"}],
+                }});
+                let (client, script) =
+                    scripted_client(vec![bifrost_net::test_support::Canned::Response {
+                        status: http::StatusCode::from_u16(status).unwrap(),
+                        headers: http::header::HeaderMap::new(),
+                        body: Bytes::from(body.to_string()),
+                    }]);
+                let (path, result) = if operation == AccountOperation::DraftDiscard {
+                    let draft = DraftHandle("gone".into());
+                    ("/drafts/gone", draft_discard(client, draft).await)
+                } else {
+                    let thread = bifrost_types::ThreadId("gone".into());
+                    let trash = bifrost_types::ContainerId("TRASH".into());
+                    let deleted = super::super::delete_thread(client, thread, Some(trash));
+                    ("/threads/gone", deleted.await)
+                };
+                let label = format!("{operation:?} {status} {reason}: {result:?}");
+                match result {
+                    Ok(()) => assert!(done, "{label}"),
+                    Err(error) => {
+                        assert!(!done, "{label}");
+                        assert_eq!(error.operation(), Some(operation), "{label}");
+                        assert!(
+                            !matches!(error.kind(), AccountErrorKind::NotFound(_)),
+                            "{label}"
+                        );
+                    }
+                }
+                let requests = script.requests();
+                assert_eq!(requests.len(), 1, "{label}");
+                assert_eq!(requests[0].method, http::Method::DELETE, "{label}");
+                assert!(requests[0].url.to_string().ends_with(path), "{label}");
+            }
+        }
+    }
+
+    /// A draft that is gone cannot be sent, so only the discard takes the miss.
+    #[tokio::test]
+    async fn sending_a_draft_that_is_gone_is_not_found() {
+        let (client, _script) =
+            scripted_client(vec![bifrost_net::test_support::Canned::Response {
+                status: http::StatusCode::NOT_FOUND,
+                headers: http::header::HeaderMap::new(),
+                body: Bytes::from_static(
+                    br#"{"error":{"code":404,"message":"no","errors":[{"reason":"notFound"}]}}"#,
+                ),
+            }]);
+        let error = draft_send(client, DraftHandle("gone".into()), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &bifrost_types::AccountErrorKind::NotFound(bifrost_types::ResourceKind::Draft)
+        );
     }
 
     #[test]

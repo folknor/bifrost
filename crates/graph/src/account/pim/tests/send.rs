@@ -1079,6 +1079,81 @@ async fn a_lookup_handle_is_resolved_for_an_update_and_a_discard() {
     }
 }
 
+/// A complete answer that lists nothing says the draft is not visible yet, so
+/// the same call can be made again. An answer the client cannot read one draft
+/// from stays a broken contract. No door goes past the lookup on either.
+#[tokio::test]
+async fn a_lookup_that_lists_nothing_can_be_retried() {
+    use bifrost_types::{AccountErrorKind, ProtocolErrorKind, RecoveryClass, RetryDisposition};
+
+    let mailbox = "shared@contoso.com";
+    let next = "https://graph.microsoft.com/v1.0/next";
+    for (answer, retried) in [
+        (json!({"value": []}), true),
+        (json!({"value": [], "@odata.nextLink": next}), false),
+        (json!({"value": [{"id": "one"}, {"id": "two"}]}), false),
+        (
+            json!({"value": [{"id": "one"}], "@odata.nextLink": next}),
+            false,
+        ),
+        (json!({"value": [{"id": " "}]}), false),
+    ] {
+        for operation in [
+            AccountOperation::DraftSend,
+            AccountOperation::DraftUpdate,
+            AccountOperation::DraftDiscard,
+        ] {
+            let client = GraphClient::new("token");
+            client.script_rest([ScriptedRestResponse::json(
+                http::StatusCode::OK,
+                answer.clone(),
+            )]);
+            let account = GraphAccount::new_for_tests_with_shared(
+                client.clone(),
+                PushMode::GraphSubscriptions,
+                &[mailbox.into()],
+            );
+            let handle = lookup_handle(Some(mailbox));
+            let error = draft_door(account, operation, handle.clone())
+                .await
+                .expect_err("no one draft was found");
+            let label = format!("{operation:?} {answer}");
+            if retried {
+                assert_eq!(
+                    error.kind(),
+                    &AccountErrorKind::ConcurrencyConflict,
+                    "{label}"
+                );
+                assert!(
+                    matches!(
+                        error.recovery(),
+                        RecoveryClass::Retry(advice)
+                            if advice.disposition == RetryDisposition::AfterStateRefresh
+                    ),
+                    "{label}"
+                );
+                assert_eq!(error.user_safe_text().count(), 1, "{label}");
+            } else {
+                assert_eq!(
+                    error.kind(),
+                    &AccountErrorKind::Protocol(ProtocolErrorKind::ContractViolation),
+                    "{label}"
+                );
+            }
+            assert_eq!(error.operation(), Some(operation), "{label}");
+            assert_eq!(
+                error.scope(),
+                Some(&bifrost_types::ErrorScope::Message {
+                    id: bifrost_types::ObjectId(handle.0)
+                }),
+                "{label}"
+            );
+            assert!(error.partial_commit().is_none(), "{label}");
+            assert_eq!(client.take_rest_requests().len(), 1, "{label}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn structured_send_identity_respects_from_and_shared_mailbox() {
     let mailbox = "shared@contoso.com";

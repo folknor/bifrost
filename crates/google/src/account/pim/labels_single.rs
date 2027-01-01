@@ -2,7 +2,7 @@
 
 use super::super::flags::{LABEL_TRASH, LABEL_UNREAD, is_archive_id};
 use super::super::{error, flags};
-use super::{account_error_for, unsupported};
+use super::{account_error_for, settle_delete, unsupported};
 use crate::client::GmailClient;
 use bifrost_types::{AccountError, AccountFuture, ContainerId, MutationTarget, ThreadId};
 use std::sync::Arc;
@@ -127,24 +127,11 @@ pub(crate) fn delete_thread(
             .is_some_and(|id| id.0.eq_ignore_ascii_case(LABEL_TRASH))
         {
             let operation = bifrost_types::AccountOperation::DeleteThread;
-            return match client.delete_thread(&thread.0).await {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    let error = account_error_for(
-                        error,
-                        mutation_context(&MutationTarget::Thread(thread.clone()), operation),
-                    );
-                    // DELETE has no label operand: a missing thread is the subject.
-                    // Outlook users expect it gone without claiming a new write.
-                    if operation.skips_absent_target()
-                        && error.permits_absence_inference(bifrost_types::ResourceKind::Thread)
-                    {
-                        Ok(())
-                    } else {
-                        Err(error)
-                    }
-                }
-            };
+            let deleted = client.delete_thread(&thread.0).await;
+            return settle_delete(
+                deleted,
+                mutation_context(&MutationTarget::Thread(thread), operation),
+            );
         }
         let (add, remove) = move_container_patch(&ContainerId(LABEL_TRASH.to_string()), None);
         modify_target(

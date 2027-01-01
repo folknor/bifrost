@@ -1243,9 +1243,10 @@ pub(crate) fn stale_local_state_error(
         .expect("valid account error classification")
 }
 
-/// The resource changed between two reads a write was being prepared from,
-/// found before the write was sent: `ConcurrencyConflict` with `Unsent`
-/// evidence, as the `412` the write's own `If-Match` would have drawn.
+/// The resource is not in the state a write needs, found by a read before the
+/// write was sent: it changed between two reads, or is not visible yet.
+/// `ConcurrencyConflict` with `Unsent` evidence, the retry after a fresh read
+/// that a `412` to the write itself would have drawn.
 #[must_use]
 pub(crate) fn concurrent_change_error(
     operation: AccountOperation,

@@ -5,7 +5,7 @@
 use crate::account::GraphAccount;
 use crate::account::GraphClient;
 use crate::account::graph_error::{
-    GraphErrorContext, into_account_error, invalid_argument_account_error,
+    GraphErrorContext, concurrent_change_error, into_account_error, invalid_argument_account_error,
     unsupported_account_error,
 };
 use crate::client::Resource;
@@ -341,8 +341,8 @@ fn lookup_targets(handle: &DraftHandle) -> StepTargets {
 
 /// Find the message a lookup handle names, `None` for a native handle. The
 /// token identifies one message and says nothing of its state, which
-/// `SendQueue::standing` judges. A miss is an error for every door: the draft
-/// may not be visible yet, so it is never proof that there is none.
+/// `SendQueue::standing` judges. A miss is an error for every door, never proof
+/// that there is no draft: see [`draft_not_visible`].
 pub(super) async fn find_send_draft(
     client: &GraphClient,
     owner: Option<&str>,
@@ -386,8 +386,10 @@ pub(super) async fn find_send_draft(
                     .idempotent(),
             )
         })?;
-    // Outlook users retry the same draft. A missing lookup may reflect
-    // delayed visibility, and ambiguity never authorizes a second create.
+    if matches.value.is_empty() && matches.next_link.is_none() {
+        return Err(draft_not_visible(operation, scope));
+    }
+    // Ambiguity never authorizes a second create.
     if let [message] = matches.value.as_slice()
         && matches.next_link.is_none()
         && let Some(id) = created_draft_id(message)
@@ -400,6 +402,25 @@ pub(super) async fn find_send_draft(
         write_unsent(),
         "Graph draft lookup did not return exactly one usable draft",
     ))
+}
+
+/// A complete answer that lists no draft. Graph broke no contract: the create
+/// may not show in a query yet. The write this call was asked for was not sent,
+/// and the same handle may find the draft the next time, so it is the retry
+/// JMAP gives for a send that is still being settled. An Outlook user whose
+/// send failed expects to try that message again, not to be sent to support.
+///
+/// A create that never landed misses for good, and the answer cannot tell the
+/// two apart. How long to go on is the caller's decision.
+fn draft_not_visible(operation: AccountOperation, scope: ErrorScope) -> AccountError {
+    concurrent_change_error(operation, "Graph draft lookup listed no message")
+        .into_builder()
+        .scope(scope)
+        .text(bifrost_types::DiagnosticText::user_safe(
+            "The draft was not found yet. Try again in a moment.",
+        ))
+        .try_build()
+        .expect("valid draft lookup miss")
 }
 
 pub(super) fn created_draft_id(created: &Value) -> Option<&str> {

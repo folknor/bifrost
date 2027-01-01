@@ -45,7 +45,7 @@ supplies its identity, then uses `ItemOutcome::from_submission_error`.
 For raw-number helpers, `UidOperand::build(uids)` keeps the UIDs a `UidSet`
 can carry and records the rest in `excluded()`, so lanes that owe no per-id
 outcome share one definition of what the operand has. The PIM read
-primitives (`hydrate_decoded`, the draft `fetch_full_message`) and the
+primitives (`hydrate_decoded`, the draft `fetch_draft`) and the
 streaming raw read answer for the whole request, so `pim_operand` refuses with
 `Request(Malformed)` when anything is excluded rather than sending a narrower
 operand and reporting success for messages the server never saw (or ending a
@@ -474,7 +474,7 @@ even when the server needs the COPY, STORE and EXPUNGE fallback. Both
 `move_thread` and `delete_thread` check each leg they use, including COPY
 to Trash and removal in Trash. With a source folder, their COPY follows the
 MOVE rule, so a retired draft goes with its conversation.
-Draft discard checks again at removal and refuses consumed too.
+Draft discard follows the removal rule and refuses consumed too.
 
 A refused member does not stop a conversation move. The other members are
 copied and removed, the refused one stays, and the call returns its refusal

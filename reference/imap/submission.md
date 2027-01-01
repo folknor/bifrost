@@ -284,7 +284,7 @@ folders qualify by declaration or allowed leaf-name match. Other handles get
 flag alone is not enough: an enterprise user expects draft actions never to
 send and delete an ordinary message passed as a draft.
 
-Both actions check the target UID's FLAGS before any write. A
+Both actions read the target UID's FLAGS before any write. A
 [JMAP scheduled send](../jmap/send.md#held-schedules) keeps its submission
 even if IMAP deletes the message. To prevent a second send or the loss of
 that message, both actions return `Unsupported(RequestShape)` for a hold,
@@ -296,11 +296,18 @@ Account flag writes
 [keep the markers](mail.md#bifrosts-markers-and-flag-replacement), but
 another client's can strip one. IMAP can only check markers the server
 exposes at fetch time. It cannot query JMAP submissions. An unmarked message in Drafts remains eligible
-even without `\Draft`. Standalone `draft_discard` fetches UID and FLAGS
-before [removal](mail.md#removal-and-the-plain-expunge-fallback).
-Standalone and post-send discard both check
+even without `\Draft`.
+
+Standalone and post-send discard are the same
+[removal](mail.md#removal-and-the-plain-expunge-fallback), which reads the
+FLAGS and checks the
 [send markers](mail.md#scheduled-sends-and-membership-changes) on the
-write selection too.
+selection it writes to. A draft that read proves gone counts as discarded, so
+`Ok` does not say that it was never sent: a user discarding a draft deleted or
+sent elsewhere has nothing left to do. The selection comes before the read, so
+a folder that cannot be selected, or a retained selection that is read-only,
+fails the discard also when the draft is gone.
+
 `draft_update` is unsupported.
 
 ### Draft send

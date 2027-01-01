@@ -463,6 +463,8 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - `draft_update` no longer repeats a write whose answer was lost. The repeat
   could overwrite what another client saved in the draft meanwhile. The error
   asks for the draft to be checked.
+- `draft_discard` on Gmail succeeds for a draft that was deleted or sent
+  elsewhere, where it reported `NotFound`.
 - A Gmail part that is named only in its own header is listed as a file. A text
   part like that was shown as part of the message.
 - Text that Gmail keeps apart from the message, under an attachment id, is
@@ -512,8 +514,12 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   `Unsupported(RequestShape)`, as JMAP and IMAP do. It stopped the send without
   saying so. Use `cancel_scheduled_send` to stop one. A message that is no longer
   a draft is refused too, and one already in Deleted Items is left there.
-- `draft_discard` succeeds for a draft that was deleted or sent elsewhere, where
-  it reported `NotFound`.
+- `draft_discard` succeeds for a draft that no longer exists, where it reported
+  `NotFound`.
+- A draft that Graph does not list yet, looked up by the handle of a failed
+  `send_message`, is a `ConcurrencyConflict` that you can retry with the same
+  handle. It was a permanent `Protocol(ContractViolation)`. Limit the retries:
+  a draft that was never created is never found.
 - The Graph code `ErrorAccessDenied` is read as `GraphSignal::AccessDenied`, so an
   answer with it is a permission error whatever its HTTP status. With a 404 it
   could pass for a message that is gone.
