@@ -126,6 +126,16 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - A `Preview` read on IMAP has an excerpt for HTML mail too, and no longer returns
   HTML that is cut somewhere. Lists showed nothing for such mail. A long header
   takes nothing from the excerpt any more.
+- The limit of a `Preview` read is in bytes on Gmail and Graph too, as
+  documented. They counted characters, so text that is not ASCII could be up to
+  four times as long.
+- A `Preview` read on JMAP takes the text of the HTML when the plain version is
+  blank, as in much advertising. Lists showed nothing for such mail. HTML-only
+  mail shows the start of its HTML, up to your limit. The server's own preview
+  only stands in if that is blank. `bifrost_mime::excerpt` is the rule, for your own provider.
+- Graph sets `Message::incomplete` when a sender, recipient or Reply-To entry has
+  no address, such as an unresolved recipient of a draft. The entry was left out
+  without a word.
 - IMAP sets `Message::incomplete` when an address in From, To, Cc, Bcc or Reply-To
   can't be read, as Gmail does. The address was left out without a word, or showed
   as one that the server made up, such as `bob@MISSING_DOMAIN`.

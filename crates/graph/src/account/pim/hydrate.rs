@@ -139,7 +139,7 @@ pub(super) fn message_from_ews_item(
         HydrationProjection::Preview(limit) => (
             item.body_preview
                 .as_ref()
-                .map(|preview| preview.chars().take(limit).collect()),
+                .map(|preview| preview[..preview.floor_char_boundary(limit)].to_string()),
             None,
         ),
         _ => (
@@ -160,21 +160,22 @@ pub(super) fn message_from_ews_item(
     // The same token projection the bulk `FlagsOnly` door uses, lenient as
     // the REST typed projection is: an unknown read bit reads as unread.
     let flags = crate::account::get::ews_flag_tokens(item);
+    let mut incomplete = false;
+    let from = (item.sender_email.as_deref(), item.sender_name.as_deref());
     Message {
         id,
         // EWS `GetItem` on the message shape returns no conversation id,
         // and a public item has no Graph conversation to join.
         thread_id: None,
-        from: item
-            .sender_email
-            .iter()
-            .map(|address| Address {
-                name: item.sender_name.clone(),
-                address: address.clone(),
-            })
-            .collect(),
-        to: item.to_recipients.iter().map(ews_address).collect(),
-        cc: item.cc_recipients.iter().map(ews_address).collect(),
+        from: sender(from, &mut incomplete).into_iter().collect(),
+        to: listed(
+            item.to_recipients.iter().map(ews_stated_address),
+            &mut incomplete,
+        ),
+        cc: listed(
+            item.cc_recipients.iter().map(ews_stated_address),
+            &mut incomplete,
+        ),
         bcc: Vec::new(),
         reply_to: Vec::new(),
         subject: item.subject.clone(),
@@ -189,17 +190,10 @@ pub(super) fn message_from_ews_item(
         body_html,
         attachments,
         draft_parts: Vec::new(),
-        incomplete: false,
+        incomplete,
         size_bytes: None,
         in_reply_to: item.threading.in_reply_to.clone(),
         references: item.threading.references.clone(),
-    }
-}
-
-pub(super) fn ews_address(recipient: &crate::ews::EwsRecipient) -> Address {
-    Address {
-        name: recipient.name.clone(),
-        address: recipient.email.clone(),
     }
 }
 
@@ -251,7 +245,7 @@ pub(super) fn message_from_value(
         body_text = value
             .get("bodyPreview")
             .and_then(Value::as_str)
-            .map(|preview| preview.chars().take(limit).collect());
+            .map(|preview| preview[..preview.floor_char_boundary(limit)].to_string());
         body_html = None;
     }
     let attachments = if includes_attachment_metadata(projection) {
@@ -270,18 +264,16 @@ pub(super) fn message_from_value(
     } else {
         Vec::new()
     };
+    let mut incomplete = false;
+    let from = value.get("from").map(stated_address).unwrap_or_default();
     Ok(Message {
         id,
         thread_id: conversation_id_from_value(value, owner),
-        from: value
-            .get("from")
-            .and_then(address_from_recipient)
-            .into_iter()
-            .collect(),
-        to: addresses_from_array(value.get("toRecipients")),
-        cc: addresses_from_array(value.get("ccRecipients")),
-        bcc: addresses_from_array(value.get("bccRecipients")),
-        reply_to: addresses_from_array(value.get("replyTo")),
+        from: sender(from, &mut incomplete).into_iter().collect(),
+        to: addresses_from_array(value.get("toRecipients"), &mut incomplete),
+        cc: addresses_from_array(value.get("ccRecipients"), &mut incomplete),
+        bcc: addresses_from_array(value.get("bccRecipients"), &mut incomplete),
+        reply_to: addresses_from_array(value.get("replyTo"), &mut incomplete),
         subject: value
             .get("subject")
             .and_then(Value::as_str)
@@ -305,7 +297,7 @@ pub(super) fn message_from_value(
         body_html,
         attachments,
         draft_parts: Vec::new(),
-        incomplete: false,
+        incomplete,
         size_bytes: value.get("size").and_then(Value::as_u64),
         in_reply_to: internet_header(value, "In-Reply-To"),
         references: internet_header(value, "References")
@@ -398,22 +390,60 @@ pub(super) fn body_parts_from_graph_body(body: &Value) -> (Option<String>, Optio
     }
 }
 
-pub(super) fn address_from_recipient(value: &Value) -> Option<Address> {
-    let email = value.get("emailAddress")?;
-    let address = email.get("address")?.as_str()?.to_string();
-    let name = email
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
-    Some(Address { name, address })
+/// The addresses of a Graph recipient list, see [`listed`].
+fn addresses_from_array(value: Option<&Value>, incomplete: &mut bool) -> Vec<Address> {
+    let entries = value.and_then(Value::as_array);
+    listed(
+        entries.into_iter().flatten().map(stated_address),
+        incomplete,
+    )
 }
 
-pub(super) fn addresses_from_array(value: Option<&Value>) -> Vec<Address> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(address_from_recipient).collect())
-        .unwrap_or_default()
+/// The address and the name that a Graph recipient states.
+fn stated_address(recipient: &Value) -> (Option<&str>, Option<&str>) {
+    let field = |name| recipient.get("emailAddress")?.get(name)?.as_str();
+    (field("address"), field("name"))
+}
+
+fn ews_stated_address(recipient: &crate::ews::EwsRecipient) -> (Option<&str>, Option<&str>) {
+    (recipient.email.as_deref(), recipient.name.as_deref())
+}
+
+/// The addresses of a list of recipients. Exchange can name one without an
+/// address, such as an unresolved one in a draft. It is left out, since nobody
+/// can be written to that way, and marks the message incomplete as on the other
+/// providers: the user has to see that the list is not whole before replying to
+/// all. An entry with nothing in it still stands for somebody.
+fn listed<'a>(
+    entries: impl Iterator<Item = (Option<&'a str>, Option<&'a str>)>,
+    incomplete: &mut bool,
+) -> Vec<Address> {
+    entries
+        .filter_map(|(address, name)| {
+            let address = usable_address(address, name);
+            *incomplete |= address.is_none();
+            address
+        })
+        .collect()
+}
+
+/// The sender. One with neither an address nor a name is nobody, as in a draft,
+/// and no loss.
+fn sender((address, name): (Option<&str>, Option<&str>), incomplete: &mut bool) -> Option<Address> {
+    let sender = usable_address(address, name);
+    *incomplete |= sender.is_none() && name.is_some_and(|name| !name.trim().is_empty());
+    sender
+}
+
+fn usable_address(address: Option<&str>, name: Option<&str>) -> Option<Address> {
+    Some(Address {
+        name: name
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_string),
+        address: address
+            .filter(|address| !address.trim().is_empty())?
+            .to_string(),
+    })
 }
 
 pub(super) fn graph_message_date(value: &Value) -> Option<SystemTime> {

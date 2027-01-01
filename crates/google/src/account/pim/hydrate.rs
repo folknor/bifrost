@@ -94,7 +94,7 @@ async fn message_from_gmail(
     let body = match projection {
         HydrationProjection::Headers => DecodedBody::default(),
         HydrationProjection::Preview(limit) => DecodedBody {
-            text: Some(message.snippet.chars().take(limit).collect()),
+            text: Some(message.snippet[..message.snippet.floor_char_boundary(limit)].to_string()),
             ..Default::default()
         },
         _ => {
@@ -816,6 +816,19 @@ mod tests {
                     MembershipScope::Label(LabelId("Label_aB".into())),
                 ]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_limit_counts_bytes() {
+        let message = gmail_message(serde_json::json!({
+            "id": "m1", "threadId": "t1", "snippet": "St\u{e6}rt"
+        }));
+        for (limit, text) in [(0, ""), (3, "St"), (4, "St\u{e6}"), (99, "St\u{e6}rt")] {
+            let mail = hydrate(&message, HydrationProjection::Preview(limit))
+                .await
+                .unwrap();
+            assert_eq!(mail.body_text.as_deref(), Some(text));
         }
     }
 

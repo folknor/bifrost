@@ -444,6 +444,15 @@ standalone CalDAV and CardDAV crates answer `get_stream` with
 typed surfaces. An `ObjectId` has no type marker, so the lane could not route
 by kind anyway. Foreign event and contact scopes are refused before fetching.
 
+### Recipients without an address
+
+Exchange can name a sender or a recipient without an address, such as an
+unresolved one in a draft. Typed hydration leaves the entry out and sets
+`Message::incomplete` in every projection, over Graph REST and EWS alike. The
+user has to see that somebody is missing before replying to all. An entry in a
+recipient list counts even if it has no name. A `from` with neither a name nor an
+address names nobody, so it is no loss. Nothing else sets `incomplete` on Graph.
+
 ### Batch answer correlation
 
 `resolve_answers`, `reconcile_hydration_responses` and

@@ -311,6 +311,12 @@ pub fn canonical_flags_hash(flags: impl IntoIterator<Item = impl Into<crate::Fla
 /// inventory has its own streaming primitive on the trait.
 /// Unlike `crate::HydrationProjection`, this selects flags, inventory
 /// metadata or MIME bytes, not fields of a parsed `crate::Message`.
+///
+/// The variants from `Headers` on ask for MIME bytes, which come undecoded as
+/// [`HydratedObjectKind::RawMime`]. A provider can return more of the message
+/// than asked for. Graph has no MIME here and answers with `Metadata`, or with
+/// `FlagsOnly` if the answer has no usable metadata. JMAP, CalDAV and CardDAV
+/// refuse these variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Projection {
@@ -321,15 +327,21 @@ pub enum Projection {
     /// `Metadata`-shaped projection an inventory consumer would
     /// otherwise re-derive.
     Metadata,
-    /// `Metadata` + Subject, From, To, Cc, Date for list-view UI.
+    /// The header of the message, as raw MIME.
     Headers,
-    /// `Headers` + N bytes of decoded text/plain for preview.
+    /// The start of the raw message: N bytes, or more if the provider returns
+    /// more, or all of a shorter message. It can end anywhere, and a long header
+    /// can take all of it.
+    ///
+    /// This is no text to show. For that, use `Account::message_hydrate` with
+    /// `HydrationProjection::Preview`.
     Preview(usize),
-    /// `Headers` + the full text/plain part only.
+    /// What is needed to read the text. Today this is the whole raw message.
     TextOnly,
-    /// All parts decoded, no attachment bytes.
+    /// The whole raw message.
     Full,
-    /// `Full` + inline attachment bytes.
+    /// `Full`, and the attachments as `HydratedObject::blobs` where the provider
+    /// can open them one by one.
     FullWithBlobs,
 }
 
@@ -369,7 +381,9 @@ pub enum HydratedObjectKind {
     /// `Projection::Headers`, `Preview`, `TextOnly`, `Full`,
     /// `FullWithBlobs`. The raw RFC 822 / MIME bytes the protocol
     /// returned for the requested projection; consumers parse with
-    /// their own MIME library. `Bytes` not `Vec<u8>` so a 5MB
+    /// their own MIME library. For `TextOnly`, `Full` and
+    /// `FullWithBlobs` this is the whole message. For `Headers` and
+    /// `Preview` it can be less, and the bytes do not tell. `Bytes` not `Vec<u8>` so a 5MB
     /// `HydratedObject::clone()` is a cheap refcount bump, not a
     /// copy.
     RawMime(Bytes),

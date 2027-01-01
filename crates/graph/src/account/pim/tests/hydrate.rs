@@ -95,7 +95,7 @@ fn ews_item() -> crate::ews::EwsItem {
         threading: Default::default(),
         item_class: "IPM.Note".to_string(),
         to_recipients: vec![crate::ews::EwsRecipient {
-            email: "reader@contoso.com".to_string(),
+            email: Some("reader@contoso.com".to_string()),
             name: Some("Reader".to_string()),
         }],
         cc_recipients: Vec::new(),
@@ -468,7 +468,7 @@ fn graph_full_hydration_reports_attachment_metadata_with_blob_source() {
 fn a_body_preview_never_passes_for_the_text_of_an_html_body() {
     let value = json!({
         "id": "message-1",
-        "bodyPreview": "Start",
+        "bodyPreview": "St\u{e6}rt",
         "body": {"contentType": "html", "content": "<p>Start and end</p>"}
     });
     let full = message_from_value(&value, HydrationProjection::Full, None).unwrap();
@@ -480,8 +480,91 @@ fn a_body_preview_never_passes_for_the_text_of_an_html_body() {
         )])
     );
     let preview = message_from_value(&value, HydrationProjection::Preview(3), None).unwrap();
-    assert_eq!(preview.body_text.as_deref(), Some("Sta"));
+    assert_eq!(
+        preview.body_text.as_deref(),
+        Some("St"),
+        "the limit counts bytes"
+    );
     assert_eq!(preview.body_html, None);
+
+    let mut item = ews_item();
+    item.body_preview = Some("St\u{e6}rt".to_string());
+    let folder = FolderId("public".into());
+    let id = ObjectId("a".into());
+    let preview = message_from_ews_item(id, &item, &folder, HydrationProjection::Preview(3));
+    assert_eq!(preview.body_text.as_deref(), Some("St"));
+}
+
+/// The user has to learn that somebody is missing before replying to all.
+#[test]
+fn a_recipient_without_an_address_marks_the_message_incomplete() {
+    let kept = json!({"emailAddress": {"name": " ", "address": "kept@contoso.com"}});
+    let lost = [
+        json!({"emailAddress": {"name": "Unresolved"}}),
+        json!({"emailAddress": {"name": "Unresolved", "address": " "}}),
+        json!({"emailAddress": {"address": null}}),
+        json!({}),
+    ];
+    for field in ["toRecipients", "ccRecipients", "bccRecipients", "replyTo"] {
+        for entry in &lost {
+            let value = json!({"id": "message", field: [entry, &kept]});
+            let message = message_from_value(&value, HydrationProjection::Headers, None).unwrap();
+            assert!(message.incomplete, "{field}: {entry}");
+            let read = [message.to, message.cc, message.bcc, message.reply_to].concat();
+            assert_eq!(read.len(), 1, "{field}: {entry}");
+            assert_eq!(read[0].address, "kept@contoso.com");
+            assert_eq!(read[0].name, None);
+        }
+    }
+    for (from, incomplete) in [
+        (lost[0].clone(), true),
+        (json!({"emailAddress": {"name": "", "address": ""}}), false),
+        (json!(null), false),
+        (kept, false),
+    ] {
+        let value = json!({"id": "message", "from": from, "toRecipients": []});
+        let message = message_from_value(&value, HydrationProjection::Headers, None).unwrap();
+        assert_eq!(message.incomplete, incomplete, "{value}");
+    }
+}
+
+#[test]
+fn a_public_item_says_when_a_recipient_has_no_address() {
+    let mailbox = |inside: &str| format!("<t:Mailbox>{inside}</t:Mailbox>");
+    let kept = mailbox("<t:EmailAddress>kept@contoso.com</t:EmailAddress>");
+    let named = mailbox("<t:Name>Unresolved</t:Name>");
+    let read = |fields: &str| {
+        let item = crate::ews::parse_get_item_response(&format!(
+            r#"<m:Items><t:Message><t:ItemId Id="a"/>{fields}</t:Message></m:Items>"#
+        ))
+        .expect("GetItem parses");
+        let folder = FolderId("public".into());
+        message_from_ews_item(
+            ObjectId("a".into()),
+            &item,
+            &folder,
+            HydrationProjection::Headers,
+        )
+    };
+    for field in ["ToRecipients", "CcRecipients"] {
+        for lost in [named.as_str(), "<t:Mailbox/>"] {
+            let message = read(&format!("<t:{field}>{lost}{kept}</t:{field}>"));
+            assert!(message.incomplete, "{field}: {lost}");
+            assert_eq!([message.to, message.cc].concat().len(), 1);
+        }
+    }
+    for (from, senders, incomplete) in [
+        (named.as_str(), 0, true),
+        ("<t:Mailbox/>", 0, false),
+        (&kept, 1, false),
+    ] {
+        let message = read(&format!("<t:From>{from}</t:From>"));
+        assert_eq!(
+            (message.from.len(), message.incomplete),
+            (senders, incomplete),
+            "{from}"
+        );
+    }
 }
 
 #[test]

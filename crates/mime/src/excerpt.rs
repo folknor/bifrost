@@ -1,15 +1,50 @@
-//! The text of an HTML document, for an excerpt in a list of messages.
+//! The start of a message as text, for a list of messages.
 //!
-//! This is no rendering. It gives the words in reading order, without markup,
-//! styles and scripts. Hidden text stays: senders put a summary there for this
+//! Reading the HTML is no rendering. It gives the words in reading order,
+//! without markup, styles and scripts. Hidden text stays: senders put a summary there for this
 //! very purpose. The names of images are left out, since most mail with images
 //! starts with a logo or a spacer.
 
 use html5gum::emitters::default::DefaultEmitter;
 use html5gum::{Token, Tokenizer};
 
+use bifrost_types::BodyPart;
+
+use super::body::needs_line_break;
+
+/// The start of `parts` as text, one below the other, at most `limit` bytes and
+/// never half a character. Takes no more of `parts` than it needs.
+///
+/// This is for a list of messages. See [`crate::select_excerpt`] for a message
+/// that this crate has parsed.
+pub fn excerpt(parts: impl IntoIterator<Item = BodyPart>, limit: usize) -> String {
+    let mut excerpt = String::new();
+    for part in parts {
+        let text = match part {
+            BodyPart::Plain(text) => text,
+            BodyPart::Html(html) => html_text(&html, limit),
+            _ => continue,
+        };
+        // Once something does not fit, nothing behind it may follow: that would
+        // read as if nothing were between them.
+        let line_break = usize::from(needs_line_break(&excerpt));
+        let Some(room) = limit.checked_sub(excerpt.len() + line_break) else {
+            break;
+        };
+        let kept = &text[..text.floor_char_boundary(room)];
+        if !kept.is_empty() {
+            excerpt.push_str(&"\n"[..line_break]);
+            excerpt.push_str(kept);
+        }
+        if kept.len() < text.len() {
+            break;
+        }
+    }
+    excerpt
+}
+
 /// The text of `document`, which can end soon after `enough` bytes.
-pub(crate) fn html_text(document: &str, enough: usize) -> String {
+fn html_text(document: &str, enough: usize) -> String {
     let mut emitter = DefaultEmitter::default();
     // Without this the content of a style or script reads as tags.
     emitter.naively_switch_states(true);

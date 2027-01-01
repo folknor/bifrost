@@ -42,7 +42,8 @@ pub enum Importance {
 pub enum HydrationProjection {
     /// Headers + memberships only. Cheapest projection.
     Headers,
-    /// Headers + N bytes of preview text, in [`Message::body_text`]. No HTML.
+    /// Headers + the start of the text, in [`Message::body_text`]. No HTML. The
+    /// limit is in bytes of UTF-8, and the text never ends inside a character.
     Preview(usize),
     /// All parts decoded, no attachment bytes.
     Full,

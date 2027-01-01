@@ -42,6 +42,7 @@ pub use edit::{
     patched_header_names, replace_body, replace_files, sole_mailbox, splice_headers,
     stored_sections,
 };
+pub use excerpt::excerpt;
 pub use header::{HeaderMap, HeaderSplit, first_message_id, split_header_block};
 pub use limits::{Defect, MimeLimits};
 pub use params::{

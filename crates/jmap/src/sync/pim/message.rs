@@ -12,7 +12,7 @@ use bifrost_types::{
     Importance, MailboxId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration,
     ThreadId, attachment_file_name,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub(crate) fn thread_hydrate(
@@ -207,23 +207,7 @@ pub(crate) fn message_hydrate(
             ));
         };
         let wire_id = EmailId::new(mail.wire(&message.0).to_owned());
-        let mut get = EmailGet::new()
-            .ids([wire_id.clone()])
-            .properties(message_properties(projection));
-        if matches!(
-            projection,
-            HydrationProjection::Preview(_)
-                | HydrationProjection::Full
-                | HydrationProjection::FullWithBlobs
-        ) {
-            get = get
-                .fetch_text_body_values(true)
-                .fetch_html_body_values(true)
-                .body_properties(body_properties());
-        }
-        if let HydrationProjection::Preview(max) = projection {
-            get = get.max_body_value_bytes(max);
-        }
+        let get = message_request(wire_id.clone(), projection);
         let response = mail
             .call(get)
             .await
@@ -259,6 +243,30 @@ pub(crate) fn message_hydrate(
         Ok(hydrated)
     })
 }
+
+fn message_request(id: EmailId, projection: HydrationProjection) -> EmailGet {
+    let get = EmailGet::new()
+        .ids([id])
+        .properties(message_properties(projection));
+    let with_values = |get: EmailGet| {
+        get.fetch_text_body_values(true)
+            .fetch_html_body_values(true)
+            .body_properties(body_properties())
+    };
+    match projection {
+        // On the wire, a limit of zero means none.
+        HydrationProjection::Preview(0) => get.body_properties(body_properties()),
+        HydrationProjection::Preview(limit) => {
+            with_values(get).max_body_value_bytes(limit.max(PREVIEW_VALUE_BYTES))
+        }
+        HydrationProjection::Full | HydrationProjection::FullWithBlobs => with_values(get),
+        _ => get,
+    }
+}
+
+/// What a preview asks for of each body value at least. An HTML mail can start
+/// with a long style sheet.
+const PREVIEW_VALUE_BYTES: usize = 64 * 1024;
 
 fn message_properties(projection: HydrationProjection) -> Vec<EmailProperty> {
     let mut properties = vec![
@@ -395,14 +403,9 @@ fn email_to_message(email: Email, projection: HydrationProjection) -> Message {
         .collect::<bifrost_types::FlagSet>();
     let mut incomplete = false;
     let (body_text, body_html) = match projection {
-        HydrationProjection::Preview(limit) => {
-            // `Message::incomplete` says nothing about an excerpt.
-            let text = plain_body(&email, limit, &mut false)
-                .or_else(|| Some(prefix(email.preview()?, limit).to_string()));
-            (text, None)
-        }
+        HydrationProjection::Preview(limit) => (preview(&email, limit), None),
         HydrationProjection::Full | HydrationProjection::FullWithBlobs => (
-            plain_body(&email, usize::MAX, &mut incomplete),
+            plain_body(&email, &mut incomplete),
             rich_body(&email, &mut incomplete),
         ),
         _ => (None, None),
@@ -522,7 +525,7 @@ fn body_value<'a>(email: &'a Email, part: &EmailBodyPart, incomplete: &mut bool)
 /// `Message::body_text`: all of the message, or `None` if some of it is HTML
 /// only. The part types decide before any value is read, so that a missing
 /// value cannot pass a part of the message off as all of it.
-fn plain_body(email: &Email, limit: usize, incomplete: &mut bool) -> Option<String> {
+fn plain_body(email: &Email, incomplete: &mut bool) -> Option<String> {
     let mut parts = Vec::new();
     for part in email.text_body().unwrap_or_default() {
         match is_html(part) {
@@ -541,22 +544,121 @@ fn plain_body(email: &Email, limit: usize, incomplete: &mut bool) -> Option<Stri
         }
         whole.push_str(body_value(email, part, incomplete));
     }
-    // The server limits each value, not their sum.
-    let kept = prefix(&whole, limit).len();
-    if kept < whole.len() {
-        whole.truncate(kept);
-        *incomplete = true;
-    }
     Some(whole)
 }
 
-/// The start of `text`, at most `limit` bytes and never half a character.
-fn prefix(text: &str, limit: usize) -> &str {
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+/// The start of the message, at most `limit` bytes, for a list of messages.
+/// `None` if the server names no text and has no preview of its own.
+///
+/// An Outlook user expects every mail in the list to show how it begins. Much
+/// advertising has a blank plain version, and then it is the text of the HTML.
+/// A server can build its `preview` from that same blank version, so that is the
+/// last resort.
+fn preview(email: &Email, limit: usize) -> Option<String> {
+    let mut parts = Vec::new();
+    for (text, html) in body_runs(email) {
+        let (plain, mut whole) = readable_start(email, &text);
+        if has_text(&plain) {
+            parts.extend(plain);
+        } else {
+            let (rich, rich_whole) = readable_start(email, &html);
+            let found = has_text(&rich);
+            // Blank for lack of a value is not the same as blank.
+            whole = rich_whole && (whole || found);
+            if found {
+                parts.extend(rich);
+            }
+        }
+        // What follows would read as if nothing were between them.
+        if !whole {
+            break;
+        }
     }
-    &text[..end]
+    let start = bifrost_mime::excerpt(parts, limit);
+    if !start.trim().is_empty() {
+        return Some(start);
+    }
+    email
+        .preview()
+        .map(|preview| preview[..preview.floor_char_boundary(limit)].to_string())
+        .or_else(|| {
+            let lists = [email.text_body(), email.html_body()];
+            let mut parts = lists.into_iter().flatten().flatten();
+            parts.any(|part| is_html(part).is_some()).then_some(start)
+        })
+}
+
+type Parts<'a> = Vec<&'a EmailBodyPart>;
+
+/// The two body lists side by side, in runs that say the same. A part with one
+/// form is in both lists (RFC 8621 section 4.1.4), so it is a run of its own and
+/// separates the ones around it. So does an image that is in both. Two alternatives with nothing between them are
+/// one run, as the lists do not tell where the first ends.
+fn body_runs(email: &Email) -> impl Iterator<Item = (Parts<'_>, Parts<'_>)> {
+    let text: Parts<'_> = email.text_body().unwrap_or_default().iter().collect();
+    let html: Parts<'_> = email.html_body().unwrap_or_default().iter().collect();
+    let mut shared = shared_ids(&text, &html);
+    // With the order in doubt, a part could show twice.
+    if shared != shared_ids(&html, &text) {
+        shared.clear();
+    }
+    split_at(text, &shared)
+        .into_iter()
+        .zip(split_at(html, &shared))
+}
+
+fn shared_ids<'a>(these: &[&'a EmailBodyPart], those: &[&EmailBodyPart]) -> Vec<&'a str> {
+    let those: HashSet<_> = those.iter().filter_map(|part| part.part_id()).collect();
+    these
+        .iter()
+        .filter_map(|part| part.part_id())
+        .filter(|id| those.contains(id))
+        .collect()
+}
+
+fn split_at<'a>(parts: Parts<'a>, separators: &[&str]) -> Vec<Parts<'a>> {
+    let separators: HashSet<_> = separators.iter().copied().collect();
+    let mut runs = vec![Vec::new()];
+    for part in parts {
+        if part.part_id().is_some_and(|id| separators.contains(id)) {
+            runs.extend([vec![part], Vec::new()]);
+        } else if let Some(run) = runs.last_mut() {
+            run.push(part);
+        }
+    }
+    runs
+}
+
+/// The texts of `parts` up to the first that is cut or missing, and whether that
+/// is all of them. Blank ones are left out, so that they take no room.
+fn readable_start(email: &Email, parts: &[&EmailBodyPart]) -> (Vec<BodyPart>, bool) {
+    let mut start = Vec::new();
+    for part in parts {
+        let Some(html) = is_html(part) else {
+            continue;
+        };
+        let Some(value) = part.part_id().and_then(|id| email.body_value(id)) else {
+            return (start, false);
+        };
+        let text = value.value().to_string();
+        if !text.trim().is_empty() {
+            start.push(if html {
+                BodyPart::Html(text)
+            } else {
+                BodyPart::Plain(text)
+            });
+        }
+        if value.is_truncated() {
+            return (start, false);
+        }
+    }
+    (start, true)
+}
+
+fn has_text(parts: &[BodyPart]) -> bool {
+    !bifrost_mime::excerpt(parts.iter().cloned(), usize::MAX)
+        .trim()
+        .is_empty()
 }
 
 /// `Message::body_html`: all of the message, if any of it is HTML.
@@ -691,7 +793,6 @@ mod body_tests {
         assert_eq!(message.body_html, None);
 
         let html = json!([part("1", "text/plain"), part("3", "text/html")]);
-        let only_html = html.clone();
         for present in [values(), json!({"1": {"value": "a < b"}})] {
             let complete = present.get("3").is_some();
             let message = read(
@@ -708,18 +809,135 @@ mod body_tests {
             html.clone(),
             html,
             values(),
-            HydrationProjection::Preview(9),
+            HydrationProjection::Preview(10),
         );
-        assert_eq!(preview.body_text.as_deref(), Some("sta\u{e6}rt"));
+        assert_eq!(preview.body_text.as_deref(), Some("a < b\nhtml"));
         assert_eq!(preview.body_html, None);
-        // The limit falls inside a character of two bytes.
-        let cut = read(
-            only_html.clone(),
-            only_html,
-            values(),
-            HydrationProjection::Preview(4),
+    }
+
+    fn excerpt(text: &Value, html: &Value, values: Value, limit: usize) -> Option<String> {
+        let projection = HydrationProjection::Preview(limit);
+        read(text.clone(), html.clone(), values, projection).body_text
+    }
+
+    #[test]
+    fn a_preview_asks_for_enough_to_get_past_a_style_sheet() {
+        for (projection, fetched, limit) in [
+            (HydrationProjection::Headers, None, None),
+            (HydrationProjection::Preview(0), None, None),
+            (HydrationProjection::Preview(9), Some(true), Some(65_536)),
+            (
+                HydrationProjection::Preview(99_999),
+                Some(true),
+                Some(99_999),
+            ),
+            (HydrationProjection::Full, Some(true), None),
+        ] {
+            let request = message_request(EmailId::new("m1".to_string()), projection);
+            let wire = serde_json::to_value(&request).unwrap();
+            for field in ["fetchTextBodyValues", "fetchHTMLBodyValues"] {
+                assert_eq!(wire[field].as_bool(), fetched, "{field}: {projection:?}");
+            }
+            assert_eq!(wire["maxBodyValueBytes"].as_u64(), limit, "{projection:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_plain_version_gives_way_to_the_html() {
+        let notice = part("1", "text/plain");
+        let (plain, rich) = (part("2", "text/plain"), part("3", "text/html"));
+        let image = part("5", "image/png");
+        let footer = part("4", "text/plain");
+        let text = json!([notice, plain, image, footer]);
+        let html = json!([notice, rich, image, footer]);
+        let mail = |plain: Value, rich: Value| json!({"1": {"value": "notice"}, "2": plain, "3": rich, "4": {"value": "footer"}});
+        let good = json!({"value": "<p>rich"});
+        let blank = json!({"value": " \r\n"});
+        let cut = |value: &str| json!({"value": value, "isTruncated": true});
+        for (plain, rich, shown) in [
+            (json!({"value": "plain"}), &good, "notice\nplain\nfooter"),
+            (blank.clone(), &good, "notice\nrich\nfooter"),
+            (json!(null), &good, "notice\nrich\nfooter"),
+            (blank.clone(), &blank, "notice\nfooter"),
+            // Nothing follows a gap.
+            (cut("plain"), &good, "notice\nplain"),
+            (blank.clone(), &cut("<p>rich"), "notice\nrich"),
+            (blank.clone(), &cut("<style>p {"), "notice"),
+            (cut(" "), &blank, "notice"),
+        ] {
+            let mut values = mail(plain, rich.clone());
+            if values["2"].is_null() {
+                values.as_object_mut().unwrap().remove("2");
+            }
+            let shown_now = excerpt(&text, &html, values.clone(), 99);
+            assert_eq!(shown_now.as_deref(), Some(shown), "{values}");
+        }
+    }
+
+    /// Nothing tells where the first alternative ends, so good plain text wins.
+    #[test]
+    fn two_alternatives_side_by_side_are_one_run() {
+        let text = json!([part("1", "text/plain"), part("2", "text/plain")]);
+        let html = json!([part("3", "text/html"), part("4", "text/html")]);
+        let values = json!({
+            "1": {"value": "good"}, "2": {"value": ""},
+            "3": {"value": "<style>p {", "isTruncated": true}, "4": {"value": "late"}
+        });
+        assert_eq!(excerpt(&text, &html, values, 99).as_deref(), Some("good"));
+    }
+
+    #[test]
+    fn a_part_shows_once_when_the_lists_disagree_on_the_order() {
+        let (one, two) = (part("1", "text/plain"), part("2", "text/plain"));
+        let blank = part("4", "text/plain");
+        let text = json!([one, blank, two]);
+        let html = json!([two, part("3", "text/html"), one]);
+        let mut values = values();
+        values["4"] = json!({"value": ""});
+        let shown = excerpt(&text, &html, values, 99);
+        assert_eq!(shown.as_deref(), Some("a < b\nplain"));
+    }
+
+    #[test]
+    fn an_image_in_both_lists_separates_what_is_around_it() {
+        let image = part("5", "image/png");
+        let text = json!([part("1", "text/plain"), image, part("2", "text/plain")]);
+        let html = json!([part("3", "text/html"), image, part("4", "text/html")]);
+        let values = json!({
+            "1": {"value": "good"}, "2": {"value": ""},
+            "3": {"value": "no"}, "4": {"value": "<p>rich"}
+        });
+        let shown = excerpt(&text, &html, values, 99);
+        assert_eq!(shown.as_deref(), Some("good\nrich"));
+    }
+
+    /// The preview of the server is the last resort, also within the limit.
+    #[test]
+    fn the_preview_of_the_server_stands_in_for_a_blank_excerpt() {
+        let (text, html) = (
+            json!([part("2", "text/plain")]),
+            json!([part("3", "text/html")]),
         );
-        assert_eq!(cut.body_text.as_deref(), Some("sta"));
+        let blank = json!({"2": {"value": ""}, "3": {"value": "<img src=x>"}});
+        for values in [blank, json!({})] {
+            let shown = excerpt(&text, &html, values.clone(), 99);
+            assert_eq!(shown.as_deref(), Some("sta\u{e6}rt"));
+            // The limit falls inside a character of two bytes.
+            assert_eq!(excerpt(&text, &html, values, 4).as_deref(), Some("sta"));
+        }
+        // Blank parts take no room from what follows.
+        let (first, text) = (part("2", "text/plain"), part("1", "text/plain"));
+        let body = json!([first, text]);
+        let padded = json!({"1": {"value": "a < b"}, "2": {"value": " \r\n"}});
+        for html in [&body, &html] {
+            let shown = excerpt(&body, html, padded.clone(), 5);
+            assert_eq!(shown.as_deref(), Some("a < b"));
+        }
+        let none = json!([]);
+        let shown = excerpt(&none, &none, json!({}), 99);
+        assert_eq!(shown.as_deref(), Some("sta\u{e6}rt"));
+        let text = json!([text]);
+        assert_eq!(excerpt(&text, &html, json!({}), 0).as_deref(), Some(""));
     }
 
     /// An empty part is a complete and empty body, unlike a missing one.

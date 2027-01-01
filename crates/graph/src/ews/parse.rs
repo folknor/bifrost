@@ -296,7 +296,9 @@ impl FlagEvidence {
 
 #[derive(Debug, Clone)]
 pub(crate) struct EwsRecipient {
-    pub(crate) email: String,
+    /// `None` for somebody Exchange names without an address, such as an
+    /// unresolved recipient. The typed projection reports the loss.
+    pub(crate) email: Option<String>,
     pub(crate) name: Option<String>,
 }
 
@@ -1167,6 +1169,17 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         "GetItem item carried more than one ParentFolderId",
                     ));
                 }
+                if local == "Mailbox" && !in_mailbox && (in_to || in_cc) {
+                    let nobody = EwsRecipient {
+                        email: None,
+                        name: None,
+                    };
+                    if in_to {
+                        to_recipients.push(nobody);
+                    } else {
+                        cc_recipients.push(nobody);
+                    }
+                }
                 if in_item && !in_attachments {
                     flags.empty(local, depth, item_depth);
                     if local == "ExtendedFieldURI" {
@@ -1214,19 +1227,18 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                     }
                     if local == "Mailbox" {
                         in_mailbox = false;
-                        if !recip_email.is_empty() {
-                            let recipient = EwsRecipient {
-                                email: recip_email.clone(),
-                                name: recip_name.clone(),
-                            };
-                            if in_from {
-                                sender_email = Some(recip_email.clone());
-                                sender_name = recip_name.clone();
-                            } else if in_to {
-                                to_recipients.push(recipient);
-                            } else if in_cc {
-                                cc_recipients.push(recipient);
-                            }
+                        let recipient = EwsRecipient {
+                            email: Some(std::mem::take(&mut recip_email))
+                                .filter(|email| !email.is_empty()),
+                            name: recip_name.take(),
+                        };
+                        if in_from {
+                            sender_email = recipient.email;
+                            sender_name = recipient.name;
+                        } else if in_to {
+                            to_recipients.push(recipient);
+                        } else if in_cc {
+                            cc_recipients.push(recipient);
                         }
                     }
                 } else if in_item && !in_attachments {
@@ -2240,9 +2252,15 @@ mod tests {
         assert_eq!(item.is_read, Observed::Value(true));
         assert_eq!(item.sender_email.as_deref(), Some("hr@contoso.com"));
         assert_eq!(item.to_recipients.len(), 1);
-        assert_eq!(item.to_recipients[0].email, "staff@contoso.com");
+        assert_eq!(
+            item.to_recipients[0].email.as_deref(),
+            Some("staff@contoso.com")
+        );
         assert_eq!(item.cc_recipients.len(), 1);
-        assert_eq!(item.cc_recipients[0].email, "legal@contoso.com");
+        assert_eq!(
+            item.cc_recipients[0].email.as_deref(),
+            Some("legal@contoso.com")
+        );
 
         // Two id-bearing descriptors; the id-less one is dropped.
         assert_eq!(item.attachments.len(), 2);
@@ -2374,11 +2392,20 @@ mod tests {
         assert!(item.body_html.is_some());
         assert!(item.body_html.as_deref().unwrap_or("").contains("<html>"));
         assert_eq!(item.to_recipients.len(), 2);
-        assert_eq!(item.to_recipients[0].email, "bob@contoso.com");
+        assert_eq!(
+            item.to_recipients[0].email.as_deref(),
+            Some("bob@contoso.com")
+        );
         assert_eq!(item.to_recipients[0].name.as_deref(), Some("Bob Jones"));
-        assert_eq!(item.to_recipients[1].email, "carol@contoso.com");
+        assert_eq!(
+            item.to_recipients[1].email.as_deref(),
+            Some("carol@contoso.com")
+        );
         assert_eq!(item.cc_recipients.len(), 1);
-        assert_eq!(item.cc_recipients[0].email, "dave@contoso.com");
+        assert_eq!(
+            item.cc_recipients[0].email.as_deref(),
+            Some("dave@contoso.com")
+        );
     }
 
     fn get_item_xml(item_children: &str) -> String {

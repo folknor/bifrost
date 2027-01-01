@@ -238,8 +238,24 @@ section 4.1.4 puts a part with one form in both lists, so an HTML part in
 badly decoded value marks the message incomplete when it belongs to a field the
 message fills. A value that only an empty field would use is not checked, since
 the user misses nothing. The preview projection
-[never marks the message](../types/mail.md#hydration-and-blobs). `Email.preview`
-stands in for the text there alone, within the caller's limit.
+[never marks the message](../types/mail.md#hydration-and-blobs).
+
+The preview projection shows the start of the text, as
+[IMAP does](../mime.md#excerpts): an Outlook user expects every mail in the list
+to show how it begins. The two lists do not name the sections, but a part in both
+of them, such as a notice or an image, separates what is around it. Between two
+such parts:
+
+1. The plain parts count if one of them has text before the first value that is
+   cut or missing. Otherwise the HTML parts do. Two alternatives side by side
+   can't be told apart and count as one.
+2. If a value is cut or missing in the version that counts, nothing follows it.
+   A reader would not notice the gap.
+
+If all of that is blank, `Email.preview` stands in. It comes last because a server
+can build it from the same blank plain version. Each body value is requested up
+to 64 KiB at least, since an HTML mail can start with a long style sheet. A limit
+of zero requests no values.
 
 Full projections add body-list items that are neither plain text nor HTML to
 the attachments, once per `partId`. A server leaves an inline image out of

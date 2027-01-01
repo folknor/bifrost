@@ -165,6 +165,9 @@ missing or blank, as in much advertising, it takes the text of the HTML. A part
 of the message is fine here, because nobody takes an excerpt for all of it. It is
 `None` only if the message has no section, as with `multipart/encrypted`.
 
+`excerpt` does the same for `BodyPart` values that a provider has selected itself,
+as JMAP servers do.
+
 `excerpt.rs` reads the HTML with the tokenizer that [inline parts](#inline-parts)
 use. It gives words and line breaks, and no content of styles, scripts, titles
 and templates. Hidden text stays, since senders put a summary for the list

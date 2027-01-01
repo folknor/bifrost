@@ -791,19 +791,6 @@ with no PATCH, and nothing is reported about those. The comment at `open_draft`
 says that neither door can take a queued message away, which does not answer
 either case. A check would cost up to three reads per call.
 
-## BUG-1327 - Graph drops an address entry without `address` and does not mark the message incomplete
-
-**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
-from code.
-
-`address_from_recipient` (`crates/graph/src/account/pim/hydrate.rs`) answers
-nothing for a sender, recipient or Reply-To entry with no `address` string, the
-list readers filter it out, and `Message::incomplete` is always false on Graph.
-The contract of `incomplete` counts a lost address, so a user can reply to all
-without learning that somebody is left out. `reference/types/mail.md` says Graph
-never sets the flag, which a fix has to correct. It takes an Exchange recipient
-with a name only, such as an unresolved one in a draft.
-
 ## BUG-1328 - A reply cannot tell an absent Reply-To from one that cannot be read
 
 **Reported by:** the IMAP preview and recipients work (spar finding). Read from
@@ -814,15 +801,6 @@ which field lost something. A client that falls back to From can then answer
 somebody the sender did not want to have the reply. It takes `Reply-To: payroll`
 in a mail from somebody else.
 
-## BUG-1329 - A JMAP preview is blank for a blank plain version beside good HTML
-
-**Reported by:** the IMAP preview and recipients work (lateral). Read from code.
-
-`plain_body` (`crates/jmap/src/sync/pim/message.rs`) answers with the blank
-text, so `Email.preview` never stands in on `HydrationProjection::Preview`. IMAP
-takes the text of the HTML there. Advertising mail often has an empty
-`text/plain` part, and a message list then shows nothing for it.
-
 ## BUG-1330 - The bulk IMAP `Headers` read asks for an item that IMAP4rev2 removed
 
 **Reported by:** the IMAP preview and recipients work (lateral). Read from code.
@@ -831,26 +809,6 @@ takes the text of the HTML there. Advertising mail often has an empty
 (`FetchSelection::attributes`, `crates/imap/src/account/hydration.rs`). RFC 9051
 removed that item, so a server that speaks IMAP4rev2 only can answer BAD.
 `BODY.PEEK[HEADER]` exists in both revisions. No such server has been tried.
-
-## BUG-1331 - The preview limit counts characters on some providers and bytes on others
-
-**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
-from code.
-
-`HydrationProjection::Preview` says N bytes. Gmail and Graph, REST and EWS, take
-`chars().take(limit)`, while IMAP and JMAP cut at bytes. A caller that sizes a
-buffer or a column by the limit gets up to four times as much on the first two.
-It takes text that is not ASCII.
-
-## BUG-1332 - IMAP `Projection::Preview` returns raw MIME where decoded text is promised
-
-**Reported by:** the IMAP preview and recipients work (scout and lateral). Read
-from code; the other providers' `get_stream` was not checked.
-
-`Projection::Preview` (`crates/types/src/mutation.rs`) is documented as headers
-and N bytes of decoded `text/plain`. IMAP's `get_stream` returns the undecoded
-start of the MIME message, at least 64 KiB of it whatever N is. A consumer that
-follows the doc shows headers, boundaries and transfer encoding as the preview.
 
 ## BUG-1333 - Gmail's `snippet` may reach the preview with HTML escapes
 

@@ -148,7 +148,9 @@ EffectiveRights leaves it unknown.
 the bulk result can be flags, inventory metadata or MIME bytes, while every
 typed projection returns a parsed `Message`. Combining them would admit
 flags-only and metadata requests with no parsed-message result, or require a
-second selector to recover the distinction. The object-safe stream chooses
+second selector to recover the distinction. MIME bytes come undecoded, so you
+get text to show from `HydrationProjection::Preview` and not from
+`Projection::Preview`. The docs on `Projection` state what each variant asks for. The object-safe stream chooses
 its projection at runtime, and flag and move read-back still check
 `HydratedObjectKind` before treating a result as state evidence; a
 mismatched kind leaves that state unresolved.
@@ -188,12 +190,18 @@ Windows, are for whoever writes the file. Search compares with the name in the
 message.
 
 `Message::incomplete` says that some of the message may be missing or wrong, so
-that you can warn the user before they rely on it. The pages for IMAP, Gmail and
-JMAP state what sets it, and Graph never does. `MessageAttachment::damaged` is the same for one file, so a user is
-warned about that file and not about the ones beside it. Only IMAP sets it. The
-other providers decode files themselves and report no damage.
+that you can warn the user before they rely on it. The pages for
+[IMAP](../imap/mail.md#what-a-parsed-read-returns),
+[Gmail](../google/mail.md#message-hydration),
+[JMAP](../jmap/mail.md#message-thread-and-raw-reads) and
+[Graph](../graph/sync.md#recipients-without-an-address) state what sets it.
+`MessageAttachment::damaged` is the same for one file, so a user is warned about
+that file and not about the ones beside it. Only IMAP sets it. The other
+providers decode files themselves and report no damage.
 
-On the preview projection `incomplete` says nothing about the excerpt. The caller
+The limit of the preview projection is in bytes of UTF-8 on every provider, and
+the excerpt never ends inside a character. You can size a buffer by it. On this
+projection `incomplete` says nothing about the excerpt. The caller
 asked for a part of the text, and Gmail and Exchange do not tell whether the
 excerpt is all of it.
 
