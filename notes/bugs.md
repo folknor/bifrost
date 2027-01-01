@@ -675,12 +675,19 @@ device used before the first one is back.
 
 ## BUG-1301 - Two edge cases of quoted-printable decoding
 
-**Reported by:** the soft line break work (lateral). Read from code.
+**Reported by:** the soft line break work (lateral) and the MIME damage warning
+work (spar finding). Read from code.
 
 `decode_quoted_printable` (`crates/mime/src/transfer.rs`) reads a `=` followed by
 spaces and a line break as a malformed escape, where a transport added the
 spaces to a soft break. It also keeps literal spaces at the very end of the
 body, which RFC 2045 section 6.7 rule 3 has a reader delete.
+
+The first one changes what the text says. `USD 1,200= ` followed by `.50` on the
+next line shows as two lines, so the amount reads wrong. The defect reported for
+it, `MalformedQuotedPrintable`, sets no damage warning on purpose, so the fix is
+for the decoder to read the padded break itself. It takes a relay that pads
+lines.
 
 ## BUG-1303 - A request can carry a caller's Authorization header and the account bearer
 
@@ -729,3 +736,140 @@ the validator from the body of a `$batch` write answer without comparing the
 body's `id` with the message of that leg. By-id reads and batch hydration refuse
 such a body. The next flag change of that message then sends a wrong `If-Match`
 and gets a 412. It takes a server that answers a leg with the wrong message.
+
+## BUG-1315 - A lost newest version of the text beats a good older one
+
+**Reported by:** the MIME damage warning work (lateral). Read from code.
+
+In a `multipart/alternative` with good plain text and then a `text/html` part
+whose base64 decodes to nothing (a body of `A`), `content`
+(`crates/mime/src/select.rs`) still takes the HTML, so an HTML reader shows a
+blank mail. `Message::incomplete` is set. On Gmail a version whose bytes cannot
+be had gives way to the older one. It takes a damaged newest version beside a
+good one.
+
+## BUG-1316 - A multipart boundary found only on the closing line loses the content silently
+
+**Reported by:** the MIME damage warning work (spar finding). Read from code.
+
+With `boundary=b`, parts between `--a` lines and then `--b--`, `split_multipart`
+(`crates/mime/src/parse.rs`) finds a closed multipart without parts. Nothing is
+listed and nothing is marked. Without the `--b--` line the bytes are kept as a
+file. A legal empty multipart with a notice for old readers in its preamble
+looks alike, so a fix has to settle what to do with that. It takes a sender or a
+gateway that rewrites the boundary in some places only.
+
+## BUG-1317 - An IMAP preview returns HTML cut at the byte limit and no text for HTML-only mail
+
+**Reported by:** the MIME damage warning work (scout and lateral). Read from
+code.
+
+On `HydrationProjection::Preview`, `fetch_to_message_in`
+(`crates/imap/src/account/message.rs`) returns `body_html`, cut at the byte
+limit and possibly inside a tag, and `body_text` is `None` for a mail with HTML
+only. Gmail, JMAP and Graph give an excerpt as text and no HTML, so a list that
+shows `body_text` is blank for such mail on IMAP alone. Any HTML-only mail does
+it.
+
+## BUG-1318 - IMAP drops unusable envelope addresses without marking the message incomplete
+
+**Reported by:** the MIME damage warning work (scout). Read from code; JMAP and
+Graph were not checked.
+
+`addresses` (`crates/imap/src/account/message.rs`) filters out what
+`to_message_address` refuses and leaves `Message::incomplete` alone. Gmail sets
+it for a rejected address in every projection, so that the user sees that the
+recipient list is incomplete before replying to all. It takes a mail with a
+malformed address in From, To, Cc, Bcc or Reply-To.
+
+## BUG-1319 - An empty file with contradictory transfer labels is reported as lost
+
+**Reported by:** the MIME damage warning work (lateral). Read from code.
+
+`transfer_outcome` (`crates/mime/src/parse.rs`) answers `Lost` for any part with
+no decoded bytes and conflicting or folded transfer labels, although an empty
+body is empty under every encoding. The damage warning on such a file
+(`in_doubt`, `crates/mime/src/select.rs`) is a false alarm for the same reason.
+It takes an empty attachment with contradictory labels.
+
+## BUG-1320 - Gmail `get_draft` does not check which draft was answered
+
+**Reported by:** the Gmail draft save work (scout lateral). Read from code.
+
+`get_draft` (`crates/google/src/gmail/api.rs`) returns whatever draft the answer
+holds, where `get_message` and `get_thread` refuse another id as a contract
+violation. `draft_update` writes what it read into the requested id, and
+`draft_send` builds its submission from it. It takes a server that answers with
+the wrong draft.
+
+## BUG-1321 - A Gmail draft save that landed can be reported as failed
+
+**Reported by:** the Gmail draft save work (lateral). Read from code.
+
+`update_draft` (`crates/google/src/gmail/api.rs`) decodes the answer of the PUT
+as `GmailDraft`, which needs an `id` and a `message`, and `draft_update` then
+discards it. A 200 without one of them is `Protocol(ParseFailed)`. The create
+door reads the same kind of answer as `CreateAnswer`, so that a save that worked
+is reported as saved (`reference/google/mail.md`, "Acknowledged creates without
+an id"). It takes a successful answer without the draft's message.
+
+## BUG-1322 - An attachment search by name does not find the name the user sees
+
+**Reported by:** the attachment file name work (scout and lateral). Read from
+code.
+
+Hydrated names have path separators and control characters removed
+(`attachment_file_name` in bifrost-types), but `attachments_match`
+(`crates/imap/src/account/parts.rs`, names from `filename_of`) and `part_names`
+(`crates/jmap/src/sync/pim/search_verify.rs`) compare the stated name. A file
+called `a/b.pdf` shows as `ab.pdf`, and a search for `ab.pdf` does not find it.
+`reference/types/mail.md` states that search compares with the name in the
+message, without a reason. It takes a sender who puts a separator or a control
+character in a name.
+
+## BUG-1323 - Gmail `draft_discard` reports an error for a draft that is already gone
+
+**Reported by:** the Gmail draft save work and the Graph draft discard work
+(scout laterals). Read from code.
+
+`draft_discard` (`crates/google/src/account/pim/compose.rs`) returns every error
+of the DELETE, a 404 included. `AccountOperation::skips_absent_target` and
+"Absent mutation subjects" in `reference/types/mutation.md` have the discard of
+an absent draft skipped, and the table under "Absent targets" in
+`reference/google/mail.md` has no row for it. It takes a draft deleted or sent
+elsewhere before the user discards it here.
+
+## BUG-1324 - IMAP `draft_discard` reports an error for a draft that is already gone
+
+**Reported by:** the Graph draft discard work (scout lateral). Read from code.
+
+For a vanished UID, `fetch_draft`
+(`crates/imap/src/account/compose/mod.rs`) ends in `draft_not_found`, which
+`draft_discard` returns, against the same skip rule as BUG-1323. The FLAGS read
+it makes is the read `reference/imap/mail.md` accepts as proof of absence. A fix
+must leave `draft_send` reporting the vanished draft. It takes a draft deleted
+or sent elsewhere before the user discards it here.
+
+## BUG-1325 - Graph `draft_send` and `draft_update` by a native handle do not see a queued send
+
+**Reported by:** the Graph draft discard work (spar finding). Read from code;
+needs a live probe.
+
+`open_draft` (`crates/graph/src/account/pim/drafts.rs`) checks the message state
+only for a lookup handle. A caller that still holds the handle after scheduling
+can send `/send` a second time, and whether Exchange refuses, ignores or
+duplicates that is not known here. The PATCH of an update is reported to be
+refused, but an update that only clears a threading value sends property DELETEs
+with no PATCH, and nothing is reported about those. The comment at `open_draft`
+says that neither door can take a queued message away, which does not answer
+either case. A check would cost up to three reads per call.
+
+## BUG-1326 - A Graph draft lookup that finds nothing yet reads as a broken contract
+
+**Reported by:** the Graph draft discard work (spar finding). Read from code.
+
+`find_send_draft` (`crates/graph/src/account/pim/send.rs`) answers a miss with
+`Protocol(ContractViolation)`, the same as an ambiguous or malformed answer.
+`reference/graph/mail-writes.md` says a miss can be retried with the same handle,
+and the error does not tell a caller so. It takes a send whose create lost its
+answer, and a draft not yet visible to `$filter`.

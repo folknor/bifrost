@@ -1624,9 +1624,6 @@ impl std::fmt::Debug for DavDispatch {
     }
 }
 
-/// Whether a DELETE's answer says the target is already gone, which is the end
-/// state the DELETE was asking for. 404 and 410 both say so; nothing else does.
-#[must_use]
 /// A DAV response together with what the attempts before it prove.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1733,6 +1730,9 @@ fn earlier_attempt_may_have_committed(response: &bifrost_net::Response) -> bool 
     prior.verdict() == bifrost_net::CommitEvidence::MayHaveCommitted
 }
 
+/// Whether a DELETE's answer says the target is already gone, which is the end
+/// state the DELETE was asking for. 404 and 410 both say so; nothing else does.
+#[must_use]
 pub fn delete_target_already_gone(status: StatusCode) -> bool {
     crate::multistatus::is_missing_status(status.as_u16())
 }

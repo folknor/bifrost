@@ -1603,12 +1603,6 @@ impl Client {
         }
     }
 
-    /// Re-fetch the session and republish everything derived from it.
-    ///
-    /// The derived endpoints and default account are replaced together
-    /// with the `Session` itself; a partial swap would leave requests
-    /// routed by a session no caller can observe.
-    ///
     pub(crate) fn observe_refusal_capabilities(&self) {
         let session = self.session();
         self.method_refusals
@@ -1617,6 +1611,12 @@ impl Client {
             .observe_session(&session);
     }
 
+    /// Re-fetch the session and republish everything derived from it.
+    ///
+    /// The derived endpoints and default account are replaced together
+    /// with the `Session` itself; a partial swap would leave requests
+    /// routed by a session no caller can observe.
+    ///
     /// Currently unwired: session divergence is handled by the lifecycle path,
     /// which wakes on a watch channel rather than polling. Kept and disclosed
     /// in `reference/jmap/transport.md` rather than deleted - an audit finding it
