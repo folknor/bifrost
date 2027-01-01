@@ -5,7 +5,7 @@ use super::mail_actions::IMPORTANCE_KEYWORD;
 use super::message_targets::{ThreadScope, group_by_folder, pim_operand, resolve_thread_members};
 use super::{DecodedObjectId, ImapAccount, decode_object_id, selected_uidvalidity};
 use crate::types::{FetchAttr, MailboxName};
-use bifrost_mime::{Defect, MimeLimits, SelectOptions, parse_message, select_body_with};
+use bifrost_mime::{MimeLimits, SelectOptions, parse_message_with_limits, select_body_with};
 use bifrost_types::compose::Address;
 use bifrost_types::hydration::{
     AttachmentSource, HydrationProjection, Importance, Message, MessageAttachment, ThreadHydration,
@@ -268,7 +268,15 @@ fn fetch_to_message_in(
             &mut fetch, selection,
         )?)
     };
-    let parsed = raw_body.as_deref().map(parse_message);
+    // A forwarded message is one file here. Reading it would spend the part
+    // limit of the message around it, and a file behind it could go missing.
+    let limits = MimeLimits {
+        opaque_rfc822: true,
+        ..MimeLimits::default()
+    };
+    let parsed = raw_body
+        .as_deref()
+        .map(|raw| parse_message_with_limits(raw, limits));
     let decoded = parsed.as_ref().map(|message| {
         select_body_with(
             message,
@@ -278,16 +286,11 @@ fn fetch_to_message_in(
                     HydrationProjection::Preview(limit) => Some(limit),
                     _ => None,
                 },
-                limits: MimeLimits::default(),
+                limits,
             },
         )
     });
-    let incomplete = parsed
-        .as_ref()
-        .is_some_and(|message| message.defects.iter().any(is_incomplete_defect))
-        || decoded
-            .as_ref()
-            .is_some_and(|body| body.defects.iter().any(is_incomplete_defect));
+    let incomplete = decoded.as_ref().is_some_and(|body| body.incomplete);
     // Unlike inventory and hydration, a PIM read is a one-off display answer
     // that writes no cached flag state, so a reply missing FLAGS still shows
     // the message (with no flags) rather than hiding it: an enterprise user
@@ -372,19 +375,6 @@ fn fetch_to_message_in(
         draft_parts: Vec::new(),
         incomplete,
     })
-}
-
-fn is_incomplete_defect(defect: &Defect) -> bool {
-    matches!(
-        defect,
-        Defect::Truncated
-            | Defect::UnclosedMultipart
-            | Defect::TextTruncated
-            | Defect::UndecodableText
-            | Defect::DepthExceeded
-            | Defect::PartCountExceeded
-            | Defect::HeaderBlockTooLarge
-    )
 }
 
 fn addresses(addresses: &[crate::types::EnvelopeAddress]) -> Vec<Address> {

@@ -109,6 +109,8 @@ pub struct MessageAttachment {
     pub inline: bool,
     pub size: Option<u64>,
     pub source: AttachmentSource,
+    /// The end of this file may be missing. Says nothing about the other files
+    /// of the message.
     pub truncated: bool,
 }
 

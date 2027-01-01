@@ -21,8 +21,8 @@ fn select_alternative_recurses_into_a_nested_related_alternative() {
     assert!(selected.attachments[0].inline);
 }
 
-/// Rule 9 fills in for an ABSENT disposition. An explicit `attachment` is the
-/// sender's answer and a `cid:` reference does not overrule it.
+/// A `cid:` reference fills in for an ABSENT disposition. An explicit `attachment` is the
+/// sender's answer and the reference does not overrule it.
 #[test]
 fn select_cid_reference_does_not_override_an_explicit_disposition() {
     let message = crate::parse_message(b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nContent-Type: text/html\r\n\r\n<img src=cid:image>\r\n--x\r\nContent-Type: image/png\r\nContent-Disposition: attachment\r\nContent-ID: <image>\r\n\r\ndata\r\n--x--\r\n");
@@ -582,4 +582,165 @@ fn select_plain_sibling_does_not_revive_superseded_related_html() {
     // alone is no version of the message.
     let expected = (None, documents(&["html"]), vec!["pdf".to_owned()]);
     assert_eq!(shown(&message), expected);
+}
+
+/// The name and `truncated` of each listed file.
+fn cut_files(message: &ParsedMessage) -> Vec<(String, bool)> {
+    let list = |files: Vec<DecodedAttachment>| {
+        files
+            .into_iter()
+            .map(|file| (file.filename.unwrap_or_default(), file.truncated))
+            .collect::<Vec<_>>()
+    };
+    let files = list(select_body(message).attachments);
+    assert_eq!(files, list(select_sections(message).attachments));
+    files
+}
+
+fn file(name: &str) -> String {
+    format!("Content-Type: application/pdf; name={name}\r\n\r\n{name}")
+}
+
+/// A multipart without its closing delimiter.
+fn open(subtype: &str, children: &[&str]) -> String {
+    let whole = multipart(subtype, "", children);
+    let end = whole.rfind("--b").unwrap();
+    whole[..end].to_owned()
+}
+
+/// A user who opens a file is warned about that file, and about no other.
+#[test]
+fn only_the_part_that_was_cut_is_truncated() {
+    let (one, two, three) = (file("one"), file("two"), file("three"));
+    let whole = multipart("mixed", "", &[&one, &two]);
+    let inner = open("mixed", &[&one, &two]);
+    let forward = format!("Content-Type: message/rfc822; name=mail\r\n\r\n{inner}");
+    for (message, expected, incomplete) in [
+        (
+            open("mixed", &[&one, &two]),
+            vec![("one", false), ("two", true)],
+            true,
+        ),
+        // The damage inside the forward is there when the user opens it.
+        (
+            multipart("mixed", "", &[&one, &forward, &two]),
+            vec![("one", false), ("mail", false), ("two", false)],
+            false,
+        ),
+        (
+            open("mixed", &[&one, &forward]),
+            vec![("one", false), ("mail", true)],
+            true,
+        ),
+        // The sender forgot to close the inner multipart.
+        (
+            multipart("mixed", "", &[&inner, &three]),
+            vec![("one", false), ("two", true), ("three", false)],
+            true,
+        ),
+        (
+            open("mixed", &[&three, &whole]),
+            vec![("three", false), ("one", false), ("two", false)],
+            true,
+        ),
+    ] {
+        let parsed = crate::parse_message(message.as_bytes());
+        let files = cut_files(&parsed);
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, cut)| (name.as_str(), *cut))
+            .collect();
+        assert_eq!(files, expected, "{message}");
+        assert_eq!(select_body(&parsed).incomplete, incomplete, "{message}");
+    }
+}
+
+#[test]
+fn a_parser_limit_marks_the_part_it_hit() {
+    let limited = |message: &str, limits: MimeLimits| {
+        let parsed = crate::parse_message_with_limits(message.as_bytes(), limits);
+        (cut_files(&parsed), select_body(&parsed).incomplete)
+    };
+    let (one, two) = (file("one"), file("two"));
+    let named = |name: &str, cut: bool| (name.to_owned(), cut);
+
+    // The input limit, in the only part and in the last of several.
+    let max_input_bytes = one.len() - 1;
+    let limits = MimeLimits {
+        max_input_bytes,
+        ..MimeLimits::default()
+    };
+    assert_eq!(limited(&one, limits), (vec![named("one", true)], true));
+    let message = multipart("mixed", "", &[&one, &two]);
+    let limits = MimeLimits {
+        max_input_bytes: message.len() - 12,
+        ..MimeLimits::default()
+    };
+    let expected = vec![named("one", false), named("two", true)];
+    assert_eq!(limited(&message, limits), (expected, true));
+
+    // Of three parts the last is left out, so the one before it is whole, even
+    // without a closing delimiter.
+    let message = open("mixed", &[&one, &two, &one]);
+    let limits = MimeLimits {
+        max_parts: 3,
+        ..MimeLimits::default()
+    };
+    let expected = vec![named("one", false), named("two", false)];
+    assert_eq!(limited(&message, limits), (expected, true));
+
+    // The lost end of the header could name an encoding, for the part itself
+    // and for each part inside.
+    let long = format!("\r\nX-Long: {}", "x".repeat(200));
+    let limits = MimeLimits {
+        max_header_bytes: 200,
+        ..MimeLimits::default()
+    };
+    let inner = multipart("mixed", &long, &[&one]);
+    let message = multipart("mixed", "", &[&inner, &two]);
+    let expected = vec![named("one", true), named("two", false)];
+    assert_eq!(limited(&message, limits), (expected, true));
+}
+
+#[test]
+fn a_text_loss_makes_the_body_incomplete() {
+    let invalid = b"Content-Type: text/plain; charset=utf-8\r\n\r\nA\xffB";
+    assert!(select_body(&crate::parse_message(invalid)).incomplete);
+    let long = "x".repeat(MimeLimits::default().max_text_bytes + 1);
+    assert!(select_body(&crate::parse_message(long_message(&long).as_bytes())).incomplete);
+    // Everything of this one shows, if perhaps in the wrong characters.
+    let unknown = b"Content-Type: text/plain; charset=nonsense\r\n\r\nA";
+    assert!(!select_body(&crate::parse_message(unknown)).incomplete);
+}
+
+#[test]
+fn an_image_is_inline_only_if_the_html_refers_to_it() {
+    let image = |id: &str, disposition: &str| {
+        format!("Content-Type: image/png\r\nContent-ID: <{id}>{disposition}\r\n\r\n{id}")
+    };
+    let inline = |html: &str, files: &[String]| {
+        let html = format!("Content-Type: text/html\r\n\r\n{html}");
+        let mut parts = vec![html.as_str()];
+        parts.extend(files.iter().map(String::as_str));
+        let message = multipart("related", "", &parts);
+        let message = crate::parse_message(message.as_bytes());
+        let flags = |files: Vec<DecodedAttachment>| {
+            files.iter().map(|file| file.inline).collect::<Vec<_>>()
+        };
+        let found = flags(select_body(&message).attachments);
+        assert_eq!(found, flags(select_sections(&message).attachments));
+        found
+    };
+    let files = [image("logo", ""), image("logo-large", "")];
+    assert_eq!(
+        inline("<img src=\"cid:logo-large\">", &files),
+        [false, true]
+    );
+    // The reference is to the attached file, so nothing shows the other one.
+    let attached = "\r\nContent-Disposition: attachment";
+    let files = [image("logo@corp", attached), image("logo%40corp", "")];
+    assert_eq!(
+        inline("<img src=\"cid:logo%40corp\">", &files),
+        [false, false]
+    );
 }

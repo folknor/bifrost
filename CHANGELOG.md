@@ -115,6 +115,13 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   text are invalid in its charset.
 - Images that a JMAP server counts as part of the body are listed as
   attachments.
+- `MessageAttachment::truncated` is set on IMAP for the file that may be cut, not
+  for all files of the message. A forwarded message that is damaged inside no longer
+  sets it, nor `Message::incomplete`.
+- `MessageAttachment::inline` on IMAP and Gmail is set for a part without a
+  disposition only when the HTML shows it. A longer Content-ID that starts the
+  same, or an id in a comment or a link, could hide a file that nothing shows.
+  Percent-encoded references are recognized.
 - A Gmail draft with several body sections keeps all of them when you edit
   something else. A new `body_html` or `body_text` in a `DraftPatch` replaces
   everything shown in that field. A draft with text that is invalid in its
@@ -539,6 +546,7 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   and `DecodedBody::text` when all of them have plain text. The byte limits
   bound each of the two as a whole.
 - `select_sections` returns the body for an editor that writes it back.
+- `DecodedBody::incomplete` says whether the user sees the whole message.
 - `Defect::UndecodableText` reports text with bytes that are invalid in its
   charset.
 - Inspect defects, transfer recovery, header separation, multipart closure

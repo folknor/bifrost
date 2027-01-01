@@ -337,6 +337,38 @@ fn truncated_fetch_marks_the_message_incomplete() {
     assert!(message.attachments[0].truncated);
 }
 
+/// A forwarded message is one file: damage inside it is no damage to the mail,
+/// and its parts do not use up the limit of the parts beside it.
+#[test]
+fn a_forward_is_one_whole_file() {
+    let attached = "--open\r\n\r\npart\r\n".repeat(MimeLimits::default().max_parts);
+    let raw = format!(
+        "Content-Type: multipart/mixed; boundary=x\r\n\r\n\
+         --x\r\nContent-Type: message/rfc822\r\n\r\n\
+         Content-Type: multipart/mixed; boundary=open\r\n\r\n{attached}\
+         --x\r\nContent-Type: application/pdf; name=a.pdf\r\n\r\npdf\r\n--x--\r\n"
+    );
+    let fetch = crate::types::FetchResponse {
+        uid: Some(2),
+        body_sections: vec![crate::types::fetch::BodySection {
+            section: String::new(),
+            origin: None,
+            data: Some(raw.into_bytes().into()),
+        }],
+        ..Default::default()
+    };
+    let message = fetch_to_message(
+        &MailboxName::new("INBOX").expect("valid mailbox"),
+        crate::types::UidValidity::new(9).expect("valid protocol test value"),
+        fetch,
+        HydrationProjection::FullWithBlobs,
+    )
+    .expect("uid present");
+    assert!(!message.incomplete);
+    assert_eq!(message.attachments.len(), 2);
+    assert!(message.attachments.iter().all(|file| !file.truncated));
+}
+
 #[tokio::test]
 async fn fetched_server_thread_handles_resolve_current_members() {
     for (objectid, gmail, expected) in [

@@ -16,6 +16,7 @@
 mod address;
 mod body;
 mod charset;
+mod cid;
 pub mod entity;
 mod header;
 mod limits;

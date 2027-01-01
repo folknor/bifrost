@@ -181,6 +181,8 @@ engine-side `BlobHandle` shape. User-facing `Message::attachments` uses
 
 `Message::incomplete` marks a parser-limited body or attachment, so
 consumers do not present a prefix as a complete message.
+`MessageAttachment::truncated` is the same for one file, so a user is warned
+about the file that is damaged and not about the ones beside it.
 
 Three unrelated attachment families share the name:
 

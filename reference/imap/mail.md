@@ -91,7 +91,8 @@ Generic `Projection` hydration and PIM `HydrationProjection` share
 `account/hydration.rs` for attribute selection and body decoding. Generic
 hydration can return raw MIME and has flags-only, metadata and text-only
 modes; PIM hydration always has message metadata and parses selected bytes
-through `bifrost-mime`. `Projection::Preview` and `TextOnly` both request
+through `bifrost-mime`, with each forwarded message as one file, so that its
+parts use none of the outer part limit. `Projection::Preview` and `TextOnly` both request
 `BODY.PEEK[]` (preview bounded to a prefix of at least 64 KiB,
 `hydration::PREVIEW_FETCH_BYTES`, or the caller's limit when larger), never
 `BODY[TEXT]`, whose multipart content is boundaries and base64 with no headers

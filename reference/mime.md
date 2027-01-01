@@ -105,6 +105,11 @@ own. `BodyPart::to_html` turns a single part into HTML.
 `max_body_bytes` and `max_text_bytes` bound each form as a whole. A cut reports
 `TextTruncated` and can leave an HTML list that ends before its first HTML part.
 
+`DecodedBody::incomplete` says that the user does not see the whole message:
+the text is cut or has bytes that are invalid in its charset, or the parser lost
+a part or the end of one. Damage inside a forwarded message does not count. The
+forward is a file, and it reports its own damage when the user opens it.
+
 ### What an editor gets
 
 `select_sections` returns the same selection as `BodySection` values, without a
@@ -147,6 +152,38 @@ Text inside a related resource is never the message.
 `DecodedBody::attachments` has each occurrence once, in message order. Two
 documents can use one Content-ID, and the list does not say which one a part
 belongs to.
+
+A user who opens a damaged file expects a warning, and none on the files beside
+it. `DecodedAttachment::truncated` is true in these cases only:
+
+- No delimiter ends the part. It is the last child of an unclosed multipart, or
+  the whole message at the input limit. With `PartCountExceeded` on the
+  multipart a left out part follows, and its delimiter ends the last child.
+- `HeaderBlockTooLarge` is on the part or on a multipart around it. The lost
+  end of the header could name a transfer encoding, so the bytes can be wrong.
+
+A container that the parser did not expand, or a forwarded message that is
+damaged inside, is no case of its own.
+
+#### Inline parts
+
+`DecodedAttachment::inline` follows the disposition. A part without one is
+inline if the HTML shows it. A client can hide inline parts from its list of
+files, so a reference counted by mistake would hide a file that the user never
+sees. A missed one only lists a picture twice. `cid.rs` therefore reads the HTML
+with a tokenizer and counts a `cid:` URL (RFC 2392) only where HTML loads
+something to show:
+
+- the image, media, frame, object and background attributes, `srcset` and
+  Outlook's VML pictures
+- a linked stylesheet
+- `url()` in a `style` attribute or element
+
+Text, comments, scripts, templates and links do not count.
+
+A reference names one Content-ID: the percent-decoded one if a listed part has
+it, otherwise the literal spelling, since senders also leave the encoding out.
+The case of the id counts.
 
 A disposition on the root multipart, or a `name` on any multipart, hides
 nothing, since it would leave the user a blank message.
@@ -660,6 +697,7 @@ crates/mime/src/
   lib.rs        public surface
   body.rs       BodySection, the body model of composers and draft editors
   charset.rs    legacy charset decoding (encoding_rs)
+  cid.rs        which Content-IDs an HTML document shows
   entity.rs     outbound transfer encoding, framing and boundaries
   header.rs     HeaderMap, address-list parsing, submission envelope, dates
   limits.rs     MimeLimits and Defect hostile-input bounds
