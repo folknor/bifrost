@@ -341,6 +341,14 @@ Not defects.
 
 Narrow edge cases, audits with no known defect, and design work.
 
+- **Stale comments in the EWS response parser.** In
+  `crates/graph/src/ews/parse.rs`, the module comment justifies the file-wide
+  `allow(dead_code)` by hydration and discovery callers that have not landed,
+  which they have. And the doc of `FindItemsResult::unhandled_classes`, like the
+  comment where the list is filled, gives `MeetingRequest` and `PostItem` as
+  classes that are not collected, while `is_item_tag` collects both. See whether
+  the `allow` is still needed when rewording the first.
+
 - **Stale doc comment on the CardDAV search cursor.** Above
   `contact_search_criteria` (`crates/carddav/src/account.rs`) two doc comments
   run together, both opening "The digest a `contact_search` page cursor is bound

@@ -879,3 +879,20 @@ could not be fetched, a patch that clears only the plain text leaves the HTML th
 user never saw as the whole body, and a patch that clears the HTML deletes text
 the user never saw. It takes a draft with text long enough for an attachment id,
 a fetch that a retry does not fix, and a patch that clears exactly one form.
+
+## BUG-1341 - Graph can show an Exchange legacy address as a mail address
+
+**Reported by:** the public-folder preview and recipients work (spar finding).
+Read from code; which reads of Exchange return such an address is not verified.
+
+Exchange can name somebody by an internal address such as
+`/o=ExchangeLabs/ou=.../cn=jane`, with the routing type `EX`, for example a
+person whose mailbox was deleted. `usable_address`
+(`crates/graph/src/account/pim/hydrate.rs`) takes any address that is not blank,
+on the REST path (`emailAddress.address`) and on the EWS path, whose
+`GetItem` parser (`crates/graph/src/ews/parse.rs`) does not read `RoutingType`.
+So From, To, Cc, Bcc and Reply-To can hold an `Address` that no mail can be sent
+to while `Message::incomplete` stays false, and a reply fails at send time with
+no hint while it is written. The public calendar and contact readers do look at
+the routing type. Dropping such an entry from From would hide the sender's name,
+which the user sees today, so that field needs a decision of its own.
