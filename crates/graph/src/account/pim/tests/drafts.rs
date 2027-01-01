@@ -338,6 +338,7 @@ async fn a_structured_reply_carries_its_threading_on_every_door() {
 #[tokio::test]
 async fn a_threading_id_with_a_control_character_is_refused_before_any_write() {
     let client = GraphClient::new("token");
+    client.script_rest([]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let error = draft_update(
         account,
@@ -357,6 +358,7 @@ async fn a_threading_id_with_a_control_character_is_refused_before_any_write() {
 #[tokio::test]
 async fn a_references_entry_holding_whitespace_is_refused_before_any_write() {
     let client = GraphClient::new("token");
+    client.script_rest([]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let error = draft_update(
         account,

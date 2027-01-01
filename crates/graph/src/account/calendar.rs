@@ -3494,6 +3494,7 @@ mod tests {
     async fn malformed_public_item_reads_are_refused_before_io() {
         for tail in ["folder", "folder\u{1e}", "\u{1e}item"] {
             let client = crate::client::GraphClient::new("token");
+            client.script_rest([]);
             let account = GraphAccount::new_for_tests(
                 client.clone(),
                 super::super::PushMode::GraphSubscriptions,

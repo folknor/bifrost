@@ -1657,6 +1657,7 @@ async fn a_dropped_accounts_lease_does_not_keep_a_row_alive() {
 #[tokio::test]
 async fn a_forged_handle_issues_no_requests() {
     let client = GraphClient::new("token");
+    client.script_rest([]);
     let fresh = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     for raw in [
         "graph1:ab12:../me/messages",

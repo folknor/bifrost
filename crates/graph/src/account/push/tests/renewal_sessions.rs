@@ -341,6 +341,7 @@ async fn one_tick_recreating_several_subscriptions_reconnects_once() {
 #[tokio::test(start_paused = true)]
 async fn a_worker_cancelled_before_its_first_renewal_sends_nothing() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
+    account.mailboxes.primary().script_rest([]);
     lease_expiring(&account, "h", "/me/events", "old");
     let (stopper, stop) = SessionStop::pair();
     stopper.stop();
@@ -402,6 +403,7 @@ async fn every_row_failure_in_a_pass_is_reported() {
 #[tokio::test(start_paused = true)]
 async fn a_pass_after_a_retired_row_stays_incomplete_until_the_handle_is_unsubscribed() {
     let account = webhook_account(&crate::client::GraphClient::new("token"));
+    account.mailboxes.primary().script_rest([]);
     lease_expiring(&account, "h", "/me/messages", "dead");
     super::fixtures::lease(&account, "h", "/me/events", "live");
     account.webhooks.store().edit_for_tests(|rows| {

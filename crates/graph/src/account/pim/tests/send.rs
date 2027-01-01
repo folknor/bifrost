@@ -593,6 +593,7 @@ async fn scheduled_draft_send_stamps_before_sending() {
 #[tokio::test]
 async fn draft_doors_refuse_an_unconfigured_owner() {
     let client = GraphClient::new("token");
+    client.script_rest([]);
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let handle = bifrost_types::DraftHandle(encode_scheduled_send_handle(
         Some("gone@contoso.com"),

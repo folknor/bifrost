@@ -2778,6 +2778,7 @@ mod tests {
     async fn malformed_public_item_reads_are_refused_before_io() {
         for tail in ["folder", "folder\u{1e}", "\u{1e}item"] {
             let client = crate::client::GraphClient::new("token");
+            client.script_rest([]);
             let account = GraphAccount::new_for_tests(
                 client.clone(),
                 super::super::PushMode::GraphSubscriptions,
@@ -3067,6 +3068,7 @@ mod tests {
     #[tokio::test]
     async fn create_with_a_photo_url_is_refused_before_io() {
         let (client, account) = test_account();
+        client.script_rest([]);
         let error = create(
             account,
             ContactCreate {
@@ -3101,6 +3103,7 @@ mod tests {
     async fn create_preflight_answers_the_create_refusal_without_io() {
         use bifrost_types::Account as _;
         let (client, account) = test_account();
+        client.script_rest([]);
         account
             .contact_create_preflight(ContactCreate {
                 display_name: Some("Ada".into()),
@@ -3187,6 +3190,7 @@ mod tests {
     #[tokio::test]
     async fn create_refuses_every_value_graph_cannot_store() {
         let (client, account) = test_account();
+        client.script_rest([]);
         let error = create(
             account,
             ContactCreate {
@@ -3275,6 +3279,7 @@ mod tests {
     #[tokio::test]
     async fn update_refuses_values_graph_cannot_store_before_io() {
         let (client, account) = test_account();
+        client.script_rest([]);
         let error = update(
             account,
             ContactId("contact-1".into()),
@@ -3673,6 +3678,7 @@ mod tests {
             (None, Some(AddressBookId("folder-2".into()))),
         ] {
             let (client, account) = test_account();
+            client.script_rest([]);
             let error = update(
                 account,
                 ContactId("contact-1".into()),
@@ -4006,6 +4012,7 @@ mod tests {
             ),
         ] {
             let (client, account) = test_account();
+            client.script_rest([]);
             let error = update(account, ContactId("contact-1".into()), patch)
                 .await
                 .unwrap_err();

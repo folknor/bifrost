@@ -368,8 +368,8 @@ pub struct SendRequest {
     pub reply_to: Vec<Address>,
     /// Subject line.
     pub subject: Option<String>,
-    /// Plain-text body. Mutually permissive with `body_html`;
-    /// providing both produces a multipart/alternative.
+    /// Plain-text body. When both bodies are supplied, MIME senders use
+    /// `multipart/alternative`. Microsoft Graph sends only the HTML body.
     pub body_text: Option<String>,
     /// HTML body.
     pub body_html: Option<String>,

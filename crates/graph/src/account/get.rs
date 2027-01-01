@@ -1970,6 +1970,7 @@ mod tests {
     #[tokio::test]
     async fn an_unrouted_public_item_requires_refresh_without_rest_io() {
         let client = GraphClient::new("token");
+        client.script_rest([]);
         let account = GraphAccount::new_for_tests(client.clone(), PushMode::EwsStreaming);
         let folder = FolderId("AAMkPF=".into());
         let id = super::super::foreign::encode_public_item_id(&folder, "AAMkItem=");

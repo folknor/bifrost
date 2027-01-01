@@ -2369,6 +2369,7 @@ mod tests {
     #[tokio::test]
     async fn action_versions_are_refused_before_io() {
         let account = std::sync::Arc::new(shared_account());
+        account.mailboxes.primary().script_rest([]);
         let target = || -> AccountStream<bifrost_types::MailMutationTarget> {
             Box::pin(futures::stream::iter([bifrost_types::MailMutationTarget {
                 id: ObjectId("m1".into()),

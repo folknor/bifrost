@@ -447,13 +447,12 @@ impl GraphClient {
     }
 
     pub(crate) fn take_rest_requests(&self) -> Vec<RestRequest> {
-        std::mem::take(
-            &mut self
-                .inner
-                .scripted
-                .lock()
-                .expect("REST script lock")
-                .requests,
-        )
+        let mut scripted = self.inner.scripted.lock().expect("REST script lock");
+        // record_wire skips unscripted clients, so an empty log proves nothing there.
+        assert!(
+            scripted.wire.is_some(),
+            "install a script before inspecting REST requests"
+        );
+        std::mem::take(&mut scripted.requests)
     }
 }
