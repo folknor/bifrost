@@ -64,6 +64,9 @@ have no entry ids, and sending them back can change more than the user did:
 Events stored from JMAP servers such as Cyrus 3.8 and 3.12 can miss guests. Read
 them again before editing the attendees, or those guests are removed.
 
+The sync state that 0.2.0 stored is kept. Going back is not free: 0.2.0 can't read
+the state once 0.3.0 has written it, and syncs each account from the start.
+
 ### All crates
 
 - A PEM client identity can have its key as PKCS#1 or SEC 1, not only PKCS#8.
