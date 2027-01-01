@@ -265,6 +265,56 @@ mod tests {
         }
     }
 
+    /// The probe draws a 401 and the refreshed token can't be sent. Asking the
+    /// base would report the refusal without that answer, so the open fails on
+    /// the probe. A second request would starve the script.
+    #[tokio::test]
+    async fn a_token_that_turns_bad_on_the_probe_fails_the_open() {
+        struct Rotates;
+        impl bifrost_net::TokenSource for Rotates {
+            fn is_coordinating(&self) -> bool {
+                true
+            }
+            fn current(
+                &self,
+            ) -> bifrost_types::AccountFuture<Result<bifrost_net::AccessToken, bifrost_net::Error>>
+            {
+                Box::pin(async { Ok(bifrost_net::AccessToken::new("good", None)) })
+            }
+            fn refresh(
+                &self,
+            ) -> bifrost_types::AccountFuture<Result<bifrost_net::AccessToken, bifrost_net::Error>>
+            {
+                Box::pin(async { Ok(bifrost_net::AccessToken::new("bad\n", None)) })
+            }
+            fn refresh_if_unchanged(
+                &self,
+                _used: bifrost_net::AccessToken,
+            ) -> bifrost_types::AccountFuture<Result<bifrost_net::AccessToken, bifrost_net::Error>>
+            {
+                self.refresh()
+            }
+        }
+        for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
+            let script = dav_script([answer(StatusCode::UNAUTHORIZED, "")]);
+            let dav = DavDispatch::with_account_net(
+                scripted_dav_net(&script),
+                BASE,
+                DavCredentials::bearer_source(std::sync::Arc::new(Rotates)),
+                protocol,
+            );
+            let error = dav.discover_current_user_principal().await.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
+            );
+            assert!(error.chain().iter().any(|cause| matches!(cause,
+                bifrost_types::Cause::Attempt(attempt) if attempt.transmission_state
+                    == bifrost_types::TransmissionState::Acknowledged)));
+            assert_eq!(transcripts(&script).len(), 1, "{protocol:?}");
+        }
+    }
+
     /// The base leg never consults the fallback predicate: a body there that
     /// will not parse, or one naming no principal, is the account's own failure.
     ///

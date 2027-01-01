@@ -93,7 +93,24 @@ impl<'a> Exchange<'a> {
 
         // Issuer calls run outside concurrency admission.
         let bearer = match source {
-            Some(source) => Some(self.bearer(source).await?),
+            Some(source) => {
+                let (source, token) = self.bearer(source).await?;
+                // Framed before the queues: a token no header can carry must
+                // not wait its way into a retryable timeout.
+                let authorization = match crate::bearer_authorization(&token) {
+                    // It gets the one further lookup any expired token gets,
+                    // which can return a usable one.
+                    Err(_) if !expiry_bounced && token_expired(&token) => {
+                        return Err(Stop::Expired);
+                    }
+                    framed => framed?,
+                };
+                Some(Bearer {
+                    source,
+                    token,
+                    authorization,
+                })
+            }
             None if self.hop_policy.is_none() && self.hop.auth_for_next_hop => {
                 return Err(Error::InvalidRequest {
                     field: "bearer_auth",
@@ -109,7 +126,7 @@ impl<'a> Exchange<'a> {
         if !expiry_bounced
             && bearer
                 .as_ref()
-                .is_some_and(|(_, token)| token_expired(token))
+                .is_some_and(|bearer| token_expired(&bearer.token))
         {
             return Err(Stop::Expired);
         }
@@ -174,7 +191,10 @@ impl<'a> Exchange<'a> {
         Ok(source.cloned())
     }
 
-    async fn bearer(&mut self, source: Arc<dyn crate::TokenSource>) -> Result<Bearer, Error> {
+    async fn bearer(
+        &mut self,
+        source: Arc<dyn crate::TokenSource>,
+    ) -> Result<(Arc<dyn crate::TokenSource>, AccessToken), Error> {
         let deadline = self.clock.deadline();
         // Keep a 401 replacement across hold and expiry bounces. A coordinating
         // source can still report the rejected token through current(), so

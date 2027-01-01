@@ -87,6 +87,14 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   server refused them. Characters that PLAIN, SCRAM or the IMAP LOGIN command
   can't carry give the same error, where they were reported as a malformed
   request.
+- JMAP, CalDAV and CardDAV give that error too, before anything is sent, for a
+  Basic username with a colon or a login with control characters. The server read
+  the username `a:b` as the user `a`. An empty password is still sent.
+- An OAuth token that can't be sent in an HTTP header, such as one that ends in
+  a line feed, is reported as a malformed request before it is sent, naming
+  `authorization`. The request went out without the token, and the answer asked
+  the user to sign in again. This applies to JMAP, Google, Graph, CalDAV and
+  CardDAV.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
@@ -174,6 +182,9 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   error. This applies to `AccountNet::connect_tunnel` and JMAP push.
 - A tunnel or JMAP push connection that the system gave up on is a timeout over
   TLS too. It was an aborted connection.
+- `bearer_authorization` and `basic_authorization` build a checked
+  `Authorization` value, and `RequestBuilder::authorization` sends it. A login
+  that can't be sent is the new `Error::CredentialUnusable`.
 - Ask `TlsError::of` and `tls::is_timeout` what went wrong on a TLS stream of
   your own.
 

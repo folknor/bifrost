@@ -10,7 +10,7 @@ use std::{
 };
 
 use bifrost_net::{AccountId as NetAccountId, StaticTokenSource, TokenSource};
-use http::header;
+use http::header::{self, HeaderValue};
 
 use crate::{
     blob,
@@ -26,17 +26,16 @@ const DEFAULT_TIMEOUT_MS: u64 = 10 * 1000;
 
 #[non_exhaustive]
 pub(crate) enum Credentials {
-    // This is an already encoded Authorization value, not a username/password
-    // pair. Keep the representation at the HTTP header boundary: decoding it
-    // into stream-protocol credentials adds no authentication capability and
-    // would require retaining or regenerating the encoded value anyway.
-    Basic(bifrost_net::credentials::Secret),
+    // The complete Authorization value, not a username/password pair: every
+    // reader needs the encoded form. Net's constructor gives it storage that
+    // is wiped on drop and marks it sensitive.
+    Basic(HeaderValue),
     Bearer(Arc<dyn TokenSource>),
 }
 
 #[derive(Clone)]
 pub(crate) enum Authorization {
-    Basic(bifrost_net::credentials::Secret),
+    Basic(HeaderValue),
     Bearer(bifrost_net::CoordinatedTokenSource),
 }
 
@@ -61,12 +60,12 @@ impl Authorization {
     /// is presented live; only the WebSocket handshake (which builds its
     /// own header) and the Basic path take this route - the HTTP request
     /// pipeline injects the bearer through `AccountNet` instead.
-    pub(crate) async fn header_value(&self) -> Result<String, bifrost_net::Error> {
+    pub(crate) async fn header_value(&self) -> Result<HeaderValue, bifrost_net::Error> {
         match self {
-            Self::Basic(value) => Ok(format!("Basic {}", value.as_str())),
+            Self::Basic(value) => Ok(value.clone()),
             Self::Bearer(source) => {
                 let token = source.current().await?;
-                Ok(format!("Bearer {}", token.as_str()))
+                bifrost_net::bearer_authorization(&token)
             }
         }
     }
@@ -447,8 +446,8 @@ impl ClientBuilder {
         self
     }
 
-    pub(crate) fn credentials(mut self, credentials: impl Into<Credentials>) -> Self {
-        self.credentials = Some(credentials.into());
+    pub(crate) fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -1715,9 +1714,8 @@ impl Client {
 }
 
 impl Credentials {
-    pub(crate) fn basic(username: &str, password: &str) -> Self {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        Credentials::Basic(STANDARD.encode(format!("{username}:{password}")).into())
+    pub(crate) fn basic(username: &str, password: &str) -> Result<Self, bifrost_net::Error> {
+        bifrost_net::basic_authorization(username, password).map(Self::Basic)
     }
 
     #[allow(dead_code)] // Direct protocol constructor for a static bearer token.
@@ -1727,18 +1725,6 @@ impl Credentials {
 
     pub(crate) fn bearer_source(source: Arc<dyn TokenSource>) -> Self {
         Credentials::Bearer(source)
-    }
-}
-
-impl From<(&str, &str)> for Credentials {
-    fn from(credentials: (&str, &str)) -> Self {
-        Credentials::basic(credentials.0, credentials.1)
-    }
-}
-
-impl From<(String, String)> for Credentials {
-    fn from(credentials: (String, String)) -> Self {
-        Credentials::basic(&credentials.0, &credentials.1)
     }
 }
 
@@ -1834,7 +1820,7 @@ mod bearer_lifecycle_tests {
 
     #[test]
     fn basic_authorization_has_no_bearer_token_source() {
-        let auth = Authorization::from_credentials(Credentials::basic("user", "password"));
+        let auth = Authorization::from_credentials(Credentials::basic("user", "password").unwrap());
         assert!(auth.optional_account_token_source().is_none());
     }
 }
@@ -1845,7 +1831,7 @@ impl Client {
     /// Async because the bearer case reads the current token from the
     /// shared source so a rotated token is presented on reconnect.
     #[cfg(feature = "websockets")]
-    pub(crate) async fn authorization(&self) -> crate::Result<String> {
+    pub(crate) async fn authorization(&self) -> crate::Result<HeaderValue> {
         self.inner
             .transport
             .ws_authorization()

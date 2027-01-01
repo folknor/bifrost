@@ -1059,7 +1059,12 @@ async fn connect(
 ) -> crate::Result<Client> {
     let refusals = config.refusals_for(account_id.clone());
     let mut builder = Client::new()
-        .credentials(config.credentials.into_client_credentials())
+        .credentials(
+            config
+                .credentials
+                .into_client_credentials()
+                .map_err(crate::core::transport::TransportError::from_net)?,
+        )
         .net_account_id(account_id.clone())
         .accept_invalid_certs(config.accept_invalid_certs);
     if let Some(net) = config.net {
@@ -1104,10 +1109,10 @@ impl JmapCredentials {
         }
     }
 
-    fn into_client_credentials(self) -> Credentials {
+    fn into_client_credentials(self) -> Result<Credentials, bifrost_net::Error> {
         match self {
             Self::Basic { username, password } => Credentials::basic(&username, &password),
-            Self::Bearer { token_source } => Credentials::bearer_source(token_source),
+            Self::Bearer { token_source } => Ok(Credentials::bearer_source(token_source)),
         }
     }
 }
@@ -1360,6 +1365,40 @@ mod tests {
             script.requests().len() > before,
             "the Account door reached the scripted server"
         );
+    }
+
+    /// A login or token that can't be sent fails the open with no request: the
+    /// empty script panics on one.
+    #[tokio::test]
+    async fn credentials_no_header_can_express_fail_the_open_unsent() {
+        use bifrost_types::{AccountErrorKind, AuthErrorKind, RequestErrorKind};
+        let basic = |username: &str, password: &str| JmapCredentials::Basic {
+            username: username.to_owned(),
+            password: password.into(),
+        };
+        let unusable = AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable);
+        for (credentials, kind) in [
+            (basic("a:b", "c"), &unusable),
+            (basic("user", "pass\n"), &unusable),
+            (
+                JmapCredentials::bearer("token\n"),
+                &AccountErrorKind::Request(RequestErrorKind::Malformed),
+            ),
+        ] {
+            let script = bifrost_net::test_support::ScriptedDispatch::new([]);
+            let error = JmapAccountFactory::builder("https://jmap.test", credentials)
+                .with_net(bifrost_net::test_support::scripted_net(
+                    &script,
+                    bifrost_net::NetConfig::default(),
+                ))
+                .build()
+                .open(AccountId("refused".to_owned()))
+                .await
+                .expect_err("refused");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.protocol(), Some(bifrost_types::Protocol::Jmap));
+            assert!(script.requests().is_empty());
+        }
     }
 
     fn session() -> Session {
@@ -3748,7 +3787,7 @@ mod tests {
         let creds = JmapCredentials::bearer_source(Arc::new(source.clone()));
         // The shared source threads through to the client credential and
         // the account-net token source unchanged.
-        let client_creds = creds.into_client_credentials();
+        let client_creds = creds.into_client_credentials().unwrap();
         let authorization = Authorization::from_credentials_for_test(client_creds);
         let threaded = authorization.account_token_source();
         assert_eq!(

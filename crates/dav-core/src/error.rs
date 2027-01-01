@@ -590,6 +590,10 @@ pub fn match_limit_exceeded(status: StatusCode, body: &str) -> bool {
 ///   walk produces these failures; the dispatcher maps an oversized body to
 ///   `Protocol(PartialResponse)` before the transport's mapping is reached.
 ///
+/// The one `Request(Malformed)` that fails the open is an access token no header
+/// can carry. It says nothing about the endpoint, and the base leg would report
+/// it without the 401 that the probe may have drawn before the token changed.
+///
 /// Do NOT narrow the parse-failure arm. ANY `Protocol(ParseFailed)` from the
 /// well-known principal lookup triggers the fallback, INCLUDING malformed or truncated DAV
 /// XML from a genuine discovery endpoint. The predicate cannot distinguish that
@@ -612,8 +616,14 @@ pub fn match_limit_exceeded(status: StatusCode, body: &str) -> bool {
 pub fn should_fallback_discovery(error: &AccountError, protocol: DavProtocol) -> bool {
     match error.kind() {
         AccountErrorKind::NotFound(resource) => *resource == protocol.resource(),
-        AccountErrorKind::Request(RequestErrorKind::Malformed)
-        | AccountErrorKind::Protocol(
+        AccountErrorKind::Request(RequestErrorKind::Malformed) => !matches!(
+            error.chain().outermost(),
+            Cause::Request(RequestCause::InvalidArgument {
+                field: Some(bifrost_net::authorization::AUTHORIZATION_FIELD),
+                ..
+            })
+        ),
+        AccountErrorKind::Protocol(
             ProtocolErrorKind::ParseFailed | ProtocolErrorKind::ContractViolation,
         )
         | AccountErrorKind::Server(ServerErrorKind::Error { status: Some(405) }) => true,

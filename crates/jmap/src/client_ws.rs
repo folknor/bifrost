@@ -559,7 +559,10 @@ impl Client {
                                 error,
                             ))
                         })?;
-                        (format!("Bearer {}", token.as_str()), Some(token))
+                        // The same rule and the same error as over HTTP.
+                        let value = bifrost_net::bearer_authorization(&token)
+                            .map_err(crate::core::transport::TransportError::from_net)?;
+                        (value, Some(token))
                     }
                     crate::client::Authorization::Basic(_) => (self.authorization().await?, None),
                 };
@@ -662,7 +665,7 @@ impl Client {
 
     async fn connect_ws_inner(
         &self,
-        authorization: &str,
+        authorization: &http::HeaderValue,
         parsed: &url::Url,
         trace: &mut TraceExchange,
     ) -> crate::Result<Pin<Box<impl Stream<Item = crate::Result<WebSocketMessage>> + use<>>>> {
@@ -1976,7 +1979,7 @@ mod tests {
         .expect("session fixture parses");
         let transport = crate::http_transport::HttpTransport::new(
             http::header::HeaderMap::new(),
-            crate::client::Authorization::Basic(Default::default()),
+            crate::client::Authorization::Basic(http::HeaderValue::from_static("Basic dTpw")),
             bifrost_net::AccountId("jmap-ws-size".to_string()),
             std::time::Duration::from_secs(5),
             false,
@@ -2057,7 +2060,7 @@ mod tests {
         ] {
             let error = client_with_websocket_url(
                 url,
-                crate::client::Authorization::Basic(Default::default()),
+                crate::client::Authorization::Basic(http::HeaderValue::from_static("Basic dTpw")),
                 None,
             )
             .connect_ws()
@@ -2082,7 +2085,7 @@ mod tests {
         config.proxy = Some(bifrost_net::proxy::ProxyConfig::default());
         let client = client_with_websocket_url(
             url,
-            crate::client::Authorization::Basic("dTpw".into()),
+            crate::client::Authorization::Basic(http::HeaderValue::from_static("Basic dTpw")),
             Some(scripted_net(&script, config)),
         );
         (client, peer)
@@ -2356,7 +2359,7 @@ mod tests {
             config.proxy = Some(proxies);
             let client = client_with_websocket_url(
                 url,
-                crate::client::Authorization::Basic("dTpw".into()),
+                crate::client::Authorization::Basic(http::HeaderValue::from_static("Basic dTpw")),
                 Some(scripted_net(&script, config)),
             );
             let error = client.connect_ws().await.err().expect(phase);
@@ -2370,6 +2373,30 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// The upgrade refuses a token as HTTP does, before it dials.
+    #[tokio::test]
+    async fn an_unframeable_token_is_refused_before_the_upgrade_dials() {
+        use bifrost_net::test_support::{ScriptedDispatch, scripted_net};
+        let script = ScriptedDispatch::new([]);
+        let auth = crate::client::Authorization::from_credentials_for_test(
+            crate::client::Credentials::bearer("token\n"),
+        );
+        let net = scripted_net(&script, bifrost_net::NetConfig::default());
+        let client = client_with_websocket_url("ws://jmap.invalid/ws", auth, Some(net));
+        let error = client.connect_ws().await.err().expect("refused");
+        let crate::Error::Transport(error) = &error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(
+            error.net(),
+            Some(bifrost_net::Error::InvalidRequest {
+                field: bifrost_net::authorization::AUTHORIZATION_FIELD,
+                ..
+            })
+        ));
+        assert!(script.dials().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

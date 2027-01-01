@@ -48,6 +48,8 @@ serde_json = { workspace = true }
 zeroize = { workspace = true }
 uuid = { workspace = true }
 http = { workspace = true }
+# Encodes HTTP Basic logins.
+base64 = { workspace = true }
 
 metrics = { workspace = true, optional = true }
 

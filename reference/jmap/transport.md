@@ -360,11 +360,13 @@ supplies its own `Authorization` header and attaches without a bearer token
 source. `JmapCredentials` is `Clone` with a hand-written `Debug` and no
 `PartialEq`.
 
-The internal Basic credential is an already encoded `Authorization` value in
-the zeroizing `bifrost_net::credentials::Secret`; it does not join net's
-username and password container, because decoding and re-encoding a
-header-bound value adds no capability and the HTTP and WebSocket consumers
-need the encoded form. It is still reusable credential material despite being
-base64. `JmapCredentials::Basic.password` is the zeroizing
+The internal Basic credential is the complete `Authorization` value from
+`bifrost_net::basic_authorization`, whose storage is wiped on drop. It does not
+join net's username and password container, because the HTTP and WebSocket
+consumers need the encoded form. It is still reusable credential material
+despite being base64. A login that Basic can't express fails the open before
+the session request. The WebSocket upgrade frames its bearer with
+`bifrost_net::bearer_authorization`, so it refuses the same tokens as HTTP with
+the same error ([net/auth.md](../net/auth.md#authorization-header-framing)). `JmapCredentials::Basic.password` is the zeroizing
 `bifrost_sasl::Secret`, through bifrost-net's re-export. Bearer sources use
 net's shared coordination.

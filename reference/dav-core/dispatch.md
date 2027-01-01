@@ -105,6 +105,11 @@ rotation mid-sync is honoured on the next request. A target 401 forces one
 `refresh_if_unchanged` with the rejected token and replays the owned body; a
 second 401 is `AuthLost`. Basic credentials are not refreshed.
 
+A login or token that no `Authorization` header can express is refused before
+anything is sent, by the hop policy, the request loop and standalone
+`auth_headers` alike. The rules are net's
+([net/auth.md](../net/auth.md#authorization-header-framing)).
+
 The dispatcher admits raw bearer providers through `bifrost_net::coordinate`
 and stores a `CoordinatedTokenSource`: clones share one cache, proactive
 refresh, opaque-token maximum age and failure backoff, and concurrent
@@ -229,7 +234,9 @@ its only caller. Its triggers on the probe:
   path, common enough that a 404-only rule failed working deployments
 - **Locally refused redirect** (`Request(Malformed)`): RFC 6764's canonical
   shape redirects the well-known to another host, which the gate cannot
-  admit before anything is authenticated
+  admit before anything is authenticated. An access token that no header can
+  carry has the same kind but fails the open, because it says nothing about the
+  endpoint and the base would hide the probe's 401
 - **Redirect the walk will not follow** (`Protocol(ContractViolation)`): a
   loop is a probe answer nobody can use
 - **Unparseable body** (`Protocol(ParseFailed)`): the motivating case is a

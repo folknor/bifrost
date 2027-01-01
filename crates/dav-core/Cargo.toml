@@ -16,7 +16,6 @@ doctest = false
 workspace = true
 
 [dependencies]
-base64 = { workspace = true }
 bifrost-net = { workspace = true }
 bifrost-types = { workspace = true }
 bytes = { workspace = true }

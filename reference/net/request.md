@@ -49,9 +49,10 @@ wire construction ([wire escaping](routing.md#url-component-encoding)).
 setters stay chainable. Both send paths return the first deferred error
 before admission.
 
-The HTTP driver rejects nonempty URL userinfo. For Basic authentication
-use `without_bearer_auth()` and an explicit `Authorization` header so the
-exchange can apply its credential policy to each hop.
+The HTTP driver rejects nonempty URL userinfo. For Basic authentication pass
+the value of `basic_authorization(username, password)` to
+`RequestBuilder::authorization`, so the exchange can apply its credential
+policy to each hop.
 
 `send` buffers the body; `send_streaming` hands it up as a `ByteStream`. Both
 share `send_streaming_inner`, and each retry is a fresh wire request: rate

@@ -7,9 +7,10 @@ use bifrost_types::ThrottleScope;
 use std::time::{Duration, SystemTime};
 
 use bifrost_types::{
-    AccountError, AccountErrorBuilder, AccountOperation, AttemptCause, AuthCause, Cause,
-    DiagnosticText, ErrorScope, PrimaryCause, Protocol, ProtocolErrorKind, Provider, RequestCause,
-    RetryHint, ServerCause, TransmissionState, TransportCause, TransportErrorKind, WireCause,
+    AccountError, AccountErrorBuilder, AccountErrorKind, AccountOperation, AttemptCause, AuthCause,
+    Cause, DiagnosticText, ErrorScope, PrimaryCause, Protocol, ProtocolErrorKind, Provider,
+    RequestCause, RetryHint, ServerCause, TransmissionState, TransportCause, TransportErrorKind,
+    WireCause,
 };
 use bytes::Bytes;
 use http::{StatusCode, header::HeaderMap};
@@ -154,8 +155,19 @@ fn translate_with_terminal(
                     source.as_ref(),
                     Error::Network { .. } | Error::Timeout { .. } | Error::Tls { .. }
                 );
-            let typed_hop_refusal = matches!(source.as_ref(), Error::HopPolicy(_));
+            let refused_locally = matches!(
+                source.as_ref(),
+                Error::HopPolicy(_)
+                    | Error::InvalidRequest { .. }
+                    | Error::InvalidHeader { .. }
+                    | Error::CredentialUnusable { .. }
+            );
             let terminal = translate_with_terminal(*source, ctx.clone(), policy, classify_terminal);
+            // A hop policy or a provider's classifier picks the kind, so ask
+            // the result too: the builder refuses an acknowledged attempt on a
+            // transport failure.
+            let keeps_attempts =
+                refused_locally && !matches!(terminal.kind(), AccountErrorKind::Transport(_));
             let previous: Vec<_> = attempts
                 .into_iter()
                 .map(|error| translate(error, ctx.clone(), policy))
@@ -211,10 +223,11 @@ fn translate_with_terminal(
                     // acknowledged transmission to a later transport retry:
                     // the builder correctly refuses to classify a transport
                     // failure with acknowledged transmission evidence.
-                    // A DAV target refusal is local, but earlier answered
-                    // hops remain evidence. Transport failures keep their
-                    // terminal attempt state for recovery classification.
-                    if !reclassified && !typed_hop_refusal && matches!(cause, Cause::Attempt(_)) {
+                    // A local refusal sent nothing itself, but earlier
+                    // answered attempts remain evidence: without them the
+                    // request reads as never sent. Transport failures keep
+                    // their terminal attempt state for recovery.
+                    if !reclassified && !keeps_attempts && matches!(cause, Cause::Attempt(_)) {
                         continue;
                     }
                     builder = builder.push_cause(cause.clone());
@@ -361,6 +374,11 @@ fn translate_with_terminal(
         } => invalid_argument(&ctx, field, detail),
         Error::InvalidRequest { field, .. } => {
             invalid_argument(&ctx, field, "invalid request".to_owned())
+        }
+        Error::CredentialUnusable { detail } => {
+            let builder = base_builder(&ctx, PrimaryCause::Auth(AuthCause::CredentialUnusable))
+                .text(DiagnosticText::support_only(detail));
+            finish(push_attempt(builder, TransmissionState::Unsent), &ctx)
         }
         Error::RefreshFailed {
             retry_after,
@@ -924,6 +942,7 @@ fn support_cause_from_source(error: &Error) -> Option<Cause> {
             )))
         }
         Error::AuthLost { .. } => Some(Cause::Auth(AuthCause::reauthorization_required())),
+        Error::CredentialUnusable { .. } => Some(Cause::Auth(AuthCause::CredentialUnusable)),
         Error::RefreshFailed { .. } => Some(Cause::Auth(AuthCause::RefreshTransient)),
         Error::RateLimited { final_response } => Some(Cause::Server(ServerCause::RateLimited {
             throttle: Default::default(),

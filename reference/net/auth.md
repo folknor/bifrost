@@ -1,9 +1,9 @@
 # Credentials and token refresh
 
 The credential vocabulary every protocol shares, the `TokenSource` contract,
-the OAuth single-flight refresher with its fallback and backoff, the
-coordinated and static sources, non-blocking snapshots, and how a target 401
-is recovered. Per-hop credential selection is in
+how a credential becomes an `Authorization` header, the OAuth single-flight
+refresher with its fallback and backoff, the coordinated and static sources,
+non-blocking snapshots, and how a target 401 is recovered. Per-hop credential selection is in
 [routing.md](routing.md#hop-policy).
 
 ## Credentials and stream TLS vocabulary
@@ -31,6 +31,41 @@ opportunistic upgrade policy.
 `AccessToken` wraps `Zeroizing<String>`; its `Debug` shows only length and
 expiry. `AccessToken::from_zeroizing` moves an existing zeroizing allocation
 in without a plain copy.
+
+## Authorization header framing
+
+`authorization.rs` in bifrost-net builds both `Authorization` values, for the
+request pipeline, DAV, JMAP and the JMAP WebSocket upgrade:
+
+| Function | Refuses | Error |
+|---|---|---|
+| `bearer_authorization(&AccessToken)` | an empty token, whitespace at either end, control and non-ASCII characters | `InvalidRequest` with the field `authorization`: `Request(Malformed)` |
+| `basic_authorization(username, password)` | a colon in the username, control characters in either | `CredentialUnusable`: `Authentication(CredentialUnusable)`, `Unsent` |
+
+A credential must never be left out of a request instead. The 401 that answers
+such a request would read as a refusal of a credential the server never saw,
+and send a user to sign in again. The kinds follow
+[Local refusals](../error-model.md#local-refusals).
+
+Bearer checks what an HTTP field can carry, not the narrower RFC 6750 token
+syntax, so the server judges an unusual opaque token. A server would read a
+leading space as part of the separator, and judge another token than the one
+net recorded as sent.
+
+Basic follows RFC 7617 section 2. A server splits the login at the first colon,
+and would read the username `a:b` as the user `a`. An empty username or
+password is allowed, since services accept an API key in one of them.
+
+The request loop frames a token when it resolves it, before it queues for a
+claim or quota, so a refusal can't end as a retryable timeout. An expired token
+that can't be framed gets the one further lookup that any expired token gets.
+Net doesn't force a refresh for an unframeable token: no server refused it. When
+the token turns bad after an answered attempt, the refusal keeps that attempt
+([errors.md](errors.md#attempt-history)).
+
+The values are marked sensitive, and their storage is wiped on drop.
+`RequestBuilder::authorization(value)` sends one in place of the account
+bearer. `RequestBuilder::header` copies the text and loses both properties.
 
 ## OAuth single-flight
 

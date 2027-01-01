@@ -155,7 +155,11 @@ impl Exchange<'_> {
     async fn refresh(
         &mut self,
         evidence: FinalResponse,
-        (source, rejected_token): Bearer,
+        Bearer {
+            source,
+            token: rejected_token,
+            ..
+        }: Bearer,
         capacity: Capacity,
     ) -> Result<(), Error> {
         let deadline = self.clock.deadline();

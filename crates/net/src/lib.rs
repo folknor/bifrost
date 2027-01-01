@@ -35,6 +35,7 @@ pub use bifrost_net_core::{
     time_limit, tls,
 };
 pub use credentials::{Credentials, IntoSecretString};
+pub mod authorization;
 pub mod concurrency;
 pub mod config;
 pub mod exchange;
@@ -72,6 +73,7 @@ pub use auth::{
     AccessToken, CoordinatedTokenSource, OAuthRefresher, RefreshState, StaticTokenSource,
     TokenSource, coordinate,
 };
+pub use authorization::{basic_authorization, bearer_authorization};
 pub use bandwidth::{AccountMeter, BandwidthMeter, MeterSink, MeterSinkHandle};
 pub use budget::{BandwidthBudget, BandwidthDirection, BandwidthRegistry, Reservation};
 pub use http_status::{HttpErrorPolicy, StatusOverride, StatusPolicy, classify_status};

@@ -352,6 +352,15 @@ pub enum Error {
         detail: String,
     },
 
+    /// The configured username or password cannot be sent with HTTP Basic, so
+    /// nothing was. Apart from `InvalidRequest` because the user can correct
+    /// a saved login, and apart from `AuthLost` because no server judged it.
+    #[error("the login cannot be used: {detail}")]
+    CredentialUnusable {
+        /// Fixed text that quotes neither the username nor the password.
+        detail: &'static str,
+    },
+
     /// OAuth refresh attempt failed for a reason other than the refresh
     /// token being rejected. The original error is preserved behind an
     /// `Arc` so multiple waiters on a single-flight refresh can share
@@ -460,6 +469,7 @@ impl Error {
             Self::EncodeBody { .. } => "encode_body",
             Self::InvalidHeader { .. } => "invalid_header",
             Self::InvalidRequest { .. } => "invalid_request",
+            Self::CredentialUnusable { .. } => "credential_unusable",
             Self::RefreshFailed { .. } => "refresh_failed",
             Self::RangeNotHonored { .. } => "range_not_honored",
             Self::RedirectRejected { .. } => "redirect_rejected",
@@ -562,6 +572,10 @@ impl std::fmt::Debug for Error {
             Self::InvalidRequest { field, .. } => f
                 .debug_struct("InvalidRequest")
                 .field("field", field)
+                .finish(),
+            Self::CredentialUnusable { detail } => f
+                .debug_struct("CredentialUnusable")
+                .field("detail", detail)
                 .finish(),
             Self::RefreshFailed { retry_after, .. } => f
                 .debug_struct("RefreshFailed")

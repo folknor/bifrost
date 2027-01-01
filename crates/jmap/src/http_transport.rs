@@ -78,9 +78,7 @@ impl HttpTransport {
                 .header_value()
                 .await
                 .map_err(TransportError::from_net)?;
-            request = request
-                .without_bearer_auth()
-                .header(header::AUTHORIZATION.as_str(), &value);
+            request = request.authorization(value);
         }
         Ok(request)
     }
@@ -661,7 +659,9 @@ mod tests {
         );
         let transport = HttpTransport::new_with_net(
             header::HeaderMap::new(),
-            Authorization::from_credentials_for_test(Credentials::basic("user", "password")),
+            Authorization::from_credentials_for_test(
+                Credentials::basic("user", "password").unwrap(),
+            ),
             AccountId("basic-without-token-source".to_owned()),
             Duration::from_secs(30),
             false,
@@ -719,7 +719,7 @@ mod tests {
         // No handshake runs here. Use the shared client that skips host roots.
         let first = HttpTransport::new(
             header::HeaderMap::new(),
-            Authorization::from_credentials_for_test(Credentials::basic("one", "secret")),
+            Authorization::from_credentials_for_test(Credentials::basic("one", "secret").unwrap()),
             AccountId("first".to_owned()),
             Duration::from_secs(30),
             true,
@@ -728,7 +728,7 @@ mod tests {
         .expect("first transport builds");
         let second = HttpTransport::new(
             header::HeaderMap::new(),
-            Authorization::from_credentials_for_test(Credentials::basic("two", "secret")),
+            Authorization::from_credentials_for_test(Credentials::basic("two", "secret").unwrap()),
             AccountId("second".to_owned()),
             Duration::from_secs(30),
             true,
@@ -752,7 +752,7 @@ mod tests {
         let account_id = AccountId("jmap-injected".to_owned());
         let transport = HttpTransport::new_with_net(
             header::HeaderMap::new(),
-            Authorization::from_credentials_for_test(Credentials::basic("user", "secret")),
+            Authorization::from_credentials_for_test(Credentials::basic("user", "secret").unwrap()),
             account_id.clone(),
             Duration::from_secs(30),
             false,
@@ -906,9 +906,9 @@ mod tests {
         let transport = HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
-            authorization: Authorization::from_credentials_for_test(Credentials::basic(
-                "user", "secret",
-            )),
+            authorization: Authorization::from_credentials_for_test(
+                Credentials::basic("user", "secret").unwrap(),
+            ),
             timeout: Duration::from_secs(30),
             api_limit: std::sync::Mutex::new(None),
             upload_limit: std::sync::Mutex::new(None),
@@ -945,9 +945,9 @@ mod tests {
         let transport = HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
-            authorization: Authorization::from_credentials_for_test(Credentials::basic(
-                "user", "secret",
-            )),
+            authorization: Authorization::from_credentials_for_test(
+                Credentials::basic("user", "secret").unwrap(),
+            ),
             timeout: Duration::from_secs(30),
             api_limit: std::sync::Mutex::new(None),
             upload_limit: std::sync::Mutex::new(None),
@@ -1028,7 +1028,7 @@ impl HttpTransport {
             net: account,
             headers: header::HeaderMap::new(),
             authorization: Authorization::from_credentials_for_test(
-                crate::client::Credentials::basic("user", "secret"),
+                crate::client::Credentials::basic("user", "secret").unwrap(),
             ),
             timeout: Duration::from_secs(30),
             api_limit: std::sync::Mutex::new(None),

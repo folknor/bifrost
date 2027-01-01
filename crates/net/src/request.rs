@@ -668,6 +668,17 @@ impl RequestBuilder {
         self
     }
 
+    /// Send this `Authorization` value, such as one from
+    /// [`crate::basic_authorization`], instead of an account bearer token. It
+    /// replaces a value set before and keeps its storage and sensitive mark,
+    /// which [`Self::header`] can't. A hop policy still selects the credential
+    /// of a request that has one.
+    #[must_use]
+    pub fn authorization(mut self, value: HeaderValue) -> Self {
+        self.inner.headers.insert(AUTHORIZATION, value);
+        self.without_bearer_auth()
+    }
+
     /// Set the request body to a JSON-serialized value. Encoded with
     /// `serde_json` and sets `Content-Type: application/json`.
     ///
@@ -1310,7 +1321,13 @@ pub(crate) async fn send_streaming_inner(
     result
 }
 
-type Bearer = (Arc<dyn crate::TokenSource>, AccessToken);
+/// A resolved token, already framed as the header this attempt sends. Keeping
+/// both together means a 401 can only refresh a token the server was shown.
+struct Bearer {
+    source: Arc<dyn crate::TokenSource>,
+    token: AccessToken,
+    authorization: HeaderValue,
+}
 
 /// One exchange keeps the same ledger, hold allowance and clock across
 /// redirects. Only the attempt and authentication budgets restart per hop.
@@ -1332,7 +1349,7 @@ struct Exchange<'a> {
     // A bare second 401 or permanent refresh failure still needs the
     // challenge the first 401 made. Never apply it to a different hop.
     hop_claims: Option<(bifrost_types::ClaimsChallenge, FinalResponse)>,
-    refreshed_token: Option<Bearer>,
+    refreshed_token: Option<(Arc<dyn crate::TokenSource>, AccessToken)>,
     redirects: RedirectBudget,
     redirect_policy: FollowRedirects,
     redirect_guard: Option<RedirectGuard>,
@@ -1625,7 +1642,7 @@ impl Exchange<'_> {
                 &hop.url,
                 &hop.headers,
                 &hop.body,
-                admitted.bearer.as_ref().map(|(_, token)| token),
+                admitted.bearer.as_ref().map(|bearer| &bearer.authorization),
                 remaining,
                 account,
                 &header_clock,
@@ -1738,20 +1755,15 @@ fn build_request(
     url: &url::Url,
     headers: &HeaderMap,
     body: &Option<Bytes>,
-    token: Option<&AccessToken>,
+    authorization: Option<&HeaderValue>,
     timeout: Option<Duration>,
     account: &AccountNet,
     clock: &Arc<crate::upload::HeaderClock>,
     trace: Option<&crate::trace::AttemptTrace>,
 ) -> crate::wire::Request {
     let mut headers = headers.clone();
-    // Authorization: Bearer <token>. The token may be empty if the
-    // protocol crate is on no-auth mode; we still emit the header
-    // so call sites don't see undocumented gaps.
-    if let Some(token) = token
-        && let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
-    {
-        headers.append(AUTHORIZATION, val);
+    if let Some(authorization) = authorization {
+        headers.append(AUTHORIZATION, authorization.clone());
     }
     // W3C trace context: the exchange's pair for this attempt, already
     // cleared for this hop's origin. The header map never holds either name
@@ -4463,6 +4475,193 @@ mod tests {
             };
             assert_eq!(requests[0].headers[AUTHORIZATION], expected);
         }
+    }
+
+    /// Hands out these tokens in order, for lookups and refreshes alike, and
+    /// repeats the last. `true` marks a token that has already expired.
+    struct Tokens(
+        &'static [(&'static str, bool)],
+        std::sync::atomic::AtomicUsize,
+    );
+
+    impl Tokens {
+        fn account(
+            script: &Arc<ScriptedDispatch>,
+            tokens: &'static [(&'static str, bool)],
+            limit: Option<crate::ConcurrencyLimit>,
+        ) -> (AccountNet, Arc<Self>) {
+            let source = Arc::new(Self(tokens, std::sync::atomic::AtomicUsize::new(0)));
+            let mut spec = crate::AccountSpec::new(Some(Arc::clone(&source) as _));
+            spec.concurrency_limit = limit;
+            let account = crate::test_support::scripted_net(script, NetConfig::default())
+                .attach_account(crate::AccountId("framing".to_owned()), spec);
+            (account, source)
+        }
+
+        fn taken(&self) -> usize {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl crate::TokenSource for Tokens {
+        fn is_coordinating(&self) -> bool {
+            true
+        }
+        fn current(&self) -> crate::AccountFuture<Result<AccessToken, Error>> {
+            let call = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (token, expired) = self.0[call.min(self.0.len() - 1)];
+            let expires_at = expired.then(|| {
+                std::time::Instant::now()
+                    .checked_sub(Duration::from_secs(3600))
+                    .expect("an instant in the past")
+            });
+            let token = AccessToken::new(token, expires_at);
+            Box::pin(async move { Ok(token) })
+        }
+        fn refresh(&self) -> crate::AccountFuture<Result<AccessToken, Error>> {
+            self.current()
+        }
+        fn refresh_if_unchanged(
+            &self,
+            _used: AccessToken,
+        ) -> crate::AccountFuture<Result<AccessToken, Error>> {
+            self.current()
+        }
+    }
+
+    fn assert_token_refused(error: &Error) {
+        assert!(
+            matches!(
+                error.terminal(),
+                Error::InvalidRequest {
+                    field: crate::authorization::AUTHORIZATION_FIELD,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A token no header can carry never goes out as a request without
+    /// credentials, never spends a refresh, and is refused at once even while
+    /// the account's only slot is taken.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_unframeable_token_is_refused_before_the_queue_and_the_wire() {
+        let script = ScriptedDispatch::new([]);
+        let limit = crate::ConcurrencyLimit::new(1);
+        let _slot = limit.acquire().await;
+        let (account, source) = Tokens::account(&script, &[("bad\n", false)], Some(limit));
+        let error = account
+            .post("https://auth.test/")
+            .body(Bytes::from_static(b"payload"))
+            .send()
+            .now_or_never()
+            .expect("no wait")
+            .err()
+            .expect("refused");
+        assert_token_refused(&error);
+        assert!(!matches!(error, Error::AttemptHistory { .. }));
+        assert_eq!(source.taken(), 1);
+        assert!(script.requests().is_empty());
+        assert_eq!(account.meter().bytes_out(), 0);
+    }
+
+    /// The one further lookup an expired token gets is kept when the expired
+    /// token is unframeable too, and is not given twice.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_expired_unframeable_token_is_resolved_once_more() {
+        for (tokens, sent) in [
+            (&[("bad\n", true), ("good", false)][..], Some("Bearer good")),
+            (&[("bad\n", true), ("stale", true)], Some("Bearer stale")),
+            (&[("stale", true), ("bad\n", true)], None),
+            (&[("bad\n", true)], None),
+        ] {
+            let script = ScriptedDispatch::new([canned(StatusCode::OK, b"ok")]);
+            let (account, source) = Tokens::account(&script, tokens, None);
+            let result = account.get("https://auth.test/").send().await;
+            assert_eq!(source.taken(), 2, "{tokens:?}");
+            let requests = script.requests();
+            match sent {
+                Some(sent) => assert_eq!(requests[0].headers[AUTHORIZATION], sent),
+                None => {
+                    assert_token_refused(&result.err().expect("refused"));
+                    assert!(requests.is_empty(), "{tokens:?}");
+                }
+            }
+        }
+    }
+
+    /// A token that turns bad after an answered attempt is still the malformed
+    /// request it is, with that answer as evidence. A write that an earlier
+    /// hop may have committed is read back instead.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_token_that_turns_bad_keeps_the_earlier_attempt() {
+        use bifrost_types::{AccountErrorKind, ProtocolErrorKind, RequestErrorKind};
+        let mut redirect = HeaderMap::new();
+        redirect.insert(LOCATION, HeaderValue::from_static("/next"));
+        for (first, status, kind) in [
+            (
+                canned(StatusCode::UNAUTHORIZED, b""),
+                StatusCode::UNAUTHORIZED,
+                AccountErrorKind::Request(RequestErrorKind::Malformed),
+            ),
+            (
+                canned_with_headers(StatusCode::TEMPORARY_REDIRECT, redirect, b""),
+                StatusCode::TEMPORARY_REDIRECT,
+                AccountErrorKind::Protocol(ProtocolErrorKind::PartialResponse),
+            ),
+        ] {
+            let script = ScriptedDispatch::new([first]);
+            let (account, _) = Tokens::account(&script, &[("good", false), ("bad\n", false)], None);
+            let error = account
+                .post("https://auth.test/")
+                .send()
+                .await
+                .err()
+                .expect("refused");
+            assert_eq!(script.requests().len(), 1);
+            assert_token_refused(&error);
+            let Error::AttemptHistory { evidence, .. } = &error else {
+                panic!("{error:?}");
+            };
+            assert!(
+                matches!(evidence.attempts(), [Error::Status { code, .. }] if *code == status),
+                "{evidence:?}"
+            );
+            let error = crate::into_account_error(
+                error,
+                crate::NetErrorContext {
+                    provider: None,
+                    protocol: bifrost_types::Protocol::Jmap,
+                    operation: bifrost_types::AccountOperation::Send,
+                    scope: None,
+                },
+                None,
+            );
+            assert_eq!(error.kind(), &kind);
+            assert!(error.chain().iter().any(|cause| matches!(cause,
+                bifrost_types::Cause::Attempt(attempt)
+                    if attempt.transmission_state == TransmissionState::Acknowledged)));
+        }
+    }
+
+    /// An explicit credential is the only one sent.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_explicit_authorization_replaces_the_account_bearer() {
+        let script = ScriptedDispatch::new([canned(StatusCode::OK, b"ok")]);
+        let (account, source) = Tokens::account(&script, &[("unused", false)], None);
+        account
+            .get("https://auth.test/")
+            .header("authorization", "Basic b2xk")
+            .authorization(crate::basic_authorization("user", "pass").unwrap())
+            .send()
+            .await
+            .unwrap();
+        let requests = script.requests();
+        let sent: Vec<_> = requests[0].headers.get_all(AUTHORIZATION).iter().collect();
+        assert_eq!(sent, ["Basic dXNlcjpwYXNz"]);
+        assert!(sent[0].is_sensitive());
+        assert_eq!(source.taken(), 0);
     }
 
     /// A 401 replacement that expired before its attempt dispatched is

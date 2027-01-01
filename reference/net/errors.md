@@ -27,6 +27,7 @@ status table, status-line parsing, and what diagnostics may export. The
 | `Cancelled` | cancelled before completion, including a lost refresh driver |
 | `CostExceedsBurst { cost, burst }` | rate configuration bug |
 | `EncodeBody`, `InvalidHeader`, `InvalidRequest { field, detail }` | local failures, deferred to send |
+| `CredentialUnusable { detail }` | a login that HTTP Basic can't send ([auth.md](auth.md#authorization-header-framing)) |
 | `RangeNotHonored { kind, message }` | invalid range input or an unhonored range |
 | `RedirectRejected`, `MalformedRedirect`, `RedirectLoop` | redirect refusals ([routing.md](routing.md#redirect-classification)) |
 | `HopPolicy`, `UnauthenticatedRedirectHop`, `UnexpectedResponse` | per-hop and consumer refusals ([routing.md](routing.md)) |
@@ -92,6 +93,11 @@ verdict but never weakens what that history shows. Account translation reads
 this ledger; translated cause chains do not decide replay safety.
 `Error::terminal()` shows the failing stage for diagnostics; classification
 consumes the complete error.
+
+A local refusal after an answered attempt (`HopPolicy`, `InvalidRequest`,
+`InvalidHeader`, `CredentialUnusable`) keeps the `Attempt` causes of the earlier
+attempts in the translated chain. Without them the exchange would read as never
+sent. Transport failures keep only their own.
 
 When the history has a possible commit on a non-replayable request,
 translation narrows idempotency (`idempotency_override(false)`) and maps to

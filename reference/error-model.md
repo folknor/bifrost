@@ -620,8 +620,11 @@ what the refusal is about:
   from a server rejection. Transmission evidence cannot: a rejected
   prerequisite can also leave the enclosing operation `Unsent`. A password that
   the mechanism does accept, an empty one included, goes to the server and gets
-  the server's answer. An OAuth authorization
-  identity or access token that cannot be framed stays `Request(Malformed)`.
+  the server's answer. HTTP Basic refuses a colon in the username and control
+  characters in either ([net/auth.md](net/auth.md#authorization-header-framing)).
+  An OAuth authorization
+  identity or access token that cannot be framed, in a SASL exchange or an HTTP
+  header, stays `Request(Malformed)`.
   The application and its token source supply those, and a framing failure is no
   evidence that the grant is lost.
 - **The server lacks a capability the request needs** (an extension it does

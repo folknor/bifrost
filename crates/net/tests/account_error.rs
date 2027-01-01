@@ -391,6 +391,26 @@ fn invalid_request_is_client_bug_without_attempt() {
 }
 
 #[test]
+fn an_unusable_login_asks_the_user_and_was_never_sent() {
+    let err = convert(
+        Error::CredentialUnusable {
+            detail: "fixed text",
+        },
+        ctx(AccountOperation::Search),
+    );
+
+    assert_eq!(
+        err.kind(),
+        &AccountErrorKind::Authentication(bifrost_types::AuthErrorKind::CredentialUnusable)
+    );
+    assert_eq!(err.recovery(), &RecoveryClass::AuthLost);
+    assert_eq!(
+        err.telemetry_fields().transmission_state,
+        Some(TransmissionState::Unsent)
+    );
+}
+
+#[test]
 fn malformed_redirect_invalid_encoding_is_contract_violation() {
     assert_malformed_redirect_kind(MalformedRedirectKind::InvalidLocationEncoding);
 }

@@ -15,10 +15,10 @@ use crate::error::net_account_error as into_account_error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use base64::Engine as _;
 use bifrost_net::{
-    AccessToken, AccountNet, AccountSpec, CoordinatedTokenSource, Error as NetError,
-    FollowRedirects, HopCredential, HopPolicy, MethodRewrite, Net, coordinate,
+    AccountNet, AccountSpec, CoordinatedTokenSource, Error as NetError, FollowRedirects,
+    HopCredential, HopPolicy, MethodRewrite, Net, basic_authorization, bearer_authorization,
+    coordinate,
 };
 use bifrost_types::{
     AccountError, AccountId, AccountOperation, Application, ContactId, ErrorScope, EventId,
@@ -405,14 +405,13 @@ impl DavDispatch {
                     operation,
                 ))
             })
-            .map(|(headers, _)| headers)
     }
 
     async fn mint_auth(
         &self,
         url: &str,
         operation: AccountOperation,
-    ) -> Result<(HeaderMap, Option<AccessToken>), AccountError> {
+    ) -> Result<HeaderMap, AccountError> {
         // Keep this credential gate even though the request dispatcher also
         // checks trust: standalone `auth_headers` calls enter here directly.
         if !self.is_trusted_url(url) {
@@ -425,46 +424,22 @@ impl DavDispatch {
                 self.protocol,
             ));
         }
-        let mut headers = HeaderMap::new();
-        let mut used = None;
-        // A header-invalid byte in a credential (e.g. a stray `\n` from a
-        // sloppy config file) must fail loudly here. Swallowing it sent the
-        // request UNAUTHENTICATED and surfaced as a mystifying 401 instead
-        // of a local "credential is malformed" error. (base64 output is
-        // always header-safe, so the Basic arm can only trip on this via a
-        // future refactor; the Bearer token is user-supplied input.)
-        match &self.credentials {
+        // Framing errors are about the credential, not about reaching the token
+        // source, so they don't go through `token_read_error`.
+        let value = match &self.credentials {
             DispatchCredentials::Basic { username, password } => {
-                let credentials = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{}", password.as_str()));
-                let value =
-                    HeaderValue::from_str(&format!("Basic {credentials}")).map_err(|_| {
-                        local_error(
-                            operation,
-                            "Basic credential contains header-invalid bytes",
-                            self.protocol,
-                        )
-                    })?;
-                headers.insert(AUTHORIZATION, value);
+                basic_authorization(username, password.as_str())
             }
             DispatchCredentials::Bearer { token_source } => {
                 let token = token_source
                     .current()
                     .await
                     .map_err(|error| self.token_read_error(error, operation))?;
-                let value =
-                    HeaderValue::from_str(&format!("Bearer {}", token.as_str())).map_err(|_| {
-                        local_error(
-                            operation,
-                            "bearer token contains header-invalid bytes",
-                            self.protocol,
-                        )
-                    })?;
-                headers.insert(AUTHORIZATION, value);
-                used = Some(token);
+                bearer_authorization(&token)
             }
         }
-        Ok((headers, used))
+        .map_err(|error| into_account_error(error, self.protocol, operation))?;
+        Ok(HeaderMap::from_iter([(AUTHORIZATION, value)]))
     }
 
     /// Classify a `TokenSource::current()` failure.
@@ -1380,11 +1355,7 @@ impl HopPolicy for DavHopPolicy {
         }
         match &self.dispatch.credentials {
             DispatchCredentials::Basic { username, password } => {
-                let encoded = base64::engine::general_purpose::STANDARD
-                    .encode(format!("{username}:{}", password.as_str()));
-                let value = HeaderValue::from_str(&format!("Basic {encoded}"))
-                    .map_err(|_| self.local("Basic credential contains header-invalid bytes"))?;
-                Ok(HopCredential::Header(value))
+                basic_authorization(username, password.as_str()).map(HopCredential::Header)
             }
             DispatchCredentials::Bearer { token_source } => {
                 Ok(HopCredential::Bearer(token_source.clone()))
@@ -1789,6 +1760,7 @@ fn response_read_error_with_history(
 
 #[cfg(test)]
 mod tests {
+    use bifrost_net::AccessToken;
     use bifrost_net::{NetConfig, RetryPolicy, test_support::Canned};
     use bifrost_types::{
         AccountErrorKind, AuthErrorKind, Cause, ProtocolErrorKind, TransmissionState,
@@ -1992,6 +1964,68 @@ mod tests {
                 assert_eq!(request.headers[AUTHORIZATION], "Basic dXNlcjpwYXNz");
             }
         }
+    }
+
+    /// The dispatch path and the standalone door refuse the same credentials,
+    /// with no request sent: the empty script panics on one.
+    #[tokio::test]
+    async fn credentials_no_header_can_express_are_refused_before_sending() {
+        let unusable = AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable);
+        let malformed = AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed);
+        for protocol in [DavProtocol::CalDav, DavProtocol::CardDav] {
+            for (credentials, kind) in [
+                (DavCredentials::basic("a:b", "c"), &unusable),
+                (DavCredentials::basic("user", "pass\n"), &unusable),
+                (DavCredentials::bearer("token\n"), &malformed),
+            ] {
+                let script = dav_script(Vec::<Canned>::new());
+                let dispatch = DavDispatch::with_account_net(
+                    scripted_dav_net(&script),
+                    BASE,
+                    credentials,
+                    protocol,
+                );
+                let sent = dispatch
+                    .send_raw_request(
+                        dispatch.request(Method::GET, BASE),
+                        AccountOperation::SyncInventory,
+                    )
+                    .await
+                    .unwrap_err();
+                let minted = dispatch
+                    .auth_headers(BASE, AccountOperation::SyncInventory)
+                    .await
+                    .unwrap_err();
+                let discovered = dispatch
+                    .discover_current_user_principal()
+                    .await
+                    .unwrap_err();
+                for error in [sent, minted, discovered] {
+                    assert_eq!(error.kind(), kind);
+                    assert_eq!(error.protocol(), Some(protocol.protocol()));
+                }
+                assert!(transcripts(&script).is_empty());
+            }
+        }
+        // An API key as the username needs no password.
+        let script = dav_script([answer(StatusCode::OK)]);
+        let dispatch = DavDispatch::with_account_net(
+            scripted_dav_net(&script),
+            BASE,
+            DavCredentials::basic("apikey", ""),
+            DavProtocol::CalDav,
+        );
+        dispatch
+            .send_raw_request(
+                dispatch.request(Method::GET, BASE),
+                AccountOperation::SyncInventory,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            transcripts(&script)[0].headers[AUTHORIZATION],
+            "Basic YXBpa2V5Og=="
+        );
     }
 
     #[tokio::test]
