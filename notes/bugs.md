@@ -720,19 +720,6 @@ does not end as it does for a login that cannot be used. It takes a token source
 that starts to return such a token, and a bulk change over several folders with
 no usable connection left in the pool.
 
-## BUG-1313 - Graph `draft_discard` reports an error for a draft that is already gone
-
-**Reported by:** the Graph draft handle work (scout and spar finding). Read from
-code.
-
-`draft_discard` (`crates/graph/src/account/pim/drafts.rs`) turns every refused
-DELETE into an error, a 404 included. "Absent mutation subjects" in
-`reference/types/mutation.md` (`AccountOperation::skips_absent_target`) has a
-discard of an absent draft skipped, and asks adapters to apply that where they
-establish absence. A fix keeps an ambiguous 404 an error, as the bulk writes do
-with `skips_absent_message`, and evicts the cached validator. It takes a draft
-deleted or sent in Outlook before the user discards it here.
-
 ## BUG-1314 - A Graph bulk write answer can give one message another's validator
 
 **Reported by:** the Graph draft handle work (spar finding). Read from code.

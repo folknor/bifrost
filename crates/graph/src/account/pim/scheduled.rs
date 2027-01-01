@@ -37,6 +37,7 @@ use crate::account::graph_error::{
     GraphErrorContext, into_account_error, invalid_account_error, unroutable_public_resource_error,
     unsupported_account_error,
 };
+use crate::account::mutate::skips_absent_message;
 use crate::account::{GraphAccount, GraphClient};
 use crate::client::Resource;
 use crate::paging::PageWalk;
@@ -126,14 +127,14 @@ fn property<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct QueueState {
     id: String,
-    pub(super) is_draft: bool,
-    pub(super) submitted: bool,
+    is_draft: bool,
+    submitted: bool,
     /// When the message is due, `None` when it carries no readable time. The
     /// message is queued all the same, so it can still be listed and stopped.
     due: Option<SystemTime>,
     relative: bool,
     delivery_time: bool,
-    pub(super) parent: Option<String>,
+    parent: Option<String>,
 }
 
 impl QueueState {
@@ -165,6 +166,7 @@ impl QueueState {
             parent: message
                 .get("parentFolderId")
                 .and_then(Value::as_str)
+                .filter(|parent| !parent.trim().is_empty())
                 .map(str::to_owned),
         })
     }
@@ -174,6 +176,21 @@ impl QueueState {
     fn held(&self) -> bool {
         self.submitted && self.is_draft
     }
+}
+
+/// What a message named as a draft is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DraftStanding {
+    Open,
+    /// Submitted, and still held by Exchange. A DELETE would stop the send.
+    Queued,
+    /// In Deleted Items, where a withdrawn send can keep its submitted flag.
+    Discarded,
+    /// Sent or received mail.
+    NotADraft,
+    /// Gone, for an operation that skips an absent target. Any other gets the
+    /// error.
+    Absent,
 }
 
 /// An upper bound on Exchange's clock, from the `lastModifiedDateTime` of a
@@ -277,7 +294,7 @@ impl<'a> SendQueue<'a> {
 
     /// Read one message's queue state. The read writes nothing, so its
     /// failure can be retried whatever the door.
-    pub(super) async fn state(&self, native: &str) -> Result<QueueState, AccountError> {
+    async fn state(&self, native: &str) -> Result<QueueState, AccountError> {
         let answer: Value = self
             .client
             .get_json(
@@ -306,7 +323,7 @@ impl<'a> SendQueue<'a> {
 
     /// Whether the message sits in its mailbox's Deleted Items. A withdrawn
     /// message can keep its submitted flag there, and nothing sends it.
-    pub(super) async fn discarded(&self, state: &QueueState) -> Result<bool, AccountError> {
+    async fn discarded(&self, state: &QueueState) -> Result<bool, AccountError> {
         let Some(parent) = &state.parent else {
             return Ok(false);
         };
@@ -321,6 +338,55 @@ impl<'a> SendQueue<'a> {
             self.owner, parent,
         ));
         Ok(container_is_trash(&parent, &trash, self.owner))
+    }
+
+    /// Judge what a draft door may do with a message, by its id.
+    ///
+    /// The state read is the last request made. With the Deleted Items id not
+    /// cached, its lookup would leave time for a submission between the read
+    /// and the write, so the state is read again after it. The lookup does not
+    /// come first, because a message that is gone must settle without it.
+    pub(super) async fn standing(&self, native: &str) -> Result<DraftStanding, AccountError> {
+        for refreshed in [false, true] {
+            let state = match self.state(native).await {
+                Ok(state) => state,
+                // Only this read speaks for the message. A missing Deleted
+                // Items folder is reported under the same scope.
+                Err(error) if skips_absent_message(&error, self.operation) => {
+                    return Ok(DraftStanding::Absent);
+                }
+                Err(error) => return Err(error),
+            };
+            if state.parent.is_none() {
+                return Err(pim_protocol_error(
+                    self.operation,
+                    Some(self.scope(native)),
+                    write_unsent(),
+                    "Graph message states no parent folder",
+                ));
+            }
+            if !state.is_draft {
+                return Ok(DraftStanding::NotADraft);
+            }
+            let known = refreshed
+                || self
+                    .account
+                    .mailboxes
+                    .cached_trash(self.owner)
+                    .await
+                    .is_some();
+            let discarded = self.discarded(&state).await?;
+            if known {
+                return Ok(if discarded {
+                    DraftStanding::Discarded
+                } else if state.submitted {
+                    DraftStanding::Queued
+                } else {
+                    DraftStanding::Open
+                });
+            }
+        }
+        unreachable!("the second read is judged")
     }
 
     /// The send named by the handle is not in the queue: delivered,

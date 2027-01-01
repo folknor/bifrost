@@ -78,12 +78,12 @@ observes a version, a write consumes or replaces it.
 | Event | Cache |
 |---|---|
 | Live inventory or changes row | records the row's validator, evicts when none is usable |
-| Batch hydration, by-id read | retires prior validators before the request (routing and transport failures included), then records only a validated body's |
+| Batch hydration, by-id read of the validator | retires prior validators before the request (routing and transport failures included), then records only a validated body's |
 | Bulk flag write success | records the returned validator (`ETag` header, else body), evicts when none is usable |
 | Bulk move, destroy, tombstone, 404 skip | evicts the old id |
 | Bulk 412 | evicts, so the retry refreshes |
 | PIM batch write success (PATCH, move, property clear) | always evicts, even with a returned etag |
-| PIM 404 or 412 | evicts |
+| PIM 404 or 412, a draft discarded that is gone | evicts |
 | Direct draft update, discard, send; MIME-import send | evicts after HTTP success; an update also when its answer was lost |
 | Deferred-send stamp | evicts right after the PATCH, even if the send later fails |
 | Scheduled-send cancellation and reschedule | evicts the deleted message |
@@ -95,9 +95,10 @@ for another message or states no usable validator leaves no entry: Outlook
 users expect a failed refresh, especially a 404, to need a new observation
 before a conditional write. Overlapping reads can still restore an older
 validator. Graph then refuses the write with a 412, which evicts it. Reaction reads observe no
-whole-message validator. The stamping helper resolves the cache key from the
-mailbox owner, so a shared draft evicts its owner-qualified key and leaves a
-primary message with the same native id alone.
+whole-message validator, and neither does the state read before a draft write:
+it leaves the entry alone unless it finds the draft gone. The stamping helper
+resolves the cache key from the mailbox owner, so a shared draft evicts its
+owner-qualified key and leaves a primary message with the same native id alone.
 
 ## Mail write planning
 
@@ -159,7 +160,8 @@ still keep it in Purges. `bulk_move` requires `MembershipScope::Folder`.
 `AccountOperation::skips_absent_target` owns the ruling (see
 [types/mutation.md "Absent mutation subjects"](../types/mutation.md#absent-mutation-subjects)).
 Bulk flags, moves and destroy and PIM PATCH and move apply it to 404s,
-message-scoped `NotFound` during preflight included. After an ambiguous REST
+message-scoped `NotFound` during preflight included, and so does
+`draft_discard`. After an ambiguous REST
 move 404, a routed by-id source read must confirm absence before the move is
 filed skipped; an explicit folder refusal, an extant source or a failed probe
 keeps the move error, since a user whose mail is still present expects a
@@ -584,19 +586,38 @@ an opaque lookup handle scoped to the owning mailbox. `draft_send`,
 `draft_update` and `draft_discard` all take it, since a user may want to
 correct or delete the draft instead of sending it again. `admit_draft`
 resolves it for the three doors: it queries for the token, needs exactly one
-draft with no further page, and reads that draft's state by id. A miss can be
-retried with the same handle. It is never proof of absence, and a lookup never
-creates a draft. What the state decides:
+message with no further page, and reads that message's state by id. A miss can
+be retried with the same handle. It is never proof of absence, and a lookup
+never creates a draft. What the state decides:
 
-| State | `draft_send`, `draft_update` | `draft_discard` |
+| State | `draft_send`, `draft_update` by a lookup handle | `draft_discard` by any handle |
 |---|---|---|
 | In Deleted Items | refused | `Ok` without a request |
 | Queued for sending | refused | refused: a DELETE would stop the send |
-| No longer a draft, or no parent folder stated | refused | refused |
+| No longer a draft | refused | refused: a DELETE would take away sent or received mail |
+| Gone by its id | `NotFound(Message)` | `Ok`, the cached validator evicted |
+| No parent folder or flags stated | protocol error | protocol error |
 | Anything else | written by its native id | the same |
 
+A refusal is `Unsupported(RequestShape)` scoped to the message, as on JMAP and
+IMAP. The state read is the last request before the write. When the Deleted
+Items id is not cached, the state is read again after that lookup, whose own
+404 says nothing about the draft.
+
+`draft_discard` reads the state for a native handle too. Exchange keeps a
+scheduled message under the id its draft had, so a composer that clears away
+the handle it still holds would otherwise stop mail the user expects to go out,
+and be told `Ok`. An Outlook user who wants to stop a send cancels it
+(`cancel_scheduled_send`, which reports whether that was in time) or deletes
+the message from the list. The check is an observation: a send submitted
+between the read and the DELETE, also through this account, is still stopped.
+A draft deleted or sent elsewhere counts as discarded, as
+[Absent subjects](#absent-subjects) has it, so `Ok` does not say that it was
+never sent.
+
 `draft_update` returns the draft's own handle, and failure records name it.
-Adopt it: a native handle goes to Graph without the lookup or the state check.
+Adopt it: for an update or a send, a native handle goes to Graph without the
+lookup or the state check.
 `draft_send` failures mirror `send_message`'s without the create.
 
 `send_raw_message` imports the MIME as base64

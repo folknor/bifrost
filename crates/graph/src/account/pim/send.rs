@@ -339,33 +339,22 @@ fn lookup_targets(handle: &DraftHandle) -> StepTargets {
     )])
 }
 
-/// The draft a handle names, by its Graph id.
-pub(super) enum ResolvedDraft {
-    Open(DraftHandle),
-    /// The lookup found the draft in Deleted Items. Holds the refusal for a
-    /// door that needs an open draft.
-    Discarded(AccountError),
-}
-
-/// Resolve a handle for `operation`. A native id passes unread; a lookup
-/// handle is matched to exactly one draft, whose state is then read by id.
-/// A miss is an error for every door: the draft may not be visible yet, so
-/// it is never proof that there is none.
-pub(super) async fn resolve_send_draft(
-    account: &GraphAccount,
+/// Find the message a lookup handle names, `None` for a native handle. The
+/// token identifies one message and says nothing of its state, which
+/// `SendQueue::standing` judges. A miss is an error for every door: the draft
+/// may not be visible yet, so it is never proof that there is none.
+pub(super) async fn find_send_draft(
     client: &GraphClient,
     owner: Option<&str>,
-    native: DraftHandle,
+    native: &DraftHandle,
     operation: AccountOperation,
-) -> Result<ResolvedDraft, AccountError> {
+) -> Result<Option<DraftHandle>, AccountError> {
     let Some(token) = native.0.strip_prefix(SEND_DRAFT_HANDLE_PREFIX) else {
-        return Ok(ResolvedDraft::Open(native));
+        return Ok(None);
     };
-    let scope = |id: &str| ErrorScope::Message {
-        id: ObjectId(encode_scheduled_send_handle(owner, id)),
+    let scope = ErrorScope::Message {
+        id: ObjectId(encode_scheduled_send_handle(owner, &native.0)),
     };
-    let refuse =
-        |id: &str, detail| pim_protocol_error(operation, Some(scope(id)), write_unsent(), detail);
     // A persisted handle is caller input. Admit only the generated token
     // format before interpolating it into an OData string literal.
     if !base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -382,7 +371,7 @@ pub(super) async fn resolve_send_draft(
         "singleValueExtendedProperties/any(ep:ep/id eq '{SEND_DRAFT_PROPERTY_ID}' and ep/value eq '{token}')"
     );
     let path = format!(
-        "{}/messages?$filter={}&$select=id,isDraft&$top=2",
+        "{}/messages?$filter={}&$select=id&$top=2",
         client.api_path_prefix(),
         bifrost_net::url::encode_query_value(&filter),
     );
@@ -393,7 +382,7 @@ pub(super) async fn resolve_send_draft(
             into_account_error(
                 error,
                 GraphErrorContext::graph(operation)
-                    .with_scope(scope(&native.0))
+                    .with_scope(scope.clone())
                     .idempotent(),
             )
         })?;
@@ -401,37 +390,14 @@ pub(super) async fn resolve_send_draft(
     // delayed visibility, and ambiguity never authorizes a second create.
     if let [message] = matches.value.as_slice()
         && matches.next_link.is_none()
-        && message["isDraft"].as_bool() == Some(true)
         && let Some(id) = created_draft_id(message)
     {
-        // Exchange keeps a queued message a draft, and a withdrawn one keeps
-        // its token in Deleted Items, possibly with its submitted flag.
-        // Neither is the draft to send or edit again, and deleting a queued
-        // message would stop a send the user still expects to go out.
-        let queue = super::scheduled::SendQueue::open(account, owner, operation)?;
-        let state = queue.state(id).await?;
-        if !state.is_draft || state.parent.is_none() {
-            return Err(refuse(
-                id,
-                "Graph draft lookup found a message that does not read as a filed draft",
-            ));
-        }
-        if queue.discarded(&state).await? {
-            return Ok(ResolvedDraft::Discarded(refuse(
-                id,
-                "Graph draft lookup found a message already discarded",
-            )));
-        }
-        if state.submitted {
-            return Err(refuse(
-                id,
-                "Graph draft lookup found a message already queued",
-            ));
-        }
-        return Ok(ResolvedDraft::Open(DraftHandle(id.to_owned())));
+        return Ok(Some(DraftHandle(id.to_owned())));
     }
-    Err(refuse(
-        &native.0,
+    Err(pim_protocol_error(
+        operation,
+        Some(scope),
+        write_unsent(),
         "Graph draft lookup did not return exactly one usable draft",
     ))
 }

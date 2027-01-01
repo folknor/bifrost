@@ -499,6 +499,15 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - `draft_update` and `draft_discard` take the handle that a failed
   `send_message` names its draft by when Graph returned no id. Only `draft_send`
   did. `DraftUpdated::draft` is then the draft's own handle.
+- `draft_discard` refuses a message that is waiting to be sent with
+  `Unsupported(RequestShape)`, as JMAP and IMAP do. It stopped the send without
+  saying so. Use `cancel_scheduled_send` to stop one. A message that is no longer
+  a draft is refused too, and one already in Deleted Items is left there.
+- `draft_discard` succeeds for a draft that was deleted or sent elsewhere, where
+  it reported `NotFound`.
+- The Graph code `ErrorAccessDenied` is read as `GraphSignal::AccessDenied`, so an
+  answer with it is a permission error whatever its HTTP status. With a 404 it
+  could pass for a message that is gone.
 - A message version that Graph states as empty, `*` or without quotes is no
   longer used to guard a change or reported as a version. The change key is used
   when there is one. A failed read of one message drops the version kept for it.

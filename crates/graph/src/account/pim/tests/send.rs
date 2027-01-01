@@ -686,22 +686,12 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
             ScriptedRestResponse::json(StatusCode::OK, json!({"value": []})),
             ScriptedRestResponse::json(
                 StatusCode::OK,
-                json!({"value": [{"id": "sent", "isDraft": false}]}),
+                json!({"value": [{"id": "draft"}, {"id": "other"}]}),
             ),
-            ScriptedRestResponse::json(
-                StatusCode::OK,
-                json!({"value": [{"id": "draft", "isDraft": true}]}),
-            ),
-            ScriptedRestResponse::json(
-                StatusCode::OK,
-                json!({
-                    "id": "draft",
-                    "isDraft": true,
-                    "parentFolderId": "drafts-id",
-                    "singleValueExtendedProperties": [{"id": "Integer 0xe07", "value": "9"}],
-                }),
-            ),
+            ScriptedRestResponse::json(StatusCode::OK, json!({"value": [{"id": "draft"}]})),
+            draft_state(true, "9", Some("drafts-id")),
             ScriptedRestResponse::json(StatusCode::OK, json!({"id": "trash-id"})),
+            draft_state(true, "9", Some("drafts-id")),
             ScriptedRestResponse::empty(StatusCode::ACCEPTED),
         ]);
         let mailbox = "shared@contoso.com";
@@ -748,7 +738,7 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
             .client_for_owner(Some(mailbox))
             .unwrap()
             .api_path_prefix();
-        assert_eq!(requests.len(), 7);
+        assert_eq!(requests.len(), 8);
         assert_eq!(requests[0].method, "POST");
         assert!(requests[0].url.ends_with(&format!("{prefix}/messages")));
         let body = requests[0].body.as_ref().unwrap();
@@ -767,9 +757,9 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
                 .1;
             assert!(filter.contains(&format!("ep/id eq '{marker_id}' and ep/value eq '{token}'")));
         }
-        assert_eq!(requests[6].method, "POST");
+        assert_eq!(requests[7].method, "POST");
         assert!(
-            requests[6]
+            requests[7]
                 .url
                 .ends_with(&format!("{prefix}/messages/draft/send"))
         );
@@ -785,9 +775,7 @@ fn lookup_handle(owner: Option<&str>) -> bifrost_types::DraftHandle {
     ))
 }
 
-/// The answers of a lookup that finds `draft` in the given state, the Trash
-/// id last.
-fn lookup_answers(is_draft: bool, flags: &str, folder: Option<&str>) -> Vec<ScriptedRestResponse> {
+fn draft_state(is_draft: bool, flags: &str, folder: Option<&str>) -> ScriptedRestResponse {
     let mut state = json!({
         "id": "draft",
         "isDraft": is_draft,
@@ -796,13 +784,17 @@ fn lookup_answers(is_draft: bool, flags: &str, folder: Option<&str>) -> Vec<Scri
     if let Some(folder) = folder {
         state["parentFolderId"] = json!(folder);
     }
+    ScriptedRestResponse::json(http::StatusCode::OK, state)
+}
+
+/// The answers of a lookup that finds `draft` in the given state, read again
+/// after the Trash id.
+fn lookup_answers(is_draft: bool, flags: &str, folder: Option<&str>) -> Vec<ScriptedRestResponse> {
     vec![
-        ScriptedRestResponse::json(
-            http::StatusCode::OK,
-            json!({"value": [{"id": "draft", "isDraft": true}]}),
-        ),
-        ScriptedRestResponse::json(http::StatusCode::OK, state),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"value": [{"id": "draft"}]})),
+        draft_state(is_draft, flags, folder),
         ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"})),
+        draft_state(is_draft, flags, folder),
     ]
 }
 
@@ -828,14 +820,17 @@ async fn draft_door(
 
 /// Exchange keeps a queued message a draft, and a withdrawn one keeps its
 /// token in Deleted Items, possibly still flagged as submitted. No draft door
-/// writes to either by the token. Discarding one that is already in Deleted
-/// Items is done.
+/// writes to either by the token, and a discard does not by the native id
+/// either. Discarding one that is already in Deleted Items is done.
 #[tokio::test]
-async fn a_draft_lookup_never_writes_to_a_queued_or_discarded_message() {
-    for operation in [
-        AccountOperation::DraftUpdate,
-        AccountOperation::DraftDiscard,
-        AccountOperation::DraftSend,
+async fn a_checked_draft_door_never_writes_to_a_queued_or_discarded_message() {
+    use bifrost_types::{AccountErrorKind, UnsupportedReason};
+
+    for (operation, looked_up) in [
+        (AccountOperation::DraftUpdate, true),
+        (AccountOperation::DraftDiscard, true),
+        (AccountOperation::DraftDiscard, false),
+        (AccountOperation::DraftSend, true),
     ] {
         for (is_draft, flags, folder) in [
             (true, "1037", Some("drafts-id")),
@@ -843,23 +838,167 @@ async fn a_draft_lookup_never_writes_to_a_queued_or_discarded_message() {
             (true, "1037", Some("trash-id")),
             (false, "1", Some("sent-id")),
             (true, "1033", None),
+            (true, "1033", Some(" ")),
+            (false, "1", None),
         ] {
             let client = GraphClient::new("token");
-            client.script_rest(lookup_answers(is_draft, flags, folder));
+            let skip = usize::from(!looked_up);
+            client.script_rest(
+                lookup_answers(is_draft, flags, folder)
+                    .into_iter()
+                    .skip(skip),
+            );
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
-            let result = draft_door(account, operation, lookup_handle(None)).await;
-            let label = format!("{operation:?} {is_draft} {flags} {folder:?}");
+            let handle = if looked_up {
+                lookup_handle(None)
+            } else {
+                bifrost_types::DraftHandle("draft".into())
+            };
+            let result = draft_door(account, operation, handle).await;
+            let label = format!("{operation:?} {looked_up} {is_draft} {flags} {folder:?}");
             if operation == AccountOperation::DraftDiscard && folder == Some("trash-id") {
                 result.expect(&label);
             } else {
                 let error = result.expect_err(&label);
                 assert_eq!(error.operation(), Some(operation), "{label}");
+                assert_eq!(
+                    error.scope(),
+                    Some(&bifrost_types::ErrorScope::Message {
+                        id: bifrost_types::ObjectId("draft".into())
+                    }),
+                    "{label}"
+                );
+                // A draft that has moved on is the caller's stale handle. Only
+                // an answer that cannot be judged is the server's fault.
+                if folder.is_some_and(|folder| !folder.trim().is_empty()) {
+                    assert!(
+                        matches!(error.kind(), AccountErrorKind::Unsupported(_)),
+                        "{label}"
+                    );
+                    assert_eq!(
+                        error.unsupported_reason(),
+                        Some(UnsupportedReason::RequestShape),
+                        "{label}"
+                    );
+                } else {
+                    assert!(
+                        matches!(error.kind(), AccountErrorKind::Protocol(_)),
+                        "{label}"
+                    );
+                }
             }
             let requests = client.take_rest_requests();
+            assert!(!requests.is_empty(), "{label}");
             assert!(
                 requests.iter().all(|request| request.method == "GET"),
                 "{label}"
             );
+        }
+    }
+}
+
+/// A message scheduled while the Trash id is looked up is not deleted.
+#[tokio::test]
+async fn a_discard_judges_the_state_read_after_the_trash_lookup() {
+    let client = GraphClient::new("token");
+    client.script_rest([
+        draft_state(true, "9", Some("drafts-id")),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"})),
+        draft_state(true, "1037", Some("drafts-id")),
+    ]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let error = draft_discard(account, bifrost_types::DraftHandle("draft".into()))
+        .await
+        .expect_err("queued meanwhile");
+    assert_eq!(
+        error.unsupported_reason(),
+        Some(bifrost_types::UnsupportedReason::RequestShape)
+    );
+    let requests = client.take_rest_requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method == "GET"));
+    assert!(requests[2].url.contains("/me/messages/draft?"));
+}
+
+/// A draft deleted or sent elsewhere is discarded already, whether the state
+/// read or the DELETE finds it gone. A refusal, or a 404 of the Trash folder,
+/// says nothing about the draft.
+#[tokio::test]
+async fn discarding_a_draft_that_is_gone_is_done() {
+    use bifrost_types::{AccessErrorKind, AccountErrorKind};
+
+    let mailbox = "shared@contoso.com";
+    let qualified = encode_scheduled_send_handle(Some(mailbox), "draft");
+    let refused = |status, code: &str| {
+        ScriptedRestResponse::json(status, json!({"error": {"code": code, "message": "no"}}))
+    };
+    let gone = || refused(http::StatusCode::NOT_FOUND, "ErrorItemNotFound");
+    let denied = || refused(http::StatusCode::NOT_FOUND, "ErrorAccessDenied");
+    let open = || draft_state(true, "9", Some("drafts-id"));
+    let trash = || ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"}));
+    let is_denied = |error: &bifrost_types::AccountError| {
+        matches!(
+            error.kind(),
+            AccountErrorKind::Authorization(AccessErrorKind::PermissionDenied)
+        )
+    };
+    let is_missing =
+        |error: &bifrost_types::AccountError| matches!(error.kind(), AccountErrorKind::NotFound(_));
+
+    // A token query that answers 404 found nothing out about the draft.
+    let client = GraphClient::new("token");
+    client.script_rest([gone()]);
+    let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+    let error = draft_discard(account, lookup_handle(None))
+        .await
+        .expect_err("the lookup failed");
+    assert!(is_missing(&error));
+    assert_eq!(client.take_rest_requests().len(), 1);
+
+    for (script, failure) in [
+        (vec![gone()], None),
+        (vec![open(), trash(), gone()], None),
+        (vec![open(), trash(), open(), gone()], None),
+        (vec![denied()], Some("denied")),
+        (vec![open(), gone()], Some("missing")),
+        (vec![open(), trash(), open(), denied()], Some("denied")),
+    ] {
+        let done = failure.is_none();
+        for looked_up in [false, true] {
+            let mut answers = script.clone();
+            if looked_up {
+                answers.insert(0, lookup_answers(true, "9", None).swap_remove(0));
+            }
+            let expected = answers.len();
+            let client = GraphClient::new("token");
+            client.script_rest(answers);
+            let account = GraphAccount::new_for_tests_with_shared(
+                client.clone(),
+                PushMode::GraphSubscriptions,
+                &[mailbox.into()],
+            );
+            {
+                let mut cache = account.etag_index.lock();
+                cache.insert(qualified.clone(), GraphETag::for_tests("before"));
+                cache.insert("draft".into(), GraphETag::for_tests("primary"));
+            }
+            let handle = if looked_up {
+                lookup_handle(Some(mailbox))
+            } else {
+                bifrost_types::DraftHandle(qualified.clone())
+            };
+            let result = draft_discard(account.clone(), handle).await;
+            let label = format!("{expected} requests, lookup {looked_up}");
+            match (failure, &result) {
+                (None, Ok(())) => {}
+                (Some("denied"), Err(error)) => assert!(is_denied(error), "{label}"),
+                (Some(_), Err(error)) => assert!(is_missing(error), "{label}"),
+                _ => panic!("{label}: {result:?}"),
+            }
+            let mut cache = account.etag_index.lock();
+            assert_eq!(cache.get(&qualified).is_none(), done, "{label}");
+            assert!(cache.get("draft").is_some(), "{label}");
+            assert_eq!(client.take_rest_requests().len(), expected, "{label}");
         }
     }
 }
@@ -926,14 +1065,14 @@ async fn a_lookup_handle_is_resolved_for_an_update_and_a_discard() {
             .client_for_owner(Some(mailbox))
             .unwrap()
             .api_path_prefix();
-        assert!(requests[..4].iter().all(|request| request.method == "GET"));
+        assert!(requests[..5].iter().all(|request| request.method == "GET"));
         let writes = if operation == AccountOperation::DraftUpdate {
             2
         } else {
             1
         };
-        assert_eq!(requests.len(), 4 + writes);
-        for request in &requests[4..] {
+        assert_eq!(requests.len(), 5 + writes);
+        for request in &requests[5..] {
             assert_eq!(request.method, method);
             assert!(request.url.ends_with(&format!("{prefix}/messages/draft")));
         }

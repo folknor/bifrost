@@ -211,8 +211,31 @@ async fn direct_draft_writes_evict_only_after_success() {
             } else {
                 http::StatusCode::FORBIDDEN
             };
-            client.script_rest([ScriptedRestResponse::empty(status)]);
+            // A discard reads the state of the draft before its DELETE.
+            let mut script = vec![ScriptedRestResponse::empty(status)];
+            if operation == AccountOperation::DraftDiscard {
+                script.insert(
+                    0,
+                    ScriptedRestResponse::json(
+                        http::StatusCode::OK,
+                        json!({
+                            "id": "draft",
+                            "isDraft": true,
+                            "parentFolderId": "drafts-id",
+                            "singleValueExtendedProperties": [
+                                {"id": "Integer 0xe07", "value": "9"},
+                            ],
+                        }),
+                    ),
+                );
+            }
+            let reads = script.len() - 1;
+            client.script_rest(script);
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+            account
+                .mailboxes
+                .remember_trash(None, "trash-id".into())
+                .await;
             {
                 let mut cache = account.etag_index.lock();
                 cache.insert("draft".into(), GraphETag::for_tests("before"));
@@ -244,15 +267,15 @@ async fn direct_draft_writes_evict_only_after_success() {
             );
             assert_eq!(cache.get("other").as_deref(), Some("W/\"other\""));
             let requests = client.take_rest_requests();
-            assert_eq!(requests.len(), 1);
+            assert_eq!(requests.len(), reads + 1);
             let (method, suffix) = match operation {
                 AccountOperation::DraftUpdate => ("PATCH", "/me/messages/draft"),
                 AccountOperation::DraftDiscard => ("DELETE", "/me/messages/draft"),
                 AccountOperation::Send => ("POST", "/me/messages/draft/send"),
                 _ => unreachable!("only direct draft writes are listed"),
             };
-            assert_eq!(requests[0].method, method);
-            assert!(requests[0].url.ends_with(suffix));
+            assert_eq!(requests[reads].method, method);
+            assert!(requests[reads].url.ends_with(suffix));
         }
     }
 }

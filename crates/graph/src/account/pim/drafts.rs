@@ -6,12 +6,15 @@ use crate::account::GraphClient;
 use crate::account::graph_error::{
     GraphErrorContext, into_account_error, unsupported_account_error,
 };
+use crate::account::mutate::skips_absent_message;
 use crate::client::Resource;
 use base64::Engine;
 use bifrost_types::{
     AccountError, AccountOperation, Address, AttachmentInline, DraftHandle, DraftPatch,
 };
 use serde_json::{Map, Value, json};
+
+use super::scheduled::{DraftStanding, SendQueue};
 
 pub(crate) async fn draft_create(
     account: GraphAccount,
@@ -44,9 +47,7 @@ pub(crate) async fn draft_update(
     }
     let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)?;
     let cleared = cleared_threading_properties(&patch);
-    let draft = admit_draft(&account, &draft, AccountOperation::DraftUpdate)
-        .await?
-        .open()?;
+    let draft = open_draft(&account, &draft, AccountOperation::DraftUpdate).await?;
     let path = draft.path();
     let mut committed = 0;
     // A clear-only update has nothing to PATCH. Its DELETE finds out whether
@@ -96,17 +97,38 @@ pub(crate) async fn draft_update(
     Ok(draft.handle)
 }
 
+/// Delete a draft, which leaves it recoverable in Deleted Items.
+///
+/// The state is read for a native handle too, because this is the one draft
+/// door that could stop a queued send and answer `Ok`. Exchange keeps a
+/// scheduled message under the id the caller knew its draft by, so a composer
+/// that clears away its draft after scheduling would cancel mail the user
+/// expects to go out. An Outlook user does stop a scheduled message by
+/// deleting it, but that is a choice made on the message:
+/// `cancel_scheduled_send` and the message delete doors serve it, and a cancel
+/// also reports whether it was in time.
+///
+/// The check is an observation. A submission made after the read is still
+/// stopped by the DELETE.
 pub(crate) async fn draft_discard(
     account: GraphAccount,
     draft: DraftHandle,
 ) -> Result<(), AccountError> {
-    let draft = match admit_draft(&account, &draft, AccountOperation::DraftDiscard).await? {
-        DraftAdmission::Open(draft) => draft,
+    let draft = admit_draft(&account, &draft, AccountOperation::DraftDiscard).await?;
+    match draft.standing().await? {
+        DraftStanding::Open => {}
         // It is where the user wanted it. A DELETE there could take away
         // their last copy.
-        DraftAdmission::Discarded(_) => return Ok(()),
-    };
-    draft
+        DraftStanding::Discarded => return Ok(()),
+        DraftStanding::Absent => {
+            draft.evict_etag();
+            return Ok(());
+        }
+        standing @ (DraftStanding::Queued | DraftStanding::NotADraft) => {
+            return Err(draft.refusal(&standing));
+        }
+    }
+    let deleted = draft
         .client
         .delete(
             Resource::Outlook,
@@ -114,9 +136,16 @@ pub(crate) async fn draft_discard(
             bifrost_net::ReplayPolicy::Never,
         )
         .await
-        .map_err(|error| draft.error(error))?;
-    draft.evict_etag();
-    Ok(())
+        .map_err(|error| draft.error(error));
+    match deleted {
+        Err(error) if !skips_absent_message(&error, draft.operation) => Err(error),
+        // Deleted, or gone since the read: a user discarding a draft that was
+        // deleted or sent elsewhere has nothing left to do.
+        _ => {
+            draft.evict_etag();
+            Ok(())
+        }
+    }
 }
 
 /// A draft one of the draft doors may address.
@@ -128,51 +157,51 @@ struct AdmittedDraft<'a> {
     /// The owner-qualified native id. Failure records and results name the
     /// draft by it, never by the lookup handle it may have come from.
     handle: DraftHandle,
+    /// The caller named it by a lookup handle.
+    looked_up: bool,
     operation: AccountOperation,
-}
-
-enum DraftAdmission<'a> {
-    Open(AdmittedDraft<'a>),
-    /// A lookup handle named a draft already in Deleted Items. Holds the
-    /// refusal for a door that needs an open draft.
-    Discarded(AccountError),
-}
-
-impl<'a> DraftAdmission<'a> {
-    fn open(self) -> Result<AdmittedDraft<'a>, AccountError> {
-        match self {
-            Self::Open(draft) => Ok(draft),
-            Self::Discarded(refusal) => Err(refusal),
-        }
-    }
 }
 
 /// Admit the handle of a draft door: route it to its owner, and resolve the
 /// lookup handle a send returns when it never learned the id of its draft.
-/// Only a lookup handle is checked for a queued or discarded message; a
-/// native id goes to Graph as it is.
 async fn admit_draft<'a>(
     account: &'a GraphAccount,
     draft: &DraftHandle,
     operation: AccountOperation,
-) -> Result<DraftAdmission<'a>, AccountError> {
+) -> Result<AdmittedDraft<'a>, AccountError> {
     let (owner, native) = split_draft_handle(draft);
     let client = draft_client(account, owner, operation)?;
-    let native =
-        match super::send::resolve_send_draft(account, client, owner, native, operation).await? {
-            super::send::ResolvedDraft::Open(native) => native,
-            super::send::ResolvedDraft::Discarded(refusal) => {
-                return Ok(DraftAdmission::Discarded(refusal));
-            }
-        };
-    Ok(DraftAdmission::Open(AdmittedDraft {
+    let found = super::send::find_send_draft(client, owner, &native, operation).await?;
+    let looked_up = found.is_some();
+    let native = found.unwrap_or(native);
+    Ok(AdmittedDraft {
         account,
         client,
         handle: DraftHandle(super::send::encode_scheduled_send_handle(owner, &native.0)),
         owner: owner.map(str::to_owned),
         native,
+        looked_up,
         operation,
-    }))
+    })
+}
+
+/// Admit a draft to edit or send. A draft found by its lookup token is judged
+/// first, since the message that still carries the token may be queued or
+/// discarded by now. A native id goes to Graph unread: unlike a discard,
+/// neither door can take a queued message away.
+async fn open_draft<'a>(
+    account: &'a GraphAccount,
+    draft: &DraftHandle,
+    operation: AccountOperation,
+) -> Result<AdmittedDraft<'a>, AccountError> {
+    let draft = admit_draft(account, draft, operation).await?;
+    if draft.looked_up {
+        let standing = draft.standing().await?;
+        if standing != DraftStanding::Open {
+            return Err(draft.refusal(&standing));
+        }
+    }
+    Ok(draft)
 }
 
 impl AdmittedDraft<'_> {
@@ -187,6 +216,31 @@ impl AdmittedDraft<'_> {
     /// Drop the cached validator, which is keyed by the qualified id.
     fn evict_etag(&self) {
         self.account.etag_index.lock().remove(&self.handle.0);
+    }
+
+    async fn standing(&self) -> Result<DraftStanding, AccountError> {
+        SendQueue::open(self.account, self.owner.as_deref(), self.operation)?
+            .standing(&self.native.0)
+            .await
+    }
+
+    /// The refusal of a message that is not open to a draft door. The server
+    /// broke no contract: the handle outlived its draft.
+    fn refusal(&self, standing: &DraftStanding) -> AccountError {
+        let detail = match standing {
+            DraftStanding::Queued => {
+                "The message is waiting to be sent. Cancel the send to change or discard it."
+            }
+            DraftStanding::Discarded => "The draft is in Deleted Items.",
+            _ => "The message is no longer a draft.",
+        };
+        unsupported_account_error(self.operation)
+            .into_builder()
+            .unsupported_reason(bifrost_types::UnsupportedReason::RequestShape)
+            .scope(self.scope())
+            .text(bifrost_types::DiagnosticText::user_safe(detail))
+            .try_build()
+            .expect("valid account error classification")
     }
 
     /// Whether Graph still has the draft under its id.
@@ -271,7 +325,7 @@ pub(crate) async fn draft_send(
     let deferred = scheduled
         .map(|at| super::send::deferred_send_time_body(at, operation))
         .transpose()?;
-    let draft = admit_draft(&account, &draft, operation).await?.open()?;
+    let draft = open_draft(&account, &draft, operation).await?;
     if let Some(body) = &deferred {
         super::send::stamp_deferred_send_time(
             &account,

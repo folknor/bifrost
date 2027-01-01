@@ -87,7 +87,7 @@ vocabulary is forbidden.
 | `InvalidAuthenticationToken`, 401 | `Authentication(ReauthorizationRequired)` | `AuthLost` |
 | `AdminConsentRequired` | `Authorization(AdminConsentRequired)` | `NeedsAdminConsent` |
 | `ConditionalAccessBlocked`, `AccessRestricted`, `MailboxNotEnabledForRestApi` | `Authorization(ConditionalAccessBlocked \| PolicyBlocked \| MailboxNotLicensed)` | `NeedsPolicyChange` |
-| `AccessDenied`, `Forbidden` | `Authorization(PermissionDenied)` | `NoPermission` |
+| `AccessDenied` (also spelled `ErrorAccessDenied`), `Forbidden` | `Authorization(PermissionDenied)` | `NoPermission` |
 | `MailboxStoreUnavailable` | `Authorization(MailboxUnavailable { Transient })` | `Retry::SameRequest` |
 | `PreconditionFailed`, 412 | `ConcurrencyConflict` | `Retry::AfterStateRefresh` |
 

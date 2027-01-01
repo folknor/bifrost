@@ -1059,7 +1059,8 @@ wire_vocabulary! {
     GraphSignal {
         Gone => "Gone",
         InvalidAuthenticationToken => "InvalidAuthenticationToken",
-        AccessDenied => "AccessDenied",
+        // The Outlook resources answer with the Exchange spelling.
+        AccessDenied => "AccessDenied" | "ErrorAccessDenied",
         Forbidden => "Forbidden",
         AccessRestricted => "AccessRestricted",
         ConditionalAccessBlocked => "ConditionalAccessBlocked",
@@ -1444,6 +1445,7 @@ mod tests {
     fn aliases_normalize_to_the_canonical_spelling() {
         for (alias, canonical) in [
             ("syncStateNotFound", "SyncStateNotFound"),
+            ("ErrorAccessDenied", "AccessDenied"),
             ("MailboxNotEnabledForRESTAPI", "MailboxNotEnabledForRESTAPI"),
         ] {
             let signal = GraphSignal::from_code(alias).expect("known Graph code");

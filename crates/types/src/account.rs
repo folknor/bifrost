@@ -1379,6 +1379,10 @@ pub trait Account: Send + Sync {
     ) -> AccountFuture<Result<crate::DraftUpdated, AccountError>>;
 
     /// Discard (delete) a draft without sending.
+    ///
+    /// It does not stop a send. A provider that keeps a scheduled message as
+    /// the draft it was refuses it with `Unsupported`; use
+    /// `cancel_scheduled_send` for it.
     #[admission(DraftDiscard)]
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>>;
 
