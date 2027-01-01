@@ -399,6 +399,14 @@ fn split_multipart<'a>(
     chosen.or(fallback).unwrap_or_default()
 }
 
+/// The parts of a multipart body that is not transfer encoded, as
+/// [`parse_entity`] frames them: each is a slice of `body` that ends where the
+/// next delimiter line starts, its line break included. An editor cuts at the
+/// same places the parser read, so the two cannot disagree.
+pub(crate) fn multipart_segments<'a>(body: &'a [u8], content_type: &ContentType) -> Vec<&'a [u8]> {
+    split_multipart(body, &content_type.boundary_spellings(), usize::MAX).0
+}
+
 #[cfg(test)]
 #[path = "parse_tests.rs"]
 mod tests;

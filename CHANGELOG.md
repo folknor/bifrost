@@ -126,8 +126,7 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   Percent-encoded references are recognized.
 - A Gmail draft with several body sections keeps all of them when you edit
   something else. A new `body_html` or `body_text` in a `DraftPatch` replaces
-  everything shown in that field. A draft with text that is invalid in its
-  charset is not saved, since that would destroy the text.
+  everything shown in that field.
 
 ### bifrost-types and every calendar provider
 
@@ -414,18 +413,33 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 ### bifrost-google
 
 - Gmail now lists attachments delivered in the message itself and keeps
-  them when you edit a draft. A save stops if the draft read is incomplete.
+  them when you edit a draft.
+- Editing a Gmail draft changes only what the `DraftPatch` names. A new subject
+  leaves the body as it was stored, with files between texts, pictures inside
+  their HTML and a signature. Fields bifrost doesn't know, such as `Sensitivity`
+  or a receipt request, stay on every edit. So does an address list that doesn't
+  parse, which made every save fail.
+- Editing the body of a Gmail draft copies its files as stored. A text file lost
+  its charset.
+- A new `attachments_inline` list on a Gmail draft leaves the text and the files
+  that are in both lists alone. A broken file can be taken out of a draft.
+- A Gmail draft save no longer downloads the attachments one by one, and damaged
+  content stops only an edit that would write it again. The error is then
+  `Unsupported(DataRepresentation)`. An empty `DraftPatch` writes nothing.
+- A new From address on a Gmail draft drops the stored `Sender`, and moves a
+  receipt request from the old author to the new one.
+- A Gmail part that is named only in its own header is listed as a file. A text
+  part like that was shown as part of the message.
 - Text that Gmail keeps apart from the message, under an attachment id, is
-  fetched and shown. It was missing, the message was marked `incomplete`, and a
-  draft with such text could not be saved. Reading such a message takes one more
-  request per part, and fails if that request fails in a way a retry can fix.
+  fetched and shown. It was missing, and the message was marked `incomplete`.
+  Reading such a message takes one more request per part, and fails if that
+  request fails in a way a retry can fix.
 - Where Gmail keeps a file no longer matters for how it is listed. A picture that
   the HTML shows is `inline` without a disposition. Pictures of an HTML version
   that is not shown, and an invitation that is one more version of the text, are
-  not listed, nor written back when you edit a draft. Attachments come in the
-  order of the message.
+  not listed. Attachments come in the order of the message.
 - A message forwarded as an attachment is one file. Files inside it that have an
-  attachment id were listed beside it, and a draft save attached them again.
+  attachment id were listed beside it.
 - A Gmail answer about another message or thread than the one asked for fails
   with `Protocol(ContractViolation)`. Its content could show under the wrong
   message.

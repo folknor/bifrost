@@ -834,7 +834,7 @@ pub(super) async fn judge(
 
 /// Whether `staging` is `draft` but for the two fields [`restamped`] replaces.
 fn restamps(draft: &[u8], staging: &[u8]) -> bool {
-    let rest = |raw| super::draft_edit::splice_headers(raw, &RESTAMPED, &[]);
+    let rest = |raw| bifrost_mime::splice_headers(raw, &RESTAMPED, &[]);
     matches!((rest(draft), rest(staging)), (Ok(draft), Ok(staging)) if draft == staging)
 }
 
@@ -962,7 +962,7 @@ pub(super) fn restamped(
         &date,
     )
     .map_err(StampRefusal::Render)?;
-    super::draft_edit::splice_headers(raw, &RESTAMPED, &fields)
+    bifrost_mime::splice_headers(raw, &RESTAMPED, &fields)
         .map(Some)
         .map_err(StampRefusal::Malformed)
 }

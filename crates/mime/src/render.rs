@@ -163,7 +163,7 @@ pub fn send_request_to_rfc5322(
     // variant when there is actually a Bcc to preserve.
     // One prepared entity serves both bodies, so they share boundaries and
     // encodings and differ only in their header block.
-    let entity = build_entity(&composed)?;
+    let entity = build_entity(composed.body, composed.attachments_inline)?;
     let raw = serialize(&render_headers(&composed)?, &entity);
     let sent_copy = if request.bcc.is_empty() {
         None
@@ -243,7 +243,8 @@ pub struct ComposedMessage<'a> {
 /// indivisible structured header token cannot fit the 998-octet line limit.
 pub fn render_rfc5322(msg: &ComposedMessage<'_>) -> Result<Vec<u8>, AccountError> {
     let headers = render_headers(msg)?;
-    Ok(serialize(&headers, &build_entity(msg)?))
+    let entity = build_entity(msg.body, msg.attachments_inline)?;
+    Ok(serialize(&headers, &entity))
 }
 
 /// Message header block followed by the shared entity serializer and the
@@ -343,19 +344,47 @@ pub fn format_rfc5322_date(date: jiff::Timestamp) -> Result<String, AccountError
 /// A prepared entity for the shared serializer: header fields (each ending
 /// in CRLF) and an encoded payload or a multipart whose boundary has already
 /// been cleared against its children.
-struct RenderEntity {
-    header_fields: String,
+pub(crate) struct RenderEntity {
+    header_fields: Vec<u8>,
     body: RenderBody,
-    /// A multipart declared `8bit` because a descendant's header section is
-    /// not ASCII. Leaf payloads are never 8bit here.
-    widened: bool,
+    /// What the body holds: for a multipart, what its descendants need. A leaf
+    /// composed here is always 7bit, and one copied from a stored message can
+    /// be anything.
+    domain: Domain,
+}
+
+/// What octets an entity holds (RFC 2045 section 2.7 to 2.9), from the
+/// narrowest to the widest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Domain {
+    SevenBit,
+    EightBit,
+    Binary,
 }
 
 impl RenderEntity {
-    /// Whether this entity's serialized octets, header section included,
-    /// hold anything outside 7bit, so its parent's body is 8bit.
-    fn is_8bit(&self) -> bool {
-        self.widened || !self.header_fields.is_ascii()
+    /// The domain of this entity's serialized octets, header section
+    /// included, which its parent's body has to declare.
+    pub(crate) fn domain(&self) -> Domain {
+        if self.header_fields.is_ascii() {
+            self.domain
+        } else {
+            self.domain.max(Domain::EightBit)
+        }
+    }
+}
+
+/// An entity copied from a stored message, its payload already encoded as its
+/// header fields say.
+pub(crate) fn stored_entity(
+    header_fields: Vec<u8>,
+    payload: Vec<u8>,
+    domain: Domain,
+) -> RenderEntity {
+    RenderEntity {
+        header_fields,
+        body: RenderBody::Leaf(payload),
+        domain,
     }
 }
 
@@ -369,7 +398,7 @@ enum RenderBody {
 
 impl MimeEntity for RenderEntity {
     fn write_header_fields(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.header_fields.as_bytes());
+        out.extend_from_slice(&self.header_fields);
     }
 
     fn body(&self) -> EntityBody<'_, Self> {
@@ -383,15 +412,25 @@ impl MimeEntity for RenderEntity {
     }
 }
 
-fn build_entity(msg: &ComposedMessage<'_>) -> Result<RenderEntity, AccountError> {
-    let mut children: Vec<RenderEntity> = msg.body.iter().filter_map(section_entity).collect();
+fn build_entity(
+    body: &[BodySection],
+    attachments: &[AttachmentInline],
+) -> Result<RenderEntity, AccountError> {
+    let files = attachments
+        .iter()
+        .map(attachment_entity)
+        .collect::<Result<_, _>>()?;
+    Ok(body_entity(body, files))
+}
+
+/// The sections, then the files.
+pub(crate) fn body_entity(body: &[BodySection], files: Vec<RenderEntity>) -> RenderEntity {
+    let mut children: Vec<RenderEntity> = body.iter().filter_map(section_entity).collect();
     if children.is_empty() {
         children.push(text_entity("text/plain", ""));
     }
-    for attachment in msg.attachments_inline {
-        children.push(attachment_entity(attachment)?);
-    }
-    Ok(one_or_multipart("mixed", children))
+    children.extend(files);
+    one_or_multipart("mixed", children)
 }
 
 /// `children` must not be empty.
@@ -430,7 +469,7 @@ fn section_entity(section: &BodySection) -> Option<RenderEntity> {
 /// child's serialized bytes hold a delimiter line for it. Text parts may be
 /// 7bit or quoted-printable, so a collision is possible and is checked
 /// rather than argued away.
-fn multipart_entity(subtype: &str, children: Vec<RenderEntity>) -> RenderEntity {
+pub(crate) fn multipart_entity(subtype: &str, children: Vec<RenderEntity>) -> RenderEntity {
     let mut boundary = mint_boundary();
     while children
         .iter()
@@ -448,18 +487,23 @@ fn multipart_entity(subtype: &str, children: Vec<RenderEntity>) -> RenderEntity 
     // user expects to go through; the raw header already makes the send
     // need SMTPUTF8, and RFC 6531 requires 8BITMIME of any server that
     // offers it, so the label costs the transport nothing more.
-    let widened = children.iter().any(RenderEntity::is_8bit);
-    let encoding = if widened {
-        "Content-Transfer-Encoding: 8bit\r\n"
-    } else {
-        ""
+    let domain = children
+        .iter()
+        .map(RenderEntity::domain)
+        .max()
+        .unwrap_or(Domain::SevenBit);
+    let encoding = match domain {
+        Domain::SevenBit => "",
+        Domain::EightBit => "Content-Transfer-Encoding: 8bit\r\n",
+        Domain::Binary => "Content-Transfer-Encoding: binary\r\n",
     };
     RenderEntity {
         header_fields: format!(
             "Content-Type: multipart/{subtype}; boundary=\"{boundary}\"\r\n{encoding}"
-        ),
+        )
+        .into_bytes(),
         body: RenderBody::Multipart { boundary, children },
-        widened,
+        domain,
     }
 }
 
@@ -482,9 +526,10 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
         header_fields: format!(
             "Content-Type: {mime}; charset=UTF-8\r\nContent-Transfer-Encoding: {}\r\n",
             encoding.as_str()
-        ),
+        )
+        .into_bytes(),
         body: RenderBody::Leaf(encode_payload(canonical.as_bytes(), encoding)),
-        widened: false,
+        domain: Domain::SevenBit,
     }
 }
 
@@ -509,7 +554,9 @@ fn text_entity(mime: &str, body: &str) -> RenderEntity {
 ///   saved message expects the recipient to get the same file; refusing
 ///   the send, or labeling bytes as an encoding they are not, would not
 ///   deliver it.
-fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, AccountError> {
+pub(crate) fn attachment_entity(
+    attachment: &AttachmentInline,
+) -> Result<RenderEntity, AccountError> {
     let disposition = if attachment.inline {
         "inline"
     } else {
@@ -555,9 +602,10 @@ fn attachment_entity(attachment: &AttachmentInline) -> Result<RenderEntity, Acco
         header_fields: format!(
             "{content_type}\r\n{disposition}\r\n{content_id}Content-Transfer-Encoding: {}\r\n",
             encoding.as_str()
-        ),
+        )
+        .into_bytes(),
         body: RenderBody::Leaf(encode_payload(&attachment.data, encoding)),
-        widened: false,
+        domain: Domain::SevenBit,
     })
 }
 

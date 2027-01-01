@@ -299,6 +299,41 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
 /// every version of every section, and cuts no text to a display limit.
 pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
     let content = root_content(message);
+    let (sections, mut defects) = decode_sections(&content);
+    let html: Vec<BodyPart> = sections
+        .iter()
+        .filter_map(|section| section.html.clone())
+        .flatten()
+        .collect();
+    let attachments = attachments(message, &content, &html, true);
+    let mut kept = text_parts(&content);
+    kept.extend(
+        content
+            .attachments(&message.root)
+            .into_iter()
+            .map(|(part, _)| std::ptr::from_ref(part)),
+    );
+    parser_defects(&message.root, true, &kept, &mut defects);
+    DecodedSections {
+        sections,
+        attachments,
+        defects,
+    }
+}
+
+/// The sections of [`select_sections`], with the defects that concern them and
+/// not the files.
+pub(crate) fn read_sections(message: &ParsedMessage) -> (Vec<BodySection>, Vec<Defect>) {
+    let content = root_content(message);
+    let (sections, mut defects) = decode_sections(&content);
+    let root = !listed_parts(message)
+        .iter()
+        .any(|part| std::ptr::eq(*part, &message.root));
+    parser_defects(&message.root, root, &text_parts(&content), &mut defects);
+    (sections, defects)
+}
+
+fn decode_sections(content: &Content<'_>) -> (Vec<BodySection>, Vec<Defect>) {
     let mut decoder = Decoder::new(&MimeLimits::default());
     let mut sections = Vec::with_capacity(content.sections.len());
     for section in &content.sections {
@@ -313,32 +348,18 @@ pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
                 .and_then(|version| decoder.documents(&version.parts, usize::MAX)),
         });
     }
-    let html: Vec<BodyPart> = sections
-        .iter()
-        .filter_map(|section| section.html.clone())
-        .flatten()
-        .collect();
-    let attachments = attachments(message, &content, &html, true);
-    let kept: HashSet<*const MimePart> = content
+    (sections, decoder.defects)
+}
+
+/// The parts that some version of some section shows.
+fn text_parts(content: &Content<'_>) -> HashSet<*const MimePart> {
+    content
         .sections
         .iter()
         .flat_map(|section| section.text.iter().chain(&section.html))
         .flat_map(|version| version.parts.iter().copied())
-        .chain(
-            content
-                .attachments(&message.root)
-                .into_iter()
-                .map(|(part, _)| part),
-        )
         .map(std::ptr::from_ref::<MimePart>)
-        .collect();
-    let mut defects = decoder.defects;
-    parser_defects(&message.root, true, &kept, &mut defects);
-    DecodedSections {
-        sections,
-        attachments,
-        defects,
-    }
+        .collect()
 }
 
 /// Decodes each selected part once, however many forms of the body show it.
@@ -560,17 +581,7 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
             }
         }
         "related" => {
-            let start = part
-                .content_type
-                .param("start")
-                .map(|value| value.trim_matches(['<', '>']));
-            let main = start
-                .and_then(|id| {
-                    children
-                        .iter()
-                        .position(|child| child.content_id.as_deref() == Some(id))
-                })
-                .unwrap_or(0);
+            let main = related_root(part, children);
             let mut resources = Content::default();
             for (index, child) in children.iter().enumerate() {
                 if index == main {
@@ -605,6 +616,28 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
         }
     }
     found
+}
+
+/// Which child of a multipart/related is its root (RFC 2387 section 3.2).
+pub(crate) fn related_root(part: &MimePart, children: &[MimePart]) -> usize {
+    part.content_type
+        .param("start")
+        .map(|value| value.trim_matches(['<', '>']))
+        .and_then(|id| {
+            children
+                .iter()
+                .position(|child| child.content_id.as_deref() == Some(id))
+        })
+        .unwrap_or(0)
+}
+
+/// The parts behind `attachments` of [`select_sections`], in the same order.
+pub(crate) fn listed_parts(message: &ParsedMessage) -> Vec<&MimePart> {
+    root_content(message)
+        .attachments(&message.root)
+        .into_iter()
+        .map(|(part, _)| part)
+        .collect()
 }
 
 /// The resources of a multipart/related belong to the HTML that shows them.

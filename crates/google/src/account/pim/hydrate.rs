@@ -8,13 +8,12 @@ use crate::encoding::decode_base64url_nopad;
 use crate::headers::{find_header_value_case_insensitive, references_from_header};
 use crate::types::{GmailHeader, GmailLabel, GmailMessage, GmailPayload};
 use bifrost_mime::{
-    AttachmentContent, BodySection, ContentType, DecodedBody, HeaderMap, MimePart, PartBody,
-    TransferEncoding, parse_content_type,
+    AttachmentContent, ContentType, DecodedBody, HeaderMap, MimePart, PartBody, TransferEncoding,
+    parse_content_type,
 };
 use bifrost_types::{
-    AccountError, AccountFuture, Address, AttachmentInline, AttachmentSource, HydrationProjection,
-    Importance, LabelId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration,
-    ThreadId,
+    AccountError, AccountFuture, Address, AttachmentSource, HydrationProjection, Importance,
+    LabelId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration, ThreadId,
 };
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -230,59 +229,6 @@ async fn selected_body(
     Ok((selected, incomplete))
 }
 
-/// Every version of every section, and every file with its bytes, for a draft
-/// that will be written back. A draft PUT replaces the whole message, so an
-/// unrelated edit would delete whatever is missing here. Anything missing is an
-/// error.
-pub(super) async fn selected_sections(
-    client: &GmailClient,
-    message: &GmailMessage,
-    context: &error::GmailErrorContext,
-) -> Result<(Vec<BodySection>, Vec<AttachmentInline>), AccountError> {
-    let refused = || {
-        account_error_for(
-            crate::Error::provider_response(
-                crate::error::ProviderFault::ParseFailed,
-                "Gmail draft content is incomplete",
-            ),
-            context.clone(),
-        )
-    };
-    let Some((mut parsed, false)) = message.payload.as_ref().map(gmail_mime_message) else {
-        return Err(refused());
-    };
-    for part in bifrost_mime::missing_sections_mut(&mut parsed) {
-        if let PartBody::External { id, size } = &part.body {
-            let bytes = fetch_part(client, &message.id, id, *size, context).await?;
-            part.body = PartBody::Leaf(bytes);
-        }
-    }
-    let selected = bifrost_mime::select_sections(&parsed);
-    if !selected.defects.is_empty() {
-        return Err(refused());
-    }
-    let mut files = Vec::with_capacity(selected.attachments.len());
-    for file in selected.attachments {
-        let data = match file.content {
-            AttachmentContent::Bytes(bytes) => bytes,
-            AttachmentContent::External(id) => {
-                fetch_part(client, &message.id, &id, file.size, context)
-                    .await?
-                    .into()
-            }
-            _ => return Err(refused()),
-        };
-        files.push(AttachmentInline {
-            filename: file.filename.unwrap_or_default(),
-            mime: file.content_type,
-            data,
-            inline: file.inline,
-            content_id: file.content_id,
-        });
-    }
-    Ok((selected.sections, files))
-}
-
 async fn fetch_part(
     client: &GmailClient,
     message_id: &str,
@@ -347,7 +293,16 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let filename = (!part.filename.is_empty()).then(|| part.filename.clone());
+    // A name makes a file of a part. Gmail documents its `filename` for
+    // attachments only, and a draft edit reads the name from the raw message.
+    // Without the same name here, it would take text the user saw for a file.
+    let filename = if part.filename.is_empty() {
+        bifrost_mime::parse_message(format!("{header_block}\r\n").as_bytes())
+            .root
+            .filename
+    } else {
+        Some(part.filename.clone())
+    };
     let is_multipart = content_type.ty == "multipart";
     let has_bytes = part.body.as_ref().is_some_and(|body| {
         body.attachment_id.is_some() || body.data.as_ref().is_some_and(|data| !data.is_empty())
@@ -733,6 +688,25 @@ mod tests {
             Some("application/pdf")
         );
         assert!(!mail.incomplete);
+    }
+
+    /// A draft edit reads the name from the raw message, and has to take the same
+    /// parts for files as the user saw.
+    #[tokio::test]
+    async fn a_part_named_only_in_its_header_is_a_file() {
+        let message = message(multipart(
+            "mixed",
+            &[
+                part("text/plain", serde_json::json!({"data": "aGk"})),
+                serde_json::json!({
+                    "mimeType": "text/plain", "filename": "", "body": {"data": "aGk"},
+                    "headers": [{"name": "Content-Type", "value": "text/plain; name=terms.txt"}]
+                }),
+            ],
+        ));
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(mail.body_text.as_deref(), Some("hi"));
+        assert_eq!(names(&mail), [("terms.txt", false)]);
     }
 
     /// An empty Content-ID names nothing, so this is a file and not a picture of

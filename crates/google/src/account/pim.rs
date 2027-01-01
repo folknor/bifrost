@@ -14,6 +14,7 @@ pub(crate) use compose::{
     draft_update, reschedule_send_unsupported, scheduled_draft_send_unsupported, send_message,
     send_raw_message,
 };
+mod draft_edit;
 mod search;
 pub(crate) use search::{search, search_messages};
 mod settings;

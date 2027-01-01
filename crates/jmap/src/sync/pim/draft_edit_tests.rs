@@ -222,62 +222,6 @@ fn bodies_without_a_single_reading_are_refused() {
 }
 
 #[test]
-fn the_splice_keeps_every_untouched_octet_and_drops_whole_fields() {
-    let raw = b"From: Me <me@example.test>\r\n\
-To: old@example.test,\r\n\tsecond@example.test\r\n\
-X-Custom: keep\r\n\
-to: lower@example.test\r\n\
-Subject: old\r\n\
-Content-Type: multipart/related; type=\"text/html\";\r\n boundary=\"r\"\r\n\
-\r\n\
---r\r\nbody: not a header\r\n\r\nline\r\n";
-    let out = splice_headers(
-        raw,
-        &["To", "Subject", "Date"],
-        &["To: new@example.test".to_string()],
-    )
-    .unwrap();
-    let expected = b"From: Me <me@example.test>\r\n\
-X-Custom: keep\r\n\
-Content-Type: multipart/related; type=\"text/html\";\r\n boundary=\"r\"\r\n\
-To: new@example.test\r\n\
-\r\n\
---r\r\nbody: not a header\r\n\r\nline\r\n";
-    assert_eq!(
-        String::from_utf8_lossy(&out),
-        String::from_utf8_lossy(expected)
-    );
-}
-
-#[test]
-fn the_splice_writes_crlf_headers_without_touching_a_bare_lf_body() {
-    let out = splice_headers(
-        b"Subject: a\nX: b\n\nline one\nline two\n",
-        &["Subject"],
-        &[],
-    )
-    .unwrap();
-    assert_eq!(out, b"X: b\r\n\r\nline one\nline two\n");
-}
-
-#[test]
-fn the_splice_accepts_a_header_only_message_and_refuses_an_ambiguous_block() {
-    assert_eq!(
-        splice_headers(b"Subject: a\r\nX: b", &["Subject"], &[]).unwrap(),
-        b"X: b\r\n\r\n"
-    );
-    for raw in [
-        &b" folded first\r\nX: b\r\n\r\n"[..],
-        b"X: b\r\nthis is body text\r\n",
-        b"\r\nbody only",
-        // A lone CR ending the input is not a separator on a write path.
-        b"Subject: a\r\n\r",
-    ] {
-        assert!(splice_headers(raw, &[], &[]).is_err(), "{raw:?}");
-    }
-}
-
-#[test]
 fn written_fields_follow_the_patch_and_write_nothing_for_a_clear() {
     let mut patch = DraftPatch::default();
     patch.from = Some(None);
@@ -302,7 +246,7 @@ fn written_fields_follow_the_patch_and_write_nothing_for_a_clear() {
         ]
     );
     assert_eq!(
-        patched_header_names(&patch),
+        bifrost_mime::patched_header_names(&patch),
         vec!["From", "To", "Cc", "Subject", "In-Reply-To"]
     );
 }

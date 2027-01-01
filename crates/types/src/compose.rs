@@ -713,7 +713,10 @@ pub fn validate_scheduled(
 /// show is kept unless a new part with the same Content-ID takes its place,
 /// because no reading of the HTML can prove it unused; it is removed by
 /// naming it in [`DraftEdit::remove_parts`]. Two new parts with one
-/// Content-ID are refused.
+/// Content-ID are refused. On Gmail, a file in the new list that equals a stored
+/// one in name, type, Content-ID, `inline` and bytes stays where it is, so send
+/// back unchanged what hydration returned for the files the user kept. Files the
+/// user added follow.
 ///
 /// On `draft_update`, a new `body_html` or `body_text` is the whole body in
 /// that form. It replaces everything hydration showed in the field of that

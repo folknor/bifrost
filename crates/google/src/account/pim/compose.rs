@@ -4,8 +4,7 @@ use super::super::error;
 use super::{account_error_for, unsupported};
 use crate::client::GmailClient;
 use crate::encoding::decode_base64url_nopad;
-use crate::headers::references_from_header;
-use crate::types::{GmailHeader, GmailMessage};
+use crate::types::{GmailDraft, GmailHeader};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bifrost_mime::BodySection;
 use bifrost_types::{
@@ -17,7 +16,8 @@ use bifrost_types::{
 use bytes::Bytes;
 use std::sync::Arc;
 
-use super::hydrate::{header_from, message_headers, selected_sections};
+use super::draft_edit::{edit_draft, normalize};
+use super::hydrate::message_headers;
 
 pub(crate) fn send_message(
     client: Arc<GmailClient>,
@@ -47,7 +47,7 @@ pub(crate) fn send_message(
         let doc = MailDocument::from_send(request, &default_address);
         let raw = render_message(&doc, &default_address, Some(date))?;
         let message = client
-            .send_message(&raw, doc.thread_id.as_deref())
+            .send_message(&raw, None)
             .await
             .map_err(|e| submission_error(e, error::GmailErrorContext::send(), None))?;
         Ok(ObjectId(message.id))
@@ -99,15 +99,12 @@ pub(crate) fn draft_create(
         )?;
         let doc = MailDocument::from_draft_patch(patch, &default_address);
         let raw = render_message(&doc, &default_address, None)?;
-        let draft = client
-            .create_draft(&raw, doc.thread_id.as_deref())
-            .await
-            .map_err(|e| {
-                account_error_for(
-                    e,
-                    error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftCreate),
-                )
-            })?;
+        let draft = client.create_draft(&raw, None).await.map_err(|e| {
+            account_error_for(
+                e,
+                error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftCreate),
+            )
+        })?;
         Ok(crate::account::created::created_or_unidentified(
             draft.id,
             "id",
@@ -133,16 +130,36 @@ pub(crate) fn draft_update(
             bifrost_types::Protocol::Gmail,
             bifrost_types::AccountOperation::DraftUpdate,
         )?;
+        // Gmail has no upload door, so no handle can name anything here.
+        if patch
+            .attachments_uploaded
+            .as_ref()
+            .is_some_and(|handles| !handles.is_empty())
+        {
+            return Err(unsupported(
+                bifrost_types::AccountOperation::AttachmentUpload,
+            ));
+        }
         let ctx = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
+        let Some(patch) = normalize(patch, &default_address) else {
+            // Nothing to save. The user still learns if the draft is gone.
+            client
+                .get_draft(&draft.0, "minimal")
+                .await
+                .map_err(|e| account_error_for(e, ctx))?;
+            return Ok(bifrost_types::DraftUpdated::in_place(draft));
+        };
         let existing = client
-            .get_draft(&draft.0, "full")
+            .get_draft(&draft.0, "raw")
             .await
             .map_err(|e| account_error_for(e, ctx.clone()))?;
-        let mut doc = document_from_message(&client, &existing.message).await?;
-        doc.apply_patch(patch);
-        let raw = render_message(&doc, &default_address, None)?;
+        let edited = edit_draft(&raw_draft(&existing, &ctx)?, patch, &default_address)?;
         client
-            .update_draft(&draft.0, &raw, doc.thread_id.as_deref())
+            .update_draft(
+                &draft.0,
+                &URL_SAFE_NO_PAD.encode(edited),
+                Some(&existing.message.thread_id),
+            )
             .await
             .map_err(|e| account_error_for(e, ctx))?;
         // Gmail replaces a draft's message under the same draft id.
@@ -187,13 +204,7 @@ pub(crate) fn draft_send(
             .await
             .map_err(|e| account_error_for(e, ctx.clone()))?;
         let replacement = if let Some(date) = date {
-            let raw = existing.message.raw.as_deref().ok_or_else(|| {
-                account_error_for(
-                    crate::Error::missing_field("raw", "Gmail draft omitted the raw message"),
-                    ctx.clone(),
-                )
-            })?;
-            let raw = decode_base64url_nopad(raw).map_err(|e| account_error_for(e, ctx.clone()))?;
+            let raw = raw_draft(&existing, &ctx)?;
             let date = bifrost_mime::format_rfc5322_date(date)?;
             Some(URL_SAFE_NO_PAD.encode(restamp_draft_date(&raw, &date)?))
         } else {
@@ -222,6 +233,17 @@ pub(crate) fn draft_send(
             .map_err(|e| submission_error(e, ctx, Some(ObjectId(existing.message.id))))?;
         Ok(ObjectId(message.id))
     })
+}
+
+/// The octets of a draft read with `format=raw`.
+fn raw_draft(draft: &GmailDraft, ctx: &error::GmailErrorContext) -> Result<Vec<u8>, AccountError> {
+    draft
+        .message
+        .raw
+        .as_deref()
+        .ok_or_else(|| crate::Error::missing_field("raw", "Gmail draft omitted the raw message"))
+        .and_then(decode_base64url_nopad)
+        .map_err(|e| account_error_for(e, ctx.clone()))
 }
 
 fn restamp_draft_date(raw: &[u8], date: &str) -> Result<Vec<u8>, AccountError> {
@@ -317,45 +339,6 @@ fn submission_error(
         .expect("valid uncertain Gmail submission")
 }
 
-async fn document_from_message(
-    client: &GmailClient,
-    message: &GmailMessage,
-) -> Result<MailDocument, AccountError> {
-    let headers = message_headers(message);
-    let from = checked_draft_address_list(headers, "From")?
-        .into_iter()
-        .next();
-    let to = checked_draft_address_list(headers, "To")?;
-    let cc = checked_draft_address_list(headers, "Cc")?;
-    let bcc = checked_draft_address_list(headers, "Bcc")?;
-    let reply_to = checked_draft_address_list(headers, "Reply-To")?;
-    let context = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
-    let (body, attachments_inline) = selected_sections(client, message, &context).await?;
-    Ok(MailDocument {
-        identity: None,
-        from,
-        to,
-        cc,
-        bcc,
-        reply_to,
-        subject: header_from(headers, "Subject"),
-        body,
-        attachments_inline,
-        attachments_uploaded: Vec::new(),
-        in_reply_to: header_from(headers, "In-Reply-To"),
-        references: references_from_header(header_from(headers, "References").as_deref()),
-        thread_id: Some(message.thread_id.clone()),
-        request_read_receipt: false,
-    })
-}
-
-fn checked_draft_address_list(
-    headers: &[GmailHeader],
-    name: &str,
-) -> Result<Vec<Address>, AccountError> {
-    checked_address_list(headers, name, bifrost_types::AccountOperation::DraftUpdate)
-}
-
 fn checked_address_list(
     headers: &[GmailHeader],
     name: &str,
@@ -420,9 +403,7 @@ struct MailDocument {
     attachments_uploaded: Vec<AttachmentHandle>,
     in_reply_to: Option<String>,
     references: Vec<String>,
-    thread_id: Option<String>,
-    /// RFC 8098 read-receipt request, carried from `SendRequest`. Drafts
-    /// hydrated from an existing message default to `false`.
+    /// RFC 8098 read-receipt request, carried from `SendRequest`.
     request_read_receipt: bool,
 }
 
@@ -441,7 +422,6 @@ impl MailDocument {
             attachments_uploaded: request.attachments_uploaded,
             in_reply_to: request.in_reply_to,
             references: request.references,
-            thread_id: None,
             request_read_receipt: request.request_read_receipt,
         };
         doc.ensure_from(default_address);
@@ -462,55 +442,12 @@ impl MailDocument {
             attachments_uploaded: patch.attachments_uploaded.unwrap_or_default(),
             in_reply_to: patch.in_reply_to.flatten(),
             references: patch.references.unwrap_or_default(),
-            thread_id: None,
             // DraftPatch carries no read-receipt request; that field lives
             // on SendRequest only.
             request_read_receipt: false,
         };
         doc.ensure_from(default_address);
         doc
-    }
-
-    fn apply_patch(&mut self, patch: DraftPatch) {
-        if let Some(from) = patch.from {
-            self.from = from;
-        } else if let Some(identity) = patch.identity {
-            // Users switching to a delegated sender expect the saved From
-            // to reflect the newly selected Gmail send-as address.
-            self.from = Some(Address::bare(identity.0));
-        }
-        if let Some(to) = patch.to {
-            self.to = to;
-        }
-        if let Some(cc) = patch.cc {
-            self.cc = cc;
-        }
-        if let Some(bcc) = patch.bcc {
-            self.bcc = bcc;
-        }
-        if let Some(reply_to) = patch.reply_to {
-            self.reply_to = reply_to;
-        }
-        if let Some(subject) = patch.subject {
-            self.subject = subject;
-        }
-        self.body = patched_body(
-            std::mem::take(&mut self.body),
-            patch.body_text,
-            patch.body_html,
-        );
-        if let Some(attachments_inline) = patch.attachments_inline {
-            self.attachments_inline = attachments_inline;
-        }
-        if let Some(attachments_uploaded) = patch.attachments_uploaded {
-            self.attachments_uploaded = attachments_uploaded;
-        }
-        if let Some(in_reply_to) = patch.in_reply_to {
-            self.in_reply_to = in_reply_to;
-        }
-        if let Some(references) = patch.references {
-            self.references = references;
-        }
     }
 
     // Gmail identities are sendAsEmail addresses by API contract. They may be
@@ -525,44 +462,6 @@ impl MailDocument {
                 .map_or_else(|| default_address.to_string(), |id| id.0.clone());
             self.from = Some(Address::bare(address));
         }
-    }
-}
-
-/// The stored body with a patch of either form applied. A new value replaces
-/// the whole form, so the user finds what they typed and no leftover section
-/// beside it. A cleared form goes from every section, but plain text that an
-/// HTML reader sees stays, since the user did not clear that.
-fn patched_body(
-    mut stored: Vec<BodySection>,
-    text: Option<Option<String>>,
-    html: Option<Option<String>>,
-) -> Vec<BodySection> {
-    match (text, html) {
-        (None, None) => stored,
-        (None, Some(Some(html))) => BodySection::compose(BodySection::plain(&stored), Some(html)),
-        (Some(Some(text)), None) => vec![BodySection {
-            html: BodySection::rich(&stored),
-            text: Some(text),
-        }],
-        (Some(None), None) => {
-            if stored.iter().all(|section| section.html.is_none()) {
-                return Vec::new();
-            }
-            for section in &mut stored {
-                if section.html.is_some() {
-                    section.text = None;
-                }
-            }
-            stored
-        }
-        (None, Some(None)) => {
-            for section in &mut stored {
-                section.html = None;
-            }
-            stored.retain(|section| section.text.is_some());
-            stored
-        }
-        (Some(text), Some(html)) => BodySection::compose(text, html),
     }
 }
 
@@ -623,7 +522,7 @@ fn render_message(
     Ok(URL_SAFE_NO_PAD.encode(&raw))
 }
 
-fn refusal(
+pub(super) fn refusal(
     operation: bifrost_types::AccountOperation,
     reason: bifrost_types::UnsupportedReason,
 ) -> AccountError {
@@ -690,7 +589,6 @@ fn send_as_guard(request: &SendRequest) -> Option<AccountError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::gmail_message;
     use super::super::test_support::ok_json;
     use super::super::test_support::scripted_client;
     use super::*;
@@ -897,416 +795,6 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(body, serde_json::json!({"id": "draft"}));
-    }
-
-    /// A save writes back what the user sees, wherever Gmail keeps the bytes.
-    /// What goes is a version that another one replaced, with its picture.
-    #[tokio::test]
-    async fn external_text_and_files_survive_a_draft_save() {
-        let external = |id: &str| serde_json::json!({"attachmentId": id, "size": 4});
-        let image = |id: &str| {
-            serde_json::json!({
-                "mimeType": "image/png", "body": external(id),
-                "headers": [
-                    {"name": "Content-ID", "value": format!("<{id}>")},
-                    {"name": "Content-Disposition", "value": "INLINE; filename=attachment"}
-                ]
-            })
-        };
-        let related = |html: &str, picture: &str| {
-            serde_json::json!({"mimeType": "multipart/related", "parts": [
-                {"mimeType": "text/html", "body": external(html)}, image(picture)
-            ]})
-        };
-        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
-        "mimeType":"multipart/mixed","parts":[
-            {"mimeType":"multipart/alternative","parts":[
-                related("old", "one"), related("new", "two")
-            ]},
-            {"mimeType":"application/pdf","filename":"inline.pdf","body":external("pdf"),
-             "headers":[{"name":"Content-Disposition","value":"attachment; filename=inline.pdf"}]}
-        ]}}})
-        .to_string()
-        .leak();
-        let data = |text: &str| {
-            let body = serde_json::json!({"data": URL_SAFE_NO_PAD.encode(text)}).to_string();
-            ok_json(body.leak().as_bytes())
-        };
-        let answers = vec![
-            ok_json(draft.as_bytes()),
-            data("new"),
-            data("two"),
-            data("pdf"),
-            ok_json(draft.as_bytes()),
-        ];
-        let (client, script) = scripted_client(answers);
-        let _updated = draft_update(
-            client,
-            "sender@test".into(),
-            DraftHandle("d".into()),
-            DraftPatch::default(),
-        )
-        .await
-        .unwrap();
-        let requests = script.requests();
-        assert_eq!(requests.len(), 5);
-        let body: serde_json::Value =
-            serde_json::from_slice(requests[4].body.as_deref().unwrap()).unwrap();
-        let raw = URL_SAFE_NO_PAD
-            .decode(body["message"]["raw"].as_str().unwrap())
-            .unwrap();
-        let saved = bifrost_mime::select_sections(&bifrost_mime::parse_message(&raw));
-        assert_eq!(
-            saved.sections,
-            [BodySection {
-                text: None,
-                html: Some(vec![bifrost_types::BodyPart::Html("new\r\n".into())])
-            }]
-        );
-        let files: Vec<_> = saved
-            .attachments
-            .iter()
-            .map(|file| (&file.content, file.inline))
-            .collect();
-        let bytes = |text: &'static str| {
-            bifrost_mime::AttachmentContent::Bytes(Bytes::from_static(text.as_bytes()))
-        };
-        assert_eq!(files, [(&bytes("two"), true), (&bytes("pdf"), false)]);
-    }
-
-    /// Whatever cannot be fetched would be gone from the draft after the save.
-    #[tokio::test]
-    async fn a_part_that_cannot_be_fetched_prevents_draft_replacement() {
-        for mime in ["text/html", "application/pdf"] {
-            for lost in [
-                ok_json(br#"{"data":""}"#),
-                ok_json(br#"{"data":"!!!"}"#),
-                bifrost_net::test_support::Canned::Response {
-                    status: http::StatusCode::NOT_FOUND,
-                    headers: http::header::HeaderMap::new(),
-                    body: Bytes::new(),
-                },
-            ] {
-                let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t",
-                    "payload":{"mimeType":mime,"body":{"attachmentId":"a","size":4}}}})
-                .to_string()
-                .leak();
-                let answers = vec![ok_json(draft.as_bytes()), lost, ok_json(draft.as_bytes())];
-                let (client, script) = scripted_client(answers);
-                let result = draft_update(
-                    client,
-                    "sender@test".into(),
-                    DraftHandle("d".into()),
-                    DraftPatch::default(),
-                )
-                .await;
-                assert!(result.is_err(), "{mime}");
-                assert_eq!(script.requests().len(), 2);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn draft_document_decodes_names_before_rendering_again() {
-        let (client, script) = scripted_client(Vec::new());
-        let message = gmail_message(serde_json::json!({
-            "id": "draft-message", "threadId": "thread", "snippet": "",
-            "payload": {"mimeType": "text/plain", "body":{"size":0}, "headers": [
-                {"name": "To", "value": "\"a\\\", b\" <x@y>, =?UTF-8?Q?Doe=2C_Jane?= <jane@test>"}
-            ]}
-        }));
-        let doc = document_from_message(&client, &message)
-            .await
-            .expect("draft document");
-        assert_eq!(doc.to.len(), 2);
-        assert_eq!(doc.to[0].name.as_deref(), Some("a\", b"));
-        assert_eq!(doc.to[0].address, "x@y");
-        assert_eq!(doc.to[1].name.as_deref(), Some("Doe, Jane"));
-        let encoded = render_message(&doc, "sender@test", Some(jiff::Timestamp::UNIX_EPOCH))
-            .expect("rendered draft");
-        let raw = URL_SAFE_NO_PAD.decode(encoded).expect("base64url draft");
-        let parsed = bifrost_mime::parse_message(&raw).headers.addresses("To");
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].name, doc.to[0].name);
-        assert_eq!(parsed[1].name, doc.to[1].name);
-        assert!(script.requests().is_empty());
-    }
-
-    #[tokio::test]
-    async fn gmail_embedded_files_survive_a_draft_save() {
-        let draft = br#"{"id":"d","message":{"id":"m","threadId":"t","payload":{
-            "mimeType":"multipart/mixed","parts":[
-                {"mimeType":"text/plain","body":{"data":"aGk"}},
-                {"mimeType":"application/pdf","filename":"a.pdf","body":{"data":"cGRm"}}
-            ]}}}"#;
-        let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
-        let _updated = draft_update(
-            client,
-            "sender@test".into(),
-            DraftHandle("d".into()),
-            DraftPatch::default(),
-        )
-        .await
-        .unwrap();
-        let requests = script.requests();
-        assert_eq!(requests.len(), 2);
-        let body: serde_json::Value =
-            serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
-        let raw = URL_SAFE_NO_PAD
-            .decode(body["message"]["raw"].as_str().unwrap())
-            .unwrap();
-        let saved = bifrost_mime::select_body(&bifrost_mime::parse_message(&raw));
-        assert_eq!(saved.attachments.len(), 1);
-        assert_eq!(saved.attachments[0].filename.as_deref(), Some("a.pdf"));
-        assert_eq!(
-            saved.attachments[0].content,
-            bifrost_mime::AttachmentContent::Bytes(Bytes::from_static(b"pdf"))
-        );
-    }
-
-    /// A subject edit keeps every version of every section, also a plain one
-    /// that no reader is shown because a later section has HTML only.
-    #[tokio::test]
-    async fn a_subject_edit_keeps_every_section_of_the_body() {
-        let part = |mime: &str, text: &str| {
-            serde_json::json!({
-                "mimeType": mime, "body": {"data": URL_SAFE_NO_PAD.encode(text)}
-            })
-        };
-        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
-        "mimeType":"multipart/mixed","parts":[
-            part("text/plain", "notice"),
-            {"mimeType":"multipart/alternative","parts":[
-                part("text/plain", "plain"), part("text/html", "html")
-            ]},
-            part("text/html", "more")
-        ]}}})
-        .to_string()
-        .leak();
-        let (client, script) =
-            scripted_client(vec![ok_json(draft.as_bytes()), ok_json(draft.as_bytes())]);
-        let mut patch = DraftPatch::default();
-        patch.subject = Some(Some("new".into()));
-        let _updated = draft_update(client, "sender@test".into(), DraftHandle("d".into()), patch)
-            .await
-            .unwrap();
-        let body: serde_json::Value =
-            serde_json::from_slice(script.requests()[1].body.as_deref().unwrap()).unwrap();
-        let raw = URL_SAFE_NO_PAD
-            .decode(body["message"]["raw"].as_str().unwrap())
-            .unwrap();
-        let saved = bifrost_mime::select_sections(&bifrost_mime::parse_message(&raw));
-        let html = |text: &str| Some(vec![bifrost_types::BodyPart::Html(text.into())]);
-        assert_eq!(
-            saved.sections,
-            [
-                BodySection {
-                    text: Some("notice\r\n".into()),
-                    html: None
-                },
-                BodySection {
-                    text: Some("plain\r\n".into()),
-                    html: html("html\r\n")
-                },
-                BodySection {
-                    text: None,
-                    html: html("more\r\n")
-                },
-            ]
-        );
-        assert!(saved.attachments.is_empty());
-    }
-
-    /// Bytes that are invalid in the declared charset read as a replacement
-    /// character. Writing that back would destroy what the draft holds.
-    #[tokio::test]
-    async fn text_that_cannot_be_decoded_prevents_draft_replacement() {
-        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
-        "mimeType":"multipart/mixed","parts":[
-            {"mimeType":"text/plain","body":{"data": URL_SAFE_NO_PAD.encode("Introduction")}},
-            {"mimeType":"text/plain","body":{"data": URL_SAFE_NO_PAD.encode(b"A\xffB")}}
-        ]}}})
-        .to_string()
-        .leak();
-        let (client, script) =
-            scripted_client(vec![ok_json(draft.as_bytes()), ok_json(draft.as_bytes())]);
-        let mut patch = DraftPatch::default();
-        patch.subject = Some(Some("new".into()));
-        let result =
-            draft_update(client, "sender@test".into(), DraftHandle("d".into()), patch).await;
-        assert!(result.is_err());
-        assert_eq!(script.requests().len(), 1);
-    }
-
-    /// A save in between must not change what a later edit does.
-    #[test]
-    fn a_save_leaves_the_sections_as_they_were_for_the_next_edit() {
-        let stored = b"Content-Type: multipart/alternative; boundary=a\r\n\r\n\
-            --a\r\nContent-Type: text/calendar\r\n\r\ninvite\r\n\
-            --a\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
-            --b\r\nContent-Type: text/plain\r\n\r\nIntroduction\r\n\
-            --b\r\nContent-Type: text/html\r\n\r\nExplanation\r\n--b--\r\n--a--\r\n";
-        let sections =
-            |raw: &[u8]| bifrost_mime::select_sections(&bifrost_mime::parse_message(raw)).sections;
-        let before = sections(stored);
-        let doc = MailDocument {
-            body: before.clone(),
-            ..Default::default()
-        };
-        let saved = render_message(&doc, "sender@test", None).unwrap();
-        let after = sections(&URL_SAFE_NO_PAD.decode(saved).unwrap());
-        assert_eq!(BodySection::rich(&before).unwrap().len(), 2);
-        assert_eq!(BodySection::rich(&after).unwrap().len(), 2);
-        for body in [before, after] {
-            assert_eq!(patched_body(body, None, Some(None)), []);
-        }
-    }
-
-    #[test]
-    fn a_body_patch_replaces_or_clears_one_whole_form() {
-        use bifrost_types::BodyPart;
-        let section = |text: Option<&str>, html: Option<&str>| BodySection {
-            text: text.map(Into::into),
-            html: html.map(|html| vec![BodyPart::Html(html.into())]),
-        };
-        let stored = vec![section(Some("notice"), None), section(Some("p"), Some("h"))];
-        let set = |value: &str| Some(Some(value.to_owned()));
-        let clear = Some(None);
-        for (text, html, expected) in [
-            (None, None, stored.clone()),
-            (None, set("H"), vec![section(Some("notice\np"), Some("H"))]),
-            (
-                set("T"),
-                None,
-                vec![BodySection {
-                    text: Some("T".into()),
-                    html: Some(vec![
-                        BodyPart::Plain("notice".into()),
-                        BodyPart::Html("h".into()),
-                    ]),
-                }],
-            ),
-            (set("T"), set("H"), vec![section(Some("T"), Some("H"))]),
-            (
-                clear.clone(),
-                None,
-                vec![section(Some("notice"), None), section(None, Some("h"))],
-            ),
-            (
-                None,
-                clear.clone(),
-                vec![section(Some("notice"), None), section(Some("p"), None)],
-            ),
-            (clear.clone(), set("H"), vec![section(None, Some("H"))]),
-            (set("T"), clear.clone(), vec![section(Some("T"), None)]),
-            (clear.clone(), clear.clone(), vec![]),
-        ] {
-            assert_eq!(
-                patched_body(stored.clone(), text.clone(), html.clone()),
-                expected,
-                "{text:?} {html:?}"
-            );
-        }
-        let plain_only = vec![section(Some("a"), None)];
-        assert_eq!(patched_body(plain_only, clear, None), []);
-        // An incomplete plain text never becomes the text of the new HTML.
-        let mixed = vec![section(Some("a"), None), section(None, Some("b"))];
-        assert_eq!(
-            patched_body(mixed, None, set("H")),
-            [section(None, Some("H"))]
-        );
-    }
-
-    #[tokio::test]
-    async fn gmail_embedded_files_with_invalid_data_prevent_draft_replacement() {
-        let draft = br#"{"id":"d","message":{"id":"m","threadId":"t","payload":{
-            "mimeType":"application/pdf","filename":"a.pdf","body":{"data":"!!!"}
-        }}}"#;
-        let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
-        assert!(
-            draft_update(
-                client,
-                "sender@test".into(),
-                DraftHandle("d".into()),
-                DraftPatch::default()
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(script.requests().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn draft_update_renders_selected_sender() {
-        for (identity, from, expected) in [
-            (Some("alias@example.test"), None, "alias@example.test"),
-            (
-                Some("alias@example.test"),
-                Some(Some(Address::bare("explicit@example.test"))),
-                "explicit@example.test",
-            ),
-            (
-                Some("alias@example.test"),
-                Some(None),
-                "default@example.test",
-            ),
-            (None, None, "stored@example.test"),
-        ] {
-            let draft = br#"{"id":"draft-1","message":{"id":"message-1","threadId":"thread-1","payload":{"mimeType":"text/plain","body":{"size":0},"headers":[{"name":"From","value":"stored@example.test"}]}}}"#;
-            let (client, script) = scripted_client(vec![ok_json(draft), ok_json(draft)]);
-            let mut patch = DraftPatch::default();
-            patch.identity = identity.map(|address| IdentityId(address.to_owned()));
-            patch.from = from;
-            let _updated = draft_update(
-                client,
-                "default@example.test".to_owned(),
-                DraftHandle("draft-1".to_owned()),
-                patch,
-            )
-            .await
-            .expect("draft update");
-
-            let requests = script.requests();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1].method, http::Method::PUT);
-            let body: serde_json::Value =
-                serde_json::from_slice(requests[1].body.as_deref().unwrap()).unwrap();
-            let raw = URL_SAFE_NO_PAD
-                .decode(body["message"]["raw"].as_str().unwrap())
-                .unwrap();
-            let headers = bifrost_mime::parse_message(&raw).headers;
-            let addresses = headers.addresses("From");
-            assert_eq!(addresses.len(), 1);
-            assert_eq!(addresses[0].address, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn draft_update_refuses_rejected_addresses_before_put() {
-        let (client, script) = scripted_client(vec![ok_json(
-            br#"{"id":"draft-1","message":{"id":"message-1","threadId":"thread-1","payload":{"mimeType":"text/plain","headers":[{"name":"To","value":"kept@example.test"},{"name":"To","value":"also@example.test, rejected-item"}]}}}"#,
-        )]);
-
-        let error = draft_update(
-            client,
-            "sender@example.test".to_string(),
-            DraftHandle("draft-1".to_string()),
-            DraftPatch::default(),
-        )
-        .await
-        .expect_err("a lossy draft address list must not be written back");
-
-        assert_eq!(
-            error.kind(),
-            &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)
-        );
-        assert_eq!(
-            error.operation(),
-            Some(bifrost_types::AccountOperation::DraftUpdate)
-        );
-        let requests = script.requests();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, http::Method::GET);
     }
 
     #[tokio::test]

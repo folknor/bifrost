@@ -261,8 +261,7 @@ quote a literal name containing `=?`, so it reads back as written rather
 than decoded.
 The `parse_address_list` and `addresses` conveniences return only accepted
 mailboxes. IMAP submission uses the checked forms through
-`submission_envelope`; Google draft hydration also propagates rejected
-addresses before rewriting. `HeaderMap::parse` accepts a standalone header
+`submission_envelope`. `HeaderMap::parse` accepts a standalone header
 block, unfolding continuations and preserving repeated fields in wire order.
 Unfolding follows RFC 5322 section 2.2.3: only the CRLF is removed, and the
 continuation line's whitespace stays in the value, so a quoted local part or
@@ -367,7 +366,7 @@ empty line terminated by LF or CRLF, mixed endings tolerated, a leading empty
 line meaning no headers, no separator meaning all header block, and a lone CR
 ending the input not a separator. It returns the header (last terminator
 kept), separator and body as borrowed slices. IMAP's raw and draft submission
-and finalization, JMAP's raw lane and draft header splice, Gmail's draft Date
+and finalization, JMAP's raw lane, the draft header splice, Gmail's draft Date
 replacement, and the wire-requirements scan's per-entity split all go through
 it, so the read-receipt
 rule and the envelope never see different header blocks of the same bytes per
@@ -546,6 +545,69 @@ encode; an identifier too long for a physical line fails.
 `Envelope::try_from(&Headers)` delegates to `submission_envelope`), and so
 is MIME entity serialization (below).
 
+## Editing a stored message
+
+`edit.rs` changes a stored raw message and copies what the edit does not touch.
+Gmail and JMAP draft saves share it. Each function takes a whole message and
+returns one:
+
+- **`splice_headers`** drops and adds top-level fields. Every other field keeps
+  its octets and order, with CRLF line endings, and the body is not touched. A
+  block that can't be read without a guess is refused: a leading continuation
+  line, a line that is no field, or no field at all. `patched_header_names` and
+  `patched_header_fields` say what a `DraftPatch` drops and adds. The provider
+  decides about the Date, the Message-ID and the sending identity.
+- **`replace_body`** writes the body again and copies the stored files, or
+  replaces them with a list. The `Content-*` and `MIME-Version` fields are those
+  of the new body, and the rest stay. `stored_sections` gives an editor the text
+  to start from, and refuses text that is damaged.
+- **`replace_files`** replaces the files that `select_sections` lists.
+
+### Replacing the files
+
+A client sends the whole list back, so most of it is usually unchanged. A listed
+file that equals a requested one in name, type, Content-ID, role and bytes, and in
+each parameter that the requested type states, keeps its octets, its own header
+fields and its place. Otherwise a user who adds a PDF would lose the logo in a
+`multipart/related`, where some readers look for it only. The rest goes as
+follows:
+
+- **Another picture**: a file that differs from an old one in its bytes only takes
+  its slot, if it is an inline resource of a `multipart/related` with a Content-ID
+  that no other listed or requested file has. The slot can't be the root of that
+  multipart or be inside an attached one.
+- **Other old files** are cut out with their delimiter lines, and with a container
+  that is left empty. Boundaries, preambles and epilogues stay.
+- **Other new files** become the last parts of a `multipart/mixed` root. Any other
+  root becomes the first part of a new one, with its `Content-*` fields. A
+  Content-Disposition on a root multipart is left out, since it would make a file
+  of the message. A root is also wrapped when its label or its boundary does not
+  allow for the new part.
+
+The parts are cut where the parser split them (`parse::multipart_segments`). The
+result is parsed again, and the sections and files have to be the expected ones.
+
+Some structures can't be edited in place: a signed entity that loses a file, a
+multipart in base64, a message with nothing left in it, or a result that reads
+differently. The message is then written again, as by `replace_body`, from the
+sections it has and the requested files. A version that a later one replaced goes
+with that. A user who attaches a file expects the draft to be saved, and the edit
+breaks the signature anyway.
+
+Damaged framing is refused, and so is damaged text if it would be written again.
+Text that stays in place can be damaged, and so can a file, since nobody reads
+them.
+
+### Copying the files
+
+`replace_body` copies a stored file as a part: its header fields, such as the
+charset of a CSV file, and its octets. The same goes for a file in the list that
+equals a stored one, and the files take the order of the list. Some files are
+files only because of their place, such as a text below an attached multipart or
+beside the HTML in a `multipart/related`. Such a file gets a Content-Disposition, and a hidden one without a name gets a name, or
+it would read as text of the message. Files in a multipart in base64 are copied
+out of it, unless that encoding is damaged.
+
 ## Outbound media types
 
 `media_type::MediaType` is the one outbound Content-Type grammar, used by
@@ -720,6 +782,7 @@ crates/mime/src/
   body.rs       BodySection, the body model of composers and draft editors
   charset.rs    legacy charset decoding (encoding_rs)
   cid.rs        which Content-IDs an HTML document shows
+  edit.rs       edits of a stored raw message: header splice, files, body
   entity.rs     outbound transfer encoding, framing and boundaries
   header.rs     HeaderMap, address-list parsing, submission envelope, dates
   limits.rs     MimeLimits and Defect hostile-input bounds

@@ -95,7 +95,7 @@ pub(crate) fn draft_update(
         )?;
         let patch = apply_draft_identity(&mail, patch, OP).await?;
         let header_only = draft_edit::is_header_only(&patch) && removals.is_empty();
-        let empty = header_only && draft_edit::patched_header_names(&patch).is_empty();
+        let empty = header_only && bifrost_mime::patched_header_names(&patch).is_empty();
         // Both writers reuse one keyword and save instant across retries.
         // Import would otherwise derive the date from a Received header.
         let stamp = (!empty).then(ReplacementStamp::mint).transpose()?;
@@ -641,9 +641,9 @@ async fn upload_spliced(
     let date = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
         .and_then(|date| draft_edit::written_header_fields(patch, &message_id, &date))
         .map_err(|error| Write::Failed(protocol_stamped(error)))?;
-    let mut dropped = draft_edit::patched_header_names(patch);
+    let mut dropped = bifrost_mime::patched_header_names(patch);
     dropped.extend(["Date", "Message-ID"]);
-    let spliced = draft_edit::splice_headers(&raw, &dropped, &date)
+    let spliced = bifrost_mime::splice_headers(&raw, &dropped, &date)
         .map_err(|message| data_refusal(mail, id, message))?;
     let upload = mail
         .upload(spliced, Some("message/rfc822"))
@@ -721,7 +721,7 @@ async fn write_rebuilt(
             "the server did not return the stored draft's header fields",
         )
     })?;
-    let patched = draft_edit::patched_header_names(patch);
+    let patched = bifrost_mime::patched_header_names(patch);
     let mut create = crate::email::EmailCreate::new(None);
     create.mailbox_ids(stored_mailboxes(email));
     create.keywords(stamp.keywords(email));
@@ -798,9 +798,9 @@ fn write_patched_properties(create: &mut crate::email::EmailCreate, patch: &Draf
         create.subject(subject.clone());
     }
     if let Some(Some(id)) = &patch.in_reply_to
-        && let Some(id) = draft_edit::bare_message_id(id)
+        && let Some(id) = bifrost_mime::in_reply_to_id(id)
     {
-        create.in_reply_to([id]);
+        create.in_reply_to([id.to_owned()]);
     }
     // Entries were checked at entry, so none reduces to nothing here.
     if let Some(references) = patch.references.as_ref().filter(|list| !list.is_empty()) {

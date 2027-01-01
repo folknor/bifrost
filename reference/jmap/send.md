@@ -684,8 +684,8 @@ re-read reads the same Email, whose From is immutable) and `receivedAt` set to
 the save time, guarded by `ifInState` of the read state.
 
 - A header-only patch splices the stored raw message's top-level header
-  block and `Email/import`s it, keeping every body octet, and reuses its
-  spliced upload for the same source blob. A splice requires a nonempty
+  block (`bifrost_mime::splice_headers`) and `Email/import`s it, keeping every
+  body octet, and reuses its spliced upload for the same source blob. A splice requires a nonempty
   source `blobId` before staging cleanup, so a save that fails for missing
   source content leaves the staging copy intact.
 - A body or attachment patch rebuilds the body tree through `Email/set`,

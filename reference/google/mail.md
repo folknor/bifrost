@@ -94,8 +94,8 @@ Settings use the Gmail settings endpoints:
 ## Sending and drafts
 
 Composition renders MIME through `bifrost_mime::render_rfc5322`, shared with
-IMAP, and sends it base64url. `MailDocument` keeps the Gmail-side work (draft
-patch apply, hydration) and emits `Bcc:` so Gmail learns blind recipients.
+IMAP, and sends it base64url. `MailDocument` holds a send or a new
+draft and emits `Bcc:` so Gmail learns blind recipients.
 Inline attachments are encoded into the MIME tree; pre-uploaded attachment
 handles are unsupported.
 
@@ -136,33 +136,61 @@ handles are unsupported.
 
 Drafts use the Gmail drafts endpoints. A nonempty `DraftEdit::remove_parts` is
 `Unsupported` with `RequestShape` before any request; part removal is JMAP's.
-`draft_update` fetches the draft in `full`, projects it into `MailDocument`,
-applies the patch and replaces the draft with re-rendered MIME:
+`attachments_uploaded` with a handle is `Unsupported(AttachmentUpload)`, also
+before any request.
 
-- It reparses From, To, Cc, Bcc and Reply-To with
-  `bifrost_mime::parse_address_list_checked` before fetching inline
-  attachments or writing. Any rejected item is `Request(Malformed)` and the
-  stored draft is untouched, so an update never writes a shortened list.
-  Accepted addresses keep quoted commas and escaped quotes without phantom
-  recipients or re-encoded encoded-words.
-- A patch selecting an identity without a From override saves that identity's
-  send-as address, so users see the delegated sender they chose. An explicit
-  From wins, an explicit clear uses the account default, and omitting both
-  keeps the stored From.
-- The document holds the body as the sections of
-  `bifrost_mime::select_sections`, so an edit that leaves the body alone keeps
-  every version of every section. `patched_body` applies a body patch to the
-  stored sections:
+### Editing a draft
+
+`drafts.update` replaces the whole message. An Outlook user who changes the
+subject expects the rest of the draft to be as it was, so `draft_update`
+(`pim/draft_edit.rs`) reads the draft with `format=raw`, edits those octets and
+writes them back with the thread id. It never fetches an attachment.
+
+A patch that changes nothing reads the draft as `minimal`, which proves that it
+exists, and writes nothing.
+
+| The patch changes | The stored content |
+|---|---|
+| Neither body nor files | Kept to the last octet, also when it is damaged |
+| Files only | Edited in place by `bifrost_mime::replace_files`: files in both lists, the text and the structure stay. See "Editing a stored message" in `reference/mime.md`, also for when it is written again |
+| The body | Written again from the stored sections by `bifrost_mime::replace_body`, which copies the files with their header fields and octets |
+
+- **The list of files**: it replaces the files that the selector lists in the raw
+  message. What it doesn't list stays on a files-only edit, such as the pictures
+  of an HTML version that a later one replaced. There, kept files also stay in
+  their places, and new ones follow, whatever the order of the list. With another
+  body, the files take the order of the list.
+- **A body edit**: `patched_body` applies the patch to the stored sections.
   - A new value replaces everything hydration showed in that field. The other
     form keeps its content, except that an incomplete plain text goes when new
     HTML arrives.
   - A clear removes that form from every section. Plain text that the HTML form
     shows stays when `body_text` is cleared. After a clear of `body_html`, the
     plain versions that remain can include one hydration did not show.
-- Re-rendering keeps the text and the files that the selector lists, wherever
-  Gmail keeps their bytes. If one of them is incomplete or cannot be fetched, or
-  some text is invalid in its charset, the update stops before replacing the
-  draft. Editing the subject must never silently remove a file.
+- **Damage**: text that would be written again has to be readable without a
+  guess, or the edit is refused and the draft is untouched. Text that the patch
+  replaces in both forms doesn't count, and neither do the bytes of a file, which
+  are copied or replaced. So a user can take a broken file out of a draft.
+  Damaged framing refuses an edit of the files alone, and one that has to find the
+  stored files.
+- **Sender**: an explicit From wins, an explicit clear uses the account default,
+  and an identity without a From saves its send-as address, so users see the
+  delegated sender they chose. Without any of these the stored From stays. A
+  draft that names no sender gets the account default.
+- **A new author**: when the address in From changes, the `Sender` field goes,
+  since it names the agent of the old author. A receipt request
+  (`Disposition-Notification-To`) that named the old author names the new one. An
+  Outlook user expects the receipt where the mail is from. One that somebody sent
+  to another address stays.
+- **Other fields**: the patched ones are written again, and every other field keeps
+  its octets, also an address list that does not parse. `draft_send` still
+  refuses such a list. Every save drops the fields in `NEVER_COPIED`: `Date` and
+  `Message-ID`, which Gmail writes, signatures that the edit breaks, and the
+  trace of an earlier delivery.
+
+A stored message that can't be edited is refused with
+`Unsupported(DataRepresentation)`. A response without the raw message, or with
+invalid base64url, is a `Protocol` error.
 
 ## Acknowledged creates without an id
 
@@ -208,6 +236,10 @@ sends the bytes of a part in `body.data` or keeps them behind a
 `body.attachmentId`. An Outlook user must not see the difference, so the second
 kind enters the tree as `PartBody::External` and follows the same rules.
 
+- **Names**: the name is Gmail's `filename`. Gmail documents it for attachments
+  only, so a part without one is named by its own header fields. A name makes a
+  file of a text part, and a draft edit, which reads the raw message, has to
+  agree with what the user saw.
 - **Types**: the type is Gmail's `mimeType`, the one Gmail built the tree with.
   The `Content-Type` header adds the parameters, such as the charset, and the
   type where `mimeType` is unusable.
