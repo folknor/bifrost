@@ -389,19 +389,11 @@ pub(crate) async fn update(
         patch.expected_version.as_ref(),
         bifrost_types::Protocol::Graph,
     )?;
-    let caller_etag = if let Some(version) = &patch.expected_version {
-        Some(
-            version
-                .expected_etag(
-                    bifrost_types::error::Protocol::Graph,
-                    AccountOperation::ContactUpdate,
-                    false,
-                )?
-                .to_string(),
-        )
-    } else {
-        None
-    };
+    let caller_etag = patch
+        .expected_version
+        .as_ref()
+        .map(|version| GraphETag::from_expected(version, AccountOperation::ContactUpdate))
+        .transpose()?;
     if let Some(destination) = patch.address_book_id.clone() {
         let applied = move_contact(
             account.clone(),
@@ -458,7 +450,7 @@ pub(crate) async fn update(
             AccountOperation::ContactUpdate,
         )?,
     };
-    patch_fields(&account, &contact, &body, etag.as_deref()).await?;
+    patch_fields(&account, &contact, &body, etag.as_ref()).await?;
     upload_photo_after(
         &account,
         Applied {
@@ -511,12 +503,12 @@ fn checked_read_etag(
     tag: Option<&bifrost_types::EntityTag>,
     contact: &ContactId,
     operation: AccountOperation,
-) -> Result<Option<String>, AccountError> {
+) -> Result<Option<GraphETag>, AccountError> {
     let Some(tag) = tag.filter(|tag| !tag.as_str().is_empty()) else {
         return Ok(None);
     };
-    if tag.valid_http(false) {
-        Ok(Some(tag.as_str().to_owned()))
+    if let Some(tag) = GraphETag::from_odata_annotation(tag.as_str()) {
+        Ok(Some(tag))
     } else {
         Err(graph_error::protocol_violation(
             bifrost_types::ProtocolErrorKind::MissingField,
@@ -770,7 +762,7 @@ async fn move_contact(
     patch: &ContactPatch,
     mut body: GraphContactPatchBody,
     photo_follows: bool,
-    caller_etag: Option<String>,
+    caller_etag: Option<GraphETag>,
     destination: AddressBookId,
 ) -> Result<Applied, AccountError> {
     let operation = AccountOperation::ContactUpdate;
@@ -855,13 +847,13 @@ async fn move_contact(
     let path = format!("{prefix}/contacts/{encoded}");
     let move_body = json!({ "parentFolderId": destination_id });
     let client = account.mailboxes.primary();
-    let answer: Result<GraphMovedContact, _> = match etag.as_deref() {
+    let answer: Result<GraphMovedContact, _> = match &etag {
         Some(etag) => {
             client
                 .patch_json_if_match(
                     Resource::Outlook,
                     &path,
-                    &GraphETag::from_odata_annotation(etag),
+                    etag,
                     &move_body,
                     bifrost_net::ReplayPolicy::Never,
                 )
@@ -994,10 +986,7 @@ async fn move_contact(
             bifrost_types::StepTargets::at_least(refs)
         }
     };
-    let new_etag = usable_string(moved.etag)
-        .map(bifrost_types::EntityTag::from)
-        .filter(|tag| tag.valid_http(false))
-        .map(bifrost_types::EntityTag::into_string);
+    let new_etag = usable_string(moved.etag).and_then(|tag| GraphETag::from_odata_annotation(&tag));
     // Field edits need the answered id and etag; a photo alone needs only
     // the id, since its PUT carries no If-Match.
     let addressable = match (new_id.clone(), new_etag) {
@@ -1106,7 +1095,7 @@ async fn patch_fields(
     account: &GraphAccount,
     contact: &ContactId,
     body: &GraphContactPatchBody,
-    etag: Option<&str>,
+    etag: Option<&GraphETag>,
 ) -> Result<(), AccountError> {
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
@@ -1118,7 +1107,7 @@ async fn patch_fields(
             .patch_if_match(
                 Resource::Outlook,
                 &path,
-                &GraphETag::from_odata_annotation(etag),
+                etag,
                 &body,
                 bifrost_net::ReplayPolicy::IdempotentUnlessConditional,
             )
@@ -1160,15 +1149,10 @@ pub(crate) async fn delete_if_version(
         bifrost_types::Protocol::Graph,
     )?;
     let etag = if let Some(version) = &expected_version {
-        Some(
-            version
-                .expected_etag(
-                    bifrost_types::error::Protocol::Graph,
-                    AccountOperation::ContactDelete,
-                    false,
-                )?
-                .to_string(),
-        )
+        Some(GraphETag::from_expected(
+            version,
+            AccountOperation::ContactDelete,
+        )?)
     } else {
         // As the event delete: the versionless door deletes this card by
         // identity and the read only lends it a guard. An `@odata.etag` Graph
@@ -1182,14 +1166,14 @@ pub(crate) async fn delete_if_version(
     let prefix = account.mailboxes.primary().api_path_prefix();
     let encoded = bifrost_net::url::encode_path_component(&contact.0);
     let path = format!("{prefix}/contacts/{encoded}");
-    let result = if let Some(etag) = etag.as_deref() {
+    let result = if let Some(etag) = &etag {
         account
             .mailboxes
             .primary()
             .delete_if_match(
                 Resource::Outlook,
                 &path,
-                &GraphETag::from_odata_annotation(etag),
+                etag,
                 bifrost_net::ReplayPolicy::Never,
             )
             .await

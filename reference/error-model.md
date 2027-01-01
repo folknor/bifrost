@@ -1162,7 +1162,11 @@ resolves only the named effect-bearing committed or uncertain steps; failed or
 unconfirmed cleanup preserves its own error. Unattempted targets are omitted.
 
 `StepReplay::Blocking` means replay duplicates the intended effect, changes
-identity or violates a precondition already made false. Repeatable includes
+identity or violates a precondition already made false. A producer also
+declares Blocking for an unguarded edit of content other clients edit too, when
+a replay would erase what was saved on top of it: a Graph `draft_update` does.
+It protects acknowledged and uncertain legs only. A refusal with nothing
+committed leaves the operation as it was before the call. Repeatable includes
 orphan drafts and unlinked files, accepted by-products bounded by retry budgets.
 Where a record names such a draft by a handle the provider accepts back (Graph
 `send_message`), the retry resumes that draft through `draft_send` instead of

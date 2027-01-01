@@ -285,10 +285,16 @@ engine.
 
 ## Validators
 
-`crates/graph/src/etag.rs` defines the crate-private `GraphETag`.
-`from_odata_annotation` keeps an observed entity tag; `from_change_key` wraps
-an opaque change key as `W/"<changeKey>"`. No string converts implicitly, and
-`graph_etag` prefers the OData annotation. The mail cache, hydration
+`crates/graph/src/etag.rs` defines the crate-private `GraphETag`, a validator
+this crate can send in `If-Match`. `from_odata_annotation` keeps an observed
+entity tag; `from_change_key` wraps a nonempty change key as
+`W/"<changeKey>"`. Both return `None` for a string that is no quoted HTTP
+entity tag, so an empty value or `*` is never cached and never guards a write.
+No string converts implicitly. `graph_etag` takes the OData annotation, else
+the change key when the annotation is absent or unusable. Contact writes read
+a present but malformed annotation as a broken answer instead (see
+[calendar-contacts.md](calendar-contacts.md)), because an absent one lets them
+write unguarded. The mail cache, hydration
 observations, preflight maps and `MessagePatch::etag` hold typed validators;
 batch builders convert to strings only when serializing headers. Weak
 validators keep their exact spelling, and shared validation admits `W/` or
@@ -302,8 +308,7 @@ conditional writes. Callers pass read versions back unchanged.
 The mail `etag_index` is a `HashMap<Arc<str>, _>` paired with a
 `BTreeMap<u64, Arc<str>>` of recency tickets, so insert, hit and evict never
 scan: the lock is taken once per hydrated page and once per mutation
-preflight. `MESSAGE_SELECT` requests `changeKey`; the projection prefers
-`@odata.etag` and otherwise wraps the change key. Which writes record, evict
+preflight. `MESSAGE_SELECT` requests `changeKey`. Which writes record, evict
 or keep an entry is on
 [mail-writes.md "Validator cache transitions"](mail-writes.md#validator-cache-transitions).
 

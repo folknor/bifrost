@@ -51,7 +51,7 @@ async fn an_extended_property_clear_evicts_the_message_etag() {
     account
         .etag_index
         .lock()
-        .insert(cleared.0.clone(), GraphETag::from_odata_annotation("tag"));
+        .insert(cleared.0.clone(), GraphETag::for_tests("tag"));
     let error = delete_extended_property(
         &account,
         &[cleared.clone(), refused.clone()],
@@ -87,10 +87,10 @@ async fn write_batch_drains_past_a_failure_to_evict_a_later_destroy_etag() {
     let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
     let failed = ObjectId("failed".to_string());
     let destroyed = ObjectId("destroyed".to_string());
-    account.etag_index.lock().insert(
-        destroyed.0.clone(),
-        GraphETag::from_odata_annotation("stale"),
-    );
+    account
+        .etag_index
+        .lock()
+        .insert(destroyed.0.clone(), GraphETag::for_tests("stale"));
     let requests = vec![
         BatchRequestItem {
             id: "0".to_string(),

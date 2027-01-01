@@ -97,7 +97,8 @@ pub struct AttachmentHandle(pub String);
 ///
 /// `draft_create` returns one when the server identifies the draft (see
 /// [`crate::Created`]); `draft_update`, `draft_discard`, and
-/// `draft_send` accept one. Distinct from `ObjectId` so the type
+/// `draft_send` accept one. All three also accept the handle a failed Graph
+/// `send_message` names its draft by. Distinct from `ObjectId` so the type
 /// system catches mix-ups between "this is a draft handle" and "this
 /// is a message id"; deliberately no conversion into `ObjectId`, so a
 /// draft handle cannot reach a message door.
@@ -804,10 +805,11 @@ impl From<DraftPatch> for DraftEdit {
 
 /// What `draft_update` returns once the edit was saved.
 ///
-/// A provider either edits the draft in place (Graph, Gmail: the handle is
-/// unchanged) or saves the edit as a new draft and retires the old one (JMAP,
-/// whose stored Emails are immutable apart from keywords and mailboxes, RFC
-/// 8621 section 4.6). The consumer adopts [`Self::draft`] as the draft's
+/// A provider either edits the draft in place (Graph, Gmail) or saves the edit
+/// as a new draft and retires the old one (JMAP, whose stored Emails are
+/// immutable apart from keywords and mailboxes, RFC 8621 section 4.6). An
+/// in-place edit keeps the handle, except that Graph answers the lookup handle
+/// of a failed `send_message` with the draft's own. The consumer adopts [`Self::draft`] as the draft's
 /// handle before it saves, sends or discards the draft again: after a
 /// replacement the old handle names the previous version, or nothing.
 #[derive(Debug, Clone)]
@@ -840,7 +842,7 @@ pub struct DraftUpdated {
 }
 
 impl DraftUpdated {
-    /// The draft was edited in place and keeps its handle.
+    /// The draft was edited in place; `draft` is the handle it goes by.
     pub fn in_place(draft: DraftHandle) -> Self {
         Self {
             draft: crate::Created::identified(draft),

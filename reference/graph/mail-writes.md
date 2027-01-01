@@ -17,6 +17,7 @@ are in [net/request.md "Replay safety"](../net/request.md#replay-safety). Graph'
 | Read batches, EWS reads | `Idempotent` |
 | `$batch` write legs, unconditional PATCH and DELETE included | `Never` |
 | Unabsorbed DELETEs, calendar updates | `Never` |
+| Draft update: the PATCH and each threading DELETE | `Never` |
 | Moves and permanent deletion (POST) | `Never`, uncertain outcomes reconciled |
 | Absolute by-id renames, filter updates, deferred-send timestamps | `Idempotent` |
 | Server-side message copy | `Never` |
@@ -27,8 +28,10 @@ PATCH may overwrite an intervening edit, a repeated property DELETE may
 remove a recreated value, and a repeated resource DELETE can turn an earlier
 success into a 404. The generic batch boundary has neither an owner's absence
 policy nor proof that no edit intervened, and enterprise users expect an
-uncertain write reconciled before another write. Guarded writes cannot replay
-an already consumed validator. The outer `$batch` is `Idempotent` only when
+uncertain write reconciled before another write. A draft update is `Never` for
+the same reason: the draft can be edited in Outlook or on the user's phone
+between two attempts. Guarded writes cannot replay an already consumed
+validator. The outer `$batch` is `Idempotent` only when
 every leg is a replayable read.
 
 A non-replayable request stops at its first ambiguous retryable status, 401
@@ -74,21 +77,24 @@ observes a version, a write consumes or replaces it.
 
 | Event | Cache |
 |---|---|
-| Inventory, changes, hydration body | records the validated body's etag |
-| Hydration dispatch | retires prior validators first (routing and transport failures included), then records only validated bodies |
-| Bulk flag write success | records the returned etag, evicts when none |
+| Live inventory or changes row | records the row's validator, evicts when none is usable |
+| Batch hydration, by-id read | retires prior validators before the request (routing and transport failures included), then records only a validated body's |
+| Bulk flag write success | records the returned validator (`ETag` header, else body), evicts when none is usable |
 | Bulk move, destroy, tombstone, 404 skip | evicts the old id |
 | Bulk 412 | evicts, so the retry refreshes |
 | PIM batch write success (PATCH, move, property clear) | always evicts, even with a returned etag |
 | PIM 404 or 412 | evicts |
-| Direct draft update, discard, send; MIME-import send | evicts after HTTP success |
+| Direct draft update, discard, send; MIME-import send | evicts after HTTP success; an update also when its answer was lost |
 | Deferred-send stamp | evicts right after the PATCH, even if the send later fails |
 | Scheduled-send cancellation and reschedule | evicts the deleted message |
 | Refused direct write | keeps the previous observation |
 
-Failed, missing, malformed and validator-less answers leave no stale entry:
-Outlook users expect a failed refresh, especially a 404, to need a new
-observation before a conditional write. Reaction reads observe no
+A usable validator is defined in
+[account.md "Validators"](account.md#validators). A read that fails, answers
+for another message or states no usable validator leaves no entry: Outlook
+users expect a failed refresh, especially a 404, to need a new observation
+before a conditional write. Overlapping reads can still restore an older
+validator. Graph then refuses the write with a 412, which evicts it. Reaction reads observe no
 whole-message validator. The stamping helper resolves the cache key from the
 mailbox owner, so a shared draft evicts its owner-qualified key and leaves a
 primary message with the same native id alone.
@@ -115,7 +121,7 @@ background work narrows further, see
 
 1. Reads the chunk's ids from the etag cache (a per-id lookup marking them
    hot) and refreshes missing `SetFlags` and `Move` etags through
-   `GET /messages/{id}?$select=id`; `Destroy` needs none.
+   `GET /messages/{id}?$select=id,changeKey`; `Destroy` needs none.
 2. Builds one subrequest per id (`PATCH`, `POST .../move`,
    `POST .../permanentDelete`) with `If-Match`, mandatory for `SetFlags` and
    `Move`, opportunistic for `Destroy`.
@@ -405,9 +411,19 @@ In-Reply-To goes out verbatim after blank and control-character checks; each
 References entry passes `bifrost_types::message_id` (else `InvalidArgument`
 on `references`) and is written in one angle-bracket pair, space-joined in
 caller order. A send's create carries both properties with its lookup token.
-A `draft_update` clear PATCHes, then DELETEs the property; a 404 there is
-already clear only once a GET shows the draft exists. The sender's own
-`conversationId` for the reply is not joined to the parent by this route.
+A `draft_update` clear DELETEs the property, after the PATCH when the patch
+has other fields. A 404 on the DELETE is already clear only once a GET
+answers with the draft's id. The sender's own `conversationId` for the reply
+is not joined to the parent by this route.
+
+A `draft_update` that fails after an acknowledged write, or whose own write
+may have been saved, has a partial-commit record. Its legs are all
+`StepReplay::Blocking`, because sending the whole update again would erase an
+edit another client made on top of the saved part. Read the draft again, then
+save what is missing as a new edit. A property that was already clear is not a
+step. A refusal with nothing committed is the bare error, and the same update
+can be sent again. The PATCH and the DELETEs are separate requests without a
+version, so a threading value another client saves between them is removed.
 
 Reading threading back splits on `isDraft`. Sent and received messages read
 `internetMessageHeaders`. A draft has no rendered headers, so
@@ -564,11 +580,24 @@ for the evidence required to recover an uncertain submission.
 
 Structured sends put a random token in a single-value extended property on
 the create. When the create's answer has no usable id, the primary subject is
-an opaque lookup handle scoped to the owning mailbox: `draft_send` queries
-for the token and submits only when exactly one usable draft comes back with
-no further page, and that draft is neither queued nor in Deleted Items; a
-miss can be retried with the same handle, and a lookup never creates a draft. `draft_send` failures mirror `send_message`'s without
-the create.
+an opaque lookup handle scoped to the owning mailbox. `draft_send`,
+`draft_update` and `draft_discard` all take it, since a user may want to
+correct or delete the draft instead of sending it again. `admit_draft`
+resolves it for the three doors: it queries for the token, needs exactly one
+draft with no further page, and reads that draft's state by id. A miss can be
+retried with the same handle. It is never proof of absence, and a lookup never
+creates a draft. What the state decides:
+
+| State | `draft_send`, `draft_update` | `draft_discard` |
+|---|---|---|
+| In Deleted Items | refused | `Ok` without a request |
+| Queued for sending | refused | refused: a DELETE would stop the send |
+| No longer a draft, or no parent folder stated | refused | refused |
+| Anything else | written by its native id | the same |
+
+`draft_update` returns the draft's own handle, and failure records name it.
+Adopt it: a native handle goes to Graph without the lookup or the state check.
+`draft_send` failures mirror `send_message`'s without the create.
 
 `send_raw_message` imports the MIME as base64
 ([MIME create](https://learn.microsoft.com/en-us/graph/api/user-post-messages?view=graph-rest-1.0))

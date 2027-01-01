@@ -1215,11 +1215,11 @@ impl Account for GraphAccount {
                     bifrost_types::AccountOperation::DraftUpdate,
                 ));
             }
-            // Graph PATCHes a draft in place: its handle does not change.
-            let handle = draft.clone();
+            // Graph PATCHes a draft in place. The handle differs only when
+            // the caller named the draft by a lookup handle.
             pim::draft_update(account, draft, edit.patch)
                 .await
-                .map(|()| bifrost_types::DraftUpdated::in_place(handle))
+                .map(bifrost_types::DraftUpdated::in_place)
         })
     }
 

@@ -54,7 +54,7 @@ async fn by_id_hydration_rejects_an_unrelated_body_and_validator() {
         .await
         .expect("matching response");
     assert_eq!(message.id, id);
-    let original = account
+    account
         .etag_index
         .lock()
         .get(&id.0)
@@ -73,7 +73,8 @@ async fn by_id_hydration_rejects_an_unrelated_body_and_validator() {
         error.scope(),
         Some(&bifrost_types::ErrorScope::Message { id: id.clone() }),
     );
-    assert_eq!(account.etag_index.lock().get(&id.0), Some(original));
+    // Neither the unrelated validator nor the one the read was to replace.
+    assert_eq!(account.etag_index.lock().get(&id.0), None);
 }
 
 fn ews_item() -> crate::ews::EwsItem {

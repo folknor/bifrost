@@ -36,7 +36,9 @@ pub enum StepReplay {
     /// are reported as residual work.
     AuxiliaryResidual,
     /// Replay duplicates the intended effect, addresses a changed identity, or
-    /// violates a precondition this effect made false.
+    /// violates a precondition this effect made false. A producer also uses it
+    /// for an unguarded edit of content other clients edit too (a Graph
+    /// draft), where replay would erase what was saved on top of the effect.
     Blocking,
 }
 #[non_exhaustive]

@@ -397,7 +397,7 @@ async fn deferred_send_stamping_evicts_only_the_owning_mailbox_after_success() {
                 {
                     let mut cache = account.etag_index.lock();
                     for key in [&primary_key, &shared_key] {
-                        cache.insert(key.clone(), GraphETag::from_change_key("before"));
+                        cache.insert(key.clone(), GraphETag::for_tests("before"));
                     }
                 }
                 // Exercise the stamping seam without consulting the wall clock.
@@ -620,7 +620,7 @@ async fn sending_created_drafts_evicts_the_cached_validator() {
         account
             .etag_index
             .lock()
-            .insert("draft".into(), GraphETag::from_change_key("before"));
+            .insert("draft".into(), GraphETag::for_tests("before"));
         if raw {
             send_raw_message(
                 account.clone(),
@@ -776,40 +776,167 @@ async fn graph_send_create_lookup_resumes_without_recreating() {
     }
 }
 
+/// The lookup handle a send names its draft by when Graph returned no id.
+fn lookup_handle(owner: Option<&str>) -> bifrost_types::DraftHandle {
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 16]);
+    bifrost_types::DraftHandle(encode_scheduled_send_handle(
+        owner,
+        &format!("send-draft:{token}"),
+    ))
+}
+
+/// The answers of a lookup that finds `draft` in the given state, the Trash
+/// id last.
+fn lookup_answers(is_draft: bool, flags: &str, folder: Option<&str>) -> Vec<ScriptedRestResponse> {
+    let mut state = json!({
+        "id": "draft",
+        "isDraft": is_draft,
+        "singleValueExtendedProperties": [{"id": "Integer 0xe07", "value": flags}],
+    });
+    if let Some(folder) = folder {
+        state["parentFolderId"] = json!(folder);
+    }
+    vec![
+        ScriptedRestResponse::json(
+            http::StatusCode::OK,
+            json!({"value": [{"id": "draft", "isDraft": true}]}),
+        ),
+        ScriptedRestResponse::json(http::StatusCode::OK, state),
+        ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"})),
+    ]
+}
+
+/// Run one draft door, `Ok` with the handle an update answers.
+async fn draft_door(
+    account: GraphAccount,
+    operation: AccountOperation,
+    draft: bifrost_types::DraftHandle,
+) -> Result<Option<bifrost_types::DraftHandle>, bifrost_types::AccountError> {
+    use bifrost_types::Account as _;
+
+    match operation {
+        AccountOperation::DraftUpdate => {
+            let mut patch = bifrost_types::DraftPatch::default();
+            patch.subject = Some(Some("Corrected".into()));
+            let updated = account.draft_update(draft, patch.into()).await?;
+            Ok(updated.draft.id().cloned())
+        }
+        AccountOperation::DraftDiscard => draft_discard(account, draft).await.map(|()| None),
+        _ => draft_send(account, draft, None).await.map(|_| None),
+    }
+}
+
 /// Exchange keeps a queued message a draft, and a withdrawn one keeps its
-/// token in Deleted Items. Resuming by the token must submit neither.
+/// token in Deleted Items, possibly still flagged as submitted. No draft door
+/// writes to either by the token. Discarding one that is already in Deleted
+/// Items is done.
 #[tokio::test]
-async fn a_draft_lookup_never_submits_a_queued_or_discarded_message() {
-    for (flags, folder, reads) in [("1037", "drafts-id", 2), ("1033", "trash-id", 3)] {
+async fn a_draft_lookup_never_writes_to_a_queued_or_discarded_message() {
+    for operation in [
+        AccountOperation::DraftUpdate,
+        AccountOperation::DraftDiscard,
+        AccountOperation::DraftSend,
+    ] {
+        for (is_draft, flags, folder) in [
+            (true, "1037", Some("drafts-id")),
+            (true, "1033", Some("trash-id")),
+            (true, "1037", Some("trash-id")),
+            (false, "1", Some("sent-id")),
+            (true, "1033", None),
+        ] {
+            let client = GraphClient::new("token");
+            client.script_rest(lookup_answers(is_draft, flags, folder));
+            let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
+            let result = draft_door(account, operation, lookup_handle(None)).await;
+            let label = format!("{operation:?} {is_draft} {flags} {folder:?}");
+            if operation == AccountOperation::DraftDiscard && folder == Some("trash-id") {
+                result.expect(&label);
+            } else {
+                let error = result.expect_err(&label);
+                assert_eq!(error.operation(), Some(operation), "{label}");
+            }
+            let requests = client.take_rest_requests();
+            assert!(
+                requests.iter().all(|request| request.method == "GET"),
+                "{label}"
+            );
+        }
+    }
+}
+
+/// A user whose send failed can correct or delete that draft, not only send
+/// it again. An update answers the draft's own handle, and a lookup that
+/// finds nothing is an error, never a draft that is gone.
+#[tokio::test]
+async fn a_lookup_handle_is_resolved_for_an_update_and_a_discard() {
+    let mailbox = "shared@contoso.com";
+    let native = bifrost_types::DraftHandle(encode_scheduled_send_handle(Some(mailbox), "draft"));
+    for (operation, method) in [
+        (AccountOperation::DraftUpdate, "PATCH"),
+        (AccountOperation::DraftDiscard, "DELETE"),
+    ] {
         let client = GraphClient::new("token");
-        client.script_rest([
-            ScriptedRestResponse::json(
-                http::StatusCode::OK,
-                json!({"value": [{"id": "draft", "isDraft": true}]}),
-            ),
-            ScriptedRestResponse::json(
-                http::StatusCode::OK,
-                json!({
-                    "id": "draft",
-                    "isDraft": true,
-                    "parentFolderId": folder,
-                    "singleValueExtendedProperties": [{"id": "Integer 0xe07", "value": flags}],
-                }),
-            ),
-            ScriptedRestResponse::json(http::StatusCode::OK, json!({"id": "trash-id"})),
+        let mut script = vec![ScriptedRestResponse::json(
+            http::StatusCode::OK,
+            json!({"value": []}),
+        )];
+        script.extend(lookup_answers(true, "9", Some("drafts-id")));
+        script.extend([
+            ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
+            ScriptedRestResponse::empty(http::StatusCode::NO_CONTENT),
         ]);
-        let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
-        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7_u8; 16]);
-        draft_send(
-            account,
-            bifrost_types::DraftHandle(format!("send-draft:{token}")),
-            None,
-        )
-        .await
-        .expect_err("refused");
+        client.script_rest(script);
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &[mailbox.into()],
+        );
+        account
+            .etag_index
+            .lock()
+            .insert(native.0.clone(), GraphETag::for_tests("before"));
+
+        let handle = lookup_handle(Some(mailbox));
+        let missed = draft_door(account.clone(), operation, handle.clone())
+            .await
+            .expect_err("no draft is visible yet");
+        assert_eq!(missed.operation(), Some(operation));
+        assert_eq!(
+            missed.scope(),
+            Some(&bifrost_types::ErrorScope::Message {
+                id: bifrost_types::ObjectId(handle.0.clone())
+            })
+        );
+
+        let answered = draft_door(account.clone(), operation, handle)
+            .await
+            .expect("resolved");
+        assert_eq!(account.etag_index.lock().get(&native.0), None);
+        // The handle an update answers goes straight to the draft.
+        if let Some(answered) = answered {
+            assert_eq!(answered, native);
+            draft_door(account.clone(), operation, answered)
+                .await
+                .expect("by native id");
+        }
+
         let requests = client.take_rest_requests();
-        assert_eq!(requests.len(), reads);
-        assert!(requests.iter().all(|request| request.method == "GET"));
+        let prefix = account
+            .mailboxes
+            .client_for_owner(Some(mailbox))
+            .unwrap()
+            .api_path_prefix();
+        assert!(requests[..4].iter().all(|request| request.method == "GET"));
+        let writes = if operation == AccountOperation::DraftUpdate {
+            2
+        } else {
+            1
+        };
+        assert_eq!(requests.len(), 4 + writes);
+        for request in &requests[4..] {
+            assert_eq!(request.method, method);
+            assert!(request.url.ends_with(&format!("{prefix}/messages/draft")));
+        }
     }
 }
 

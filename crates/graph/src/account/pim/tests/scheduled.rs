@@ -127,7 +127,7 @@ async fn cancel_restores_a_draft_that_sends_at_once_and_deletes_the_held_message
         account
             .etag_index
             .lock()
-            .insert(id.clone(), GraphETag::from_change_key("before"));
+            .insert(id.clone(), GraphETag::for_tests("before"));
         let receipt = cancel_scheduled_send(account.clone(), handle(&id))
             .await
             .unwrap();

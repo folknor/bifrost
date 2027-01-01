@@ -694,13 +694,8 @@ pub(crate) async fn update(
     let etag = patch
         .expected_version
         .as_ref()
-        .map(|version| {
-            version
-                .expected_etag(bifrost_types::error::Protocol::Graph, operation, false)
-                .map(ToOwned::to_owned)
-        })
+        .map(|version| GraphETag::from_expected(version, operation))
         .transpose()?;
-    let etag = etag.as_deref();
     // Recurrence serialization may need the existing series anchor. This
     // read supplies content only; it never replaces the caller's validator.
     let current =
@@ -708,8 +703,7 @@ pub(crate) async fn update(
     let legacy_etag = current
         .change_key
         .as_deref()
-        .filter(|key| usable_change_key(key))
-        .map(super::inventory::graph_change_key_etag);
+        .and_then(GraphETag::from_change_key);
     // Whether the outgoing `If-Match` names this very snapshot: no caller
     // version and a usable fetched change key, or a caller version equal to
     // it. Only then may anything read off the fetch decide the write: the
@@ -718,8 +712,8 @@ pub(crate) async fn update(
     // the conflict it is by `If-Match`, not judged against bounds the caller
     // never saw.
     let snapshot_written = legacy_etag
-        .as_deref()
-        .is_some_and(|fetched| etag.is_none_or(|caller| caller == fetched));
+        .as_ref()
+        .is_some_and(|fetched| etag.as_ref().is_none_or(|caller| caller == fetched));
     // A patch touching the schedule (either bound or the recurrence) is
     // written from the fetch: a copied bound is told apart from an edit by
     // comparing it with the read, a range edit or a moved start sends the
@@ -949,15 +943,15 @@ pub(crate) async fn update(
         return Ok(());
     }
     let path = event_url(&account, &event_calendar_id, &native_event_id);
-    let etag = etag.or(legacy_etag.as_deref());
-    let result = if let Some(etag) = etag {
+    let etag = etag.or(legacy_etag);
+    let result = if let Some(etag) = &etag {
         account
             .mailboxes
             .primary()
             .patch_if_match(
                 Resource::Outlook,
                 &path,
-                &GraphETag::from_odata_annotation(etag),
+                etag,
                 &body,
                 bifrost_net::ReplayPolicy::Never,
             )
@@ -975,17 +969,6 @@ pub(crate) async fn update(
             .await
     };
     result.map_err(|error| into_error(error, operation))
-}
-
-/// A change key this crate can send back as `W/"<key>"`: only the bytes an
-/// HTTP entity tag admits (the set `EntityTag::valid_http` checks a caller
-/// tag against), so an empty key, or one holding a quote, a space or a
-/// control character, does not count as one.
-fn usable_change_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|byte| byte == 0x21 || (0x23..=0x7e).contains(&byte) || byte >= 0x80)
 }
 
 fn graph_patch_is_empty(body: &GraphEventPatch) -> bool {
@@ -1213,7 +1196,7 @@ async fn read_all_day_clock(
     match read
         .change_key
         .as_deref()
-        .filter(|key| usable_change_key(key))
+        .filter(|key| GraphETag::from_change_key(key).is_some())
     {
         None => {
             return Err(graph_error::protocol_violation(
@@ -1368,15 +1351,10 @@ pub(crate) async fn delete_if_version(
             .with_scope(bifrost_types::ErrorScope::Event { id: event.clone() })
     };
     let etag = if let Some(version) = &expected_version {
-        Some(
-            version
-                .expected_etag(
-                    bifrost_types::error::Protocol::Graph,
-                    AccountOperation::EventDelete,
-                    false,
-                )?
-                .to_string(),
-        )
+        Some(GraphETag::from_expected(
+            version,
+            AccountOperation::EventDelete,
+        )?)
     } else {
         let (calendar_id, event_id) = split_event_id(&event.0, AccountOperation::EventDelete)?;
         let current = account
@@ -1399,32 +1377,27 @@ pub(crate) async fn delete_if_version(
         // before the DELETE rather than read as permission to skip the guard.
         match current.change_key.as_deref() {
             None | Some("") => None,
-            Some(key) if usable_change_key(key) => Some(
-                super::inventory::graph_change_key_etag(key)
-                    .as_str()
-                    .to_owned(),
-            ),
-            Some(_) => {
-                return Err(graph_error::protocol_violation(
+            Some(key) => Some(GraphETag::from_change_key(key).ok_or_else(|| {
+                graph_error::protocol_violation(
                     bifrost_types::ProtocolErrorKind::MissingField,
                     AccountOperation::EventDelete,
                     None,
                     bifrost_types::AttemptCause::new(bifrost_types::TransmissionState::Unsent),
                     "Graph event read carried a changeKey that is not a usable entity tag",
-                ));
-            }
+                )
+            })?),
         }
     };
     let (calendar_id, event_id) = split_event_id(&event.0, AccountOperation::EventDelete)?;
     let path = event_url(&account, &calendar_id, &event_id);
-    let result = if let Some(etag) = etag.as_deref() {
+    let result = if let Some(etag) = &etag {
         account
             .mailboxes
             .primary()
             .delete_if_match(
                 Resource::Outlook,
                 &path,
-                &GraphETag::from_odata_annotation(etag),
+                etag,
                 bifrost_net::ReplayPolicy::Never,
             )
             .await
@@ -1920,7 +1893,7 @@ fn event_from_graph(calendar_id: String, event: GraphEvent) -> CalendarEvent {
         version: event
             .change_key
             .as_deref()
-            .map(super::inventory::graph_change_key_etag)
+            .and_then(GraphETag::from_change_key)
             .map(|tag| {
                 bifrost_types::ServerVersion::etag(
                     bifrost_types::Protocol::Graph,

@@ -126,14 +126,14 @@ fn property<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct QueueState {
     id: String,
-    is_draft: bool,
+    pub(super) is_draft: bool,
     pub(super) submitted: bool,
     /// When the message is due, `None` when it carries no readable time. The
     /// message is queued all the same, so it can still be listed and stopped.
     due: Option<SystemTime>,
     relative: bool,
     delivery_time: bool,
-    parent: Option<String>,
+    pub(super) parent: Option<String>,
 }
 
 impl QueueState {

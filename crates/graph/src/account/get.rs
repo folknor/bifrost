@@ -849,36 +849,17 @@ fn lenient_flags(value: &Value) -> HydratedObjectKind {
     }
 }
 
-/// The REST message validator as the Metadata fingerprint mints it, but only
-/// one the caller-versioned flag door accepts: the `@odata.etag` annotation,
-/// else the change key when the annotation is absent or unusable (`*`,
-/// unquoted). A token the door would refuse is reported `Unavailable`.
+/// The REST message validator as the Metadata fingerprint mints it. Every
+/// `GraphETag` is one the caller-versioned flag door accepts; an answer
+/// without one is reported `Unavailable`.
 fn graph_flags_version(value: &Value) -> ServerVersion {
-    let item = super::wire_item::GraphItem::decode(value);
-    let candidates = [
-        item.etag.map(GraphETag::from_odata_annotation),
-        item.change_key.map(super::inventory::graph_change_key_etag),
-    ];
-    candidates
-        .into_iter()
-        .flatten()
-        .map(|etag| {
-            ServerVersion::etag(
-                bifrost_types::Protocol::Graph,
-                ObjectType::Email,
-                etag.into_entity_tag(),
-            )
-        })
-        .find(|version| {
-            version
-                .expected_etag(
-                    bifrost_types::Protocol::Graph,
-                    AccountOperation::UpdateFlags,
-                    false,
-                )
-                .is_ok()
-        })
-        .unwrap_or(ServerVersion::Unavailable)
+    graph_etag(value).map_or(ServerVersion::Unavailable, |etag| {
+        ServerVersion::etag(
+            bifrost_types::Protocol::Graph,
+            ObjectType::Email,
+            etag.into_entity_tag(),
+        )
+    })
 }
 
 fn flags_from_value(value: &Value) -> FlagSet {
@@ -1078,7 +1059,7 @@ mod tests {
             ServerVersion::etag(
                 bifrost_types::Protocol::Graph,
                 ObjectType::Email,
-                super::super::inventory::graph_change_key_etag("CK1").into_entity_tag(),
+                GraphETag::for_tests("CK1").into_entity_tag(),
             )
         );
         let bare_star = json!({"id":"m1", "isRead":true, "flag":{"flagStatus":"notFlagged"}, "categories":[], "@odata.etag":"*"});
@@ -1093,7 +1074,7 @@ mod tests {
     #[test]
     fn rest_flags_only_requires_every_modeled_field() {
         use bifrost_types::ProtocolErrorKind::{MissingField, ParseFailed};
-        let valid = json!({"id":"m1", "isRead":false, "flag":{"flagStatus":"complete"}, "categories":[], "@odata.etag":"etag"});
+        let valid = json!({"id":"m1", "isRead":false, "flag":{"flagStatus":"complete"}, "categories":[], "@odata.etag":"W/\"etag\""});
         let mut cases = Vec::new();
         for (field, kind) in [
             ("isRead", MissingField),

@@ -155,9 +155,7 @@ pub(crate) fn bulk_set_flags_if_version_stoppable(
                             .expect("valid Graph version refusal")
                     })?;
                     target.expected_version.as_ref().map(|version| {
-                        version.expected_etag(
-                            bifrost_types::Protocol::Graph, AccountOperation::UpdateFlags, false,
-                        ).map(GraphETag::from_odata_annotation)
+                        GraphETag::from_expected(version, AccountOperation::UpdateFlags)
                     }).transpose()
                 });
                 match version {
@@ -1043,7 +1041,7 @@ fn update_etag_cache_from_responses(
                     headers
                         .iter()
                         .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
-                        .map(|(_, value)| GraphETag::from_odata_annotation(value))
+                        .and_then(|(_, value)| GraphETag::from_odata_annotation(value))
                 })
                 .or_else(|| response.body.as_ref().and_then(graph_etag));
             cache.observe(&id.0, super::EtagObservation::Written(etag));
@@ -1174,7 +1172,8 @@ async fn refresh_etag(
     kind: &MutationKind,
 ) -> Result<GraphETag, ItemOutcome<MutationSuccess>> {
     let id = id.clone();
-    match fetch_message_observation(account, &id, "id", operation_for_kind(kind)).await {
+    // The change key stands in when the answer has no usable annotation.
+    match fetch_message_observation(account, &id, "id,changeKey", operation_for_kind(kind)).await {
         Ok(value) => {
             if let Some(etag) = graph_etag(&value) {
                 Ok(etag)
@@ -1414,12 +1413,23 @@ pub(crate) fn refuse_message_write(
 /// Bulk preflight may use a prior cache observation; typed read-modify-write
 /// must fetch the fields it edits. Collapsing those policies would either add
 /// reads or let category edits overwrite changes since a stale cached body.
+///
+/// The cached validator is retired before the request goes out, as batch
+/// hydration does. A failure, an answer about another message, an answer with
+/// no usable validator and a dropped future therefore all leave the next
+/// conditional write to read the message again, unless an overlapping read
+/// cached a validator meanwhile. If that one is stale, Graph refuses the
+/// write it guards.
 pub(crate) async fn fetch_message_observation(
     account: &GraphAccount,
     id: &ObjectId,
     select: &str,
     operation: AccountOperation,
 ) -> Result<Value, bifrost_types::AccountError> {
+    account
+        .etag_index
+        .lock()
+        .observe(&id.0, super::EtagObservation::Invalidated);
     let context =
         GraphErrorContext::graph(operation).with_scope(ErrorScope::Message { id: id.clone() });
     let parsed = super::foreign::parse_message_id(id);
@@ -1433,18 +1443,10 @@ pub(crate) async fn fetch_message_observation(
         client.api_path_prefix(),
         bifrost_net::url::encode_path_component(parsed.native_id()),
     );
-    let value: Value = match client.get_json(Resource::Outlook, &path).await {
-        Ok(value) => value,
-        Err(error) => {
-            if error.response_status() == Some(http::StatusCode::NOT_FOUND) {
-                account
-                    .etag_index
-                    .lock()
-                    .observe(&id.0, super::EtagObservation::Invalidated);
-            }
-            return Err(into_account_error(error, context));
-        }
-    };
+    let value: Value = client
+        .get_json(Resource::Outlook, &path)
+        .await
+        .map_err(|error| into_account_error(error, context))?;
     // Outlook users expect to open the requested message and guard edits
     // with its own version. Correlate before exposing either body or etag.
     let native_id = parsed.native_id();
@@ -1464,9 +1466,11 @@ pub(crate) async fn fetch_message_observation(
             "Graph by-id message response did not identify the requested message",
         ));
     }
-    if let Some(etag) = graph_etag(&value) {
-        account.etag_index.lock().insert(id.0.clone(), etag);
-    }
+    let observation = graph_etag(&value).map_or(
+        super::EtagObservation::Invalidated,
+        super::EtagObservation::Read,
+    );
+    account.etag_index.lock().observe(&id.0, observation);
     Ok(value)
 }
 
@@ -1866,11 +1870,8 @@ mod tests {
         );
         {
             let mut cache = account.etag_index.lock();
-            cache.insert(
-                public.0.clone(),
-                GraphETag::from_odata_annotation("W/\"pub\""),
-            );
-            cache.insert("m2".into(), GraphETag::from_odata_annotation("W/\"m2\""));
+            cache.insert(public.0.clone(), GraphETag::for_tests("pub"));
+            cache.insert("m2".into(), GraphETag::for_tests("m2"));
         }
         account
             .mailboxes
@@ -2026,7 +2027,7 @@ mod tests {
             ),
             crate::client::ScriptedRestResponse::json(
                 http::StatusCode::OK,
-                json!({"id": "m1", "@odata.etag": "v1"}),
+                json!({"id": "m1", "@odata.etag": "W/\"v1\""}),
             ),
             crate::client::ScriptedRestResponse::json(
                 http::StatusCode::OK,
@@ -2062,7 +2063,7 @@ mod tests {
                 ScriptedRestResponse::json(StatusCode::OK, json!({"id": "archive"})),
                 ScriptedRestResponse::json(
                     StatusCode::OK,
-                    json!({"id": "m1", "@odata.etag": "v1"}),
+                    json!({"id": "m1", "@odata.etag": "W/\"v1\""}),
                 ),
                 ScriptedRestResponse::json(
                     StatusCode::OK,
@@ -2134,10 +2135,10 @@ mod tests {
             bifrost_types::MutationConcurrency::ExpectedVersion(
                 bifrost_types::VersionedDoors::NONE,
             );
-        account.etag_index.lock().insert(
-            "m2".into(),
-            GraphETag::from_odata_annotation("W/\"observed\""),
-        );
+        account
+            .etag_index
+            .lock()
+            .insert("m2".into(), GraphETag::for_tests("observed"));
         account
             .mailboxes
             .primary()
@@ -2216,7 +2217,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("m1".into(), GraphETag::from_odata_annotation("W/\"new\""));
+            .insert("m1".into(), GraphETag::for_tests("new"));
         account.mailboxes.primary().script_rest([crate::client::ScriptedRestResponse::json(
             http::StatusCode::OK,
             json!({"responses": [
@@ -2283,10 +2284,10 @@ mod tests {
     #[tokio::test]
     async fn repeated_targets_keep_distinct_guards_and_absent_versions_use_cache() {
         let account = shared_account();
-        account.etag_index.lock().insert(
-            "m2".into(),
-            GraphETag::from_odata_annotation("W/\"cached\""),
-        );
+        account
+            .etag_index
+            .lock()
+            .insert("m2".into(), GraphETag::for_tests("cached"));
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(http::StatusCode::OK, json!({
                 "responses": [{"id": "0", "status": 200, "body": {"id": "m1"}}]
@@ -2479,6 +2480,78 @@ mod tests {
         assert_eq!(before["If-Match"].as_bytes(), after["If-Match"].as_bytes());
     }
 
+    /// Whatever a by-id read answers, the validator cached before it is gone,
+    /// and a validator no server accepts never reaches `If-Match`.
+    #[tokio::test]
+    async fn a_by_id_read_keeps_no_validator_its_answer_does_not_state() {
+        use crate::client::ScriptedRestResponse;
+        use http::StatusCode;
+
+        let ok = |body| ScriptedRestResponse::json(StatusCode::OK, body);
+        for (answer, cached) in [
+            (ok(json!({"id": "m1"})), None),
+            (ok(json!({"id": "m1", "@odata.etag": ""})), None),
+            (ok(json!({"id": "m1", "@odata.etag": "*"})), None),
+            (ok(json!({"id": "m1", "changeKey": ""})), None),
+            (ok(json!({"id": "other", "changeKey": "CK"})), None),
+            (ScriptedRestResponse::empty(StatusCode::FORBIDDEN), None),
+            (ScriptedRestResponse::empty(StatusCode::NOT_FOUND), None),
+            (
+                ok(json!({"id": "m1", "@odata.etag": "", "changeKey": "CK"})),
+                Some("W/\"CK\""),
+            ),
+        ] {
+            let account = shared_account();
+            account
+                .etag_index
+                .lock()
+                .insert("m1".into(), GraphETag::for_tests("stale"));
+            account.mailboxes.primary().script_rest([answer]);
+            // Each answer but the last fails the refresh or the read itself.
+            let refreshed = refresh_etag(
+                &account,
+                &ObjectId("m1".into()),
+                &MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
+            )
+            .await;
+            assert_eq!(refreshed.ok().as_deref(), cached);
+            assert_eq!(account.etag_index.lock().get("m1").as_deref(), cached);
+            let requests = account.mailboxes.primary().take_rest_requests();
+            assert!(requests[0].url.contains("changeKey"), "{}", requests[0].url);
+        }
+    }
+
+    /// An unusable `ETag` header on a write answer does not mask the body's
+    /// validator, and with neither the consumed one is evicted.
+    #[tokio::test]
+    async fn a_write_answer_records_only_a_usable_validator() {
+        for (body, cached) in [
+            (json!({"id": "m0", "changeKey": "CK"}), Some("W/\"CK\"")),
+            (json!({"id": "m0", "changeKey": ""}), None),
+        ] {
+            let account = shared_account();
+            account
+                .etag_index
+                .lock()
+                .insert("m0".into(), GraphETag::for_tests("old"));
+            let ids = [ObjectId("m0".into())];
+            let answer = crate::types::BatchResponseItem {
+                id: "0".into(),
+                status: 200,
+                headers: Some(HashMap::from([("ETag".into(), "bare".into())])),
+                body: Some(body),
+                received: tokio::time::Instant::now(),
+            };
+            update_etag_cache_from_responses(
+                &account,
+                &ids,
+                &resolve_batch_responses(&ids, vec![answer]),
+                &MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
+            );
+            assert_eq!(account.etag_index.lock().get("m0").as_deref(), cached);
+        }
+    }
+
     fn shared_account() -> GraphAccount {
         GraphAccount::new_for_tests_with_shared(
             GraphClient::new("token"),
@@ -2497,7 +2570,7 @@ mod tests {
 
     fn etag_map(id: &ObjectId) -> HashMap<String, GraphETag> {
         let mut etags = HashMap::new();
-        etags.insert(id.0.clone(), GraphETag::from_change_key("CK1"));
+        etags.insert(id.0.clone(), GraphETag::for_tests("CK1"));
         etags
     }
 
@@ -2691,11 +2764,14 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
+            .insert("m0".to_string(), GraphETag::for_tests("old"));
         let responses = vec![crate::types::BatchResponseItem {
             id: "0".to_string(),
             status: 200,
-            headers: Some(HashMap::from([("ETag".to_string(), "new".to_string())])),
+            headers: Some(HashMap::from([(
+                "ETag".to_string(),
+                "W/\"new\"".to_string(),
+            )])),
             body: None,
             received: tokio::time::Instant::now(),
         }];
@@ -2706,7 +2782,10 @@ mod tests {
             &resolve_batch_responses(&ids, responses),
             &MutationKind::SetFlags(FlagOp::Set(FlagSet::new())),
         );
-        assert_eq!(account.etag_index.lock().get("m0").as_deref(), Some("new"));
+        assert_eq!(
+            account.etag_index.lock().get("m0").as_deref(),
+            Some("W/\"new\"")
+        );
 
         let conflict = vec![crate::types::BatchResponseItem {
             id: "0".to_string(),
@@ -2730,7 +2809,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
+            .insert("m0".to_string(), GraphETag::for_tests("old"));
         let ids = [ObjectId("m0".to_string())];
         let responses = vec![crate::types::BatchResponseItem {
             id: "0".to_string(),
@@ -2762,7 +2841,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("m0".to_string(), GraphETag::from_odata_annotation("old"));
+            .insert("m0".to_string(), GraphETag::for_tests("old"));
         let ids = [ObjectId("m0".to_string())];
         let resolved = resolve_batch_responses(
             &ids,
@@ -2777,7 +2856,10 @@ mod tests {
                 crate::types::BatchResponseItem {
                     id: "0".to_string(),
                     status: 200,
-                    headers: Some(HashMap::from([("ETag".to_string(), "new".to_string())])),
+                    headers: Some(HashMap::from([(
+                        "ETag".to_string(),
+                        "W/\"new\"".to_string(),
+                    )])),
                     body: None,
                     received: tokio::time::Instant::now(),
                 },
@@ -3270,7 +3352,7 @@ mod tests {
             account
                 .etag_index
                 .lock()
-                .insert("m1".into(), GraphETag::from_odata_annotation("W/\"e\""));
+                .insert("m1".into(), GraphETag::for_tests("e"));
             account
                 .mailboxes
                 .primary()
@@ -3319,7 +3401,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("m1".into(), GraphETag::from_odata_annotation("W/\"e\""));
+            .insert("m1".into(), GraphETag::for_tests("e"));
         account
             .mailboxes
             .primary()
@@ -3471,7 +3553,7 @@ mod tests {
         let account = shared_account();
         let id = foreign_message_id("shared@contoso.com", "AAMkfolder", "AAMkmsg");
         let mut native_keyed = HashMap::new();
-        native_keyed.insert("AAMkmsg".to_string(), GraphETag::from_change_key("CK1"));
+        native_keyed.insert("AAMkmsg".to_string(), GraphETag::for_tests("CK1"));
         assert!(
             request_for_mutation(
                 &account,
@@ -3698,10 +3780,10 @@ mod tests {
     #[tokio::test]
     async fn rejected_batch_keeps_a_failed_etag_preflight() {
         let account = shared_account();
-        account.etag_index.lock().insert(
-            "cached".to_string(),
-            GraphETag::from_odata_annotation("etag"),
-        );
+        account
+            .etag_index
+            .lock()
+            .insert("cached".to_string(), GraphETag::for_tests("etag"));
         account.mailboxes.primary().script_rest([
             // A 404 preflight now means the message vanished and is skipped, so
             // the preflight failure kept here must be a different refusal.
@@ -3754,7 +3836,7 @@ mod tests {
             account
                 .etag_index
                 .lock()
-                .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
+                .insert(id.0.clone(), GraphETag::for_tests("etag"));
         }
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(
@@ -3812,7 +3894,7 @@ mod tests {
             account
                 .etag_index
                 .lock()
-                .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
+                .insert(id.0.clone(), GraphETag::for_tests("etag"));
         }
         account.mailboxes.primary().script_rest([
             crate::client::ScriptedRestResponse::json(
@@ -3868,7 +3950,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert(id.0.clone(), GraphETag::from_odata_annotation("etag"));
+            .insert(id.0.clone(), GraphETag::for_tests("etag"));
         account
             .mailboxes
             .primary()

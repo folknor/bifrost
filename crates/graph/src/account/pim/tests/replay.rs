@@ -52,6 +52,63 @@ async fn graph_unabsorbed_delete_is_not_replayed() {
     assert!(error.recovery().requires_reconciliation());
     assert_eq!(client.rest_requests().len(), 1);
 }
+/// A draft write whose answer was lost goes out once: another client may
+/// have saved the draft since, and a second write would erase that.
+#[tokio::test]
+async fn a_draft_write_is_not_replayed_after_a_drop() {
+    use bifrost_types::{Application, ReplaySafety};
+
+    let landed = || canned(http::StatusCode::NO_CONTENT, b"");
+    for (subject, replies, sent, replay) in [
+        (
+            true,
+            vec![dropped(), landed()],
+            1,
+            ReplaySafety::AfterObservation,
+        ),
+        (
+            true,
+            vec![landed(), dropped(), landed()],
+            2,
+            ReplaySafety::Never,
+        ),
+        (
+            false,
+            vec![dropped(), landed()],
+            1,
+            ReplaySafety::AfterObservation,
+        ),
+    ] {
+        let client = GraphClient::new("token");
+        client.script_wire(replies, policy());
+        let account = GraphAccount::new_for_tests_with_shared(
+            client.clone(),
+            PushMode::GraphSubscriptions,
+            &[],
+        );
+        account
+            .etag_index
+            .lock()
+            .insert("draft".into(), crate::etag::GraphETag::for_tests("before"));
+        let mut patch = bifrost_types::DraftPatch::default();
+        patch.in_reply_to = Some(None);
+        patch.subject = subject.then(|| Some("Updated".into()));
+        let error = crate::account::pim::draft_update(
+            account.clone(),
+            bifrost_types::DraftHandle("draft".into()),
+            patch,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(client.rest_requests().len(), sent);
+        assert_eq!(account.etag_index.lock().get("draft"), None);
+        assert!(error.recovery().requires_reconciliation(), "{error:?}");
+        let record = error.partial_commit().expect("the lost write is recorded");
+        assert_eq!(record.primary().application, Application::Uncertain);
+        assert_eq!(record.steps().len(), sent - 1);
+        assert_eq!(record.plan().replay, replay);
+    }
+}
 #[tokio::test]
 async fn graph_read_batch_replays_and_mutation_batch_does_not() {
     for replay in [

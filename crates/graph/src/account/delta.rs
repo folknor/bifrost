@@ -169,8 +169,14 @@ pub(super) fn walk(
                     }
                     continue;
                 }
-                if parsed.etag_cached() && let Some(etag) = graph_etag(&value) {
-                    etag_observations.push((object_id.0.clone(), super::EtagObservation::Read(etag)));
+                if parsed.etag_cached() {
+                    // The row reports a change, so an older validator is stale
+                    // even when the row states none of its own.
+                    let observation = graph_etag(&value).map_or(
+                        super::EtagObservation::Invalidated,
+                        super::EtagObservation::Read,
+                    );
+                    etag_observations.push((object_id.0.clone(), observation));
                 }
                 match &lane {
                     DeltaLane::Inventory { .. } => {
@@ -508,6 +514,25 @@ mod tests {
             .collect();
         assert_eq!(ids, ["restored", "untouched"]);
         assert_eq!(batch.removed, [ObjectId("deleted".into())]);
+    }
+
+    /// A live row reports a change, so the validator cached before it is
+    /// stale even when the row states none a write could send.
+    #[tokio::test]
+    async fn graph_delta_row_without_a_usable_validator_evicts_the_cached_one() {
+        let (account, _) = account(json!({
+            "value": [{"id": "changed", "changeKey": ""}],
+            "@odata.deltaLink": "https://graph.microsoft.com/v1.0/delta"
+        }));
+        for id in ["changed", "quiet"] {
+            account
+                .etag_index
+                .lock()
+                .insert(id.into(), crate::etag::GraphETag::for_tests("before"));
+        }
+        let _: Vec<_> = changes_stream(account.clone(), cursor()).collect().await;
+        assert_eq!(account.etag_index.lock().get("changed"), None);
+        assert!(account.etag_index.lock().get("quiet").is_some());
     }
 
     #[tokio::test]

@@ -1112,7 +1112,7 @@ mod tests {
         client.script_rest([
             ScriptedRestResponse::json(
                 StatusCode::OK,
-                serde_json::json!({"id": "m1", "@odata.etag": "v1"}),
+                serde_json::json!({"id": "m1", "@odata.etag": "W/\"v1\""}),
             ),
             ScriptedRestResponse::json(
                 StatusCode::OK,
@@ -1200,7 +1200,7 @@ mod replay_tests {
             &account,
             vec![MessagePatch {
                 id: ObjectId("m1".into()),
-                etag: GraphETag::from_odata_annotation("v1"),
+                etag: GraphETag::for_tests("v1"),
                 body: json!({"categories":["blue"]}),
             }],
             AccountOperation::SetCategory,
@@ -1209,7 +1209,7 @@ mod replay_tests {
         .unwrap_err();
         let requests = client.rest_requests();
         let body: Value = serde_json::from_slice(requests[0].body.as_ref().unwrap()).unwrap();
-        assert_eq!(body["requests"][0]["headers"]["If-Match"], "v1");
+        assert_eq!(body["requests"][0]["headers"]["If-Match"], "W/\"v1\"");
         (error, client)
     }
     #[tokio::test]
@@ -1222,7 +1222,7 @@ mod replay_tests {
                 if moving {
                     for id in &ids {
                         let body = serde_json::to_vec(&json!({
-                            "id": id.0, "@odata.etag": "v1"
+                            "id": id.0, "@odata.etag": "W/\"v1\""
                         }))
                         .unwrap();
                         replies.push(bifrost_net::test_support::Canned::Response {
@@ -1275,7 +1275,7 @@ mod replay_tests {
                         ids.iter()
                             .map(|id| MessagePatch {
                                 id: id.clone(),
-                                etag: GraphETag::from_odata_annotation("v1"),
+                                etag: GraphETag::for_tests("v1"),
                                 body: json!({"isRead": true}),
                             })
                             .collect(),
@@ -1314,7 +1314,10 @@ mod replay_tests {
                         .unwrap()
                         .contains("m20")
                 );
-                assert_eq!(envelopes[1]["requests"][0]["headers"]["If-Match"], "v1");
+                assert_eq!(
+                    envelopes[1]["requests"][0]["headers"]["If-Match"],
+                    "W/\"v1\""
+                );
             }
         }
     }
@@ -1345,7 +1348,7 @@ mod replay_tests {
             account
                 .etag_index
                 .lock()
-                .insert("m1".into(), GraphETag::from_odata_annotation("old"));
+                .insert("m1".into(), GraphETag::for_tests("old"));
             let progress = submit_write_batch_resource(
                 &account,
                 vec![account.mailboxes.primary().clone()],

@@ -420,18 +420,14 @@ pub(crate) fn sync_object_id(scope: &CursorScope, id: &str) -> ObjectId {
         .mint_object_id(id)
 }
 
+/// The validator one Graph answer states: its `@odata.etag` annotation, else
+/// its change key when the annotation is absent or unusable. `None` when the
+/// answer carries nothing that can guard a write.
 pub(crate) fn graph_etag(value: &Value) -> Option<GraphETag> {
-    // Both observations retain their distinct wire meaning.
     let item = super::wire_item::GraphItem::decode(value);
     item.etag
-        .map(GraphETag::from_odata_annotation)
-        .or_else(|| item.change_key.map(graph_change_key_etag))
-}
-
-/// Turn Graph's opaque change key into the weak HTTP entity-tag used by
-/// `If-Match` when the provider omitted its `@odata.etag` annotation.
-pub(crate) fn graph_change_key_etag(change_key: &str) -> GraphETag {
-    GraphETag::from_change_key(change_key)
+        .and_then(GraphETag::from_odata_annotation)
+        .or_else(|| item.change_key.and_then(GraphETag::from_change_key))
 }
 
 /// A page marker names a resumable page, so it takes an admitted link: an
@@ -1040,7 +1036,7 @@ mod tests {
         account
             .etag_index
             .lock()
-            .insert("gone".to_string(), GraphETag::from_odata_annotation("old"));
+            .insert("gone".to_string(), GraphETag::for_tests("old"));
         let scope = CursorScope::FolderType {
             folder: FolderId("inbox".to_string()),
             ty: ObjectType::Email,
@@ -1671,10 +1667,10 @@ mod tests {
                 ScriptedRestResponse::json(http::StatusCode::OK, page),
             ]);
             let account = GraphAccount::new_for_tests(client, PushMode::GraphSubscriptions);
-            account.etag_index.lock().insert(
-                "item".into(),
-                GraphETag::from_odata_annotation("mail-version"),
-            );
+            account
+                .etag_index
+                .lock()
+                .insert("item".into(), GraphETag::for_tests("mail-version"));
             let scope = CursorScope::FolderType {
                 folder: FolderId("collection".into()),
                 ty,
@@ -1745,7 +1741,7 @@ mod tests {
             assert!(ids.iter().all(|id| id.0 == expected));
             assert_eq!(
                 account.etag_index.lock().get("item").as_deref(),
-                Some("mail-version")
+                Some("W/\"mail-version\"")
             );
         }
     }
@@ -1808,6 +1804,22 @@ mod tests {
             Some("W/\"E1\"")
         );
         assert_eq!(graph_etag(&json!({ "id": "m1" })), None);
+    }
+
+    #[test]
+    fn an_unusable_annotation_neither_guards_a_write_nor_masks_the_change_key() {
+        for annotation in ["", "*", "bare"] {
+            assert_eq!(
+                graph_etag(&json!({ "changeKey": "CK1", "@odata.etag": annotation })).as_deref(),
+                Some("W/\"CK1\""),
+                "{annotation:?}"
+            );
+            assert_eq!(
+                graph_etag(&json!({ "changeKey": "", "@odata.etag": annotation })),
+                None,
+                "{annotation:?}"
+            );
+        }
     }
 
     #[test]

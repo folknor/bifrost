@@ -339,17 +339,33 @@ fn lookup_targets(handle: &DraftHandle) -> StepTargets {
     )])
 }
 
+/// The draft a handle names, by its Graph id.
+pub(super) enum ResolvedDraft {
+    Open(DraftHandle),
+    /// The lookup found the draft in Deleted Items. Holds the refusal for a
+    /// door that needs an open draft.
+    Discarded(AccountError),
+}
+
+/// Resolve a handle for `operation`. A native id passes unread; a lookup
+/// handle is matched to exactly one draft, whose state is then read by id.
+/// A miss is an error for every door: the draft may not be visible yet, so
+/// it is never proof that there is none.
 pub(super) async fn resolve_send_draft(
     account: &GraphAccount,
     client: &GraphClient,
     owner: Option<&str>,
     native: DraftHandle,
-) -> Result<DraftHandle, AccountError> {
+    operation: AccountOperation,
+) -> Result<ResolvedDraft, AccountError> {
     let Some(token) = native.0.strip_prefix(SEND_DRAFT_HANDLE_PREFIX) else {
-        return Ok(native);
+        return Ok(ResolvedDraft::Open(native));
     };
-    let operation = AccountOperation::DraftSend;
-    let refuse = |detail| pim_protocol_error(operation, None, write_unsent(), detail);
+    let scope = |id: &str| ErrorScope::Message {
+        id: ObjectId(encode_scheduled_send_handle(owner, id)),
+    };
+    let refuse =
+        |id: &str, detail| pim_protocol_error(operation, Some(scope(id)), write_unsent(), detail);
     // A persisted handle is caller input. Admit only the generated token
     // format before interpolating it into an OData string literal.
     if !base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -374,7 +390,12 @@ pub(super) async fn resolve_send_draft(
         .get_json(Resource::Outlook, &path)
         .await
         .map_err(|error| {
-            into_account_error(error, GraphErrorContext::graph(operation).idempotent())
+            into_account_error(
+                error,
+                GraphErrorContext::graph(operation)
+                    .with_scope(scope(&native.0))
+                    .idempotent(),
+            )
         })?;
     // Outlook users retry the same draft. A missing lookup may reflect
     // delayed visibility, and ambiguity never authorizes a second create.
@@ -384,17 +405,33 @@ pub(super) async fn resolve_send_draft(
         && let Some(id) = created_draft_id(message)
     {
         // Exchange keeps a queued message a draft, and a withdrawn one keeps
-        // its token in Deleted Items. Neither is the draft to send again.
+        // its token in Deleted Items, possibly with its submitted flag.
+        // Neither is the draft to send or edit again, and deleting a queued
+        // message would stop a send the user still expects to go out.
         let queue = super::scheduled::SendQueue::open(account, owner, operation)?;
         let state = queue.state(id).await?;
-        if state.submitted || queue.discarded(&state).await? {
+        if !state.is_draft || state.parent.is_none() {
             return Err(refuse(
-                "Graph draft lookup found a message already queued or discarded",
+                id,
+                "Graph draft lookup found a message that does not read as a filed draft",
             ));
         }
-        return Ok(DraftHandle(id.to_owned()));
+        if queue.discarded(&state).await? {
+            return Ok(ResolvedDraft::Discarded(refuse(
+                id,
+                "Graph draft lookup found a message already discarded",
+            )));
+        }
+        if state.submitted {
+            return Err(refuse(
+                id,
+                "Graph draft lookup found a message already queued",
+            ));
+        }
+        return Ok(ResolvedDraft::Open(DraftHandle(id.to_owned())));
     }
     Err(refuse(
+        &native.0,
         "Graph draft lookup did not return exactly one usable draft",
     ))
 }

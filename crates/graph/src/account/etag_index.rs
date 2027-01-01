@@ -157,7 +157,7 @@ mod tests {
         for index in 0..=ETAG_INDEX_MAX_ENTRIES {
             cache.insert(
                 format!("id-{index}"),
-                GraphETag::from_odata_annotation(&format!("etag-{index}")),
+                GraphETag::for_tests(&format!("etag-{index}")),
             );
         }
         assert_eq!(cache.len(), ETAG_INDEX_MAX_ENTRIES);
@@ -166,11 +166,8 @@ mod tests {
 
         // A read refreshes the recency position. On the next insertion the
         // oldest untouched entry must go, not the hot one.
-        assert_eq!(cache.get("id-1").as_deref(), Some("etag-1"));
-        cache.insert(
-            "new".to_string(),
-            GraphETag::from_odata_annotation("etag-new"),
-        );
+        assert_eq!(cache.get("id-1").as_deref(), Some("W/\"etag-1\""));
+        cache.insert("new".to_string(), GraphETag::for_tests("etag-new"));
         assert!(cache.contains_key("id-1"));
         assert!(!cache.contains_key("id-2"));
         assert!(cache.contains_key("new"));
@@ -184,14 +181,14 @@ mod tests {
     #[test]
     fn etag_cache_keeps_one_recency_ticket_per_entry() {
         let mut cache = EtagIndex::default();
-        cache.insert("a".to_string(), GraphETag::from_odata_annotation("etag-a"));
-        cache.insert("b".to_string(), GraphETag::from_odata_annotation("etag-b"));
+        cache.insert("a".to_string(), GraphETag::for_tests("etag-a"));
+        cache.insert("b".to_string(), GraphETag::for_tests("etag-b"));
 
         // Re-caching an id updates it in place.
-        cache.insert("a".to_string(), GraphETag::from_odata_annotation("etag-a2"));
+        cache.insert("a".to_string(), GraphETag::for_tests("etag-a2"));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.order_len(), 2);
-        assert_eq!(cache.get("a").as_deref(), Some("etag-a2"));
+        assert_eq!(cache.get("a").as_deref(), Some("W/\"etag-a2\""));
         assert_eq!(cache.order_len(), 2);
 
         cache.remove("a");
@@ -204,10 +201,7 @@ mod tests {
         // The oldest surviving ticket still names a live entry: refill to
         // capacity and only "b" (never touched again) may be evicted.
         for index in 0..ETAG_INDEX_MAX_ENTRIES {
-            cache.insert(
-                format!("fill-{index}"),
-                GraphETag::from_odata_annotation("etag"),
-            );
+            cache.insert(format!("fill-{index}"), GraphETag::for_tests("etag"));
         }
         assert_eq!(cache.len(), ETAG_INDEX_MAX_ENTRIES);
         assert_eq!(cache.order_len(), ETAG_INDEX_MAX_ENTRIES);

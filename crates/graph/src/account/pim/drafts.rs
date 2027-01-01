@@ -28,122 +28,224 @@ pub(crate) async fn draft_create(
     create_draft_message(account.mailboxes.primary(), message).await
 }
 
+/// Save an edit in place and return the handle that names the draft by its
+/// Graph id, also when the caller named it by a lookup handle.
+///
+/// No write is replayed once it may have landed. The draft also opens in
+/// Outlook and on the user's phone, and a second PATCH or property DELETE
+/// would erase what was saved there since the first one.
 pub(crate) async fn draft_update(
     account: GraphAccount,
     draft: DraftHandle,
     patch: DraftPatch,
-) -> Result<(), AccountError> {
+) -> Result<DraftHandle, AccountError> {
     if patch.attachments_inline.is_some() || patch.attachments_uploaded.is_some() {
         return Err(unsupported_account_error(AccountOperation::DraftUpdate));
     }
-    let operation = AccountOperation::DraftUpdate;
-    let message = message_from_draft_patch(&patch, false, operation)?;
-    let (owner, native) = split_draft_handle(&draft);
-    let client = draft_client(&account, owner, operation)?;
-    let path = format!(
-        "{}/messages/{}",
-        client.api_path_prefix(),
-        bifrost_net::url::encode_path_component(&native.0)
-    );
-    // The PATCH always goes first, even with an empty body on a clear-only
-    // update, so a vanished draft still answers 404 here rather than being
-    // mistaken below for an already-absent property.
-    client
-        .patch(
-            Resource::Outlook,
-            &path,
-            &message,
-            bifrost_net::ReplayPolicy::Idempotent,
-        )
-        .await
-        .map_err(|e| into_account_error(e, GraphErrorContext::graph(operation)))?;
-    evict_draft_etag(&account, owner, &native).await;
-    // The PATCH is committed leg one; each landed clear adds one.
-    for (committed, property) in (1..).zip(cleared_threading_properties(&patch)) {
+    let message = message_from_draft_patch(&patch, false, AccountOperation::DraftUpdate)?;
+    let cleared = cleared_threading_properties(&patch);
+    let draft = admit_draft(&account, &draft, AccountOperation::DraftUpdate)
+        .await?
+        .open()?;
+    let path = draft.path();
+    let mut committed = 0;
+    // A clear-only update has nothing to PATCH. Its DELETE finds out whether
+    // the draft is still there.
+    if cleared.is_empty() || message.as_object().is_some_and(|fields| !fields.is_empty()) {
+        draft
+            .client
+            .patch(
+                Resource::Outlook,
+                &path,
+                &message,
+                bifrost_net::ReplayPolicy::Never,
+            )
+            .await
+            .map_err(|error| draft.update_error(error, committed))?;
+        draft.evict_etag();
+        committed += 1;
+    }
+    for property in cleared {
         let property_path = format!(
             "{path}/singleValueExtendedProperties/{}",
             bifrost_net::url::encode_path_component(property)
         );
-        let deleted = client
+        match draft
+            .client
             .delete(
                 Resource::Outlook,
                 &property_path,
-                bifrost_net::ReplayPolicy::Idempotent,
+                bifrost_net::ReplayPolicy::Never,
             )
-            .await;
-        let failure = match deleted {
-            Ok(()) => None,
-            // A 404 is either a property never set (already clear) or a
-            // draft that vanished since the PATCH; only a draft still there
-            // makes it the former, so a gone draft is never a saved clear.
-            Err(error) if error.response_status() == Some(http::StatusCode::NOT_FOUND) => {
-                let probe = format!("{path}?$select=id");
-                match client.get_json::<Value>(Resource::Outlook, &probe).await {
-                    Ok(_) => None,
-                    Err(_) => Some(error),
-                }
+            .await
+        {
+            Ok(()) => {
+                draft.evict_etag();
+                committed += 1;
             }
-            Err(error) => Some(error),
-        };
-        if let Some(error) = failure {
-            let leaf = into_account_error(error, GraphErrorContext::graph(operation));
-            return Err(threading_clear_error(leaf, &draft, committed));
+            // A 404 is either a property never set (already clear) or a
+            // draft that is gone; only a draft still there makes it the
+            // former, so a gone draft is never a saved clear. Nothing was
+            // written, so nothing is counted.
+            Err(error)
+                if error.response_status() == Some(http::StatusCode::NOT_FOUND)
+                    && draft.exists().await => {}
+            Err(error) => return Err(draft.update_error(error, committed)),
         }
-        evict_draft_etag(&account, owner, &native).await;
     }
-    Ok(())
-}
-
-/// A threading clear that failed after the update's PATCH (and any earlier
-/// clear) committed. The draft already changed, so the record lists each
-/// committed leg; every leg is repeatable, and retrying the same
-/// `draft_update` converges.
-fn threading_clear_error(
-    leaf: AccountError,
-    draft: &DraftHandle,
-    committed: usize,
-) -> AccountError {
-    use bifrost_types::{
-        Application, ErrorScope, ObjectId, PartialCommitBuilder, PrimaryLeg, StepEffect,
-        StepReplay, StepTargets, TargetRef, TargetRole,
-    };
-    let targets = StepTargets::complete(vec![TargetRef::new(
-        TargetRole::Subject,
-        ErrorScope::Message {
-            id: ObjectId(draft.0.clone()),
-        },
-    )]);
-    let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
-        StepEffect::Updated,
-        targets.clone(),
-        StepReplay::Repeatable,
-        Application::from_leaf(&leaf),
-    ));
-    for _ in 0..committed {
-        record.committed(StepEffect::Updated, targets.clone(), StepReplay::Repeatable);
-    }
-    super::common::finish_partial(leaf, record)
+    Ok(draft.handle)
 }
 
 pub(crate) async fn draft_discard(
     account: GraphAccount,
     draft: DraftHandle,
 ) -> Result<(), AccountError> {
-    let (owner, native) = split_draft_handle(&draft);
-    let client = draft_client(&account, owner, AccountOperation::DraftDiscard)?;
-    let path = format!(
-        "{}/messages/{}",
-        client.api_path_prefix(),
-        bifrost_net::url::encode_path_component(&native.0)
-    );
-    client
-        .delete(Resource::Outlook, &path, bifrost_net::ReplayPolicy::Never)
+    let draft = match admit_draft(&account, &draft, AccountOperation::DraftDiscard).await? {
+        DraftAdmission::Open(draft) => draft,
+        // It is where the user wanted it. A DELETE there could take away
+        // their last copy.
+        DraftAdmission::Discarded(_) => return Ok(()),
+    };
+    draft
+        .client
+        .delete(
+            Resource::Outlook,
+            &draft.path(),
+            bifrost_net::ReplayPolicy::Never,
+        )
         .await
-        .map_err(|e| {
-            into_account_error(e, GraphErrorContext::graph(AccountOperation::DraftDiscard))
-        })?;
-    evict_draft_etag(&account, owner, &native).await;
+        .map_err(|error| draft.error(error))?;
+    draft.evict_etag();
     Ok(())
+}
+
+/// A draft one of the draft doors may address.
+struct AdmittedDraft<'a> {
+    account: &'a GraphAccount,
+    client: &'a GraphClient,
+    owner: Option<String>,
+    native: DraftHandle,
+    /// The owner-qualified native id. Failure records and results name the
+    /// draft by it, never by the lookup handle it may have come from.
+    handle: DraftHandle,
+    operation: AccountOperation,
+}
+
+enum DraftAdmission<'a> {
+    Open(AdmittedDraft<'a>),
+    /// A lookup handle named a draft already in Deleted Items. Holds the
+    /// refusal for a door that needs an open draft.
+    Discarded(AccountError),
+}
+
+impl<'a> DraftAdmission<'a> {
+    fn open(self) -> Result<AdmittedDraft<'a>, AccountError> {
+        match self {
+            Self::Open(draft) => Ok(draft),
+            Self::Discarded(refusal) => Err(refusal),
+        }
+    }
+}
+
+/// Admit the handle of a draft door: route it to its owner, and resolve the
+/// lookup handle a send returns when it never learned the id of its draft.
+/// Only a lookup handle is checked for a queued or discarded message; a
+/// native id goes to Graph as it is.
+async fn admit_draft<'a>(
+    account: &'a GraphAccount,
+    draft: &DraftHandle,
+    operation: AccountOperation,
+) -> Result<DraftAdmission<'a>, AccountError> {
+    let (owner, native) = split_draft_handle(draft);
+    let client = draft_client(account, owner, operation)?;
+    let native =
+        match super::send::resolve_send_draft(account, client, owner, native, operation).await? {
+            super::send::ResolvedDraft::Open(native) => native,
+            super::send::ResolvedDraft::Discarded(refusal) => {
+                return Ok(DraftAdmission::Discarded(refusal));
+            }
+        };
+    Ok(DraftAdmission::Open(AdmittedDraft {
+        account,
+        client,
+        handle: DraftHandle(super::send::encode_scheduled_send_handle(owner, &native.0)),
+        owner: owner.map(str::to_owned),
+        native,
+        operation,
+    }))
+}
+
+impl AdmittedDraft<'_> {
+    fn path(&self) -> String {
+        format!(
+            "{}/messages/{}",
+            self.client.api_path_prefix(),
+            bifrost_net::url::encode_path_component(&self.native.0)
+        )
+    }
+
+    /// Drop the cached validator, which is keyed by the qualified id.
+    fn evict_etag(&self) {
+        self.account.etag_index.lock().remove(&self.handle.0);
+    }
+
+    /// Whether Graph still has the draft under its id.
+    async fn exists(&self) -> bool {
+        let probe = format!("{}?$select=id", self.path());
+        self.client
+            .get_json::<Value>(Resource::Outlook, &probe)
+            .await
+            .is_ok_and(|answer| answer["id"].as_str() == Some(&self.native.0))
+    }
+
+    fn scope(&self) -> bifrost_types::ErrorScope {
+        bifrost_types::ErrorScope::Message {
+            id: bifrost_types::ObjectId(self.handle.0.clone()),
+        }
+    }
+
+    fn error(&self, error: crate::error::GraphError) -> AccountError {
+        into_account_error(
+            error,
+            GraphErrorContext::graph(self.operation).with_scope(self.scope()),
+        )
+    }
+
+    /// The failure of one leg of an update, after `committed` writes Graph
+    /// acknowledged.
+    ///
+    /// Every leg is `Blocking`. Another client may have edited the draft on
+    /// top of a committed write, and the whole update sent again would erase
+    /// that edit, whatever became of the leg that failed. The caller reads
+    /// the draft again and saves what is still missing. With nothing
+    /// committed a refusal is the bare leaf: the update has not touched the
+    /// draft, so sending it again is the same save made later.
+    fn update_error(&self, error: crate::error::GraphError, committed: usize) -> AccountError {
+        use bifrost_types::{
+            Application, PartialCommitBuilder, PrimaryLeg, StepEffect, StepReplay, StepTargets,
+            TargetRef, TargetRole,
+        };
+        let leaf = self.error(error);
+        let application = Application::from_leaf(&leaf);
+        if application == Application::Uncertain {
+            // The write may have given the draft a new version.
+            self.evict_etag();
+        } else if committed == 0 {
+            return leaf;
+        }
+        let targets =
+            StepTargets::complete(vec![TargetRef::new(TargetRole::Subject, self.scope())]);
+        let mut record = PartialCommitBuilder::new(PrimaryLeg::new(
+            StepEffect::Updated,
+            targets.clone(),
+            StepReplay::Blocking,
+            application,
+        ));
+        for _ in 0..committed {
+            record.committed(StepEffect::Updated, targets.clone(), StepReplay::Blocking);
+        }
+        super::common::finish_partial(leaf, record)
+    }
 }
 
 /// Send an existing draft, optionally stamping a deferred-send time first.
@@ -169,33 +271,36 @@ pub(crate) async fn draft_send(
     let deferred = scheduled
         .map(|at| super::send::deferred_send_time_body(at, operation))
         .transpose()?;
-    let (owner, native) = split_draft_handle(&draft);
-    let client = draft_client(&account, owner, operation)?;
-    let native = super::send::resolve_send_draft(&account, client, owner, native).await?;
-    let draft = DraftHandle(super::send::encode_scheduled_send_handle(owner, &native.0));
+    let draft = admit_draft(&account, &draft, operation).await?.open()?;
     if let Some(body) = &deferred {
-        super::send::stamp_deferred_send_time(&account, owner, &native, body, operation)
-            .await
-            .map_err(|e| super::send::send_progress_error(e, &draft, false, false, false))?;
+        super::send::stamp_deferred_send_time(
+            &account,
+            draft.owner.as_deref(),
+            &draft.native,
+            body,
+            operation,
+        )
+        .await
+        .map_err(|e| super::send::send_progress_error(e, &draft.handle, false, false, false))?;
     }
-    send_draft_message(client, &native, operation)
+    send_draft_message(draft.client, &draft.native, operation)
         .await
         .map_err(|(error, application)| {
             super::send::submission_progress_error(
                 error,
-                &draft,
+                &draft.handle,
                 false,
                 deferred.is_some(),
                 application,
             )
         })?;
-    evict_draft_etag(&account, owner, &native).await;
+    draft.evict_etag();
     if deferred.is_some() {
         return Ok(bifrost_types::SubmissionRef::Scheduled(
-            bifrost_types::ScheduledSendHandle(draft.0),
+            bifrost_types::ScheduledSendHandle(draft.handle.0),
         ));
     }
-    Ok(super::send::sent_draft_correlation(&native))
+    Ok(super::send::sent_draft_correlation(&draft.native))
 }
 
 /// Split a draft handle into its owning mailbox and native Graph id. A draft
@@ -361,7 +466,7 @@ pub(super) const REFERENCES_PROPERTY_ID: &str = "String 0x1039";
 /// In-Reply-To goes out verbatim after rejecting blank values and control
 /// characters. References uses the shared entry rule and writes each id in
 /// exactly one angle-bracket pair so a bare id survives header read-back.
-/// A clear emits nothing here; `draft_update` deletes the property after its
+/// A clear emits nothing here; `draft_update` deletes the property after any
 /// PATCH.
 fn threading_properties(
     patch: &DraftPatch,

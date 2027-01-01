@@ -215,21 +215,20 @@ async fn direct_draft_writes_evict_only_after_success() {
             let account = GraphAccount::new_for_tests(client.clone(), PushMode::GraphSubscriptions);
             {
                 let mut cache = account.etag_index.lock();
-                cache.insert("draft".into(), GraphETag::from_change_key("before"));
-                cache.insert("other".into(), GraphETag::from_change_key("other"));
+                cache.insert("draft".into(), GraphETag::for_tests("before"));
+                cache.insert("other".into(), GraphETag::for_tests("other"));
             }
             let draft = bifrost_types::DraftHandle("draft".into());
             let result = match operation {
-                AccountOperation::DraftUpdate => {
-                    draft_update(
-                        account.clone(),
-                        draft,
-                        draft_patch(|patch| {
-                            patch.subject = Some(Some("Updated".into()));
-                        }),
-                    )
-                    .await
-                }
+                AccountOperation::DraftUpdate => draft_update(
+                    account.clone(),
+                    draft,
+                    draft_patch(|patch| {
+                        patch.subject = Some(Some("Updated".into()));
+                    }),
+                )
+                .await
+                .map(|_| ()),
                 AccountOperation::DraftDiscard => draft_discard(account.clone(), draft).await,
                 AccountOperation::Send => {
                     draft_send(account.clone(), draft, None).await.map(|_| ())
@@ -381,12 +380,18 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
         patch.in_reply_to = Some(None);
         patch.references = Some(Vec::new());
     };
+    let save = |patch: &mut DraftPatch| {
+        clear(patch);
+        patch.subject = Some(Some("Updated".into()));
+    };
     let committed_steps = |error: &bifrost_types::AccountError| {
         let record = error.partial_commit().expect("committed legs are recorded");
         assert_eq!(
             record.primary().effect,
             Some(bifrost_types::StepEffect::Updated)
         );
+        // Someone may have edited the draft on top of what landed.
+        assert_eq!(record.plan().replay, bifrost_types::ReplaySafety::Never);
         record
             .steps()
             .iter()
@@ -401,7 +406,7 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
             "draft",
         ))
     };
-    let run = |script: Vec<ScriptedRestResponse>| async move {
+    let run = |script: Vec<ScriptedRestResponse>, patch: DraftPatch| async move {
         let client = GraphClient::new("token");
         client.script_rest(script);
         let account = GraphAccount::new_for_tests_with_shared(
@@ -415,20 +420,23 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
             .unwrap()
             .api_path_prefix()
             .clone();
-        let result = draft_update(account, handle(), draft_patch(clear)).await;
+        let result = draft_update(account, handle(), patch).await;
         (result, client.take_rest_requests(), prefix)
     };
 
     // A 404 on a DELETE is already clear only once a probe shows the draft
     // is still there.
-    let (result, requests, prefix) = run(vec![
-        ScriptedRestResponse::empty(StatusCode::OK),
-        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
-        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
-        ScriptedRestResponse::json(StatusCode::OK, json!({"id": "draft"})),
-    ])
+    let (result, requests, prefix) = run(
+        vec![
+            ScriptedRestResponse::empty(StatusCode::OK),
+            ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+            ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+            ScriptedRestResponse::json(StatusCode::OK, json!({"id": "draft"})),
+        ],
+        draft_patch(save),
+    )
     .await;
-    result.unwrap();
+    assert_eq!(result.unwrap(), handle());
     assert_eq!(requests.len(), 4);
     assert_eq!(requests[0].method, "PATCH");
     assert!(threading_of(requests[0].body.as_ref().unwrap()).is_empty());
@@ -449,23 +457,68 @@ async fn a_threading_clear_deletes_the_properties_after_the_patch() {
     assert_eq!(requests[3].method, "GET");
 
     // A draft that vanished after the PATCH is not a saved clear.
-    let (result, requests, _) = run(vec![
-        ScriptedRestResponse::empty(StatusCode::OK),
-        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
-        ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
-    ])
+    let (result, requests, _) = run(
+        vec![
+            ScriptedRestResponse::empty(StatusCode::OK),
+            ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+            ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+        ],
+        draft_patch(save),
+    )
     .await;
     assert_eq!(requests.len(), 3);
     assert_eq!(committed_steps(&result.unwrap_err()), 1);
 
-    // A refused clear after the PATCH and one clear committed lists both.
-    let (result, _, _) = run(vec![
-        ScriptedRestResponse::empty(StatusCode::OK),
-        ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
-        ScriptedRestResponse::empty(StatusCode::FORBIDDEN),
-    ])
+    // A refused clear after the PATCH and one clear committed lists both,
+    // also when the refusal alone would be worth a retry.
+    for refusal in [StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS] {
+        let (result, _, _) = run(
+            vec![
+                ScriptedRestResponse::empty(StatusCode::OK),
+                ScriptedRestResponse::empty(StatusCode::NO_CONTENT),
+                ScriptedRestResponse::empty(refusal),
+            ],
+            draft_patch(save),
+        )
+        .await;
+        let error = result.unwrap_err();
+        assert_eq!(committed_steps(&error), 2, "{refusal}");
+        assert!(
+            !matches!(error.recovery(), bifrost_types::RecoveryClass::Retry(_)),
+            "{refusal}: {error:?}"
+        );
+    }
+
+    // A clear-only update sends no empty PATCH. A property that was never
+    // set is no write, so a refusal after it stands alone, and only the
+    // requested draft proves that the property is absent.
+    let (result, requests, _) = run(
+        vec![
+            ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+            ScriptedRestResponse::json(StatusCode::OK, json!({"id": "draft"})),
+            ScriptedRestResponse::empty(StatusCode::TOO_MANY_REQUESTS),
+        ],
+        draft_patch(clear),
+    )
     .await;
-    assert_eq!(committed_steps(&result.unwrap_err()), 2);
+    assert_eq!(requests[0].method, "DELETE");
+    let error = result.unwrap_err();
+    assert!(error.partial_commit().is_none());
+    assert_eq!(
+        error.scope(),
+        Some(&bifrost_types::ErrorScope::Message {
+            id: bifrost_types::ObjectId(handle().0)
+        })
+    );
+    let (result, _, _) = run(
+        vec![
+            ScriptedRestResponse::empty(StatusCode::NOT_FOUND),
+            ScriptedRestResponse::json(StatusCode::OK, json!({"id": "other"})),
+        ],
+        draft_patch(clear),
+    )
+    .await;
+    assert!(result.unwrap_err().partial_commit().is_none());
 }
 
 #[tokio::test]
