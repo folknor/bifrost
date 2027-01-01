@@ -864,3 +864,43 @@ from code.
 resource and no scope, where message and thread errors have theirs, so a failed
 draft update, send or discard does not say which draft. `ErrorScope` has no
 draft scope; Graph and IMAP use the message scope with the handle.
+
+## BUG-1338 - A Gmail draft edit can act on a body form the user was never shown
+
+**Reported by:** the lost text version work (spar finding). Read from code.
+
+Hydration (`selected_body`, `crates/google/src/account/pim/hydrate.rs`) reads
+Gmail's parsed parts, and a draft edit (`edit_content`,
+`crates/google/src/account/pim/draft_edit.rs`) reads the raw message. If the
+text of one form sits behind an attachment id and its fetch fails for good (a 404
+or malformed data), the user is shown the other form alone, marked incomplete,
+while the raw message still has both. With healthy plain text and HTML whose HTML
+could not be fetched, a patch that clears only the plain text leaves the HTML the
+user never saw as the whole body, and a patch that clears the HTML deletes text
+the user never saw. It takes a draft with text long enough for an attachment id,
+a fetch that a retry does not fix, and a patch that clears exactly one form.
+
+## BUG-1339 - The preview of a public-folder message is always empty
+
+**Reported by:** the preview and recipients work (scout and lateral). Read from
+code.
+
+`message_from_ews_item` (`crates/graph/src/account/pim/hydrate.rs`) takes the
+text of `HydrationProjection::Preview` from `EwsItem::body_preview`.
+`parse_get_item_response` (`crates/graph/src/ews/parse.rs`) always sets that to
+`None`, and `get_item_body` (`crates/graph/src/ews/ops.rs`) does not request
+`item:Preview`; only the `FindItem` listing does. So `body_text` is `None` for
+every public item, where `reference/graph/public-folders.md` "Hydration" promises
+`BodyPreview`. The tests of the projection set the field by hand, which hides
+this. It takes any `Preview` read of a public-folder message.
+
+## BUG-1340 - A public-folder message never shows its Reply-To or Bcc
+
+**Reported by:** the preview and recipients work (scout and lateral, and the spar
+partner). Read from code.
+
+`get_item_body` (`crates/graph/src/ews/ops.rs`) asks for To and Cc only, and
+`message_from_ews_item` fills `reply_to` and `bcc` with empty lists while
+`Message::incomplete` stays false. A reply then goes to the sender although the
+sender asked for another address. It takes a public-folder message with a
+Reply-To. Whether Exchange returns Bcc for a public item is not checked.
