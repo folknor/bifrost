@@ -438,3 +438,41 @@ fn a_body_edit_drops_no_multipart_that_was_not_taken_apart() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].filename, "b.pdf");
 }
+
+/// A client that keeps its own name for a picture saves the same list again and
+/// again, and each time with other bytes.
+#[test]
+fn a_picture_under_an_unsafe_name_keeps_its_place() {
+    let named = |data: &[u8]| AttachmentInline {
+        filename: "pics/logo.png".to_owned(),
+        ..logo(data)
+    };
+    let raw = RICH.replace("filename=logo.png", "filename=\"pics/logo.png\"");
+    let edited = replace_files(raw.as_bytes(), &[named(b"new")]).unwrap();
+    let edited = replace_files(&edited, &[named(b"newer")]).unwrap();
+    assert!(
+        text(&edited).contains("Content-Location: logo.png"),
+        "{}",
+        text(&edited)
+    );
+    assert_eq!(listed(&edited)[0].filename, "picslogo.png");
+}
+
+/// Two fields, or two authors, do not say whom the receipt request named.
+#[test]
+fn an_author_who_cannot_be_read_keeps_the_receipt_request() {
+    let mut patch = DraftPatch::default();
+    patch.from = Some(Some(Address::bare("new@x.test")));
+    for (from, moved) in [
+        ("From: a@x.test\r\n", true),
+        ("From: a@x.test\r\nFrom:\r\n", false),
+        ("From: a@x.test, b@x.test\r\n", false),
+        ("", false),
+    ] {
+        let block = format!("{from}Disposition-Notification-To: a@x.test\r\n");
+        let edit = FieldEdit::new(&HeaderMap::parse(block.as_bytes()), &patch);
+        assert_eq!(edit.receipt_to.is_some(), moved, "{from}");
+        assert_eq!(edit.drops(RECEIPT_REQUEST), moved, "{from}");
+        assert!(edit.drops("sender"));
+    }
+}

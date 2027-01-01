@@ -295,6 +295,9 @@ impl GmailApi {
             .await
     }
 
+    /// Never replayed once it may have landed. The draft is also open in Gmail
+    /// and on the user's phone, and a second PUT would erase what was saved
+    /// there since the first one.
     pub(crate) async fn update_draft(
         &self,
         draft_id: &str,
@@ -309,7 +312,7 @@ impl GmailApi {
         self.put(
             &format!("/drafts/{draft_id}"),
             &json!({ "message": message }),
-            bifrost_net::ReplayPolicy::Idempotent,
+            bifrost_net::ReplayPolicy::Never,
         )
         .await
     }

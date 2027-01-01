@@ -179,6 +179,14 @@ engine-side `BlobHandle` shape. User-facing `Message::attachments` uses
 - **`AttachmentSource::None`**: metadata from a provider with no redeemable
   attachment handle.
 
+`filename` on `MessageAttachment` and on `DraftPart` is a name to show and to join
+to a folder. The sender chooses it, and a user who saves a file expects it in the
+folder they picked. So every provider passes it through `attachment_file_name`,
+which removes path separators and control characters, and gives `None` if nothing
+usable is left. Rules of one platform, such as a colon or a reserved name on
+Windows, are for whoever writes the file. Search compares with the name in the
+message.
+
 `Message::incomplete` says that some of the message may be missing or wrong, so
 that you can warn the user before they rely on it. The pages for IMAP, Gmail and
 JMAP state what sets it, and Graph never does. `MessageAttachment::damaged` is the same for one file, so a user is

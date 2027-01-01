@@ -28,9 +28,8 @@ pub(super) fn is_header_only(patch: &DraftPatch) -> bool {
         && patch.attachments_uploaded.is_none()
 }
 
-/// The new header fields a header-only edit writes, each without its CRLF:
-/// a fresh Date and Message-ID, and every field the patch sets. A cleared or
-/// emptied field writes nothing.
+/// A fresh Date and Message-ID and every field the patch sets, each without its
+/// CRLF. A cleared or emptied field writes nothing.
 pub(super) fn written_header_fields(
     patch: &DraftPatch,
     message_id: &str,
@@ -45,28 +44,35 @@ pub(super) fn written_header_fields(
     Ok(fields)
 }
 
-/// Top-level fields a structured replacement never copies from the stored
-/// draft: MIME framing belongs to the body parts (RFC 8621 section 4.6),
-/// and the Date and Message-ID are written fresh.
-fn regenerated(name: &str) -> bool {
+/// The MIME framing, which a structured replacement never copies: it belongs to
+/// the body parts (RFC 8621 section 4.6).
+fn is_framing(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.starts_with("content-")
-        || matches!(lower.as_str(), "mime-version" | "date" | "message-id")
+    lower.starts_with("content-") || lower == "mime-version"
+}
+
+/// The stored top-level fields as the shared reader takes them. Their values
+/// are raw, with the folds they have in the message.
+pub(super) fn header_map(stored: &[EmailHeader]) -> bifrost_mime::HeaderMap {
+    let block: String = stored
+        .iter()
+        .map(|header| format!("{}:{}\r\n", header.name(), header.value()))
+        .collect();
+    bifrost_mime::HeaderMap::parse(block.as_bytes())
 }
 
 /// The stored top-level fields a structured replacement copies raw, grouped
 /// by name in first-seen order with each group's values in message order:
-/// everything except the regenerated fields and those the patch rewrites.
+/// everything except the framing and what the edit drops.
 pub(super) fn carried_top_level_headers(
     stored: &[EmailHeader],
-    patched: &[&str],
+    fields: &bifrost_mime::FieldEdit<'_>,
 ) -> Vec<(Header, HeaderValue)> {
-    raw_header_groups(stored.iter().filter(|header| {
-        !regenerated(header.name())
-            && !patched
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(header.name()))
-    }))
+    raw_header_groups(
+        stored
+            .iter()
+            .filter(|header| !is_framing(header.name()) && !fields.drops(header.name())),
+    )
 }
 
 fn raw_header_groups<'a>(

@@ -409,7 +409,7 @@ fn ews_full_hydration_reports_attachment_metadata_with_blob_source() {
     let mut item = ews_item();
     item.attachments.push(crate::ews::EwsAttachment {
         attachment_id: "att-1".to_string(),
-        name: Some("notice.pdf".to_string()),
+        name: Some("/notice.pdf".to_string()),
         content_type: Some("application/pdf".to_string()),
         size: Some(2048),
         is_inline: true,
@@ -435,7 +435,7 @@ fn graph_full_hydration_reports_attachment_metadata_with_blob_source() {
         "attachments": [{
             "id": "attachment-1",
             "@odata.type": "#microsoft.graph.fileAttachment",
-            "name": "logo.png",
+            "name": "..\\logo.png",
             "contentType": "image/png",
             "contentId": "logo@contoso.com",
             "isInline": true,
@@ -450,7 +450,7 @@ fn graph_full_hydration_reports_attachment_metadata_with_blob_source() {
         let message = message_from_value(&value, projection, None).expect("message projects");
         assert_eq!(message.attachments.len(), 1);
         let attachment = &message.attachments[0];
-        assert_eq!(attachment.filename.as_deref(), Some("logo.png"));
+        assert_eq!(attachment.filename.as_deref(), Some("..logo.png"));
         assert_eq!(attachment.content_type.as_deref(), Some("image/png"));
         assert_eq!(attachment.content_id.as_deref(), Some("logo@contoso.com"));
         assert!(attachment.inline);

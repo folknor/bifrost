@@ -115,12 +115,21 @@ pub(crate) fn draft_create(
     })
 }
 
-pub(crate) fn draft_update(
+/// An edited draft that is still to be written.
+pub(crate) struct EditedDraft {
+    draft: DraftHandle,
+    raw: String,
+    thread_id: String,
+}
+
+/// Read the draft and apply the patch to it. `None` if that changes nothing.
+/// Only [`draft_write`] writes, so a failure here can always be retried.
+pub(crate) fn draft_edit(
     client: Arc<GmailClient>,
     default_address: String,
     draft: DraftHandle,
     patch: DraftPatch,
-) -> AccountFuture<Result<bifrost_types::DraftUpdated, AccountError>> {
+) -> AccountFuture<Result<Option<EditedDraft>, AccountError>> {
     Box::pin(async move {
         // Checked before the draft is fetched: a refused References edit is
         // the caller's, whatever the network does. Stored entries come back
@@ -147,23 +156,41 @@ pub(crate) fn draft_update(
                 .get_draft(&draft.0, "minimal")
                 .await
                 .map_err(|e| account_error_for(e, ctx))?;
-            return Ok(bifrost_types::DraftUpdated::in_place(draft));
+            return Ok(None);
         };
         let existing = client
             .get_draft(&draft.0, "raw")
             .await
             .map_err(|e| account_error_for(e, ctx.clone()))?;
         let edited = edit_draft(&raw_draft(&existing, &ctx)?, patch, &default_address)?;
+        Ok(Some(EditedDraft {
+            draft,
+            raw: URL_SAFE_NO_PAD.encode(edited),
+            thread_id: existing.message.thread_id,
+        }))
+    })
+}
+
+/// A save whose answer is lost may have landed, and another client may have
+/// saved the draft since. The caller reads it before saving again.
+pub(crate) const DRAFT_WRITE_SHUTDOWN_IDEMPOTENT: bool = false;
+
+/// Write what [`draft_edit`] made.
+pub(crate) fn draft_write(
+    client: Arc<GmailClient>,
+    edited: EditedDraft,
+) -> AccountFuture<Result<(), AccountError>> {
+    Box::pin(async move {
         client
-            .update_draft(
-                &draft.0,
-                &URL_SAFE_NO_PAD.encode(edited),
-                Some(&existing.message.thread_id),
-            )
+            .update_draft(&edited.draft.0, &edited.raw, Some(&edited.thread_id))
             .await
-            .map_err(|e| account_error_for(e, ctx))?;
-        // Gmail replaces a draft's message under the same draft id.
-        Ok(bifrost_types::DraftUpdated::in_place(draft))
+            .map_err(|e| {
+                account_error_for(
+                    e,
+                    error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate),
+                )
+            })?;
+        Ok(())
     })
 }
 
@@ -802,14 +829,15 @@ mod tests {
         let (client, script) = scripted_client(vec![]);
         let mut patch = DraftPatch::default();
         patch.references = Some(vec!["<a@b>".into(), "<c d@e>".into()]);
-        let error = draft_update(
+        let error = draft_edit(
             client,
             "sender@example.test".to_string(),
             DraftHandle("draft-1".to_string()),
             patch,
         )
         .await
-        .expect_err("an entry holding whitespace would read back as two ids");
+        .err()
+        .expect("an entry holding whitespace would read back as two ids");
         assert_eq!(
             error.kind(),
             &bifrost_types::AccountErrorKind::Request(bifrost_types::RequestErrorKind::Malformed)

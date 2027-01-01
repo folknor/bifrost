@@ -8,6 +8,7 @@ use bifrost_types::FlagSet;
 use bifrost_types::{
     AccountError, AccountOperation, Address, AttachmentSource, BodyPart, ErrorScope, FolderId,
     HydrationProjection, Importance, MembershipScope, Message, MessageAttachment, ObjectId,
+    attachment_file_name,
 };
 use serde_json::Value;
 use std::time::SystemTime;
@@ -328,7 +329,7 @@ pub(super) fn message_attachment_from_graph_attachment(
         filename: attachment
             .get("name")
             .and_then(Value::as_str)
-            .map(str::to_string),
+            .and_then(attachment_file_name),
         content_type: attachment
             .get("contentType")
             .and_then(Value::as_str)
@@ -355,7 +356,7 @@ pub(super) fn message_attachment_from_ews_attachment(
     attachment: &crate::ews::EwsAttachment,
 ) -> MessageAttachment {
     MessageAttachment {
-        filename: attachment.name.clone(),
+        filename: attachment.name.as_deref().and_then(attachment_file_name),
         content_type: attachment.content_type.clone(),
         content_id: None,
         inline: attachment.is_inline,

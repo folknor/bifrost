@@ -2330,7 +2330,7 @@ fn attachment_from_part_fills_cid_and_disposition() {
     let part: EmailBodyPart = serde_json::from_value(serde_json::json!({
         "blobId": "blob-1",
         "size": 42,
-        "name": "logo.png",
+        "name": "../logo.png",
         "type": "image/png",
         "cid": "logo@example.test",
         "disposition": "inline"
@@ -2338,7 +2338,7 @@ fn attachment_from_part_fills_cid_and_disposition() {
     .expect("attachment body part deserializes");
 
     let attachment = attachment_from_part(&part).expect("blob-backed attachment");
-    assert_eq!(attachment.filename.as_deref(), Some("logo.png"));
+    assert_eq!(attachment.filename.as_deref(), Some("..logo.png"));
     assert_eq!(attachment.content_type.as_deref(), Some("image/png"));
     assert_eq!(attachment.content_id.as_deref(), Some("logo@example.test"));
     assert!(attachment.inline);

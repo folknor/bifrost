@@ -37,8 +37,9 @@ pub use address::{
 };
 pub use body::BodySection;
 pub use edit::{
-    EditError, in_reply_to_id, patched_header_fields, patched_header_names, replace_body,
-    replace_files, splice_headers, stored_sections,
+    EditError, FieldEdit, RECEIPT_REQUEST, in_reply_to_id, patched_header_fields,
+    patched_header_names, replace_body, replace_files, sole_mailbox, splice_headers,
+    stored_sections,
 };
 pub use header::{HeaderMap, HeaderSplit, first_message_id, split_header_block};
 pub use limits::{Defect, MimeLimits};

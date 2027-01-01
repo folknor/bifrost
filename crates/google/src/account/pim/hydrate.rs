@@ -14,6 +14,7 @@ use bifrost_mime::{
 use bifrost_types::{
     AccountError, AccountFuture, Address, AttachmentSource, HydrationProjection, Importance,
     LabelId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration, ThreadId,
+    attachment_file_name,
 };
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -189,8 +190,10 @@ async fn selected_body(
     include_attachment_bytes: bool,
     context: &error::GmailErrorContext,
 ) -> Result<DecodedBody, AccountError> {
-    let Some((mut parsed, mut incomplete)) = message.payload.as_ref().map(gmail_mime_message)
-    else {
+    let Some((mut parsed, mut incomplete)) = message.payload.as_ref().map(|payload| {
+        let draft = message.label_ids.iter().any(|label| label == "DRAFT");
+        gmail_mime_message(payload, draft)
+    }) else {
         return Ok(DecodedBody {
             incomplete: true,
             ..Default::default()
@@ -266,20 +269,30 @@ fn unavailable() -> PartBody {
 }
 
 /// The payload as a parsed message, and whether some of it is unavailable.
-fn gmail_mime_message(payload: &GmailPayload) -> (bifrost_mime::ParsedMessage, bool) {
-    let mut incomplete = false;
-    let root = gmail_mime_part(payload, &mut incomplete);
+fn gmail_mime_message(payload: &GmailPayload, draft: bool) -> (bifrost_mime::ParsedMessage, bool) {
+    let mut tree = Tree {
+        draft,
+        incomplete: false,
+    };
+    let root = gmail_mime_part(payload, &mut tree);
     let message = bifrost_mime::ParsedMessage {
         headers: root.headers.clone(),
         root,
         defects: Vec::new(),
     };
-    (message, incomplete)
+    (message, tree.incomplete)
+}
+
+struct Tree {
+    /// Whether the message can be edited.
+    draft: bool,
+    /// Whether some of it is unavailable.
+    incomplete: bool,
 }
 
 /// Gmail has already decoded Content-Transfer-Encoding. Preserve MIME metadata
 /// and topology, but feed the selector those decoded bytes without decoding twice.
-fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
+fn gmail_mime_part(part: &GmailPayload, tree: &mut Tree) -> MimePart {
     let header_block = part
         .headers
         .iter()
@@ -295,16 +308,20 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    // A name makes a file of a part. Gmail documents its `filename` for
-    // attachments only, and a draft edit reads the name from the raw message.
-    // Without the same name here, it would take text the user saw for a file.
-    let filename = if part.filename.is_empty() {
-        bifrost_mime::parse_message(format!("{header_block}\r\n").as_bytes())
-            .root
-            .filename
-    } else {
-        Some(part.filename.clone())
-    };
+    // A name can make a file of a part, and a draft edit reads it from the raw
+    // message. So it comes from the same fields here, or the edit would take
+    // text the user saw for a file.
+    let filename = bifrost_mime::parse_message(format!("{header_block}\r\n").as_bytes())
+        .root
+        .filename
+        .or_else(|| {
+            // An attachment is a file without a name too, so Gmail's own name
+            // for it changes only what the user reads. Not in a draft, whose
+            // files an edit holds against the names in the raw message.
+            (disposition == "attachment" && !tree.draft)
+                .then(|| attachment_file_name(&part.filename))
+                .flatten()
+        });
     let is_multipart = content_type.ty == "multipart";
     let has_bytes = part.body.as_ref().is_some_and(|body| {
         body.attachment_id.is_some() || body.data.as_ref().is_some_and(|data| !data.is_empty())
@@ -315,18 +332,18 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
         .is_some_and(|body| body.size.is_some_and(|size| size > 0));
     // Gmail shows the parts of a forwarded message too, but that is one file.
     let body = if is_multipart && (!part.parts.is_empty() || !(has_bytes || has_size)) {
-        PartBody::Multipart(gmail_children(part, incomplete))
+        PartBody::Multipart(gmail_children(part, tree))
     } else if !has_bytes && !part.parts.is_empty() {
         // The forwarded message itself cannot be opened. What Gmail shows of it
         // is not text of this message, so all of it is listed as files.
-        *incomplete = true;
-        let mut inside = gmail_children(part, incomplete);
+        tree.incomplete = true;
+        let mut inside = gmail_children(part, tree);
         for child in &mut inside {
             child.disposition = "attachment".to_owned();
         }
         PartBody::Multipart(inside)
     } else {
-        gmail_leaf(part, incomplete)
+        gmail_leaf(part, tree)
     };
     MimePart {
         defects: Vec::new(),
@@ -343,14 +360,14 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
     }
 }
 
-fn gmail_children(part: &GmailPayload, incomplete: &mut bool) -> Vec<MimePart> {
+fn gmail_children(part: &GmailPayload, tree: &mut Tree) -> Vec<MimePart> {
     part.parts
         .iter()
-        .map(|child| gmail_mime_part(child, incomplete))
+        .map(|child| gmail_mime_part(child, tree))
         .collect()
 }
 
-fn gmail_leaf(part: &GmailPayload, incomplete: &mut bool) -> PartBody {
+fn gmail_leaf(part: &GmailPayload, tree: &mut Tree) -> PartBody {
     if let Some(body) = &part.body {
         if let Some(id) = &body.attachment_id {
             return PartBody::External {
@@ -365,7 +382,7 @@ fn gmail_leaf(part: &GmailPayload, incomplete: &mut bool) -> PartBody {
             return PartBody::Leaf(bytes);
         }
     }
-    *incomplete = true;
+    tree.incomplete = true;
     unavailable()
 }
 
@@ -465,7 +482,10 @@ mod tests {
     fn image(id: &str) -> serde_json::Value {
         serde_json::json!({
             "mimeType": "image/png", "filename": format!("{id}.png"), "body": external(id),
-            "headers": [{"name": "Content-ID", "value": format!("<{id}>")}]
+            "headers": [
+                {"name": "Content-ID", "value": format!("<{id}>")},
+                {"name": "Content-Type", "value": format!("image/png; name={id}.png")}
+            ]
         })
     }
 
@@ -608,6 +628,9 @@ mod tests {
                 &[
                     serde_json::json!({
                         "mimeType": "message/rfc822", "filename": "mail.eml",
+                        "headers": [
+                            {"name": "Content-Type", "value": "message/rfc822; name=mail.eml"}
+                        ],
                         "body": body, "parts": [inside]
                     }),
                     part("text/html", serde_json::json!({"data": "aGk"})),
@@ -703,6 +726,33 @@ mod tests {
         let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
         assert_eq!(mail.body_text.as_deref(), Some("hi"));
         assert_eq!(names(&mail), [("terms.txt", false)]);
+    }
+
+    /// A name that only Gmail knows never decides what is a file. A draft edit,
+    /// which reads the raw message, would take the text for the body.
+    #[tokio::test]
+    async fn the_name_comes_from_the_header_and_is_safe_to_join() {
+        let pdf = |gmail: &str, disposition: &str| {
+            serde_json::json!({
+                "mimeType": "application/pdf", "filename": gmail, "body": external("pdf"),
+                "headers": [{"name": "Content-Disposition", "value": disposition}]
+            })
+        };
+        let parts = [
+            serde_json::json!({
+                "mimeType": "text/plain", "filename": "notes.txt", "body": {"data": "aGk"}
+            }),
+            pdf("x.pdf", "attachment; filename=\"../a\\\\b.pdf\""),
+            pdf("../c\u{7}.pdf", "attachment"),
+        ];
+        let mut message = message(multipart("mixed", &parts));
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(mail.body_text.as_deref(), Some("hi"));
+        assert_eq!(names(&mail), [("..ab.pdf", false), ("..c.pdf", false)]);
+
+        message.label_ids.push("DRAFT".into());
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(names(&mail), [("..ab.pdf", false), ("", false)]);
     }
 
     /// An empty Content-ID names nothing, so this is a file and not a picture of
@@ -815,6 +865,7 @@ mod tests {
             "id": "m1", "threadId": "t1",
             "payload": {"mimeType": "multipart/alternative", "parts": [
                 {"mimeType": "text/plain", "filename": "a.txt",
+                 "headers": [{"name": "Content-Disposition", "value": "attachment; filename=a.txt"}],
                  "body": {"data": URL_SAFE_NO_PAD.encode(b"attachment")}},
                 {"mimeType": "text/plain", "body": {"data": URL_SAFE_NO_PAD.encode(b"old")}},
                 {"mimeType": "text/plain", "body": {"data": URL_SAFE_NO_PAD.encode(b"new")}}
@@ -834,7 +885,8 @@ mod tests {
                 {"mimeType":"text/plain","body":{"data":"bW9yZQ"}},
                 {"mimeType":"application/pdf","filename":"a.pdf","body":{"attachmentId":"att"}},
                 {"mimeType":"application/pdf","filename":"a.pdf","body":{"data":"cGRm"}},
-                {"mimeType":"text/plain","filename":"empty.txt","body":{"size":0}}
+                {"mimeType":"text/plain","filename":"empty.txt","body":{"size":0},
+                 "headers": [{"name": "Content-Disposition", "value": "attachment; filename=empty.txt"}]}
             ]}
         }));
         for projection in [

@@ -203,7 +203,7 @@ pub use coverage::{
 // Threading + hydration types.
 pub use hydration::{
     AttachmentPart, AttachmentSource, BodyPart, DraftPart, HydrationProjection, Importance,
-    Message, MessageAttachment, ThreadHydration,
+    Message, MessageAttachment, ThreadHydration, attachment_file_name,
 };
 
 // Newtype ids.

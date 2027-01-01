@@ -177,16 +177,17 @@ exists, and writes nothing.
   and an identity without a From saves its send-as address, so users see the
   delegated sender they chose. Without any of these the stored From stays. A
   draft that names no sender gets the account default.
-- **A new author**: when the address in From changes, the `Sender` field goes,
-  since it names the agent of the old author. A receipt request
-  (`Disposition-Notification-To`) that named the old author names the new one. An
-  Outlook user expects the receipt where the mail is from. One that somebody sent
-  to another address stays.
 - **Other fields**: the patched ones are written again, and every other field keeps
   its octets, also an address list that does not parse. `draft_send` still
-  refuses such a list. Every save drops the fields in `NEVER_COPIED`: `Date` and
-  `Message-ID`, which Gmail writes, signatures that the edit breaks, and the
-  trace of an earlier delivery.
+  refuses such a list. What a save drops, and what a new author does to `Sender`
+  and a receipt request, is under "Fields a save drops" in `reference/mime.md`.
+  Gmail writes the new `Date` and `Message-ID`.
+
+The PUT is sent once (`ReplayPolicy::Never`). The draft can be open in Gmail and on
+the user's phone, and a second PUT would erase what was saved there since the first
+one. After a lost answer, or a close during the PUT, the error asks for
+reconciliation: read the draft before you save again. A failure or a close while
+the draft is being read has written nothing and can be retried.
 
 A stored message that can't be edited is refused with
 `Unsupported(DataRepresentation)`. A response without the raw message, or with
@@ -236,10 +237,11 @@ sends the bytes of a part in `body.data` or keeps them behind a
 `body.attachmentId`. An Outlook user must not see the difference, so the second
 kind enters the tree as `PartBody::External` and follows the same rules.
 
-- **Names**: the name is Gmail's `filename`. Gmail documents it for attachments
-  only, so a part without one is named by its own header fields. A name makes a
-  file of a text part, and a draft edit, which reads the raw message, has to
-  agree with what the user saw.
+- **Names**: the name is that of the part's own header fields, read by the shared
+  parser. A name can make a file of a part, and a draft edit, which reads the raw
+  message, has to agree with what the user saw. Gmail's `filename` fills in only
+  for a part with an `attachment` disposition that names nothing, and not in a
+  draft.
 - **Types**: the type is Gmail's `mimeType`, the one Gmail built the tree with.
   The `Content-Type` header adds the parameters, such as the charset, and the
   type where `mimeType` is unusable.

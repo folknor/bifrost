@@ -980,16 +980,32 @@ impl Account for GoogleAccount {
             .expect("valid Gmail draft removal refusal");
             return Box::pin(async move { Err(error) });
         }
-        let patch = edit.patch;
-        self.shutdown_future(
-            AccountOperation::DraftUpdate,
-            pim::draft_update(
-                Arc::clone(&self.client),
+        let operation = AccountOperation::DraftUpdate;
+        let client = Arc::clone(&self.client);
+        let shutdown = self.shutdown.clone();
+        let edited = self.shutdown_future(
+            operation,
+            pim::draft_edit(
+                Arc::clone(&client),
                 self.profile.email_address.clone(),
-                draft,
-                patch,
+                draft.clone(),
+                edit.patch,
             ),
-        )
+        );
+        // Only a close during the write leaves it open what the draft holds.
+        Box::pin(async move {
+            if let Some(edited) = edited.await? {
+                shutdown_future_with_policy(
+                    shutdown,
+                    operation,
+                    pim::draft_write(client, edited),
+                    Some(pim::DRAFT_WRITE_SHUTDOWN_IDEMPOTENT),
+                )
+                .await?;
+            }
+            // Gmail replaces a draft's message under the same draft id.
+            Ok(bifrost_types::DraftUpdated::in_place(draft))
+        })
     }
 
     fn draft_discard(&self, draft: DraftHandle) -> AccountFuture<Result<(), AccountError>> {
@@ -2180,6 +2196,40 @@ mod tests {
         }
     }
 
+    /// A save may have landed, and another client may have saved since. While the
+    /// draft is still being read, nothing can have.
+    #[tokio::test]
+    async fn shutdown_of_a_draft_save_asks_for_a_read_only_once_it_is_written() {
+        for written in [false, true] {
+            let mut replies = vec![Canned::Pending];
+            if written {
+                let draft = br#"{"id":"d","message":{"id":"m","threadId":"t","raw":"U3ViamVjdDogYQ0KDQpi"}}"#;
+                replies.insert(
+                    0,
+                    Canned::Response {
+                        status: http::StatusCode::OK,
+                        headers: http::header::HeaderMap::new(),
+                        body: Bytes::from_static(draft),
+                    },
+                );
+            }
+            let requests = replies.len();
+            let script = ScriptedDispatch::new(replies);
+            let (account, _net) = scripted_account(&script);
+            let mut patch = bifrost_types::DraftPatch::default();
+            patch.subject = Some(Some("new".into()));
+            let mut save = account.draft_update(DraftHandle("d".into()), patch.into());
+            for _ in 0..8 {
+                assert!(futures::future::poll_immediate(&mut save).await.is_none());
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(script.requests().len(), requests);
+            drop(account.close());
+            let error = save.await.expect_err("shutdown interrupts the save");
+            assert_eq!(error.recovery().requires_reconciliation(), written);
+        }
+    }
+
     #[tokio::test]
     async fn account_future_called_after_close_does_not_start_a_request() {
         let script = ScriptedDispatch::new([Canned::Pending]);
@@ -2414,6 +2464,34 @@ mod replay_policy_tests {
             .await
             .unwrap();
         assert_eq!(script.requests().len(), 2);
+    }
+    #[tokio::test]
+    async fn a_draft_save_is_not_replayed_over_another_client() {
+        let draft =
+            br#"{"id":"d","message":{"id":"m","threadId":"t","raw":"U3ViamVjdDogYQ0KDQpi"}}"#;
+        for lost in [dropped(), canned(http::StatusCode::BAD_GATEWAY, b"")] {
+            let (client, script) = fixture(vec![
+                canned(http::StatusCode::OK, draft),
+                lost,
+                canned(http::StatusCode::OK, draft),
+            ]);
+            let mut patch = bifrost_types::DraftPatch::default();
+            patch.subject = Some(Some("new".into()));
+            let edited = crate::account::pim::draft_edit(
+                Arc::clone(&client),
+                "me@example.test".into(),
+                bifrost_types::DraftHandle("d".into()),
+                patch,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let error = crate::account::pim::draft_write(client, edited)
+                .await
+                .unwrap_err();
+            assert!(error.recovery().requires_reconciliation(), "{error:?}");
+            assert_eq!(script.requests().len(), 2);
+        }
     }
     #[tokio::test]
     async fn people_update_reconciles_after_a_drop() {

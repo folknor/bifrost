@@ -589,20 +589,38 @@ returns one:
 - **`splice_headers`** drops and adds top-level fields. Every other field keeps
   its octets and order, with CRLF line endings, and the body is not touched. A
   block that can't be read without a guess is refused: a leading continuation
-  line, a line that is no field, or no field at all. `patched_header_names` and
-  `patched_header_fields` say what a `DraftPatch` drops and adds. The provider
-  decides about the Date, the Message-ID and the sending identity.
+  line, a line that is no field, or no field at all. `patched_header_fields`
+  writes what a `DraftPatch` sets.
+- **`FieldEdit`** says which stored fields a save drops. The provider resolves the
+  sending identity first, and writes the Date and the Message-ID.
 - **`replace_body`** writes the body again and copies the stored files, or
   replaces them with a list. The `Content-*` and `MIME-Version` fields are those
   of the new body, and the rest stay. `stored_sections` gives an editor the text
   to start from, and refuses text that is damaged.
 - **`replace_files`** replaces the files that `select_sections` lists.
 
+### Fields a save drops
+
+Any edit that writes something drops the patched fields and these:
+
+- **Date and Message-ID**, which are those of the earlier version.
+- **DKIM and ARC signatures**, which the edit breaks. An Outlook user expects the
+  draft to be saved all the same.
+- **Trace fields, `Authentication-Results` and `Resent-*`**, which say how an
+  earlier version was delivered.
+
+When the address in From changes or is cleared, `Sender` goes too, since it names
+the agent of the old author. A receipt request (`Disposition-Notification-To`) that
+named the old author names the new one: an Outlook user expects the receipt where
+the mail is from. Without a new author it goes, because a later save could not tell
+whom it named. One that somebody sent to another address stays. So does one where
+the request or the old From is not a single field with a single mailbox.
+
 ### Replacing the files
 
 A client sends the whole list back, so most of it is usually unchanged. A listed
-file that equals a requested one in name, type, Content-ID, role and bytes, and in
-each parameter that the requested type states, keeps its octets, its own header
+file that equals a requested one in name (as a reader sees it), type, Content-ID,
+role and bytes, and in each parameter that the requested type states, keeps its octets, its own header
 fields and its place. Otherwise a user who adds a PDF would lose the logo in a
 `multipart/related`, where some readers look for it only. The rest goes as
 follows:
@@ -806,8 +824,12 @@ or `--b---` therefore never opens or closes a multipart that has conforming
 framing, and a decoy never overrides a conforming delimiter; the lenient
 readings only recover a broken sender's content when nothing conforms, since
 a user expects that content shown rather than an empty message. Only in that
-recovery case does the tree see parts the wire scan does not. The parser takes a part's file name
-from these readers as is, with no second RFC 2047 pass.
+recovery case does the tree see parts the wire scan does not.
+
+The parser takes a part's file name from these readers with no second RFC 2047
+pass. It is the disposition's `filename`, or the type's `name` if
+`bifrost_types::attachment_file_name` leaves nothing usable of the first. See
+"Hydration and blobs" in `reference/types/mail.md` for that rule.
 
 ## File map
 

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use bifrost_types::attachment_file_name;
 use bytes::Bytes;
 
 use super::charset::decode_charset;
@@ -240,13 +241,11 @@ fn parse_entity(
     let filename = disposition_params
         .iter()
         .find(|(key, _)| key == "filename")
-        .map(|(_, value)| value.as_str())
-        .or_else(|| content_type.param("name"))
         // Both parameter readers already RFC 2047-decode a plain value; a
         // second pass here would decode an RFC 2231 value whose literal text
         // merely looks like an encoded word.
-        .map(sanitize_filename)
-        .filter(|value| !value.is_empty());
+        .and_then(|(_, value)| attachment_file_name(value))
+        .or_else(|| content_type.param("name").and_then(attachment_file_name));
     let content_id = headers
         .get("Content-ID")
         .map(|value| value.trim().trim_matches(['<', '>']).to_owned())
@@ -367,15 +366,6 @@ fn parse_entity(
         description,
         body,
     }
-}
-
-fn sanitize_filename(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| !ch.is_control() && !matches!(*ch, '/' | '\\'))
-        .collect::<String>()
-        .trim()
-        .to_owned()
 }
 
 /// Frames a multipart body on the first reading that opens a part: the

@@ -97,9 +97,28 @@ impl BodyPart {
     }
 }
 
+/// The name to show for a file whose sender calls it `stated`, or `None` if
+/// nothing usable is left of it.
+///
+/// The sender chooses the name, and a client joins it to a folder when the user
+/// saves the file. So path separators and control characters are removed, and a
+/// name that is a path of its own (`.` or `..`) is no name. What only one
+/// platform forbids stays, such as the colon of `Re: offer.pdf`: whoever writes
+/// the file applies the rules of its file system.
+#[must_use]
+pub fn attachment_file_name(stated: &str) -> Option<String> {
+    let name: String = stated
+        .chars()
+        .filter(|ch| !ch.is_control() && !matches!(ch, '/' | '\\'))
+        .collect();
+    let name = name.trim();
+    (!matches!(name, "" | "." | "..")).then(|| name.to_owned())
+}
+
 /// One user-facing inbound message attachment.
 #[derive(Debug, Clone)]
 pub struct MessageAttachment {
+    /// As [`attachment_file_name`] gives it, on every provider.
     pub filename: Option<String>,
     // Preserve the declared wire media type. parse_content_type is a tolerant
     // inbound parser: malformed input becomes text/plain, which would silently
@@ -189,6 +208,7 @@ impl AttachmentPart {
 #[non_exhaustive]
 pub struct DraftPart {
     pub part: AttachmentPart,
+    /// As [`attachment_file_name`] gives it.
     pub filename: Option<String>,
     pub content_type: Option<String>,
     /// Bare Content-ID, no angle brackets.
@@ -296,4 +316,23 @@ pub struct Message {
 pub struct ThreadHydration {
     pub id: ThreadId,
     pub messages: Vec<Message>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attachment_file_name;
+
+    #[test]
+    fn a_file_name_is_one_component_of_a_path() {
+        for (stated, shown) in [
+            ("../../etc/passwd", Some("....etcpasswd")),
+            ("a\\b\r\n\u{7f}.pdf ", Some("ab.pdf")),
+            ("Re: offer.pdf", Some("Re: offer.pdf")),
+            ("../", None),
+            ("./", None),
+            ("\u{0} /", None),
+        ] {
+            assert_eq!(attachment_file_name(stated).as_deref(), shown, "{stated:?}");
+        }
+    }
 }

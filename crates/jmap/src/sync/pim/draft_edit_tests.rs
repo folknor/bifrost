@@ -285,7 +285,13 @@ fn a_structured_replacement_carries_unpatched_top_level_fields_raw() {
         ("x-custom", " two"),
     ]
     .map(|(name, value)| EmailHeader::new(name.to_string(), value.to_string()));
-    let carried = carried_top_level_headers(&stored, &["subject"])
+    let patch = {
+        let mut patch = DraftPatch::default();
+        patch.subject = Some(None);
+        patch
+    };
+    let fields = bifrost_mime::FieldEdit::new(&header_map(&stored), &patch);
+    let carried = carried_top_level_headers(&stored, &fields)
         .into_iter()
         .map(|(header, value)| {
             (

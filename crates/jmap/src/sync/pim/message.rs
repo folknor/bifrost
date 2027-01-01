@@ -10,7 +10,7 @@ use bifrost_types::{
     AccountError, AccountFuture, AccountOperation, AttachmentPart, AttachmentSource,
     BlobCapabilities, BlobEncoding, BlobHandle, BlobId, BodyPart, DraftPart, HydrationProjection,
     Importance, MailboxId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration,
-    ThreadId,
+    ThreadId, attachment_file_name,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -348,7 +348,7 @@ fn draft_parts(email: &Email) -> Vec<DraftPart> {
                 headers,
             );
             let mut draft_part = DraftPart::new(reference, attachment_source(part)?);
-            draft_part.filename = part.name().map(str::to_string);
+            draft_part.filename = part.name().and_then(attachment_file_name);
             draft_part.content_type = part.content_type().map(str::to_string);
             draft_part.content_id = part.content_id().map(super::draft_edit::bare_cid);
             draft_part.content_location = part.content_location().map(str::to_string);
@@ -605,7 +605,7 @@ fn add_unlisted_files<'a>(email: &'a Email, attachments: &mut Vec<&'a EmailBodyP
 
 pub(super) fn attachment_from_part(part: &EmailBodyPart) -> Option<MessageAttachment> {
     Some(MessageAttachment {
-        filename: part.name().map(str::to_string),
+        filename: part.name().and_then(attachment_file_name),
         content_type: part.content_type().map(ToString::to_string),
         content_id: part.content_id().map(str::to_string),
         inline: part.content_disposition() == Some("inline"),
@@ -790,7 +790,7 @@ mod draft_part_tests {
 
     fn email(keywords: serde_json::Value) -> Email {
         let image = |id: &str, location: &str| {
-            json!({"partId": id, "blobId": "png", "type": "image/png", "size": 7,
+            json!({"partId": id, "blobId": "png", "type": "image/png", "size": 7, "name": "../a.png",
             "location": location, "headers": [
                 {"name": "Content-Type", "value": " image/png"},
                 {"name": "Content-Location", "value": format!(" {location}")}
@@ -822,6 +822,7 @@ mod draft_part_tests {
         assert!(message.attachments.is_empty());
         let parts = &message.draft_parts;
         assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].filename.as_deref(), Some("..a.png"));
         assert_eq!(
             parts
                 .iter()

@@ -15,36 +15,6 @@ use std::borrow::Cow;
 
 const OP: AccountOperation = AccountOperation::DraftUpdate;
 
-/// Fields a save never copies, as none ever did. Gmail writes its own Date and
-/// Message-ID when they are absent: a kept Date would go out stale, and each
-/// revision is a message of its own (RFC 5322 section 3.6.4). The others say
-/// how an earlier version was delivered or vouch for its octets. Gmail may add
-/// some on every save, and a chain of Received fields that grows with each
-/// autosave ends in a relay refusing the mail as a loop (RFC 5321 section 6.3).
-/// Resent fields go with the trace fields that separate them, and Gmail does
-/// not route by them.
-const NEVER_COPIED: [&str; 19] = [
-    "Date",
-    "Message-ID",
-    "DKIM-Signature",
-    "X-Google-DKIM-Signature",
-    "Received",
-    "X-Received",
-    "Return-Path",
-    "Delivered-To",
-    "Authentication-Results",
-    "ARC-Seal",
-    "ARC-Message-Signature",
-    "ARC-Authentication-Results",
-    "Resent-Date",
-    "Resent-From",
-    "Resent-Sender",
-    "Resent-To",
-    "Resent-Cc",
-    "Resent-Bcc",
-    "Resent-Message-ID",
-];
-
 /// The patch with its sender resolved, or `None` if it changes nothing.
 pub(super) fn normalize(mut patch: DraftPatch, default_address: &str) -> Option<DraftPatch> {
     patch.from = match (patch.from, patch.identity.take()) {
@@ -101,47 +71,17 @@ fn edit_headers(
     default_address: &str,
 ) -> Result<Vec<u8>, AccountError> {
     let stored = HeaderMap::parse(bifrost_mime::split_header_block(raw).header);
-    let mut dropped = NEVER_COPIED.to_vec();
-    let mut added = Vec::new();
-    if let Some(Some(author)) = &patch.from {
-        let old = sole_mailbox(&stored, "From");
-        if !old.as_ref().is_some_and(|old| same_mailbox(old, author)) {
-            // It names the agent of the author who is gone.
-            dropped.push("Sender");
-            // A receipt goes to whoever the mail is from. One that somebody
-            // sent elsewhere stays there.
-            const RECEIPT: &str = "Disposition-Notification-To";
-            if let (Some(old), Some(receipt)) = (&old, sole_mailbox(&stored, RECEIPT))
-                && same_mailbox(old, &receipt)
-            {
-                dropped.push(RECEIPT);
-                let author = bifrost_mime::HeaderValue::Addresses(std::slice::from_ref(author));
-                added.push(bifrost_mime::write_header(RECEIPT, author).map_err(stamped)?);
-            }
-        }
-    } else if stored.get_all("From").all(|value| value.trim().is_empty()) {
+    // A draft always names a sender. Resolved first, so that the stored agent
+    // and receipt request are held against the sender that is saved.
+    if patch.from.is_none() && stored.get_all("From").all(|value| value.trim().is_empty()) {
         patch.from = Some(Some(Address::bare(default_address)));
     }
-    dropped.extend(bifrost_mime::patched_header_names(&patch));
+    // Gmail writes its own Date and Message-ID when they are absent.
+    let fields = bifrost_mime::FieldEdit::new(&stored, &patch);
+    let mut added = Vec::from_iter(fields.receipt_field().map_err(stamped)?);
     added.extend(bifrost_mime::patched_header_fields(&patch).map_err(stamped)?);
-    bifrost_mime::splice_headers(raw, &dropped, &added)
+    bifrost_mime::splice_headers(raw, &fields.dropped, &added)
         .map_err(|reason| edit_error(EditError::Stored(reason)))
-}
-
-/// The mailbox of a field that names exactly one.
-fn sole_mailbox(headers: &HeaderMap, name: &str) -> Option<Address> {
-    let [only] = <[_; 1]>::try_from(headers.addresses_checked(name).ok()?).ok()?;
-    Some(only)
-}
-
-fn same_mailbox(one: &Address, other: &Address) -> bool {
-    match (
-        bifrost_mime::parse_addr_spec(&one.address),
-        bifrost_mime::parse_addr_spec(&other.address),
-    ) {
-        (Some(one), Some(other)) => one.same_mailbox(&other),
-        _ => one.address == other.address,
-    }
 }
 
 fn edit_error(error: EditError) -> AccountError {

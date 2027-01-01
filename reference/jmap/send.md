@@ -690,6 +690,9 @@ the save time, guarded by `ifInState` of the read state.
   source content leaves the staging copy intact.
 - A body or attachment patch rebuilds the body tree through `Email/set`,
   carrying untouched parts by blob with their own header fields.
+- Both writers drop the same stored fields, such as a DKIM signature, and treat
+  `Sender` and a receipt request alike when From changes or is cleared
+  (`bifrost_mime::FieldEdit`, "Fields a save drops" in `reference/mime.md`).
 - The Message-ID domain comes from a single usable author in the patched
   From, or the one raw From field. Repeated From fields, several authors, a
   cleared From or no usable domain yield `localhost`, so an unrelated edit

@@ -1,15 +1,27 @@
-use super::super::compose::draft_update;
+use super::super::compose::{draft_edit, draft_write};
 use super::super::test_support::{ok_json, scripted_client};
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bifrost_net::test_support::Canned;
 use bifrost_types::{AttachmentHandle, AttachmentInline, DraftHandle, IdentityId};
 use bytes::Bytes;
+use std::sync::Arc;
 
 const DEFAULT: &str = "default@example.test";
 
 fn answer(value: serde_json::Value) -> Canned {
     ok_json(value.to_string().leak().as_bytes())
+}
+
+async fn draft_update(
+    client: Arc<crate::client::GmailClient>,
+    patch: DraftPatch,
+) -> Result<(), AccountError> {
+    let draft = DraftHandle("d".into());
+    match draft_edit(Arc::clone(&client), DEFAULT.into(), draft, patch).await? {
+        Some(edited) => draft_write(client, edited).await,
+        None => Ok(()),
+    }
 }
 
 /// Saves the patch over a stored draft. Returns the result with the query of
@@ -22,7 +34,7 @@ async fn save(
         "id": "m", "threadId": "t", "raw": URL_SAFE_NO_PAD.encode(stored)
     }});
     let (client, script) = scripted_client(vec![answer(draft.clone()), answer(draft)]);
-    let result = draft_update(client, DEFAULT.into(), DraftHandle("d".into()), patch).await;
+    let result = draft_update(client, patch).await;
     let requests = script.requests();
     let read = requests
         .first()
@@ -36,7 +48,7 @@ async fn save(
             .decode(body["message"]["raw"].as_str().unwrap())
             .unwrap()
     });
-    (result.map(|_| ()), read, written)
+    (result, read, written)
 }
 
 fn patch(fill: impl FnOnce(&mut DraftPatch)) -> DraftPatch {
@@ -130,7 +142,7 @@ async fn a_draft_without_its_octets_is_not_replaced() {
         }});
         let (client, script) = scripted_client(vec![answer(draft.clone()), answer(draft)]);
         let subject = patch(|patch| patch.subject = Some(None));
-        let result = draft_update(client, DEFAULT.into(), DraftHandle("d".into()), subject).await;
+        let result = draft_update(client, subject).await;
         assert!(matches!(
             result.unwrap_err().kind(),
             bifrost_types::AccountErrorKind::Protocol(_)
@@ -196,6 +208,31 @@ fn a_new_author_takes_the_receipt_and_drops_the_old_agent() {
     }
     // A draft always names a sender.
     assert_eq!(edit("Subject: a\r\n\r\nb", None), [DEFAULT, "", ""]);
+    // The agent acted for somebody else than the account.
+    assert_eq!(
+        edit("From:\r\nSender: agent@x.test\r\n\r\nb", None),
+        [DEFAULT, "", ""]
+    );
+}
+
+/// The user sends back the files as hydration listed them, and the name that a
+/// reader sees is enough to find a stored one again.
+#[tokio::test]
+async fn a_file_under_an_unsafe_name_is_kept() {
+    let stored = b"From: a@x.test\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+        --b\r\n\r\nhi\r\n\
+        --b\r\nContent-Type: application/pdf\r\n\
+        Content-Disposition: attachment; filename=\"../a.pdf\"\r\n\r\npdf\r\n--b--\r\n";
+    for name in ["..a.pdf", "../a.pdf"] {
+        let files = vec![file(name, b"pdf")];
+        let edit = patch(|patch| patch.attachments_inline = Some(files));
+        let (result, _, written) = save(stored, edit).await;
+        result.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&written.unwrap()),
+            String::from_utf8_lossy(stored)
+        );
+    }
 }
 
 const SECTIONS: &[u8] = b"From: a@x.test\r\nSensitivity: Private\r\nMIME-Version: 1.0\r\n\

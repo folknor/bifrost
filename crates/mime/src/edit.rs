@@ -8,15 +8,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use bifrost_types::DraftPatch;
-use bifrost_types::compose::AttachmentInline;
+use bifrost_types::compose::{Address, AttachmentInline};
 use bifrost_types::error::AccountError;
+use bifrost_types::{DraftPatch, attachment_file_name};
 
+use crate::address::parse_addr_spec;
 use crate::body::BodySection;
 use crate::entity::{
     OutboundEncoding, contains_delimiter, encode_payload, terminate_root, write_entity,
 };
-use crate::header::split_header_block;
+use crate::header::{HeaderMap, split_header_block};
 use crate::limits::Defect;
 use crate::params::parse_content_type;
 use crate::parse::{MimePart, ParsedMessage, PartBody, multipart_segments, parse_message};
@@ -66,6 +67,126 @@ pub fn patched_header_names(patch: &DraftPatch) -> Vec<&'static str> {
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
     .collect()
+}
+
+/// Fields no saved edit keeps. The Date and the Message-ID are those of the
+/// earlier version, and each revision is a message of its own (RFC 5322 section
+/// 3.6.4). The others say how that version was delivered or vouch for its
+/// octets. A server may add some on every save, and a chain of Received fields
+/// that grows with each autosave ends in a relay refusing the mail as a loop
+/// (RFC 5321 section 6.3). Resent fields go with the trace fields that separate
+/// them.
+const OUTDATED_BY_EDIT: [&str; 19] = [
+    "Date",
+    "Message-ID",
+    "DKIM-Signature",
+    "X-Google-DKIM-Signature",
+    "Received",
+    "X-Received",
+    "Return-Path",
+    "Delivered-To",
+    "Authentication-Results",
+    "ARC-Seal",
+    "ARC-Message-Signature",
+    "ARC-Authentication-Results",
+    "Resent-Date",
+    "Resent-From",
+    "Resent-Sender",
+    "Resent-To",
+    "Resent-Cc",
+    "Resent-Bcc",
+    "Resent-Message-ID",
+];
+
+/// The field that asks for a read receipt (RFC 8098 section 2.1).
+pub const RECEIPT_REQUEST: &str = "Disposition-Notification-To";
+
+/// What a saved edit does to the top-level fields of a stored draft, beside
+/// the new Date and Message-ID, which the provider or its adapter writes.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FieldEdit<'a> {
+    /// The names of the stored fields that go. All others stay.
+    pub dropped: Vec<&'static str>,
+    /// Who gets the receipt now. The stored request is among the dropped
+    /// fields then.
+    pub receipt_to: Option<&'a Address>,
+}
+
+impl<'a> FieldEdit<'a> {
+    /// The fields of an edit that writes something. `patch` has the sender
+    /// resolved: its `identity` is not read.
+    ///
+    /// A changed or cleared From drops `Sender`, which names the agent of the
+    /// author who is gone. An Outlook user expects the receipt where the mail is
+    /// from, so a request that named the old author moves to the new one. Without
+    /// a new author it goes, since a later save could not tell whom it named. One
+    /// that somebody sent to another address stays, and so does one that, or whose
+    /// author, cannot be read as a single mailbox.
+    #[must_use]
+    pub fn new(stored: &HeaderMap, patch: &'a DraftPatch) -> Self {
+        let mut dropped = OUTDATED_BY_EDIT.to_vec();
+        dropped.extend(patched_header_names(patch));
+        let mut receipt_to = None;
+        if let Some(author) = &patch.from {
+            let old = sole_mailbox(stored, "From");
+            let stays = matches!((&old, author), (Some(old), Some(new)) if same_mailbox(old, new));
+            if !stays {
+                dropped.push("Sender");
+                if let (Some(old), Some(receipt)) = (&old, sole_mailbox(stored, RECEIPT_REQUEST))
+                    && same_mailbox(old, &receipt)
+                {
+                    dropped.push(RECEIPT_REQUEST);
+                    receipt_to = author.as_ref();
+                }
+            }
+        }
+        Self {
+            dropped,
+            receipt_to,
+        }
+    }
+
+    #[must_use]
+    pub fn drops(&self, name: &str) -> bool {
+        self.dropped
+            .iter()
+            .any(|dropped| dropped.eq_ignore_ascii_case(name))
+    }
+
+    /// The moved receipt request as a header field without its CRLF.
+    ///
+    /// # Errors
+    ///
+    /// What [`write_header`] refuses.
+    pub fn receipt_field(&self) -> Result<Option<String>, AccountError> {
+        self.receipt_to
+            .map(|to| {
+                let to = HeaderValue::Addresses(std::slice::from_ref(to));
+                write_header(RECEIPT_REQUEST, to)
+            })
+            .transpose()
+    }
+}
+
+/// The mailbox of a header field that occurs once and names exactly one.
+#[must_use]
+pub fn sole_mailbox(headers: &HeaderMap, name: &str) -> Option<Address> {
+    if headers.get_all(name).count() != 1 {
+        return None;
+    }
+    let [only] = <[_; 1]>::try_from(headers.addresses_checked(name).ok()?).ok()?;
+    Some(only)
+}
+
+fn same_mailbox(one: &Address, other: &Address) -> bool {
+    match (
+        parse_addr_spec(&one.address),
+        parse_addr_spec(&other.address),
+    ) {
+        (Some(one), Some(other)) => one.same_mailbox(&other),
+        _ => one.address == other.address,
+    }
 }
 
 /// The fields the patch sets, each without its CRLF. A cleared or emptied
@@ -574,7 +695,9 @@ fn plan(
 
 /// Equal in everything but the bytes. Hydration gives the type without its
 /// parameters, so a request without any asks for no change. One that states
-/// another charset does.
+/// another charset does. The stored name is as a reader sees it, so the requested
+/// one is read the same way: a client that saves its own `a/b.png` again and again
+/// means the file it saved first, and the picture keeps its place.
 fn alike(old: &DecodedAttachment, part: &MimePart, new: &AttachmentInline) -> bool {
     let stored = part.declared_content_type();
     let wanted = parse_content_type(&new.mime);
@@ -587,7 +710,7 @@ fn alike(old: &DecodedAttachment, part: &MimePart, new: &AttachmentInline) -> bo
             })
     });
     same_parameters
-        && old.filename.as_deref().unwrap_or_default() == new.filename
+        && old.filename == attachment_file_name(&new.filename)
         && old.content_id == new.content_id
         && old.inline == new.inline
         && old.content_type == wanted.essence()

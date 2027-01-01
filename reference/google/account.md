@@ -225,6 +225,10 @@ PIM, People and Calendar futures with its future wrapper:
   error has no destination continuation, so callers inspect provider state,
   including the requested destination calendar, before continuing.
 
+`DraftUpdate` is wrapped in two phases. A close while the draft is read keeps the
+plain retry, and a close during the write requires reconciliation like the two
+above.
+
 Drive hosting handles the token itself, so shutdown of an active upload awaits
 session cleanup (see [drive.md](drive.md#session-cleanup)).
 

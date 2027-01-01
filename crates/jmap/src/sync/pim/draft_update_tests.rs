@@ -550,6 +550,72 @@ async fn duplicate_from_fields_use_localhost_in_both_draft_replacement_writers()
     assert!(rebuilt_id.ends_with("@localhost"), "{rebuilt_id}");
 }
 
+/// A signature covers the earlier version, and a new author has neither the
+/// agent nor the receipt address of the old one. Both writers follow that.
+#[tokio::test]
+async fn both_writers_drop_what_the_edit_makes_false() {
+    let fields = [
+        ("DKIM-Signature", "v=1;\r\n b=abc"),
+        ("Received", "from somewhere\r\n by server"),
+        ("Sender", "agent@example.test"),
+        ("Disposition-Notification-To", "Me <me@example.test>"),
+    ];
+    let mut stored = stored_with_body();
+    let mut raw = String::new();
+    for (name, value) in fields {
+        let header = json!({"name": name, "value": format!(" {value}")});
+        stored["headers"].as_array_mut().unwrap().push(header);
+        raw.push_str(&format!("{name}: {value}\r\n"));
+    }
+    let new = bifrost_types::Address {
+        name: Some("New".into()),
+        address: "new@example.test".into(),
+    };
+    for (from, sender, receipt) in [
+        (None, Some("agent@example.test"), Some("me@example.test")),
+        (Some(Some(new)), None, Some("new@example.test")),
+        (Some(None), None, None),
+    ] {
+        let mut server = DraftServer::new(stored.clone());
+        server.raw = format!("{raw}{RAW}");
+        let mut patch = subject_only();
+        patch.from = from;
+        let _spliced = update(&server, patch.clone()).await.unwrap();
+        patch.body_text = Some(Some("plain".into()));
+        let _rebuilt = update(&server, patch).await.unwrap();
+
+        let uploaded = bifrost_mime::parse_message(server.uploaded().as_bytes()).headers;
+        let sets = server.args("Email/set");
+        let rebuilt = sets
+            .iter()
+            .find_map(|set| set["create"].as_object()?.values().next())
+            .unwrap();
+        for gone in ["DKIM-Signature", "Received"] {
+            assert!(uploaded.get(gone).is_none(), "{gone}");
+            assert!(rebuilt.get(format!("header:{gone}")).is_none(), "{gone}");
+        }
+        assert_eq!(uploaded.get("Sender"), sender);
+        assert_eq!(
+            rebuilt
+                .get("header:Sender")
+                .and_then(|value| value.as_str()),
+            sender.map(|sender| format!(" {sender}")).as_deref()
+        );
+        let asked = uploaded.addresses("Disposition-Notification-To");
+        assert_eq!(asked.first().map(|to| to.address.as_str()), receipt);
+        let raw_request = rebuilt.get("header:Disposition-Notification-To");
+        let request = rebuilt.get("header:Disposition-Notification-To:asAddresses");
+        match receipt {
+            Some("new@example.test") => {
+                assert!(raw_request.is_none());
+                assert_eq!(request.unwrap()[0]["email"], "new@example.test");
+            }
+            Some(_) => assert_eq!(raw_request.unwrap(), " Me <me@example.test>"),
+            None => assert!(raw_request.is_none() && request.is_none()),
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_identity_only_edit_saves_the_identity_as_from() {
     let server = DraftServer::new(stored_header_only());

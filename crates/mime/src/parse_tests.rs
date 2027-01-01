@@ -263,6 +263,18 @@ fn filename_strips_path_separators() {
 }
 
 #[test]
+fn a_disposition_name_with_nothing_usable_gives_way_to_the_type_name() {
+    for (name, expected) in [("/", "notes.txt"), ("./.", "notes.txt"), ("a", "a")] {
+        let raw = format!(
+            "Content-Type: text/plain; name=notes.txt\r\n\
+             Content-Disposition: inline; filename=\"{name}\"\r\n\r\nx"
+        );
+        let parsed = parse_message(raw.as_bytes());
+        assert_eq!(parsed.root.filename.as_deref(), Some(expected), "{name}");
+    }
+}
+
+#[test]
 fn charset_unknown_label_falls_back_to_windows1252() {
     let parsed = parse_message(b"Content-Type: text/plain; charset=x-nonsense\r\n\r\n\xe9");
     let mut defects = Vec::new();

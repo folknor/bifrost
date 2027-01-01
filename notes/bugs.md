@@ -720,46 +720,6 @@ does not end as it does for a login that cannot be used. It takes a token source
 that starts to return such a token, and a bulk change over several folders with
 no usable connection left in the pool.
 
-## BUG-1310 - A Gmail file name is handed on with path separators and control characters
-
-**Reported by:** the Gmail external part work (scout and lateral). Read from code.
-
-`gmail_mime_part` (`crates/google/src/account/pim/hydrate.rs`) takes Gmail's
-`filename` as it is, and nothing cleans it on the way to
-`MessageAttachment::filename`. The shared parser runs `sanitize_filename` (`crates/mime/src/parse.rs`),
-which removes control characters, `/` and `\`, so the same mail reads `../a.pdf`
-on Gmail and `..a.pdf` on IMAP, and a consumer that joins the name to a folder
-can write outside it. A draft save compares the names too: `alike`
-(`crates/mime/src/edit.rs`) holds the requested name against the one parsed from
-the raw message, so a file sent back unchanged under Gmail's spelling is taken
-for a new one, cut and written again. It takes a sender who puts such a name in
-a mail. Whether Gmail cleans names itself was not checked.
-
-## BUG-1311 - A JMAP draft edit keeps header fields that the edit makes false
-
-**Reported by:** the Gmail raw draft edit work (scout and lateral). Read from code.
-
-`upload_spliced` (`crates/jmap/src/sync/pim/draft_update.rs`) drops the patched
-fields, Date and Message-ID from the stored draft and keeps the rest, and the
-body rebuild (`carried_top_level_headers` in `draft_edit.rs`) does the same. A
-subject edit of a draft with a `DKIM-Signature` keeps the signature, which no
-longer holds. A new From keeps the `Sender` of the old author and a
-`Disposition-Notification-To` that asks for receipts at the old address. Gmail
-handles all three (`edit_headers` in
-`crates/google/src/account/pim/draft_edit.rs`). It takes a draft that another
-client stored with such a field.
-
-## BUG-1312 - A replayed Gmail draft save can overwrite a newer one
-
-**Reported by:** the Gmail raw draft edit work (scout and lateral). Read from code.
-
-`update_draft` (`crates/google/src/gmail/api.rs`) sends the PUT with
-`ReplayPolicy::Idempotent`. If the first PUT lands, its answer is lost and
-another client saves the draft before the retry, the retry replaces that save
-and reports success. Graph sends its draft update once for this reason
-(`reference/graph/mail-writes.md` "Replay policy"). It takes a lost answer and a
-second client within the retry window.
-
 ## BUG-1313 - Graph `draft_discard` reports an error for a draft that is already gone
 
 **Reported by:** the Graph draft handle work (scout and spar finding). Read from

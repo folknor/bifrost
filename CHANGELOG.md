@@ -54,6 +54,8 @@ What still compiles but works differently:
   is `None`. Leave both `None` when the user did not touch the body, and clear
   both when they emptied it. After a `draft_update` that was saved in part or
   whose answer was lost, read the draft again before saving.
+- **Gmail drafts.** After a `draft_update` whose answer was lost, read the draft
+  again before saving.
 
 Contacts stored by 0.2.0 have to be read again before the user edits them. They
 have no entry ids, and sending them back can change more than the user did:
@@ -137,6 +139,10 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   disposition only when the HTML shows it. A longer Content-ID that starts the
   same, or an id in a comment or a link, could hide a file that nothing shows.
   Percent-encoded references are recognized.
+- `MessageAttachment::filename` and `DraftPart::filename` have no path separators
+  and no control characters on any provider, and are `None` if nothing usable is
+  left. Only IMAP cleaned them. A sender could choose a name such as `../a.pdf`.
+  `attachment_file_name` is the rule, for your own provider.
 - A Gmail draft with several body sections keeps all of them when you edit
   something else. A new `body_html` or `body_text` in a `DraftPatch` replaces
   everything shown in that field.
@@ -286,6 +292,10 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   submission and leaves the draft alone.
 - `SendRequest::message_id` is kept on a scheduled send without a Sent copy. It
   got another id.
+
+- `draft_update` drops a DKIM signature, which the edit breaks, and the trace
+  fields of an earlier delivery. A new From address also drops the stored
+  `Sender`, and moves a receipt request from the old author to the new one.
 
 #### Scheduled sends
 
@@ -441,6 +451,9 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   `Unsupported(DataRepresentation)`. An empty `DraftPatch` writes nothing.
 - A new From address on a Gmail draft drops the stored `Sender`, and moves a
   receipt request from the old author to the new one.
+- `draft_update` no longer repeats a write whose answer was lost. The repeat
+  could overwrite what another client saved in the draft meanwhile. The error
+  asks for the draft to be checked.
 - A Gmail part that is named only in its own header is listed as a file. A text
   part like that was shown as part of the message.
 - Text that Gmail keeps apart from the message, under an attachment id, is
@@ -596,6 +609,9 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   and `DecodedBody::text` when all of them have plain text. The byte limits
   bound each of the two as a whole.
 - `select_sections` returns the body for an editor that writes it back.
+- `FieldEdit` says which header fields an edit of a stored draft drops.
+- A file whose `Content-Disposition` names nothing usable, such as `/`, takes the
+  name in its `Content-Type`.
 - `DecodedBody::incomplete` says whether some of the message may be missing or
   wrong, and `DecodedAttachment::damaged` the same of one file.
 - `ConflictingTransferEncoding` is no longer reported for labels that decode

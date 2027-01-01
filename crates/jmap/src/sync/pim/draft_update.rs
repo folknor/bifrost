@@ -436,24 +436,12 @@ pub(super) async fn live_submissions(
 /// A draft save preserves the user's From fields, including ambiguous ones.
 /// Only one field naming a single usable author lends its domain to the
 /// replacement's id. RFC 8621's Email.from projects only the last field.
-fn mint_message_id(
-    patch: &DraftPatch,
-    stored_author: impl FnOnce() -> Option<bifrost_types::Address>,
-) -> String {
-    let stored;
+fn mint_message_id(patch: &DraftPatch, stored: &bifrost_mime::HeaderMap) -> String {
     let author = match &patch.from {
-        Some(from) => from.as_ref(),
-        None => {
-            stored = stored_author();
-            stored.as_ref()
-        }
+        Some(from) => from.clone(),
+        None => bifrost_mime::sole_mailbox(stored, "From"),
     };
-    bifrost_mime::generate_message_id(author.as_slice())
-}
-
-fn single_author(addresses: Vec<bifrost_types::Address>) -> Option<bifrost_types::Address> {
-    let [author] = <[_; 1]>::try_from(addresses).ok()?;
-    Some(author)
+    bifrost_mime::generate_message_id(author.as_ref().as_slice())
 }
 
 /// A write that did not land: the account moved past the state it was
@@ -625,25 +613,18 @@ async fn upload_spliced(
         .download(&crate::blob::BlobRef::new(mail.id().clone(), blob.clone()))
         .await
         .map_err(|error| Write::Failed(to_acct_err(OP)(error)))?;
-    let message_id = message_id.map_or_else(
-        || {
-            mint_message_id(patch, || {
-                let headers =
-                    bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(&raw).header);
-                if headers.get_all("From").count() != 1 {
-                    return None;
-                }
-                single_author(headers.addresses_checked("From").ok()?)
-            })
-        },
-        str::to_owned,
-    );
-    let date = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
+    let headers = bifrost_mime::HeaderMap::parse(bifrost_mime::split_header_block(&raw).header);
+    let message_id = message_id.map_or_else(|| mint_message_id(patch, &headers), str::to_owned);
+    let fields = bifrost_mime::FieldEdit::new(&headers, patch);
+    let mut written = bifrost_mime::format_rfc5322_date(jiff::Timestamp::now())
         .and_then(|date| draft_edit::written_header_fields(patch, &message_id, &date))
         .map_err(|error| Write::Failed(protocol_stamped(error)))?;
-    let mut dropped = bifrost_mime::patched_header_names(patch);
-    dropped.extend(["Date", "Message-ID"]);
-    let spliced = bifrost_mime::splice_headers(&raw, &dropped, &date)
+    written.extend(
+        fields
+            .receipt_field()
+            .map_err(|error| Write::Failed(protocol_stamped(error)))?,
+    );
+    let spliced = bifrost_mime::splice_headers(&raw, &fields.dropped, &written)
         .map_err(|message| data_refusal(mail, id, message))?;
     let upload = mail
         .upload(spliced, Some("message/rfc822"))
@@ -721,26 +702,22 @@ async fn write_rebuilt(
             "the server did not return the stored draft's header fields",
         )
     })?;
-    let patched = bifrost_mime::patched_header_names(patch);
+    let stored_fields = draft_edit::header_map(headers);
+    let fields = bifrost_mime::FieldEdit::new(&stored_fields, patch);
     let mut create = crate::email::EmailCreate::new(None);
     create.mailbox_ids(stored_mailboxes(email));
     create.keywords(stamp.keywords(email));
     create.received_at(stamp.saved_at);
-    let message_id = message_id.get_or_insert_with(|| {
-        mint_message_id(patch, || {
-            let mut from = headers
-                .iter()
-                .filter(|header| header.name().eq_ignore_ascii_case("From"));
-            let field = from.next()?;
-            if from.next().is_some() {
-                return None;
-            }
-            single_author(bifrost_mime::parse_address_list_checked(field.value()).ok()?)
-        })
-    });
+    let message_id = message_id.get_or_insert_with(|| mint_message_id(patch, &stored_fields));
     create.message_id([message_id.clone()]);
-    for (header, value) in draft_edit::carried_top_level_headers(headers, &patched) {
+    for (header, value) in draft_edit::carried_top_level_headers(headers, &fields) {
         create.header(header, value);
+    }
+    if let Some(to) = fields.receipt_to {
+        create.header(
+            crate::email::Header::as_addresses(bifrost_mime::RECEIPT_REQUEST, false),
+            crate::email::HeaderValue::AsAddresses(vec![super::body::address_to_jmap(to.clone())]),
+        );
     }
     write_patched_properties(&mut create, patch);
     create.body_structure(body.structure);
