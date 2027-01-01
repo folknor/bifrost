@@ -342,10 +342,15 @@ through `pim::hydrate::ews_read_folder`.
 `GetItem` returns a parsed HTML body and not RFC 822; `FlagsOnly` with
 version `Unavailable`, because the caller-versioned flag door refuses public
 items; and one blob handle per attachment. The typed `Message` projection
-keeps the folder-qualified id, maps the HTML body on full reads and
-`BodyPreview` on preview reads, tags the folder as the only membership, and has
+keeps the folder-qualified id, tags the folder as the only membership, and has
 `Importance::Normal` and no `thread_id`, which EWS's message shape does not
-report.
+report. A full read maps the HTML body. A preview read takes the start of its
+text with `bifrost_mime::excerpt`, and not `item:Preview`: the body is read
+anyway and has text up to any limit.
+
+To, Cc, Bcc and Reply-To come from the message properties of the request. A
+post has none of them in the EWS schema. Whether Exchange hands out the Bcc of
+a stored public item is unverified.
 
 ### Flags over EWS
 
@@ -398,6 +403,20 @@ destroys. An unknown item gets a class-neutral `GetItem`. If a neutral
 `Metadata` answer identifies mail and omits `IsRead`, hydration retries once
 with the mail shape, and that second answer supplies the whole projection so
 the read bit and ChangeKey match.
+
+Typed hydration needs more than the hint. A read without the message
+properties has no Reply-To and no recipients, and looks the same as mail
+without them, so the user would answer somebody the sender did not want to
+have the reply. `pim::hydrate::read_whole_item` therefore reads the type first,
+with the IdOnly `GetItem` of the deletion probe, when
+
+- the cache does not know the item as mail,
+- mail came back for a request in the shape of a post, or
+- Exchange refused the properties (`ErrorInvalidPropertyRequest`).
+
+It then asks in the shape of the element that Exchange answered with, and
+records that shape for the next read. If a post turns into other mail between
+those two reads, the error is `ConcurrencyConflict`.
 
 EWS `ErrorItemNotFound` on a correlated `GetItem` is not-found with
 `AbsenceEvidence::Ambiguous` for every kind the mapper serves, since the same

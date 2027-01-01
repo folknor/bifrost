@@ -134,6 +134,11 @@ Nothing hermetic can settle these.
     `/users/{key}/translateExchangeIds`?
   - Concurrent category-edit conflict behaviour under `NeverOverwrite`.
 
+- **EWS public folders: is Bcc returned?** Typed hydration asks `GetItem` for
+  `message:BccRecipients` and shows what comes back. Whether Exchange returns it
+  for a stored public item, such as one sent to the folder as a Bcc or one
+  dragged there from Sent Items, is unprobed.
+
 - **EWS public folders: does `FindItem` page on the internet article
   number?** A dense window (1,000+ rows of one segment stamped within one
   second, as bulk imports and migrations do) is read on

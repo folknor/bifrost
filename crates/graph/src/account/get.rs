@@ -1485,7 +1485,6 @@ mod tests {
             sender_email: Some("hr@contoso.com".to_string()),
             sender_name: Some("HR".to_string()),
             received_at: Some("2026-03-01T10:30:00Z".to_string()),
-            body_preview: None,
             body_html: Some("<p>Read this</p>".to_string()),
             is_read: crate::ews::Observed::Value(true),
             flag_status: crate::ews::Observed::Absent,
@@ -1494,6 +1493,8 @@ mod tests {
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),
+            bcc_recipients: Vec::new(),
+            reply_to: Vec::new(),
             attachments: vec![
                 crate::ews::EwsAttachment {
                     attachment_id: "AAMkAtt1=".to_string(),

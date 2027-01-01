@@ -4,11 +4,12 @@
 use crate::account::GraphAccount;
 use crate::account::blob::blob_handle_from_graph_attachment;
 use crate::account::graph_error::GraphErrorContext;
+use crate::ews::{EwsError, EwsItem, EwsItemShape, SoapFaultCode};
 use bifrost_types::FlagSet;
 use bifrost_types::{
-    AccountError, AccountOperation, Address, AttachmentSource, BodyPart, ErrorScope, FolderId,
-    HydrationProjection, Importance, MembershipScope, Message, MessageAttachment, ObjectId,
-    attachment_file_name,
+    AccountError, AccountErrorBuilder, AccountOperation, Address, AttachmentSource, BodyPart,
+    Cause, DiagnosticText, ErrorScope, FolderId, HydrationProjection, Importance, MembershipScope,
+    Message, MessageAttachment, ObjectId, PrimaryCause, StateCause, attachment_file_name,
 };
 use serde_json::Value;
 use std::time::SystemTime;
@@ -79,51 +80,99 @@ pub(super) async fn public_message_hydrate(
             folder,
         ));
     };
-    let ews = crate::account::public_folder::ews_client(account).map_err(|error| {
-        crate::account::graph_error::ews_error_to_account_error(
-            error,
-            GraphErrorContext::ews(AccountOperation::HydrateMessage).with_scope(
-                ErrorScope::Message {
-                    id: id.0.clone().into(),
-                },
-            ),
-        )
-    })?;
+    let scope = ErrorScope::Message {
+        id: id.0.clone().into(),
+    };
+    let context =
+        GraphErrorContext::ews(AccountOperation::HydrateMessage).with_scope(scope.clone());
+    let to_account_error =
+        |error| crate::account::graph_error::ews_error_to_account_error(error, context.clone());
+    let ews = crate::account::public_folder::ews_client(account).map_err(to_account_error)?;
     let native = crate::account::foreign::parse_message_id(id)
         .native_id()
         .to_string();
-    // Same class-conditional property shape the batch door uses, so both
-    // doors ask a non-mail public-folder item for a set it accepts.
-    let shape = account.public_folders.public_item_shape(id, folder).await;
-    let item = ews
-        .get_item(&native, shape, &routing.headers())
+    let headers = routing.headers();
+    let Some(item) = read_whole_item(account, &ews, id, &native, folder, &headers)
         .await
-        .map_err(|error| {
-            crate::account::graph_error::ews_error_to_account_error(
-                error,
-                GraphErrorContext::ews(AccountOperation::HydrateMessage).with_scope(
-                    ErrorScope::Message {
-                        id: id.0.clone().into(),
-                    },
-                ),
-            )
-        })?;
+        .map_err(to_account_error)?
+    else {
+        return Err(
+            AccountErrorBuilder::new(PrimaryCause::State(StateCause::ConcurrencyConflict))
+                .push_cause(Cause::Attempt(acknowledged()))
+                .operation(AccountOperation::HydrateMessage)
+                .context(context.identity())
+                .scope(scope)
+                .text(DiagnosticText::support_only(
+                    "the public-folder item changed its type between two reads",
+                ))
+                .try_build()
+                .expect("valid account error classification"),
+        );
+    };
     if !item.is_mail() {
         return Err(crate::account::graph_error::unsupported_item_error(
             AccountOperation::HydrateMessage,
-            ErrorScope::Message {
-                id: id.0.clone().into(),
-            },
+            scope,
         ));
     }
     Ok(message_from_ews_item(id.clone(), &item, folder, projection))
 }
 
+/// Read an item with every property its type has. `None` if a post turned into
+/// other mail while it was read. An item that is not mail is returned as it
+/// is, for the caller to refuse.
+///
+/// Exchange refuses message properties on other items, so the request needs the
+/// type, and the cache does not know it after a reopen until a walk lists the
+/// item, or knows an old one. Reading such an item without the message
+/// properties would show no Reply-To, and the user would answer somebody the
+/// sender did not want to have the reply. So its type is read first.
+async fn read_whole_item(
+    account: &GraphAccount,
+    ews: &crate::ews::EwsClient,
+    id: &ObjectId,
+    native: &str,
+    folder: &FolderId,
+    headers: &crate::ews::EwsHeaders,
+) -> Result<Option<EwsItem>, EwsError> {
+    let hint = account.public_folders.public_item_shape(id, folder).await;
+    if hint != EwsItemShape::NonMessage {
+        match ews.get_item(native, hint, headers).await {
+            Ok(item) if !item.is_mail() || item.is_whole_in(hint) => return Ok(Some(item)),
+            // The type is not the one that the walk saw.
+            Ok(_)
+            | Err(EwsError::SoapFault {
+                code: SoapFaultCode::ErrorInvalidPropertyRequest,
+                ..
+            }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let found = ews.item_presence(native, headers).await?;
+    if !found.is_mail() {
+        return Ok(Some(found));
+    }
+    let shape = found.mail_shape();
+    let item = ews.get_item(native, shape, headers).await?;
+    if !item.is_mail() {
+        return Ok(Some(item));
+    }
+    if !item.is_whole_in(shape) {
+        return Ok(None);
+    }
+    account
+        .public_folders
+        .record_public_item_shape(id, shape)
+        .await;
+    Ok(Some(item))
+}
+
 /// Project an EWS `GetItem` result into the user-facing `Message` shape.
 ///
 /// EWS returns a parsed body, not MIME octets, and is asked for HTML, so
-/// `body_html` carries it. `body_text` is the `BodyPreview` excerpt, for the
-/// preview projection alone. Attachments ride out as
+/// `body_html` carries it. `body_text` is the start of its text, for the
+/// preview projection alone. Exchange has an `item:Preview` of its own, but the
+/// body is read anyway and has text up to any limit. Attachments ride out as
 /// metadata plus EWS blob handles (`GetAttachment` fetches the bytes), and
 /// the containing public folder is the item's one membership. Pure over the
 /// already-fetched item so the projection is unit-pinnable without a live EWS
@@ -137,9 +186,9 @@ pub(super) fn message_from_ews_item(
     let (body_text, body_html) = match projection {
         HydrationProjection::Headers => (None, None),
         HydrationProjection::Preview(limit) => (
-            item.body_preview
-                .as_ref()
-                .map(|preview| preview[..preview.floor_char_boundary(limit)].to_string()),
+            item.body_html
+                .clone()
+                .map(|html| bifrost_mime::excerpt([BodyPart::Html(html)], limit)),
             None,
         ),
         _ => (
@@ -176,8 +225,14 @@ pub(super) fn message_from_ews_item(
             item.cc_recipients.iter().map(ews_stated_address),
             &mut incomplete,
         ),
-        bcc: Vec::new(),
-        reply_to: Vec::new(),
+        bcc: listed(
+            item.bcc_recipients.iter().map(ews_stated_address),
+            &mut incomplete,
+        ),
+        reply_to: listed(
+            item.reply_to.iter().map(ews_stated_address),
+            &mut incomplete,
+        ),
         subject: item.subject.clone(),
         date: item.received_at.as_deref().and_then(parse_graph_datetime),
         memberships: vec![MembershipScope::Folder(

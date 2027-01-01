@@ -57,7 +57,6 @@ pub(crate) struct EwsItem {
     pub(crate) sender_name: Option<String>,
     /// ISO-8601 `DateTimeReceived` as the server reported it.
     pub(crate) received_at: Option<String>,
-    pub(crate) body_preview: Option<String>,
     pub(crate) body_html: Option<String>,
     /// `IsRead`, kept as evidence rather than a bare `bool`: an absent or
     /// unreadable read bit is not "unread". Each consumer decides what an
@@ -74,6 +73,9 @@ pub(crate) struct EwsItem {
     pub(crate) item_class: String,
     pub(crate) to_recipients: Vec<EwsRecipient>,
     pub(crate) cc_recipients: Vec<EwsRecipient>,
+    pub(crate) bcc_recipients: Vec<EwsRecipient>,
+    /// Where the sender wants replies to go. A post has none.
+    pub(crate) reply_to: Vec<EwsRecipient>,
     /// Attachment METADATA only (`GetItem` returns descriptors, never
     /// bytes). The bytes come from a separate `GetAttachment` call.
     pub(crate) attachments: Vec<EwsAttachment>,
@@ -294,7 +296,52 @@ impl FlagEvidence {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A property of an item that holds mailboxes.
+#[derive(Clone, Copy)]
+enum AddressField {
+    From,
+    To,
+    Cc,
+    Bcc,
+    ReplyTo,
+}
+
+impl AddressField {
+    fn from_tag(local: &str) -> Option<Self> {
+        Some(match local {
+            "From" => Self::From,
+            "ToRecipients" => Self::To,
+            "CcRecipients" => Self::Cc,
+            "BccRecipients" => Self::Bcc,
+            "ReplyTo" => Self::ReplyTo,
+            _ => return None,
+        })
+    }
+}
+
+/// The mailboxes of one item, by the property that holds them.
+#[derive(Default)]
+struct Addresses {
+    sender: Option<EwsRecipient>,
+    to: Vec<EwsRecipient>,
+    cc: Vec<EwsRecipient>,
+    bcc: Vec<EwsRecipient>,
+    reply_to: Vec<EwsRecipient>,
+}
+
+impl Addresses {
+    fn record(&mut self, field: AddressField, mailbox: EwsRecipient) {
+        match field {
+            AddressField::From => self.sender = Some(mailbox),
+            AddressField::To => self.to.push(mailbox),
+            AddressField::Cc => self.cc.push(mailbox),
+            AddressField::Bcc => self.bcc.push(mailbox),
+            AddressField::ReplyTo => self.reply_to.push(mailbox),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct EwsRecipient {
     /// `None` for somebody Exchange names without an address, such as an
     /// unresolved recipient. The typed projection reports the loss.
@@ -728,7 +775,6 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
     let mut sender_email: Option<String> = None;
     let mut sender_name: Option<String> = None;
     let mut received_at: Option<String> = None;
-    let mut body_preview: Option<String> = None;
     let mut flags = FlagEvidence::default();
     let mut threading = ThreadingEvidence::default();
     let mut item_class = String::new();
@@ -790,7 +836,6 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     sender_email = None;
                     sender_name = None;
                     received_at = None;
-                    body_preview = None;
                     flags = FlagEvidence::default();
                     threading = ThreadingEvidence::default();
                     item_class.clear();
@@ -886,7 +931,6 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                     match current_tag.as_str() {
                         "Subject" => subject = Some(trimmed.to_string()),
                         "DateTimeReceived" => received_at = Some(trimmed.to_string()),
-                        "Preview" => body_preview = Some(trimmed.to_string()),
                         "ItemClass" => item_class = trimmed.to_string(),
                         _ => {}
                     }
@@ -951,7 +995,6 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                             sender_email: sender_email.clone(),
                             sender_name: sender_name.clone(),
                             received_at: received_at.clone(),
-                            body_preview: body_preview.clone(),
                             body_html: None,
                             is_read: flags.is_read.clone(),
                             flag_status: flags.flag_status.clone(),
@@ -960,6 +1003,8 @@ pub(crate) fn parse_find_items_response(xml: &str) -> Result<FindItemsResult, Ew
                             item_class: default_item_class(&item_class),
                             to_recipients: Vec::new(),
                             cc_recipients: Vec::new(),
+                            bcc_recipients: Vec::new(),
+                            reply_to: Vec::new(),
                             // FindItem is IdOnly + a few scalars; the
                             // attachment descriptors come from GetItem.
                             attachments: Vec::new(),
@@ -1005,10 +1050,10 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut reader = Reader::from_str(xml);
 
     let mut in_item = false;
-    let mut in_from = false;
-    let mut in_to = false;
-    let mut in_cc = false;
-    let mut in_mailbox = false;
+    // The open property that holds mailboxes, a direct child of the item, and
+    // the open mailbox in it.
+    let mut address_field: Option<AddressField> = None;
+    let mut mailbox: Option<EwsRecipient> = None;
     let mut current_tag = String::new();
     let mut buf = String::new();
 
@@ -1023,8 +1068,6 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut change_key: Option<String> = None;
     let mut parent_folder_id = None;
     let mut subject: Option<String> = None;
-    let mut sender_email: Option<String> = None;
-    let mut sender_name: Option<String> = None;
     let mut received_at: Option<String> = None;
     let mut body_html: Option<String> = None;
     let mut flags = FlagEvidence::default();
@@ -1040,12 +1083,8 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
     let mut items_depth: Option<i32> = None;
     let mut item_closed = false;
     let mut item_class = String::new();
-    let mut to_recipients: Vec<EwsRecipient> = Vec::new();
-    let mut cc_recipients: Vec<EwsRecipient> = Vec::new();
+    let mut addresses = Addresses::default();
     let mut attachments: Vec<EwsAttachment> = Vec::new();
-
-    let mut recip_email = String::new();
-    let mut recip_name: Option<String> = None;
 
     // `<t:Attachments>` is a sub-tree with its own `Name` / `ContentType` /
     // (for an ItemAttachment) nested `Subject`, `Body`, and `ItemId`
@@ -1100,18 +1139,11 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         is_item: local == "ItemAttachment",
                     });
                 }
-                if in_item && !in_attachments {
-                    match local {
-                        "From" => in_from = true,
-                        "ToRecipients" => in_to = true,
-                        "CcRecipients" => in_cc = true,
-                        _ => {}
-                    }
+                if in_item && !in_attachments && depth == item_depth + 1 {
+                    address_field = AddressField::from_tag(local);
                 }
-                if (in_from || in_to || in_cc) && local == "Mailbox" {
-                    in_mailbox = true;
-                    recip_email.clear();
-                    recip_name = None;
+                if address_field.is_some() && local == "Mailbox" && depth == item_depth + 2 {
+                    mailbox = Some(EwsRecipient::default());
                 }
 
                 current_tag = local.to_string();
@@ -1169,16 +1201,11 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                         "GetItem item carried more than one ParentFolderId",
                     ));
                 }
-                if local == "Mailbox" && !in_mailbox && (in_to || in_cc) {
-                    let nobody = EwsRecipient {
-                        email: None,
-                        name: None,
-                    };
-                    if in_to {
-                        to_recipients.push(nobody);
-                    } else {
-                        cc_recipients.push(nobody);
-                    }
+                if let Some(field) = address_field
+                    && local == "Mailbox"
+                    && depth == item_depth + 1
+                {
+                    addresses.record(field, EwsRecipient::default());
                 }
                 if in_item && !in_attachments {
                     flags.empty(local, depth, item_depth);
@@ -1219,27 +1246,21 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                     {
                         attachments.push(done);
                     }
-                } else if in_mailbox {
-                    match current_tag.as_str() {
-                        "EmailAddress" => recip_email = trimmed.to_string(),
-                        "Name" => recip_name = Some(trimmed.to_string()),
-                        _ => {}
-                    }
-                    if local == "Mailbox" {
-                        in_mailbox = false;
-                        let recipient = EwsRecipient {
-                            email: Some(std::mem::take(&mut recip_email))
-                                .filter(|email| !email.is_empty()),
-                            name: recip_name.take(),
-                        };
-                        if in_from {
-                            sender_email = recipient.email;
-                            sender_name = recipient.name;
-                        } else if in_to {
-                            to_recipients.push(recipient);
-                        } else if in_cc {
-                            cc_recipients.push(recipient);
+                } else if let Some(open) = mailbox.as_mut() {
+                    if depth == item_depth + 3 {
+                        match local {
+                            "EmailAddress" => {
+                                open.email = Some(trimmed.to_string()).filter(|e| !e.is_empty());
+                            }
+                            "Name" => open.name = Some(trimmed.to_string()),
+                            _ => {}
                         }
+                    }
+                    if depth == item_depth + 2
+                        && let Some(field) = address_field
+                        && let Some(done) = mailbox.take()
+                    {
+                        addresses.record(field, done);
                     }
                 } else if in_item && !in_attachments {
                     match current_tag.as_str() {
@@ -1257,12 +1278,11 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
                     );
                 }
 
-                match local {
-                    "From" => in_from = false,
-                    "ToRecipients" => in_to = false,
-                    "CcRecipients" => in_cc = false,
-                    "Attachments" => in_attachments = false,
-                    _ => {}
+                if depth == item_depth + 1 {
+                    address_field = None;
+                }
+                if local == "Attachments" {
+                    in_attachments = false;
                 }
 
                 // Close the item at its own depth, symmetric with the
@@ -1297,24 +1317,26 @@ pub(crate) fn parse_get_item_response(xml: &str) -> Result<EwsItem, EwsError> {
         return Err(malformed("GetItem response ended inside its item"));
     }
 
+    let sender = addresses.sender.unwrap_or_default();
     Ok(EwsItem {
         wire_kind,
         item_id,
         change_key,
         parent_folder_id: parent_folder_id.filter(|id| !id.is_empty()),
         subject,
-        sender_email,
-        sender_name,
+        sender_email: sender.email,
+        sender_name: sender.name,
         received_at,
-        body_preview: None,
         body_html,
         is_read: flags.is_read,
         flag_status: flags.flag_status,
         categories: flags.categories,
         threading: threading.into_threading(),
         item_class: default_item_class(&item_class),
-        to_recipients,
-        cc_recipients,
+        to_recipients: addresses.to,
+        cc_recipients: addresses.cc,
+        bcc_recipients: addresses.bcc,
+        reply_to: addresses.reply_to,
         attachments,
     })
 }
@@ -1489,6 +1511,23 @@ fn default_item_class(item_class: &str) -> String {
 }
 
 impl EwsItem {
+    /// The request shape that asks for every property this mail item can have.
+    /// It goes by the element Exchange answered with, which decides the
+    /// properties, and not by the class.
+    pub(crate) fn mail_shape(&self) -> super::EwsItemShape {
+        if self.wire_kind == "PostItem" {
+            super::EwsItemShape::Post
+        } else {
+            super::EwsItemShape::Message
+        }
+    }
+
+    /// Whether the answer to a request in `shape` holds all that this item
+    /// has. An empty list of recipients that nobody asked for says nothing.
+    pub(crate) fn is_whole_in(&self, shape: super::EwsItemShape) -> bool {
+        shape == super::EwsItemShape::Message || shape == self.mail_shape()
+    }
+
     pub(crate) fn is_mail(&self) -> bool {
         super::EwsItemKind::from_item_class(&self.item_class) == super::EwsItemKind::Mail
             && matches!(

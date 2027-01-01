@@ -136,6 +136,10 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - Graph sets `Message::incomplete` when a sender, recipient or Reply-To entry has
   no address, such as an unresolved recipient of a draft. The entry was left out
   without a word.
+- A public-folder message on Graph has its Reply-To and Bcc, and an excerpt on a
+  `Preview` read. All three were always empty, so a reply went to the sender even
+  if another address was asked for. To, Cc and the read state are no longer at
+  risk of missing when the message is opened before the folder has synced.
 - IMAP sets `Message::incomplete` when an address in From, To, Cc, Bcc or Reply-To
   can't be read, as Gmail does. The address was left out without a word, or showed
   as one that the server made up, such as `bob@MISSING_DOMAIN`.

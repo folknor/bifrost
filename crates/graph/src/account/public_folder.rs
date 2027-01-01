@@ -4468,7 +4468,6 @@ mod tests {
             sender_email: None,
             sender_name: None,
             received_at: received.map(str::to_string),
-            body_preview: None,
             body_html: None,
             is_read: crate::ews::Observed::Value(is_read),
             flag_status: crate::ews::Observed::Absent,
@@ -4477,6 +4476,8 @@ mod tests {
             item_class: "IPM.Note".to_string(),
             to_recipients: Vec::new(),
             cc_recipients: Vec::new(),
+            bcc_recipients: Vec::new(),
+            reply_to: Vec::new(),
             attachments: Vec::new(),
         }
     }

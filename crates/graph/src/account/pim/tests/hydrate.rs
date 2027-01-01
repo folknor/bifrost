@@ -87,7 +87,6 @@ fn ews_item() -> crate::ews::EwsItem {
         sender_email: Some("poster@contoso.com".to_string()),
         sender_name: Some("Poster".to_string()),
         received_at: Some("2026-01-02T03:04:05Z".to_string()),
-        body_preview: Some("preview text".to_string()),
         body_html: Some("<p>preview text</p>".to_string()),
         is_read: crate::ews::Observed::Value(true),
         flag_status: crate::ews::Observed::Absent,
@@ -99,6 +98,8 @@ fn ews_item() -> crate::ews::EwsItem {
             name: Some("Reader".to_string()),
         }],
         cc_recipients: Vec::new(),
+        bcc_recipients: Vec::new(),
+        reply_to: Vec::new(),
         attachments: Vec::new(),
     }
 }
@@ -306,6 +307,150 @@ async fn get_item_answering_a_different_item_is_refused() {
     );
 }
 
+/// A `GetItem` answer that holds `item`, the whole element.
+fn get_item_answer(item: &str) -> String {
+    format!(
+        r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>
+<m:GetItemResponse xmlns:m="http://schemas.microsoft.com/exchange/services/2006/messages"
+  xmlns:t="http://schemas.microsoft.com/exchange/services/2006/types"><m:ResponseMessages>
+<m:GetItemResponseMessage ResponseClass="Success"><m:ResponseCode>NoError</m:ResponseCode>
+<m:Items>{item}</m:Items></m:GetItemResponseMessage></m:ResponseMessages>
+</m:GetItemResponse></s:Body></s:Envelope>"#
+    )
+}
+
+/// A read of the public item `a`, whose class the last walk saw as `seen`.
+/// Returns what two reads in a row gave, and the requests they sent.
+async fn read_public_item(
+    seen: Option<&str>,
+    answers: &[String],
+) -> (
+    [Result<bifrost_types::Message, bifrost_types::AccountError>; 2],
+    Vec<String>,
+) {
+    let (account, script) = scripted_account_of(
+        answers.iter().map(|answer| Bytes::from(answer.clone())),
+        "text/xml",
+    );
+    let folder = FolderId("AAMkPF=".to_string());
+    account
+        .seed_public_folder_for_tests(
+            folder.clone(),
+            crate::account::cursor::PublicFolderRouting {
+                anchor_mailbox: "content@contoso.com".to_string(),
+                public_folder_mailbox: None,
+            },
+        )
+        .await;
+    if let Some(class) = seen {
+        let mut item = ews_item();
+        item.item_id = "a".to_string();
+        item.item_class = class.to_string();
+        account
+            .public_folders
+            .record_public_item_classes(&folder, &[item])
+            .await;
+    }
+    let id = encode_public_item_id(&folder, "a");
+    let projection = HydrationProjection::Preview(12);
+    let first = message_hydrate(account.clone(), id.clone(), projection).await;
+    let second = message_hydrate(account, id, projection).await;
+    let requests = script
+        .requests()
+        .into_iter()
+        .map(|request| String::from_utf8(request.body.expect("SOAP").to_vec()).expect("utf8"))
+        .collect();
+    ([first, second], requests)
+}
+
+const PUBLIC_MAIL: &str = r#"<t:Message><t:ItemId Id="a"/><t:ItemClass>IPM.Note</t:ItemClass>
+<t:Body BodyType="HTML">&lt;style&gt;p {}&lt;/style&gt;&lt;p&gt;Lunch &amp;amp; caf&#233; today&lt;/p&gt;</t:Body>
+<t:From><t:Mailbox><t:EmailAddress>robot@contoso.com</t:EmailAddress></t:Mailbox></t:From>
+<t:BccRecipients><t:Mailbox><t:EmailAddress>list@contoso.com</t:EmailAddress></t:Mailbox></t:BccRecipients>
+<t:ReplyTo><t:Mailbox><t:Name>Payroll</t:Name><t:EmailAddress>payroll@contoso.com</t:EmailAddress></t:Mailbox></t:ReplyTo>
+</t:Message>"#;
+/// The same mail as an answer that was not asked for recipients.
+const BARE_MAIL: &str =
+    r#"<t:Message><t:ItemId Id="a"/><t:ItemClass>IPM.Note</t:ItemClass></t:Message>"#;
+const BARE_POST: &str =
+    r#"<t:PostItem><t:ItemId Id="a"/><t:ItemClass>IPM.Post</t:ItemClass></t:PostItem>"#;
+
+/// What was asked for decides what an empty list means, so mail has to be
+/// read as mail whatever the cache holds, and is known afterwards.
+#[tokio::test]
+async fn a_public_mail_shows_its_start_and_where_replies_go() {
+    let mail = get_item_answer(PUBLIC_MAIL);
+    let bare = get_item_answer(BARE_MAIL);
+    let refused = get_item_answer("")
+        .replace("Success", "Error")
+        .replace("NoError", "ErrorInvalidPropertyRequest");
+    for (seen, before) in [
+        (Some("IPM.Note"), vec![]),
+        (None, vec![bare.clone()]),
+        (Some("IPM.Contact"), vec![bare.clone()]),
+        (Some("IPM.Post"), vec![bare.clone(), bare.clone()]),
+        (Some("IPM.Post"), vec![refused, bare]),
+    ] {
+        let extra = before.len();
+        let answers = [before, vec![mail.clone(), mail.clone()]].concat();
+        let (read, requests) = read_public_item(seen, &answers).await;
+        assert_eq!(requests.len(), extra + 2, "{seen:?}");
+        for request in &requests[extra..] {
+            assert!(
+                request.contains(r#"FieldURI="message:ReplyTo""#),
+                "{seen:?}"
+            );
+            assert!(request.contains(r#"FieldURI="message:BccRecipients""#));
+        }
+        for message in read {
+            let message = message.expect("mail hydrates");
+            assert_eq!(
+                message.body_text.as_deref(),
+                Some("Lunch & caf"),
+                "{seen:?}"
+            );
+            assert_eq!(message.body_html, None);
+            assert_eq!(message.reply_to[0].address, "payroll@contoso.com");
+            assert_eq!(message.bcc[0].address, "list@contoso.com");
+            assert!(!message.incomplete);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_public_post_is_never_asked_for_recipients() {
+    let post = get_item_answer(BARE_POST);
+    let (read, requests) = read_public_item(None, &vec![post; 3]).await;
+    assert!(read.iter().all(Result::is_ok));
+    assert_eq!(requests.len(), 3, "the second read knows the type");
+    for request in requests {
+        assert!(!request.contains("Recipients"), "{request}");
+        assert!(!request.contains("message:ReplyTo"), "{request}");
+    }
+}
+
+/// Exchange decides the type of an element, so a class that says otherwise
+/// must not cost an extra read each time.
+#[tokio::test]
+async fn a_post_class_in_a_message_element_is_read_as_a_message() {
+    let odd = get_item_answer(&BARE_MAIL.replace("IPM.Note", "IPM.Post"));
+    let (read, requests) = read_public_item(None, &vec![odd; 3]).await;
+    assert!(read.iter().all(Result::is_ok));
+    assert_eq!(requests.len(), 3);
+}
+
+#[tokio::test]
+async fn a_public_item_that_changes_its_type_during_the_read_is_a_conflict() {
+    let answers = [BARE_POST, BARE_MAIL, BARE_POST, BARE_MAIL].map(get_item_answer);
+    let (read, _) = read_public_item(None, &answers).await;
+    for message in read {
+        assert_eq!(
+            message.expect_err("recipients were not asked for").kind(),
+            &bifrost_types::AccountErrorKind::ConcurrencyConflict
+        );
+    }
+}
+
 #[test]
 fn primary_and_foreign_ids_stay_on_the_rest_read_arm() {
     assert_eq!(ews_read_folder(&ObjectId("notice-1".to_string())), None);
@@ -486,13 +631,6 @@ fn a_body_preview_never_passes_for_the_text_of_an_html_body() {
         "the limit counts bytes"
     );
     assert_eq!(preview.body_html, None);
-
-    let mut item = ews_item();
-    item.body_preview = Some("St\u{e6}rt".to_string());
-    let folder = FolderId("public".into());
-    let id = ObjectId("a".into());
-    let preview = message_from_ews_item(id, &item, &folder, HydrationProjection::Preview(3));
-    assert_eq!(preview.body_text.as_deref(), Some("St"));
 }
 
 /// The user has to learn that somebody is missing before replying to all.
@@ -546,11 +684,12 @@ fn a_public_item_says_when_a_recipient_has_no_address() {
             HydrationProjection::Headers,
         )
     };
-    for field in ["ToRecipients", "CcRecipients"] {
+    for field in ["ToRecipients", "CcRecipients", "BccRecipients", "ReplyTo"] {
         for lost in [named.as_str(), "<t:Mailbox/>"] {
             let message = read(&format!("<t:{field}>{lost}{kept}</t:{field}>"));
             assert!(message.incomplete, "{field}: {lost}");
-            assert_eq!([message.to, message.cc].concat().len(), 1);
+            let read = [message.to, message.cc, message.bcc, message.reply_to].concat();
+            assert_eq!(read.len(), 1, "{field}: {lost}");
         }
     }
     for (from, senders, incomplete) in [
@@ -595,6 +734,17 @@ fn scripted_graph_account(
     GraphAccount,
     std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
 ) {
+    let bodies = bodies.into_iter().map(|body| Bytes::from(body.to_string()));
+    scripted_account_of(bodies, "application/json")
+}
+
+fn scripted_account_of(
+    bodies: impl Iterator<Item = Bytes>,
+    content_type: &'static str,
+) -> (
+    GraphAccount,
+    std::sync::Arc<bifrost_net::test_support::ScriptedDispatch>,
+) {
     use bifrost_net::test_support::{Canned, ScriptedDispatch, scripted_account};
     use bifrost_net::{NetConfig, RetryPolicy, StaticTokenSource, TokenSource};
     use std::sync::Arc;
@@ -602,12 +752,12 @@ fn scripted_graph_account(
     let mut headers = http::header::HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
-        http::header::HeaderValue::from_static("application/json"),
+        http::header::HeaderValue::from_static(content_type),
     );
-    let script = ScriptedDispatch::new(bodies.into_iter().map(|body| Canned::Response {
+    let script = ScriptedDispatch::new(bodies.map(|body| Canned::Response {
         status: http::StatusCode::OK,
         headers: headers.clone(),
-        body: Bytes::from(body.to_string()),
+        body,
     }));
     let token_source: Arc<dyn TokenSource> = Arc::new(StaticTokenSource::new("token", None));
     let net = scripted_account(

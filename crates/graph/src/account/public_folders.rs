@@ -166,6 +166,20 @@ impl PublicFolders {
         }
     }
 
+    /// Record the shape that a typed read of mail worked with, on the same
+    /// terms as a walk. An item that no walk has listed since the account
+    /// opened is then known from its second read on.
+    pub(crate) async fn record_public_item_shape(
+        &self,
+        id: &ObjectId,
+        shape: crate::ews::EwsItemShape,
+    ) {
+        let mut map = self.public_item_classes.write().await;
+        if map.contains_key(id) || map.len() < PUBLIC_ITEM_CLASS_CACHE_CAP {
+            map.insert(id.clone(), shape);
+        }
+    }
+
     /// Drop the cached item classes for ids the public-folder poll just
     /// emitted as `Destroyed`.
     ///

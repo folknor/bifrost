@@ -123,8 +123,9 @@ impl EwsClient {
         Ok(item)
     }
 
-    /// Point-read one item's identity, class and parent folder for the
-    /// public-folder deletion probe. A paged `FindItem` scan can omit a live
+    /// Point-read one item's identity, class and parent folder, for a typed
+    /// read that does not know the item's shape and for the public-folder
+    /// deletion probe. A paged `FindItem` scan can omit a live
     /// row when the folder shifts between pages, so an id the scan did not
     /// list is judged here before anything is destroyed. Same correlation and
     /// identity checks as `get_item`: an uncorrelated refusal or a different
@@ -429,7 +430,6 @@ fn find_items_envelope(
       <t:FieldURI FieldURI="item:Subject"/>
       <t:FieldURI FieldURI="item:DateTimeReceived"/>
       <t:FieldURI FieldURI="item:DateTimeCreated"/>
-      <t:FieldURI FieldURI="item:Preview"/>
       <t:FieldURI FieldURI="item:Flag"/>
       <t:FieldURI FieldURI="item:Categories"/>
       <t:FieldURI FieldURI="item:ItemClass"/>{article_property}{threading}
@@ -450,8 +450,9 @@ fn find_items_envelope(
     )
 }
 
-// Recipients are Message-only. The IsRead field URI is shared by Message
-// and PostItem, and FlagsOnly asks for it independently of the class cache.
+// Recipients and ReplyTo are Message-only: the schema of a PostItem has
+// neither. The IsRead field URI is shared by Message and PostItem, and
+// FlagsOnly asks for it independently of the class cache.
 fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
     let escaped_id = xml_escape(item_id);
     if shape == super::EwsItemShape::FlagsOnly {
@@ -463,7 +464,9 @@ fn get_item_body(item_id: &str, shape: super::EwsItemShape) -> String {
         super::EwsItemShape::Message => {
             "\n      <t:FieldURI FieldURI=\"message:IsRead\"/>\
              \n      <t:FieldURI FieldURI=\"message:ToRecipients\"/>\
-             \n      <t:FieldURI FieldURI=\"message:CcRecipients\"/>"
+             \n      <t:FieldURI FieldURI=\"message:CcRecipients\"/>\
+             \n      <t:FieldURI FieldURI=\"message:BccRecipients\"/>\
+             \n      <t:FieldURI FieldURI=\"message:ReplyTo\"/>"
         }
         super::EwsItemShape::Post => "\n      <t:FieldURI FieldURI=\"message:IsRead\"/>",
         super::EwsItemShape::NonMessage | super::EwsItemShape::FlagsOnly => "",
@@ -751,6 +754,8 @@ mod tests {
       <t:FieldURI FieldURI="message:IsRead"/>
       <t:FieldURI FieldURI="message:ToRecipients"/>
       <t:FieldURI FieldURI="message:CcRecipients"/>
+      <t:FieldURI FieldURI="message:BccRecipients"/>
+      <t:FieldURI FieldURI="message:ReplyTo"/>
       <t:ExtendedFieldURI PropertyTag="0x1035" PropertyType="String"/>
       <t:ExtendedFieldURI PropertyTag="0x1042" PropertyType="String"/>
       <t:ExtendedFieldURI PropertyTag="0x1039" PropertyType="String"/>
