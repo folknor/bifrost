@@ -1,12 +1,11 @@
 //! Gmail compose operations.
 
-use super::super::blobs::{content_disposition_inline, content_id_value};
 use super::super::error;
 use super::{account_error_for, unsupported};
 use crate::client::GmailClient;
 use crate::encoding::decode_base64url_nopad;
 use crate::headers::references_from_header;
-use crate::types::{GmailHeader, GmailMessage, GmailPayload};
+use crate::types::{GmailHeader, GmailMessage};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bifrost_mime::BodySection;
 use bifrost_types::{
@@ -330,26 +329,8 @@ async fn document_from_message(
     let cc = checked_draft_address_list(headers, "Cc")?;
     let bcc = checked_draft_address_list(headers, "Bcc")?;
     let reply_to = checked_draft_address_list(headers, "Reply-To")?;
-    let (body, incomplete) = selected_sections(message.payload.as_ref());
-    // A draft PUT replaces the whole message. A partial read must never
-    // turn an unrelated edit into deletion of the unavailable content.
-    if incomplete {
-        return Err(account_error_for(
-            crate::Error::provider_response(
-                crate::error::ProviderFault::ParseFailed,
-                "Gmail draft content is incomplete",
-            ),
-            error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate),
-        ));
-    }
-    let mut attachments_inline = attachment_inlines(client, message).await?;
-    attachments_inline.extend(body.attachments.into_iter().map(|file| AttachmentInline {
-        filename: file.filename.unwrap_or_default(),
-        mime: file.content_type,
-        data: file.data.expect("requested attachment bytes"),
-        inline: file.inline,
-        content_id: file.content_id,
-    }));
+    let context = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
+    let (body, attachments_inline) = selected_sections(client, message, &context).await?;
     Ok(MailDocument {
         identity: None,
         from,
@@ -358,7 +339,7 @@ async fn document_from_message(
         bcc,
         reply_to,
         subject: header_from(headers, "Subject"),
-        body: body.sections,
+        body,
         attachments_inline,
         attachments_uploaded: Vec::new(),
         in_reply_to: header_from(headers, "In-Reply-To"),
@@ -423,61 +404,6 @@ fn validate_header_recipients(
         &read("Bcc")?,
         bifrost_types::Protocol::Gmail,
     )
-}
-
-async fn attachment_inlines(
-    client: &GmailClient,
-    message: &GmailMessage,
-) -> Result<Vec<AttachmentInline>, AccountError> {
-    let mut refs = Vec::new();
-    if let Some(payload) = &message.payload {
-        collect_attachment_refs(payload, &mut refs);
-    }
-    let mut attachments = Vec::with_capacity(refs.len());
-    // attachment_inlines is used during draft hydration (draft_update);
-    // the error context is DraftUpdate.
-    let ctx = error::GmailErrorContext::draft(bifrost_types::AccountOperation::DraftUpdate);
-    for item in refs {
-        let attachment = client
-            .get_attachment(&message.id, &item.attachment_id)
-            .await
-            .map_err(|e| account_error_for(e, ctx.clone()))?;
-        let data = decode_base64url_nopad(&attachment.data)
-            .map_err(|e| account_error_for(e, ctx.clone()))?;
-        attachments.push(AttachmentInline {
-            filename: item.filename,
-            mime: item.mime,
-            data: Bytes::from(data),
-            inline: item.inline,
-            content_id: item.content_id,
-        });
-    }
-    Ok(attachments)
-}
-
-struct AttachmentRef {
-    attachment_id: String,
-    filename: String,
-    mime: String,
-    inline: bool,
-    content_id: Option<String>,
-}
-
-fn collect_attachment_refs(part: &GmailPayload, refs: &mut Vec<AttachmentRef>) {
-    if let Some(body) = &part.body
-        && let Some(attachment_id) = &body.attachment_id
-    {
-        refs.push(AttachmentRef {
-            attachment_id: attachment_id.clone(),
-            filename: part.filename.clone(),
-            mime: part.mime_type.clone(),
-            inline: content_disposition_inline(&part.headers),
-            content_id: content_id_value(&part.headers),
-        });
-    }
-    for child in &part.parts {
-        collect_attachment_refs(child, refs);
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -973,17 +899,111 @@ mod tests {
         assert_eq!(body, serde_json::json!({"id": "draft"}));
     }
 
-    #[test]
-    fn draft_attachment_disposition_uses_only_the_type() {
-        let part: crate::types::GmailPayload = serde_json::from_value(serde_json::json!({
-            "mimeType": "image/png", "filename": "inline.png",
-            "headers": [{"name": "Content-Disposition", "value": "attachment; filename=inline.png"}],
-            "body": {"attachmentId": "attachment", "size": 1}
-        })).unwrap();
-        let mut refs = Vec::new();
-        super::collect_attachment_refs(&part, &mut refs);
-        assert_eq!(refs.len(), 1);
-        assert!(!refs[0].inline);
+    /// A save writes back what the user sees, wherever Gmail keeps the bytes.
+    /// What goes is a version that another one replaced, with its picture.
+    #[tokio::test]
+    async fn external_text_and_files_survive_a_draft_save() {
+        let external = |id: &str| serde_json::json!({"attachmentId": id, "size": 4});
+        let image = |id: &str| {
+            serde_json::json!({
+                "mimeType": "image/png", "body": external(id),
+                "headers": [
+                    {"name": "Content-ID", "value": format!("<{id}>")},
+                    {"name": "Content-Disposition", "value": "INLINE; filename=attachment"}
+                ]
+            })
+        };
+        let related = |html: &str, picture: &str| {
+            serde_json::json!({"mimeType": "multipart/related", "parts": [
+                {"mimeType": "text/html", "body": external(html)}, image(picture)
+            ]})
+        };
+        let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t","payload":{
+        "mimeType":"multipart/mixed","parts":[
+            {"mimeType":"multipart/alternative","parts":[
+                related("old", "one"), related("new", "two")
+            ]},
+            {"mimeType":"application/pdf","filename":"inline.pdf","body":external("pdf"),
+             "headers":[{"name":"Content-Disposition","value":"attachment; filename=inline.pdf"}]}
+        ]}}})
+        .to_string()
+        .leak();
+        let data = |text: &str| {
+            let body = serde_json::json!({"data": URL_SAFE_NO_PAD.encode(text)}).to_string();
+            ok_json(body.leak().as_bytes())
+        };
+        let answers = vec![
+            ok_json(draft.as_bytes()),
+            data("new"),
+            data("two"),
+            data("pdf"),
+            ok_json(draft.as_bytes()),
+        ];
+        let (client, script) = scripted_client(answers);
+        let _updated = draft_update(
+            client,
+            "sender@test".into(),
+            DraftHandle("d".into()),
+            DraftPatch::default(),
+        )
+        .await
+        .unwrap();
+        let requests = script.requests();
+        assert_eq!(requests.len(), 5);
+        let body: serde_json::Value =
+            serde_json::from_slice(requests[4].body.as_deref().unwrap()).unwrap();
+        let raw = URL_SAFE_NO_PAD
+            .decode(body["message"]["raw"].as_str().unwrap())
+            .unwrap();
+        let saved = bifrost_mime::select_sections(&bifrost_mime::parse_message(&raw));
+        assert_eq!(
+            saved.sections,
+            [BodySection {
+                text: None,
+                html: Some(vec![bifrost_types::BodyPart::Html("new\r\n".into())])
+            }]
+        );
+        let files: Vec<_> = saved
+            .attachments
+            .iter()
+            .map(|file| (&file.content, file.inline))
+            .collect();
+        let bytes = |text: &'static str| {
+            bifrost_mime::AttachmentContent::Bytes(Bytes::from_static(text.as_bytes()))
+        };
+        assert_eq!(files, [(&bytes("two"), true), (&bytes("pdf"), false)]);
+    }
+
+    /// Whatever cannot be fetched would be gone from the draft after the save.
+    #[tokio::test]
+    async fn a_part_that_cannot_be_fetched_prevents_draft_replacement() {
+        for mime in ["text/html", "application/pdf"] {
+            for lost in [
+                ok_json(br#"{"data":""}"#),
+                ok_json(br#"{"data":"!!!"}"#),
+                bifrost_net::test_support::Canned::Response {
+                    status: http::StatusCode::NOT_FOUND,
+                    headers: http::header::HeaderMap::new(),
+                    body: Bytes::new(),
+                },
+            ] {
+                let draft = serde_json::json!({"id":"d","message":{"id":"m","threadId":"t",
+                    "payload":{"mimeType":mime,"body":{"attachmentId":"a","size":4}}}})
+                .to_string()
+                .leak();
+                let answers = vec![ok_json(draft.as_bytes()), lost, ok_json(draft.as_bytes())];
+                let (client, script) = scripted_client(answers);
+                let result = draft_update(
+                    client,
+                    "sender@test".into(),
+                    DraftHandle("d".into()),
+                    DraftPatch::default(),
+                )
+                .await;
+                assert!(result.is_err(), "{mime}");
+                assert_eq!(script.requests().len(), 2);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1039,8 +1059,8 @@ mod tests {
         assert_eq!(saved.attachments.len(), 1);
         assert_eq!(saved.attachments[0].filename.as_deref(), Some("a.pdf"));
         assert_eq!(
-            saved.attachments[0].data.as_deref(),
-            Some(b"pdf".as_slice())
+            saved.attachments[0].content,
+            bifrost_mime::AttachmentContent::Bytes(Bytes::from_static(b"pdf"))
         );
     }
 

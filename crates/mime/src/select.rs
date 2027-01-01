@@ -45,11 +45,24 @@ pub struct DecodedAttachment {
     pub content_id: Option<String>,
     /// The sender says so, or leaves it open and the HTML shows the part.
     pub inline: bool,
-    pub size: u64,
-    pub data: Option<Bytes>,
+    /// `None` if the provider of a [`PartBody::External`] does not say.
+    pub size: Option<u64>,
+    pub content: AttachmentContent,
     /// The end of this part may be missing, or its header was too large to read
     /// how it is encoded.
     pub truncated: bool,
+}
+
+/// Where the bytes of a listed part are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttachmentContent {
+    Bytes(Bytes),
+    /// In the message, and left out because
+    /// [`SelectOptions::include_attachment_bytes`] is off.
+    Omitted,
+    /// The id of a [`PartBody::External`].
+    External(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +204,56 @@ fn in_message_order<'a>(
     }
 }
 
+/// The external parts that [`select_body_with`] needs as text, in the order of
+/// the message. Replace the body of each with its bytes. If the bytes of one
+/// cannot be had, put an empty [`PartBody::Multipart`] there: it keeps the place
+/// of the part and supplies nothing. An older version can take over then, with
+/// external parts of its own, so ask again until none are left.
+pub fn missing_body_mut(message: &mut ParsedMessage) -> Vec<&mut MimePart> {
+    let content = root_content(message);
+    let missing = external([content.text(), content.html()].iter().flatten());
+    parts_mut(&mut message.root, &missing)
+}
+
+/// The same for [`select_sections`], which needs every version it keeps.
+pub fn missing_sections_mut(message: &mut ParsedMessage) -> Vec<&mut MimePart> {
+    let content = root_content(message);
+    let versions = content
+        .sections
+        .iter()
+        .flat_map(|section| section.text.iter().chain(&section.html));
+    let missing = external(versions);
+    parts_mut(&mut message.root, &missing)
+}
+
+fn external<'a>(versions: impl Iterator<Item = &'a Version<'a>>) -> HashSet<*const MimePart> {
+    versions
+        .flat_map(|version| version.parts.iter().copied())
+        .filter(|part| is_external(part))
+        .map(std::ptr::from_ref)
+        .collect()
+}
+
+fn is_external(part: &MimePart) -> bool {
+    matches!(part.body, PartBody::External { .. })
+}
+
+fn parts_mut<'a>(
+    root: &'a mut MimePart,
+    wanted: &HashSet<*const MimePart>,
+) -> Vec<&'a mut MimePart> {
+    if wanted.contains(&std::ptr::from_ref(root)) {
+        return vec![root];
+    }
+    match &mut root.body {
+        PartBody::Multipart(children) => children
+            .iter_mut()
+            .flat_map(|child| parts_mut(child, wanted))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub fn select_body(message: &ParsedMessage) -> DecodedBody {
     select_body_with(message, SelectOptions::default())
 }
@@ -206,10 +269,10 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
     // HTML. A part that neither form shows is never decoded.
     let text = content
         .text()
-        .map(|version| decoder.joined(&version.parts, limit));
+        .and_then(|version| decoder.joined(&version.parts, limit));
     let html = content
         .html()
-        .map(|version| decoder.documents(&version.parts, limit));
+        .and_then(|version| decoder.documents(&version.parts, limit));
     let attachments = attachments(
         message,
         &content,
@@ -217,10 +280,12 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
         options.include_attachment_bytes,
     );
     let incomplete = is_cut(&message.root)
-        || decoder
-            .defects
-            .iter()
-            .any(|defect| matches!(defect, Defect::TextTruncated | Defect::UndecodableText));
+        || decoder.defects.iter().any(|defect| {
+            matches!(
+                defect,
+                Defect::TextTruncated | Defect::UndecodableText | Defect::MissingBody
+            )
+        });
     DecodedBody {
         text,
         html,
@@ -241,11 +306,11 @@ pub fn select_sections(message: &ParsedMessage) -> DecodedSections {
             text: section
                 .text
                 .as_ref()
-                .map(|version| decoder.joined(&version.parts, usize::MAX)),
+                .and_then(|version| decoder.joined(&version.parts, usize::MAX)),
             html: section
                 .html
                 .as_ref()
-                .map(|version| decoder.documents(&version.parts, usize::MAX)),
+                .and_then(|version| decoder.documents(&version.parts, usize::MAX)),
         });
     }
     let html: Vec<BodyPart> = sections
@@ -307,7 +372,18 @@ impl Decoder {
         Rc::clone(text)
     }
 
-    fn joined(&mut self, parts: &[&MimePart], limit: usize) -> String {
+    fn report_missing(&mut self) {
+        if !self.defects.contains(&Defect::MissingBody) {
+            self.defects.push(Defect::MissingBody);
+        }
+    }
+
+    /// `None` if a part is not loaded: the rest would pass for the whole.
+    fn joined(&mut self, parts: &[&MimePart], limit: usize) -> Option<String> {
+        if parts.iter().any(|part| is_external(part)) {
+            self.report_missing();
+            return None;
+        }
         let mut whole = String::new();
         for (index, part) in parts.iter().enumerate() {
             let text = self.text(part);
@@ -326,13 +402,18 @@ impl Decoder {
                 break;
             }
         }
-        whole
+        Some(whole)
     }
 
-    fn documents(&mut self, parts: &[&MimePart], limit: usize) -> Vec<BodyPart> {
+    /// Leaves out a part that is not loaded. `None` if nothing is left.
+    fn documents(&mut self, parts: &[&MimePart], limit: usize) -> Option<Vec<BodyPart>> {
         let mut documents = Vec::with_capacity(parts.len());
         let mut left = limit;
         for part in parts {
+            if is_external(part) {
+                self.report_missing();
+                continue;
+            }
             let text = self.text(part);
             let kept = prefix(&text, left);
             let cut = kept.len() < text.len();
@@ -349,7 +430,7 @@ impl Decoder {
                 break;
             }
         }
-        documents
+        (!documents.is_empty()).then_some(documents)
     }
 }
 
@@ -422,7 +503,9 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
     let mut found = Content::default();
     let children = match &part.body {
         PartBody::Multipart(children) => children,
-        PartBody::Leaf(_) if !attached(part) && part.content_type.ty == "text" => {
+        PartBody::Leaf(_) | PartBody::External { .. }
+            if !attached(part) && part.content_type.ty == "text" =>
+        {
             let version = Some(Version {
                 parts: vec![part],
                 owned: Vec::new(),
@@ -440,7 +523,7 @@ fn content(part: &MimePart, root: bool) -> Content<'_> {
             }
             return found;
         }
-        PartBody::Leaf(_) | PartBody::Embedded { .. } => {
+        PartBody::Leaf(_) | PartBody::Embedded { .. } | PartBody::External { .. } => {
             without_body(part, false, &mut found);
             return found;
         }
@@ -602,12 +685,18 @@ fn attachment(
     include_bytes: bool,
     truncated: bool,
 ) -> DecodedAttachment {
-    let (size, data) = match &part.body {
-        PartBody::Leaf(bytes) => (
-            bytes.len(),
-            include_bytes.then(|| Bytes::copy_from_slice(bytes)),
-        ),
-        PartBody::Embedded { raw, .. } => (raw.len(), include_bytes.then(|| raw.clone())),
+    let inside = |size: usize, bytes: &dyn Fn() -> Bytes| {
+        let content = if include_bytes {
+            AttachmentContent::Bytes(bytes())
+        } else {
+            AttachmentContent::Omitted
+        };
+        (Some(size as u64), content)
+    };
+    let (size, content) = match &part.body {
+        PartBody::Leaf(bytes) => inside(bytes.len(), &|| Bytes::copy_from_slice(bytes)),
+        PartBody::Embedded { raw, .. } => inside(raw.len(), &|| raw.clone()),
+        PartBody::External { id, size } => (*size, AttachmentContent::External(id.clone())),
         PartBody::Multipart(_) => unreachable!("only leaves are listed"),
     };
     DecodedAttachment {
@@ -615,8 +704,8 @@ fn attachment(
         content_type: part.content_type.essence(),
         content_id: part.content_id.clone(),
         inline,
-        size: size as u64,
-        data,
+        size,
+        content,
         truncated,
     }
 }

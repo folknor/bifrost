@@ -165,6 +165,28 @@ it. `DecodedAttachment::truncated` is true in these cases only:
 A container that the parser did not expand, or a forwarded message that is
 damaged inside, is no case of its own.
 
+#### Parts a provider keeps elsewhere
+
+A provider that parses the message itself can hand out a part as an id instead
+of its bytes. In a tree built from such parts, `PartBody::External` stands for
+it. The user cannot know where the bytes are, so the selector treats it as the
+leaf it stands for.
+
+Load the text before selecting:
+
+1. Ask `missing_body_mut`, or `missing_sections_mut` for an editor. They return
+   the parts to load, and never a version that nobody is shown.
+2. Put the bytes in each as a `Leaf`. If they cannot be had, put an empty
+   `Multipart` there and remember that the message is incomplete.
+3. Ask again until nothing is missing. An older version can take over from a
+   lost one, and its text can be external too.
+
+A reader is asked for the whole text, also past the display limit.
+
+Text that was not loaded reports `MissingBody`. The plain form is then `None`,
+and the HTML form leaves the part out. A listed file has its id in
+`AttachmentContent::External`.
+
 #### Inline parts
 
 `DecodedAttachment::inline` follows the disposition. A part without one is

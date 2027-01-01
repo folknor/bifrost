@@ -80,6 +80,12 @@ pub(crate) struct GmailBody {
     pub(crate) data: Option<String>,
 }
 
+impl GmailBody {
+    pub(crate) fn known_size(&self) -> Option<u64> {
+        self.size.and_then(|size| u64::try_from(size).ok())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GmailThread {

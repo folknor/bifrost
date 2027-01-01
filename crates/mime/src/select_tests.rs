@@ -87,8 +87,8 @@ fn select_metadata_only_still_reports_size() {
             ..SelectOptions::default()
         },
     );
-    assert_eq!(selected.attachments[0].size, 3);
-    assert!(selected.attachments[0].data.is_none());
+    assert_eq!(selected.attachments[0].size, Some(3));
+    assert_eq!(selected.attachments[0].content, AttachmentContent::Omitted);
 }
 
 #[test]
@@ -104,8 +104,9 @@ fn select_embedded_message_is_an_attachment_not_a_body() {
 fn select_embedded_attachment_bytes_are_the_original_octets() {
     let raw = b"Content-Type: message/rfc822\r\n\r\nSubject: forwarded\r\n\r\nbody";
     let selected = select_body(&crate::parse_message(raw));
-    assert!(
-        matches!(selected.attachments[0].data.as_ref(), Some(bytes) if bytes.as_ref() == b"Subject: forwarded\r\n\r\nbody")
+    assert_eq!(
+        bytes(&selected.attachments),
+        ["Subject: forwarded\r\n\r\nbody"]
     );
 }
 
@@ -121,8 +122,8 @@ fn select_metadata_only_does_not_decode_base64() {
             ..SelectOptions::default()
         },
     );
-    assert_eq!(selected.attachments[0].size, 3);
-    assert!(selected.attachments[0].data.is_none());
+    assert_eq!(selected.attachments[0].size, Some(3));
+    assert_eq!(selected.attachments[0].content, AttachmentContent::Omitted);
 }
 
 #[test]
@@ -150,11 +151,7 @@ fn select_alternative_in_related_resource_cannot_supply_body() {
     let selected = select_body(&message);
     assert_eq!(selected.html, documents(&["root"]));
     assert!(selected.text.is_none());
-    assert_eq!(selected.attachments.len(), 1);
-    assert_eq!(
-        selected.attachments[0].data.as_deref(),
-        Some(&b"resource"[..])
-    );
+    assert_eq!(bytes(&selected.attachments), ["resource"]);
 }
 
 #[test]
@@ -194,7 +191,10 @@ fn shown(message: &str) -> Shown {
 fn bytes(files: &[DecodedAttachment]) -> Vec<String> {
     files
         .iter()
-        .map(|file| String::from_utf8_lossy(file.data.as_deref().unwrap()).into_owned())
+        .map(|file| match &file.content {
+            AttachmentContent::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            other => panic!("{other:?}"),
+        })
         .collect()
 }
 
@@ -743,4 +743,143 @@ fn an_image_is_inline_only_if_the_html_refers_to_it() {
         inline("<img src=\"cid:logo%40corp\">", &files),
         [false, false]
     );
+}
+
+/// Moves the bytes of every leaf out, and names it by them.
+fn externalize(part: &mut MimePart) {
+    match &mut part.body {
+        PartBody::Leaf(bytes) => {
+            part.body = PartBody::External {
+                id: String::from_utf8(bytes.clone()).unwrap(),
+                size: Some(bytes.len() as u64),
+            };
+        }
+        PartBody::Multipart(children) => children.iter_mut().for_each(externalize),
+        _ => {}
+    }
+}
+
+type Missing = fn(&mut ParsedMessage) -> Vec<&mut MimePart>;
+
+/// Loads what is missing, except the parts in `lost`. Returns what it asked for.
+fn load(message: &mut ParsedMessage, missing: Missing, lost: &[&str]) -> Vec<String> {
+    let mut asked = Vec::new();
+    loop {
+        let parts = missing(message);
+        if parts.is_empty() {
+            return asked;
+        }
+        for part in parts {
+            let PartBody::External { id, .. } = &part.body else {
+                panic!("{part:?}");
+            };
+            asked.push(id.clone());
+            part.body = if lost.contains(&id.as_str()) {
+                PartBody::Multipart(Vec::new())
+            } else {
+                PartBody::Leaf(id.clone().into_bytes())
+            };
+        }
+    }
+}
+
+/// The name of each listed file, its bytes or its id, and whether it is inline.
+fn listed(files: &[DecodedAttachment]) -> Vec<(String, bool)> {
+    files
+        .iter()
+        .map(|file| {
+            let name = match &file.content {
+                AttachmentContent::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+                AttachmentContent::External(id) => id.clone(),
+                AttachmentContent::Omitted => panic!("{file:?}"),
+            };
+            (name, file.inline)
+        })
+        .collect()
+}
+
+#[test]
+fn where_the_bytes_are_does_not_change_the_selection() {
+    let image =
+        |name: &str| format!("Content-Type: image/png\r\nContent-ID: <{name}>\r\n\r\n{name}");
+    let (one, two) = (image("one"), image("two"));
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let shows_two = "Content-Type: text/html\r\n\r\n<img src=cid:two>";
+    let invite = "Content-Type: text/calendar; name=a.ics\r\n\r\ninvite";
+    let old = multipart("related", "", &[old, &one]);
+    let new = multipart("related", "", &[shows_two, &two]);
+    let original = multipart("alternative", "", &[PLAIN, &old, &new, invite]);
+    for message in [
+        original.clone(),
+        multipart("mixed", "", &[NOTICE, &original, PDF]),
+        multipart("mixed", "", &[&original, HTML]),
+    ] {
+        let inside = crate::parse_message(message.as_bytes());
+        let mut outside = inside.clone();
+        externalize(&mut outside.root);
+
+        let mut read = outside.clone();
+        let asked = load(&mut read, missing_body_mut, &[]);
+        assert!(!asked.contains(&"old".to_owned()), "{asked:?}");
+        let (expected, found) = (select_body(&inside), select_body(&read));
+        assert_eq!(found.text, expected.text);
+        assert_eq!(found.html, expected.html);
+        assert_eq!(listed(&found.attachments), listed(&expected.attachments));
+        assert!(listed(&found.attachments).contains(&("two".into(), true)));
+        assert!(!found.incomplete);
+
+        load(&mut outside, missing_sections_mut, &[]);
+        let (expected, found) = (select_sections(&inside), select_sections(&outside));
+        assert_eq!(found.sections, expected.sections);
+        assert_eq!(listed(&found.attachments), listed(&expected.attachments));
+        assert_eq!(found.defects, []);
+    }
+}
+
+/// A plain version that no reader is shown is text an editor writes back.
+#[test]
+fn only_the_editor_asks_for_a_version_that_is_not_shown() {
+    let original = multipart("alternative", "", &[PLAIN, HTML]);
+    let more = "Content-Type: text/html\r\n\r\nmore";
+    let message = multipart("mixed", "", &[&original, more]);
+    let mut message = crate::parse_message(message.as_bytes());
+    externalize(&mut message.root);
+    let reader = load(&mut message.clone(), missing_body_mut, &[]);
+    assert_eq!(reader, ["html", "more"]);
+    let editor = load(&mut message, missing_sections_mut, &[]);
+    assert_eq!(editor, ["plain", "html", "more"]);
+}
+
+#[test]
+fn an_older_version_takes_the_place_of_one_that_is_lost() {
+    let old = "Content-Type: text/html\r\n\r\nold";
+    let logo = "Content-Type: image/png\r\nContent-ID: <logo>\r\n\r\nlogo";
+    let related = multipart("related", "", &[old, logo]);
+    let message = multipart("alternative", "", &[PLAIN, &related, HTML]);
+    let mut message = crate::parse_message(message.as_bytes());
+    externalize(&mut message.root);
+    let asked = load(&mut message, missing_body_mut, &["html"]);
+    assert_eq!(asked, ["plain", "html", "old"]);
+    let selected = select_body(&message);
+    assert_eq!(selected.html, documents(&["old"]));
+    assert_eq!(listed(&selected.attachments), [("logo".to_owned(), false)]);
+}
+
+#[test]
+fn text_that_was_not_loaded_is_reported_and_never_empty() {
+    let message = multipart("mixed", "", &[NOTICE, HTML]);
+    let mut message = crate::parse_message(message.as_bytes());
+    let PartBody::Multipart(children) = &mut message.root.body else {
+        panic!("{message:?}");
+    };
+    externalize(&mut children[1]);
+    let selected = select_body(&message);
+    assert_eq!(selected.html, Some(vec![plain_part("notice")]));
+    assert_eq!(selected.defects, [Defect::MissingBody]);
+    assert!(selected.incomplete);
+
+    externalize(&mut message.root);
+    let selected = select_body(&message);
+    assert_eq!((selected.text, selected.html), (None, None));
+    assert_eq!(select_sections(&message).defects, [Defect::MissingBody]);
 }

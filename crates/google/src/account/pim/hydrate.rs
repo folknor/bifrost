@@ -1,6 +1,5 @@
 //! Gmail hydrate operations.
 
-use super::super::blobs::content_id_value;
 use super::super::scopes::{ScopeCache, labels_for_flags};
 use super::super::{blobs, error, flags};
 use super::{account_error_for, non_negative_i64};
@@ -8,9 +7,14 @@ use crate::client::GmailClient;
 use crate::encoding::decode_base64url_nopad;
 use crate::headers::{find_header_value_case_insensitive, references_from_header};
 use crate::types::{GmailHeader, GmailLabel, GmailMessage, GmailPayload};
+use bifrost_mime::{
+    AttachmentContent, BodySection, ContentType, DecodedBody, HeaderMap, MimePart, PartBody,
+    TransferEncoding, parse_content_type,
+};
 use bifrost_types::{
-    AccountError, AccountFuture, Address, HydrationProjection, Importance, LabelId,
-    MembershipScope, Message, ObjectId, ThreadHydration, ThreadId,
+    AccountError, AccountFuture, Address, AttachmentInline, AttachmentSource, HydrationProjection,
+    Importance, LabelId, MembershipScope, Message, MessageAttachment, ObjectId, ThreadHydration,
+    ThreadId,
 };
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,15 +31,23 @@ pub(crate) fn thread_hydrate(
                 error::GmailErrorContext::hydrate_thread(thread.0.clone()),
             )
         })?;
-        let gmail_thread = client.get_thread(&thread.0, "full").await.map_err(|e| {
-            account_error_for(
-                e,
-                error::GmailErrorContext::hydrate_thread(thread.0.clone()),
-            )
-        })?;
+        let context = error::GmailErrorContext::hydrate_thread(thread.0.clone());
+        let gmail_thread = client
+            .get_thread(&thread.0, "full")
+            .await
+            .map_err(|e| account_error_for(e, context.clone()))?;
         let mut messages = Vec::with_capacity(gmail_thread.messages.len());
         for message in &gmail_thread.messages {
-            messages.push(message_from_gmail(&labels, message, HydrationProjection::Full).await?);
+            messages.push(
+                message_from_gmail(
+                    &client,
+                    &labels,
+                    message,
+                    HydrationProjection::Full,
+                    &context,
+                )
+                .await?,
+            );
         }
         Ok(ThreadHydration {
             id: ThreadId(gmail_thread.id),
@@ -62,59 +74,59 @@ pub(crate) fn message_hydrate(
             HydrationProjection::Full | HydrationProjection::FullWithBlobs => "full",
             _ => "full",
         };
-        let gmail_message = client.get_message(&message.0, format).await.map_err(|e| {
-            account_error_for(
-                e,
-                error::GmailErrorContext::hydrate_message(message.0.clone()),
-            )
-        })?;
-        message_from_gmail(&labels, &gmail_message, projection).await
+        let context = error::GmailErrorContext::hydrate_message(message.0.clone());
+        let gmail_message = client
+            .get_message(&message.0, format)
+            .await
+            .map_err(|e| account_error_for(e, context.clone()))?;
+        message_from_gmail(&client, &labels, &gmail_message, projection, &context).await
     })
 }
 
 async fn message_from_gmail(
+    client: &GmailClient,
     labels: &[GmailLabel],
     message: &GmailMessage,
     projection: HydrationProjection,
+    context: &error::GmailErrorContext,
 ) -> Result<Message, AccountError> {
     let headers = message_headers(message);
     let (body, mut incomplete) = match projection {
-        HydrationProjection::Headers => (bifrost_mime::DecodedBody::default(), false),
+        HydrationProjection::Headers => (DecodedBody::default(), false),
         HydrationProjection::Preview(limit) => (
-            bifrost_mime::DecodedBody {
+            DecodedBody {
                 text: Some(message.snippet.chars().take(limit).collect()),
                 ..Default::default()
             },
             false,
         ),
-        _ => selected_body_parts(
-            message.payload.as_ref(),
-            matches!(projection, HydrationProjection::FullWithBlobs),
-        ),
+        _ => {
+            let with_bytes = matches!(projection, HydrationProjection::FullWithBlobs);
+            selected_body(client, message, with_bytes, context).await?
+        }
     };
-    let mut attachments = Vec::new();
-    if matches!(
-        projection,
-        HydrationProjection::Full | HydrationProjection::FullWithBlobs
-    ) {
-        attachments = blobs::attachments_for_message(message);
-        // Gmail can return a file directly in body.data. Users expect the
-        // same attachment list whichever way Gmail stores its bytes.
-        attachments.extend(body.attachments.into_iter().map(|file| {
-            bifrost_types::MessageAttachment {
-                filename: file.filename,
-                content_type: Some(file.content_type),
-                content_id: file.content_id,
-                inline: file.inline,
-                size: Some(file.size),
-                source: file.data.map_or(
-                    bifrost_types::AttachmentSource::None,
-                    bifrost_types::AttachmentSource::Inline,
-                ),
-                truncated: file.truncated,
-            }
-        }));
-    }
+    let attachments = body
+        .attachments
+        .into_iter()
+        .map(|file| MessageAttachment {
+            filename: file.filename,
+            content_id: file.content_id,
+            inline: file.inline,
+            size: file.size,
+            source: match file.content {
+                AttachmentContent::Bytes(bytes) => AttachmentSource::Inline(bytes),
+                AttachmentContent::External(id) => AttachmentSource::Blob(blobs::blob_handle(
+                    &message.id,
+                    &id,
+                    file.size,
+                    file.content_type.clone(),
+                )),
+                _ => AttachmentSource::None,
+            },
+            content_type: Some(file.content_type),
+            truncated: file.truncated,
+        })
+        .collect();
     let flags = flags::flag_set(&message.label_ids, labels);
 
     Ok(Message {
@@ -171,36 +183,138 @@ fn hydrated_address_list(
     addresses
 }
 
-// Gmail adapts payload topology only. The shared selector owns body policy.
-fn selected_body_parts(
-    payload: Option<&GmailPayload>,
+/// What a reader sees of the message, and whether some of it is missing. The
+/// shared selector owns the policy, and Gmail supplies the tree and the bytes.
+async fn selected_body(
+    client: &GmailClient,
+    message: &GmailMessage,
     include_attachment_bytes: bool,
-) -> (bifrost_mime::DecodedBody, bool) {
-    let Some((message, incomplete)) = payload.map(gmail_mime_message) else {
-        return (Default::default(), true);
+    context: &error::GmailErrorContext,
+) -> Result<(DecodedBody, bool), AccountError> {
+    let Some((mut parsed, mut incomplete)) = message.payload.as_ref().map(gmail_mime_message)
+    else {
+        return Ok((Default::default(), true));
     };
+    loop {
+        let missing = bifrost_mime::missing_body_mut(&mut parsed);
+        if missing.is_empty() {
+            break;
+        }
+        for part in missing {
+            let PartBody::External { id, size } = &part.body else {
+                continue;
+            };
+            part.body = match fetch_part(client, &message.id, id, *size, context).await {
+                Ok(bytes) => PartBody::Leaf(bytes),
+                // The user reads the rest and is told that something is
+                // missing, as for any other damaged part. That includes a 404,
+                // which here says nothing about the thread being read. What a
+                // retry, a login or an administrator can fix is an error, since
+                // the whole message is still to be had.
+                Err(error) if error.recovery().is_item_local() => {
+                    incomplete = true;
+                    unavailable()
+                }
+                Err(error) => return Err(error),
+            };
+        }
+    }
     let selected = bifrost_mime::select_body_with(
-        &message,
+        &parsed,
         bifrost_mime::SelectOptions {
             include_attachment_bytes,
             ..Default::default()
         },
     );
     let incomplete = incomplete || !selected.defects.is_empty();
-    (selected, incomplete)
+    Ok((selected, incomplete))
 }
 
-/// The same selection for a draft that will be written back, with every
-/// version of every section.
-pub(super) fn selected_sections(
-    payload: Option<&GmailPayload>,
-) -> (bifrost_mime::DecodedSections, bool) {
-    let Some((message, incomplete)) = payload.map(gmail_mime_message) else {
-        return (Default::default(), true);
+/// Every version of every section, and every file with its bytes, for a draft
+/// that will be written back. A draft PUT replaces the whole message, so an
+/// unrelated edit would delete whatever is missing here. Anything missing is an
+/// error.
+pub(super) async fn selected_sections(
+    client: &GmailClient,
+    message: &GmailMessage,
+    context: &error::GmailErrorContext,
+) -> Result<(Vec<BodySection>, Vec<AttachmentInline>), AccountError> {
+    let refused = || {
+        account_error_for(
+            crate::Error::provider_response(
+                crate::error::ProviderFault::ParseFailed,
+                "Gmail draft content is incomplete",
+            ),
+            context.clone(),
+        )
     };
-    let selected = bifrost_mime::select_sections(&message);
-    let incomplete = incomplete || !selected.defects.is_empty();
-    (selected, incomplete)
+    let Some((mut parsed, false)) = message.payload.as_ref().map(gmail_mime_message) else {
+        return Err(refused());
+    };
+    for part in bifrost_mime::missing_sections_mut(&mut parsed) {
+        if let PartBody::External { id, size } = &part.body {
+            let bytes = fetch_part(client, &message.id, id, *size, context).await?;
+            part.body = PartBody::Leaf(bytes);
+        }
+    }
+    let selected = bifrost_mime::select_sections(&parsed);
+    if !selected.defects.is_empty() {
+        return Err(refused());
+    }
+    let mut files = Vec::with_capacity(selected.attachments.len());
+    for file in selected.attachments {
+        let data = match file.content {
+            AttachmentContent::Bytes(bytes) => bytes,
+            AttachmentContent::External(id) => {
+                fetch_part(client, &message.id, &id, file.size, context)
+                    .await?
+                    .into()
+            }
+            _ => return Err(refused()),
+        };
+        files.push(AttachmentInline {
+            filename: file.filename.unwrap_or_default(),
+            mime: file.content_type,
+            data,
+            inline: file.inline,
+            content_id: file.content_id,
+        });
+    }
+    Ok((selected.sections, files))
+}
+
+async fn fetch_part(
+    client: &GmailClient,
+    message_id: &str,
+    attachment_id: &str,
+    size: Option<u64>,
+    context: &error::GmailErrorContext,
+) -> Result<Vec<u8>, AccountError> {
+    let fetched = client.get_attachment(message_id, attachment_id).await;
+    fetched
+        .and_then(|attachment| decode_part(&attachment.data, size))
+        .map_err(|error| account_error_for(error, context.clone()))
+}
+
+/// Nothing where Gmail promised something is a loss, not an empty file. Other
+/// differences from the stated size are no evidence: Gmail does not say what it
+/// counts for text it has converted.
+fn decode_part(data: &str, size: Option<u64>) -> crate::Result<Vec<u8>> {
+    let bytes = decode_base64url_nopad(data)?;
+    if bytes.is_empty() && size.is_some_and(|size| size > 0) {
+        return Err(crate::Error::provider_response(
+            crate::error::ProviderFault::ParseFailed,
+            "Gmail part has a size but no content",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Keeps a part in its position (notably the root of multipart/related), but
+/// gives the selector no leaf to emit. Only a real empty file should produce a
+/// zero-byte attachment.
+fn unavailable() -> PartBody {
+    PartBody::Multipart(Vec::new())
 }
 
 /// The payload as a parsed message, and whether some of it is unavailable.
@@ -217,17 +331,15 @@ fn gmail_mime_message(payload: &GmailPayload) -> (bifrost_mime::ParsedMessage, b
 
 /// Gmail has already decoded Content-Transfer-Encoding. Preserve MIME metadata
 /// and topology, but feed the selector those decoded bytes without decoding twice.
-fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> bifrost_mime::MimePart {
-    use bifrost_mime::{HeaderMap, MimePart, PartBody, TransferEncoding, parse_content_type};
-
+fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> MimePart {
     let header_block = part
         .headers
         .iter()
         .map(|header| format!("{}: {}\r\n", header.name, header.value))
         .collect::<String>();
     let headers = HeaderMap::parse(header_block.as_bytes());
-    let content_type = parse_content_type(headers.get("Content-Type").unwrap_or(&part.mime_type));
-    let disposition = headers
+    let content_type = gmail_content_type(&headers, &part.mime_type);
+    let mut disposition = headers
         .get("Content-Disposition")
         .unwrap_or_default()
         .split(';')
@@ -236,46 +348,40 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> bifrost_mime::
         .trim()
         .to_ascii_lowercase();
     let filename = (!part.filename.is_empty()).then(|| part.filename.clone());
-    let body = if content_type.ty == "multipart" {
-        PartBody::Multipart(
-            part.parts
-                .iter()
-                .map(|child| gmail_mime_part(child, incomplete))
-                .collect(),
-        )
-    } else {
-        // Keep an unavailable part in its position (notably the root of
-        // multipart/related), but give the selector no leaf to emit. Only
-        // a real empty file should produce a zero-byte attachment.
-        let unavailable = PartBody::Multipart(Vec::new());
-        match &part.body {
-            Some(body) if body.attachment_id.is_some() => {
-                // The blob collector handles this part separately.
-                if content_type.ty == "text" && disposition != "attachment" && filename.is_none() {
-                    *incomplete = true;
-                }
-                unavailable
-            }
-            Some(body) if body.data.is_some() || body.size == Some(0) => {
-                match decode_base64url_nopad(body.data.as_deref().unwrap_or_default()) {
-                    Ok(bytes) => PartBody::Leaf(bytes),
-                    Err(_) => {
-                        *incomplete = true;
-                        unavailable
-                    }
-                }
-            }
-            _ => {
-                *incomplete = true;
-                unavailable
-            }
+    let is_multipart = content_type.ty == "multipart";
+    let has_bytes = part.body.as_ref().is_some_and(|body| {
+        body.attachment_id.is_some() || body.data.as_ref().is_some_and(|data| !data.is_empty())
+    });
+    let has_size = part
+        .body
+        .as_ref()
+        .is_some_and(|body| body.size.is_some_and(|size| size > 0));
+    // Gmail shows the parts of a forwarded message too, but that is one file.
+    let body = if is_multipart && (!part.parts.is_empty() || !(has_bytes || has_size)) {
+        PartBody::Multipart(gmail_children(part, incomplete))
+    } else if !has_bytes && !part.parts.is_empty() {
+        // The forwarded message itself cannot be opened. What Gmail shows of it
+        // is not text of this message, so all of it is listed as files.
+        *incomplete = true;
+        let mut inside = gmail_children(part, incomplete);
+        for child in &mut inside {
+            child.disposition = "attachment".to_owned();
         }
+        PartBody::Multipart(inside)
+    } else {
+        if is_multipart {
+            // Gmail did not read the parts of this one, and any of them can be a
+            // file. It stays as a file itself, whatever version is shown.
+            *incomplete = true;
+            disposition = "attachment".to_owned();
+        }
+        gmail_leaf(part, incomplete)
     };
     MimePart {
         defects: Vec::new(),
         original_content_type: None,
         decoded_len: None,
-        content_id: content_id_value(&part.headers),
+        content_id: content_id_value(&headers),
         headers,
         content_type,
         encoding: TransferEncoding::Binary,
@@ -284,6 +390,57 @@ fn gmail_mime_part(part: &GmailPayload, incomplete: &mut bool) -> bifrost_mime::
         description: None,
         body,
     }
+}
+
+fn gmail_children(part: &GmailPayload, incomplete: &mut bool) -> Vec<MimePart> {
+    part.parts
+        .iter()
+        .map(|child| gmail_mime_part(child, incomplete))
+        .collect()
+}
+
+fn gmail_leaf(part: &GmailPayload, incomplete: &mut bool) -> PartBody {
+    if let Some(body) = &part.body {
+        if let Some(id) = &body.attachment_id {
+            return PartBody::External {
+                id: id.clone(),
+                size: body.known_size(),
+            };
+        }
+        if (body.data.is_some() || body.size == Some(0))
+            && let Ok(bytes) =
+                decode_part(body.data.as_deref().unwrap_or_default(), body.known_size())
+        {
+            return PartBody::Leaf(bytes);
+        }
+    }
+    *incomplete = true;
+    unavailable()
+}
+
+/// Gmail built the tree with the type it states, so that one counts. The
+/// parameters are only in the header. The tolerant parser turns a malformed
+/// header into text/plain, which would make a file part of the text.
+fn gmail_content_type(headers: &HeaderMap, mime_type: &str) -> ContentType {
+    let stated = parse_content_type(mime_type);
+    let Some(declared) = headers.get("Content-Type").map(parse_content_type) else {
+        return stated;
+    };
+    // Gmail states no parameters, so this is the parser's answer to nonsense.
+    if stated == ContentType::text_plain_us_ascii() {
+        return declared;
+    }
+    ContentType {
+        params: declared.params,
+        ..stated
+    }
+}
+
+fn content_id_value(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("Content-ID")
+        .map(|value| value.trim().trim_matches(['<', '>']).trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 pub(super) fn message_headers(message: &GmailMessage) -> &[GmailHeader] {
@@ -311,9 +468,284 @@ fn internal_date(value: &Option<String>) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::gmail_message;
+    use super::super::test_support::{gmail_message, ok_json, scripted_client};
     use super::*;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use bifrost_net::test_support::Canned;
+    use bifrost_types::BodyPart;
+
+    async fn hydrate_with(
+        answers: Vec<Canned>,
+        message: &GmailMessage,
+        projection: HydrationProjection,
+    ) -> (Result<Message, AccountError>, Vec<String>) {
+        let (client, script) = scripted_client(answers);
+        let context = error::GmailErrorContext::hydrate_message(message.id.clone());
+        let result = message_from_gmail(&client, &[], message, projection, &context).await;
+        let fetched = script
+            .requests()
+            .iter()
+            .map(|request| {
+                let url = request.url.to_string();
+                url.rsplit('/').next().unwrap_or_default().to_owned()
+            })
+            .collect();
+        (result, fetched)
+    }
+
+    /// A message that needs no request of its own.
+    async fn hydrate(
+        message: &GmailMessage,
+        projection: HydrationProjection,
+    ) -> Result<Message, AccountError> {
+        let (result, fetched) = hydrate_with(Vec::new(), message, projection).await;
+        assert!(fetched.is_empty(), "{fetched:?}");
+        result
+    }
+
+    fn part(mime: &str, body: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"mimeType": mime, "body": body})
+    }
+
+    fn external(id: &str) -> serde_json::Value {
+        serde_json::json!({"attachmentId": id, "size": 4})
+    }
+
+    fn image(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "mimeType": "image/png", "filename": format!("{id}.png"), "body": external(id),
+            "headers": [{"name": "Content-ID", "value": format!("<{id}>")}]
+        })
+    }
+
+    fn multipart(subtype: &str, parts: &[serde_json::Value]) -> serde_json::Value {
+        serde_json::json!({"mimeType": format!("multipart/{subtype}"), "parts": parts})
+    }
+
+    fn message(payload: serde_json::Value) -> GmailMessage {
+        gmail_message(serde_json::json!({"id": "m1", "threadId": "t1", "payload": payload}))
+    }
+
+    fn answer(text: &str) -> Canned {
+        let data = URL_SAFE_NO_PAD.encode(text);
+        ok_json(
+            serde_json::json!({"data": data})
+                .to_string()
+                .leak()
+                .as_bytes(),
+        )
+    }
+
+    fn refusal(status: u16) -> Canned {
+        Canned::Response {
+            status: http::StatusCode::from_u16(status).unwrap(),
+            headers: http::header::HeaderMap::new(),
+            body: bytes::Bytes::from_static(br#"{"error":{"message":"no"}}"#),
+        }
+    }
+
+    fn names(message: &Message) -> Vec<(&str, bool)> {
+        message
+            .attachments
+            .iter()
+            .map(|file| (file.filename.as_deref().unwrap_or_default(), file.inline))
+            .collect()
+    }
+
+    /// Outlook shows a long mail whole, with the picture in its place.
+    #[tokio::test]
+    async fn text_behind_an_attachment_id_is_fetched_and_selected() {
+        let old = multipart(
+            "related",
+            &[part("text/html", external("old")), image("one")],
+        );
+        let new = multipart(
+            "related",
+            &[part("text/html", external("new")), image("two")],
+        );
+        let plain = part("text/plain", external("plain"));
+        let message = message(multipart("alternative", &[plain, old, new]));
+        for projection in [
+            HydrationProjection::Full,
+            HydrationProjection::FullWithBlobs,
+        ] {
+            let html = "<img src=cid:two>";
+            let answers = vec![answer("plain"), answer(html)];
+            let (mail, fetched) = hydrate_with(answers, &message, projection).await;
+            let mail = mail.unwrap();
+            assert_eq!(fetched, ["plain", "new"]);
+            assert_eq!(mail.body_text.as_deref(), Some("plain"));
+            assert_eq!(mail.body_html, Some(vec![BodyPart::Html(html.into())]));
+            assert_eq!(names(&mail), [("two.png", true)]);
+            assert!(matches!(
+                mail.attachments[0].source,
+                AttachmentSource::Blob(_)
+            ));
+            assert!(!mail.incomplete);
+        }
+    }
+
+    #[tokio::test]
+    async fn text_that_cannot_be_fetched_gives_way_to_an_older_version() {
+        let message = message(multipart(
+            "alternative",
+            &[
+                part("text/html", external("old")),
+                part("text/html", external("new")),
+            ],
+        ));
+        for lost in [
+            refusal(404),
+            refusal(400),
+            ok_json(br#"{"data":"!!!"}"#),
+            ok_json(br#"{"data":""}"#),
+            ok_json(b"{}"),
+        ] {
+            let answers = vec![lost, answer("old")];
+            let (mail, fetched) = hydrate_with(answers, &message, HydrationProjection::Full).await;
+            let mail = mail.unwrap();
+            assert_eq!(fetched, ["new", "old"]);
+            assert_eq!(mail.body_html, Some(vec![BodyPart::Html("old".into())]));
+            assert!(mail.incomplete);
+        }
+    }
+
+    /// A partial message would look final, and a retry brings all of it.
+    #[tokio::test]
+    async fn a_passing_failure_to_fetch_text_fails_the_read() {
+        let message = message(multipart(
+            "alternative",
+            &[
+                part("text/plain", serde_json::json!({"data": "aGk"})),
+                part("text/html", external("new")),
+            ],
+        ));
+        for status in [401, 503] {
+            let answers = vec![refusal(status), refusal(status)];
+            let (mail, _) = hydrate_with(answers, &message, HydrationProjection::Full).await;
+            assert!(mail.is_err(), "{status}");
+        }
+    }
+
+    /// An invitation is a file here, not text that is missing.
+    #[tokio::test]
+    async fn an_external_part_that_is_not_text_of_the_message_is_listed_unfetched() {
+        let message = message(multipart(
+            "mixed",
+            &[
+                part("text/plain", serde_json::json!({"data": "aGk"})),
+                part("text/calendar", external("invite")),
+            ],
+        ));
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(mail.attachments.len(), 1);
+        assert!(!mail.incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_message_is_one_file() {
+        let forward = |body: serde_json::Value| {
+            let inside = multipart(
+                "mixed",
+                &[
+                    part("text/plain", serde_json::json!({"data": "aGk"})),
+                    image("report"),
+                ],
+            );
+            message(multipart(
+                "alternative",
+                &[
+                    serde_json::json!({
+                        "mimeType": "message/rfc822", "filename": "mail.eml",
+                        "body": body, "parts": [inside]
+                    }),
+                    part("text/html", serde_json::json!({"data": "aGk"})),
+                ],
+            ))
+        };
+        let whole = forward(external("forward"));
+        let mail = hydrate(&whole, HydrationProjection::Full).await.unwrap();
+        assert_eq!(names(&mail), [("mail.eml", false)]);
+        assert!(!mail.incomplete);
+
+        // Without the forward itself, the user still gets to what is inside,
+        // but not as text of this message.
+        let damaged = forward(serde_json::json!({"size": 0}));
+        let mail = hydrate(&damaged, HydrationProjection::Full).await.unwrap();
+        assert_eq!(mail.body_text, None);
+        assert_eq!(names(&mail), [("", false), ("report.png", false)]);
+        assert!(mail.incomplete);
+
+        let root = message(serde_json::json!({
+            "mimeType": "message/rfc822", "body": {"size": 0},
+            "parts": [part("text/plain", serde_json::json!({"data": "aGk"}))]
+        }));
+        let mail = hydrate(&root, HydrationProjection::Full).await.unwrap();
+        assert_eq!(mail.body_text, None);
+        assert_eq!(mail.attachments.len(), 1);
+        assert!(mail.incomplete);
+    }
+
+    #[tokio::test]
+    async fn a_multipart_gmail_did_not_read_stays_as_a_file() {
+        for body in [external("parts"), serde_json::json!({"data": "aGk"})] {
+            let message = message(multipart(
+                "alternative",
+                &[
+                    part("multipart/mixed", body),
+                    part("text/html", serde_json::json!({"data": "aGk"})),
+                ],
+            ));
+            let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+            assert_eq!(mail.attachments.len(), 1);
+            assert!(mail.incomplete);
+        }
+        for (size, incomplete) in [(0, false), (42, true)] {
+            let message = message(part("multipart/mixed", serde_json::json!({"size": size})));
+            let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+            assert_eq!(mail.incomplete, incomplete);
+        }
+    }
+
+    /// The type Gmail states decides, and the header adds the charset.
+    #[tokio::test]
+    async fn a_malformed_content_type_makes_no_file_part_of_the_text() {
+        let message = message(multipart(
+            "mixed",
+            &[
+                serde_json::json!({
+                    "mimeType": "application/pdf", "body": external("pdf"),
+                    "headers": [{"name": "Content-Type", "value": "pdf"}]
+                }),
+                serde_json::json!({
+                    "mimeType": "", "body": {"data": URL_SAFE_NO_PAD.encode(b"caf\xe9")},
+                    "headers": [{"name": "Content-Type", "value": "text/html; charset=iso-8859-1"}]
+                }),
+            ],
+        ));
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(
+            mail.body_html,
+            Some(vec![BodyPart::Html("caf\u{e9}".into())])
+        );
+        assert_eq!(
+            mail.attachments[0].content_type.as_deref(),
+            Some("application/pdf")
+        );
+        assert!(!mail.incomplete);
+    }
+
+    /// An empty Content-ID names nothing, so this is a file and not a picture of
+    /// the version it stands beside.
+    #[tokio::test]
+    async fn a_named_file_with_an_empty_content_id_survives_an_alternative() {
+        let mut file = image("report");
+        file["headers"][0]["value"] = "< >".into();
+        let html = part("text/html", serde_json::json!({"data": "aGk"}));
+        let message = message(multipart("alternative", &[file, html]));
+        let mail = hydrate(&message, HydrationProjection::Full).await.unwrap();
+        assert_eq!(names(&mail), [("report.png", false)]);
+    }
 
     #[tokio::test]
     async fn hydrate_preserves_inventory_label_memberships() {
@@ -328,7 +760,7 @@ mod tests {
             HydrationProjection::Full,
             HydrationProjection::FullWithBlobs,
         ] {
-            let hydrated = message_from_gmail(&[], &message, projection).await.unwrap();
+            let hydrated = hydrate(&message, projection).await.unwrap();
             assert_eq!(hydrated.memberships, inventory.memberships);
             assert_eq!(
                 hydrated.memberships,
@@ -352,7 +784,7 @@ mod tests {
                 {"name": "Cc", "value": "other@example.com"}
             ]}
         }));
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Headers)
+        let hydrated = hydrate(&message, HydrationProjection::Headers)
             .await
             .unwrap();
         assert_eq!(hydrated.to.len(), 2);
@@ -375,9 +807,7 @@ mod tests {
                 "body": {"data": URL_SAFE_NO_PAD.encode(b"caf\xe9 =E9"), "size": 8}
             }
         }));
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Full)
-            .await
-            .unwrap();
+        let hydrated = hydrate(&message, HydrationProjection::Full).await.unwrap();
         assert_eq!(hydrated.body_text.as_deref(), Some("caf\u{e9} =E9"));
         assert!(!hydrated.incomplete);
     }
@@ -388,9 +818,7 @@ mod tests {
             "id": "m1", "threadId": "t1",
             "payload": {"mimeType": "text/plain", "body": {"size": 0}}
         }));
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Full)
-            .await
-            .unwrap();
+        let hydrated = hydrate(&message, HydrationProjection::Full).await.unwrap();
         assert!(!hydrated.incomplete);
     }
 
@@ -399,17 +827,14 @@ mod tests {
         for body in [
             serde_json::json!({}),
             serde_json::json!({"size": 42}),
-            serde_json::json!({"attachmentId": "external-body", "size": 0}),
-            serde_json::json!({"attachmentId": "external-body", "size": 42}),
+            serde_json::json!({"data": "", "size": 42}),
             serde_json::json!({"data": "!!!", "size": 42}),
         ] {
             let message = gmail_message(serde_json::json!({
                 "id": "m1", "threadId": "t1",
                 "payload": {"mimeType": "text/plain", "body": body}
             }));
-            let hydrated = message_from_gmail(&[], &message, HydrationProjection::Full)
-                .await
-                .unwrap();
+            let hydrated = hydrate(&message, HydrationProjection::Full).await.unwrap();
             assert!(hydrated.incomplete);
         }
     }
@@ -425,9 +850,7 @@ mod tests {
                 {"mimeType": "text/plain", "body": {"data": URL_SAFE_NO_PAD.encode(b"new")}}
             ]}
         }));
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Full)
-            .await
-            .unwrap();
+        let hydrated = hydrate(&message, HydrationProjection::Full).await.unwrap();
         assert_eq!(hydrated.body_text.as_deref(), Some("new"));
     }
 
@@ -448,7 +871,7 @@ mod tests {
             HydrationProjection::Full,
             HydrationProjection::FullWithBlobs,
         ] {
-            let mail = message_from_gmail(&[], &message, projection).await.unwrap();
+            let mail = hydrate(&message, projection).await.unwrap();
             assert_eq!(mail.body_text.as_deref(), Some("hi\nmore"));
             assert_eq!(mail.attachments.len(), 3);
             let mut files = mail
@@ -489,7 +912,7 @@ mod tests {
             }
         }));
 
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Full)
+        let hydrated = hydrate(&message, HydrationProjection::Full)
             .await
             .expect("full hydration maps the parsed Gmail payload");
 
@@ -516,7 +939,7 @@ mod tests {
             ]}
         }));
 
-        let hydrated = message_from_gmail(&[], &message, HydrationProjection::Headers)
+        let hydrated = hydrate(&message, HydrationProjection::Headers)
             .await
             .expect("ordinary message hydration keeps its tolerant behavior");
 

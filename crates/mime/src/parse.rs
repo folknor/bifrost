@@ -19,6 +19,15 @@ pub enum PartBody {
         raw: Bytes,
         message: Box<ParsedMessage>,
     },
+    /// A part whose bytes are somewhere else, in a tree built from a provider's
+    /// parsed parts. The parser never makes one. Selection treats it as the
+    /// leaf it stands for, so where a provider keeps a part changes nothing.
+    /// [`crate::missing_body_mut`] finds the ones to load as text.
+    External {
+        /// The provider's name for the bytes.
+        id: String,
+        size: Option<u64>,
+    },
 }
 
 /// Result of transfer decoding alone, independent of MIME framing and limits.
@@ -104,7 +113,7 @@ impl MimePart {
                 }
             }
             PartBody::Embedded { message, .. } => out.extend_from_slice(&message.defects),
-            PartBody::Leaf(_) => {}
+            PartBody::Leaf(_) | PartBody::External { .. } => {}
         }
     }
 

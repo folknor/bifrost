@@ -5,7 +5,9 @@ use super::mail_actions::IMPORTANCE_KEYWORD;
 use super::message_targets::{ThreadScope, group_by_folder, pim_operand, resolve_thread_members};
 use super::{DecodedObjectId, ImapAccount, decode_object_id, selected_uidvalidity};
 use crate::types::{FetchAttr, MailboxName};
-use bifrost_mime::{MimeLimits, SelectOptions, parse_message_with_limits, select_body_with};
+use bifrost_mime::{
+    AttachmentContent, MimeLimits, SelectOptions, parse_message_with_limits, select_body_with,
+};
 use bifrost_types::compose::Address;
 use bifrost_types::hydration::{
     AttachmentSource, HydrationProjection, Importance, Message, MessageAttachment, ThreadHydration,
@@ -348,12 +350,13 @@ fn fetch_to_message_in(
                             content_type: Some(attachment.content_type.clone()),
                             content_id: attachment.content_id.clone(),
                             inline: attachment.inline,
-                            size: Some(attachment.size),
-                            source: attachment
-                                .data
-                                .clone()
-                                .map(AttachmentSource::Inline)
-                                .unwrap_or(AttachmentSource::None),
+                            size: attachment.size,
+                            source: match &attachment.content {
+                                AttachmentContent::Bytes(bytes) => {
+                                    AttachmentSource::Inline(bytes.clone())
+                                }
+                                _ => AttachmentSource::None,
+                            },
                             truncated: attachment.truncated,
                         })
                         .collect()

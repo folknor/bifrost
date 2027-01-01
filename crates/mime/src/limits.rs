@@ -47,6 +47,8 @@ pub enum Defect {
     /// Some bytes of the text are invalid in its charset. The text has a
     /// replacement character in their place.
     UndecodableText,
+    /// Text of the message is a [`crate::PartBody::External`] nobody loaded.
+    MissingBody,
     MissingHeaderSeparator,
     MalformedHeaderLine,
 }

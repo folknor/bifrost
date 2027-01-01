@@ -30,6 +30,8 @@ Code that has to change. The sections below have the details.
   `body_text` is `None` when a part of the message is HTML only, so take the
   text from `body_html` then. `ComposedMessage` has `body` in place of
   `body_text` and `body_html`: use `BodySection::compose(text, html)`.
+- **Files in a MIME message.** `DecodedAttachment` has `content`, an
+  `AttachmentContent`, in place of `data`, and `size` is an `Option`.
 - **MIME.** `MimePart` and `MimeLimits` have new fields. A match on
   `Defect::Truncated` that should also catch an unclosed multipart needs
   `Defect::UnclosedMultipart`.
@@ -413,6 +415,17 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 
 - Gmail now lists attachments delivered in the message itself and keeps
   them when you edit a draft. A save stops if the draft read is incomplete.
+- Text that Gmail keeps apart from the message, under an attachment id, is
+  fetched and shown. It was missing, the message was marked `incomplete`, and a
+  draft with such text could not be saved. Reading such a message takes one more
+  request per part, and fails if that request fails in a way a retry can fix.
+- Where Gmail keeps a file no longer matters for how it is listed. A picture that
+  the HTML shows is `inline` without a disposition. Pictures of an HTML version
+  that is not shown, and an invitation that is one more version of the text, are
+  not listed, nor written back when you edit a draft. Attachments come in the
+  order of the message.
+- A message forwarded as an attachment is one file. Files inside it that have an
+  attachment id were listed beside it, and a draft save attached them again.
 - A Gmail answer about another message or thread than the one asked for fails
   with `Protocol(ContractViolation)`. Its content could show under the wrong
   message.
@@ -549,6 +562,10 @@ the state once 0.3.0 has written it, and syncs each account from the start.
 - `DecodedBody::incomplete` says whether the user sees the whole message.
 - `Defect::UndecodableText` reports text with bytes that are invalid in its
   charset.
+- `PartBody::External` stands for a part whose bytes a provider keeps elsewhere,
+  in a tree you build yourself. `missing_body_mut` and `missing_sections_mut`
+  say which ones to load as text, and `Defect::MissingBody` reports that one was
+  not.
 - Inspect defects, transfer recovery, header separation, multipart closure
   and the original media type on each `MimePart`. Struct literals need
   `defects`, `decoded_len` and `original_content_type`.

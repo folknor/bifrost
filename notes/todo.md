@@ -347,6 +347,15 @@ Narrow edge cases, audits with no known defect, and design work.
   DKIM-signed draft or one whose schedule cannot name it, as
   `Account::draft_send` documents.
 
+- **Misplaced doc comment in bifrost-dav-core.** In
+  `crates/dav-core/src/dispatch.rs` the doc comment and `#[must_use]` of
+  `delete_target_already_gone` are attached to `struct Evidenced`, and the
+  function has neither.
+
+- **Misplaced doc comment in the JMAP client.** In `crates/jmap/src/client.rs`
+  the doc "Re-fetch the session and republish everything derived from it." sits
+  on `observe_refusal_capabilities`, not on `refresh_session`.
+
 - **JMAP draft doors on an account without Submission ignore staging Emails.**
   `settle_stagings` (`crates/jmap/src/sync/pim/staged_send.rs`) returns at once
   there, so `draft_update` edits a draft whose staging Email records in its

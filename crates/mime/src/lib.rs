@@ -49,8 +49,8 @@ pub use render::{
     message_id_domain, render_rfc5322, send_request_to_rfc5322,
 };
 pub use select::{
-    DecodedAttachment, DecodedBody, DecodedSections, SelectOptions, select_body, select_body_with,
-    select_sections,
+    AttachmentContent, DecodedAttachment, DecodedBody, DecodedSections, SelectOptions,
+    missing_body_mut, missing_sections_mut, select_body, select_body_with, select_sections,
 };
 pub use transfer::TransferEncoding;
 pub use wire::{

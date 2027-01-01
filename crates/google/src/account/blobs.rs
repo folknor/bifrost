@@ -11,9 +11,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bifrost_types::{
-    AccountError, AccountOperation, AccountStream, AttachmentSource, Batch, BlobCapabilities,
-    BlobEncoding, BlobHandle, BlobId, ByteRange, MessageAttachment, ObjectId, PageBoundary,
-    SyncEvent,
+    AccountError, AccountOperation, AccountStream, Batch, BlobCapabilities, BlobEncoding,
+    BlobHandle, BlobId, ByteRange, ObjectId, PageBoundary, SyncEvent,
 };
 use bytes::Bytes;
 use futures::{StreamExt, stream};
@@ -131,88 +130,50 @@ fn finish_blob_event(event: SyncEvent<Bytes>) -> impl futures::Stream<Item = Syn
     stream::iter(events)
 }
 
-/// External files only. Parsed message hydration adds files from body.data
-/// after MIME selection, while engine hydration has the original MIME bytes.
-pub(crate) fn attachments_for_message(message: &GmailMessage) -> Vec<MessageAttachment> {
-    let mut attachments = Vec::new();
-    if let Some(payload) = &message.payload {
-        collect_attachments(&message.id, payload, &mut attachments);
-    }
-    attachments
-}
-
-/// The engine's `HydratedObject` still carries its binary blob shape.
-/// User-facing `Message` hydration uses `attachments_for_message` instead.
+/// Every handle of the message, for the engine. It returns them beside the raw
+/// MIME, so nothing is selected here. `pim::hydrate` lists the files a user sees.
 pub(crate) fn blob_handles_for_message(message: &GmailMessage) -> Vec<BlobHandle> {
-    attachments_for_message(message)
-        .into_iter()
-        .filter_map(|attachment| match attachment.source {
-            AttachmentSource::Blob(handle) => Some(handle),
-            _ => None,
-        })
-        .collect()
+    let mut handles = Vec::new();
+    if let Some(payload) = &message.payload {
+        collect_handles(&message.id, payload, &mut handles);
+    }
+    handles
 }
 
-fn collect_attachments(
-    message_id: &str,
-    part: &GmailPayload,
-    attachments: &mut Vec<MessageAttachment>,
-) {
+fn collect_handles(message_id: &str, part: &GmailPayload, handles: &mut Vec<BlobHandle>) {
     if let Some(body) = &part.body
         && let Some(attachment_id) = &body.attachment_id
     {
-        let size = body.size.and_then(|size| u64::try_from(size).ok());
-        let handle = BlobHandle {
-            id: encode_blob_id(message_id, attachment_id),
-            size,
-            content_type: Some(part.mime_type.clone()),
-            digest: None,
-            capabilities: BlobCapabilities {
-                supports_range: false,
-                supports_parallel: false,
-                digest_available_pre_download: false,
-                encoding: BlobEncoding::Base64Url,
-            },
-        };
-        attachments.push(MessageAttachment {
-            filename: (!part.filename.is_empty()).then(|| part.filename.clone()),
-            content_type: Some(part.mime_type.to_ascii_lowercase()),
-            content_id: content_id_value(&part.headers),
-            inline: content_disposition_inline(&part.headers),
-            size,
-            source: AttachmentSource::Blob(handle),
-            truncated: false,
-        });
+        handles.push(blob_handle(
+            message_id,
+            attachment_id,
+            body.known_size(),
+            part.mime_type.clone(),
+        ));
     }
     for child in &part.parts {
-        collect_attachments(message_id, child, attachments);
+        collect_handles(message_id, child, handles);
     }
 }
 
-pub(super) fn content_id_value(headers: &[crate::types::GmailHeader]) -> Option<String> {
-    headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("Content-ID"))
-        .map(|header| {
-            header
-                .value
-                .trim()
-                .trim_matches(|character| character == '<' || character == '>')
-                .to_string()
-        })
-}
-
-pub(super) fn content_disposition_inline(headers: &[crate::types::GmailHeader]) -> bool {
-    headers
-        .iter()
-        .find(|header| header.name.eq_ignore_ascii_case("Content-Disposition"))
-        .is_some_and(|header| {
-            header
-                .value
-                .split(';')
-                .next()
-                .is_some_and(|disposition| disposition.trim().eq_ignore_ascii_case("inline"))
-        })
+pub(super) fn blob_handle(
+    message_id: &str,
+    attachment_id: &str,
+    size: Option<u64>,
+    content_type: String,
+) -> BlobHandle {
+    BlobHandle {
+        id: encode_blob_id(message_id, attachment_id),
+        size,
+        content_type: Some(content_type),
+        digest: None,
+        capabilities: BlobCapabilities {
+            supports_range: false,
+            supports_parallel: false,
+            digest_available_pre_download: false,
+            encoding: BlobEncoding::Base64Url,
+        },
+    }
 }
 
 impl GmailBlobKey {
@@ -331,13 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn a_message_without_a_payload_has_no_attachments() {
+    fn a_message_without_a_payload_has_no_handles() {
         let msg = message(json!({ "id": "m1", "threadId": "t1" }));
-        assert!(attachments_for_message(&msg).is_empty());
+        assert!(blob_handles_for_message(&msg).is_empty());
     }
 
     #[test]
-    fn inline_bodies_without_an_attachment_id_are_not_attachments() {
+    fn bodies_without_an_attachment_id_have_no_handle() {
         let msg = message(json!({
             "id": "m2",
             "threadId": "t2",
@@ -346,11 +307,11 @@ mod tests {
                 "body": { "size": 12, "data": "aGVsbG8" },
             },
         }));
-        assert!(attachments_for_message(&msg).is_empty());
+        assert!(blob_handles_for_message(&msg).is_empty());
     }
 
     #[test]
-    fn attachments_for_message_preserves_metadata_and_gmail_blob_capabilities() {
+    fn a_handle_states_gmail_blob_capabilities() {
         let msg = message(json!({
             "id": "m3",
             "threadId": "t3",
@@ -374,18 +335,9 @@ mod tests {
             },
         }));
 
-        let attachments = attachments_for_message(&msg);
-        assert_eq!(attachments.len(), 1);
-        let attachment = &attachments[0];
-        assert_eq!(attachment.filename.as_deref(), Some("report.pdf"));
-        assert_eq!(attachment.content_type.as_deref(), Some("application/pdf"));
-        assert_eq!(attachment.content_id.as_deref(), Some("report-1"));
-        assert!(attachment.inline);
-        assert_eq!(attachment.size, Some(2048));
-        assert!(!attachment.truncated);
-        let AttachmentSource::Blob(handle) = &attachment.source else {
-            panic!("Gmail attachments must retain an openable blob handle");
-        };
+        let handles = blob_handles_for_message(&msg);
+        assert_eq!(handles.len(), 1);
+        let handle = &handles[0];
         assert_eq!(handle.size, Some(2048));
         assert_eq!(handle.content_type.as_deref(), Some("application/pdf"));
         assert!(
@@ -402,22 +354,6 @@ mod tests {
             handle.capabilities.encoding,
             BlobEncoding::Base64Url
         ));
-    }
-
-    #[test]
-    fn content_disposition_checks_the_token_not_its_parameters() {
-        let disposition = |value: &str| {
-            content_disposition_inline(&[crate::types::GmailHeader {
-                name: "Content-Disposition".to_string(),
-                value: value.to_string(),
-            }])
-        };
-
-        assert!(disposition("inline; filename=inline-chart.png"));
-        assert!(disposition(" INLINE ; filename=chart.png"));
-        assert!(!disposition("attachment; filename=inline-chart.png"));
-        assert!(!disposition("attachment; filename=inline"));
-        assert!(!disposition("x-inline; filename=chart.png"));
     }
 
     /// The MIME tree is walked depth-first, so an attachment nested
@@ -439,9 +375,9 @@ mod tests {
                 }],
             },
         }));
-        let attachments = attachments_for_message(&msg);
-        assert_eq!(attachments.len(), 1);
-        assert_eq!(attachments[0].size, Some(99));
+        let handles = blob_handles_for_message(&msg);
+        assert_eq!(handles.len(), 1);
+        assert_eq!(handles[0].size, Some(99));
     }
 
     /// A negative `size` (Gmail should never send one, but the DTO is
@@ -456,7 +392,7 @@ mod tests {
                 "body": { "attachmentId": "att-neg", "size": -1 },
             },
         }));
-        assert_eq!(attachments_for_message(&msg)[0].size, None);
+        assert_eq!(blob_handles_for_message(&msg)[0].size, None);
     }
 
     /// The blob id is an opaque JSON envelope pairing the message with

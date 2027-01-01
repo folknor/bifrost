@@ -159,10 +159,10 @@ applies the patch and replaces the draft with re-rendered MIME:
   - A clear removes that form from every section. Plain text that the HTML form
     shows stays when `body_text` is cleared. After a clear of `body_html`, the
     plain versions that remain can include one hydration did not show.
-- Re-rendering keeps files from both Gmail attachment ids and the MIME
-  selector's in-message bytes. If the body or files are incomplete, or some
-  text is invalid in its charset, the update stops before replacing the draft.
-  Editing the subject must never silently remove a file.
+- Re-rendering keeps the text and the files that the selector lists, wherever
+  Gmail keeps their bytes. If one of them is incomplete or cannot be fetched, or
+  some text is invalid in its charset, the update stops before replacing the
+  draft. Editing the subject must never silently remove a file.
 
 ## Acknowledged creates without an id
 
@@ -187,7 +187,7 @@ inventory repair pending for the requested id.
 
 `message_hydrate` picks the cheapest format for the `HydrationProjection`,
 maps label ids to `MembershipScope::Label` memberships and canonical flags, and
-surfaces attachment handles for `FullWithBlobs`.
+lists attachments for both full projections.
 
 Address fields: every repeated From, To, Cc, Bcc and Reply-To is read in wire
 order with the shared address parser, including quoted pairs and RFC 2047
@@ -200,26 +200,41 @@ parsing, the shared reader `parse_references_allowing_bare`: bare ids, a
 quoted local part kept whole, empty and malformed candidates dropped, and
 bare `a@b` words outside brackets still yielded.
 
-Body selection adapts Gmail's part tree to the shared MIME body selector.
-Gmail body data is base64url-decoded once and treated as transfer-decoded;
-Content-Type parameters keep the declared charset. Selection respects
-alternatives and excludes text attachments. Full hydration marks a missing
-payload, unavailable body bytes, bad base64url and selector defects
-incomplete; external body bytes are not fetched. A text body with no data, an
-explicit size of zero and no attachment id is complete and empty, so users see
-no download warning for blank mail. An omitted size is unknown, not zero, for
-bodies and external attachments alike.
+### Body and files
 
-Both full projections list files. Parts with a Gmail `body.attachmentId`
-use `AttachmentSource::Blob`. Their `inline` marker reads the leading
-`Content-Disposition` token case-insensitively, so a filename containing
-`inline` doesn't make a part inline.
+`pim/hydrate.rs` adapts Gmail's part tree to the shared selector, which decides
+what is text and what is a file (`reference/mime.md`, "Body selection"). Gmail
+sends the bytes of a part in `body.data` or keeps them behind a
+`body.attachmentId`. An Outlook user must not see the difference, so the second
+kind enters the tree as `PartBody::External` and follows the same rules.
 
-For parts Gmail sends in `body.data`, the shared MIME selector identifies
-files. The size is the decoded byte count. `Full` returns metadata with
-`AttachmentSource::None`. `FullWithBlobs` returns the bytes with
-`AttachmentSource::Inline`. An external part keeps its place in the MIME tree
-without contributing a second, empty file.
+- **Types**: the type is Gmail's `mimeType`, the one Gmail built the tree with.
+  The `Content-Type` header adds the parameters, such as the charset, and the
+  type where `mimeType` is unusable.
+- **Bytes**: body data is base64url-decoded once and treated as
+  transfer-decoded. An omitted size is unknown, not zero. A text body with no
+  data, a size of zero and no attachment id is complete and empty, so users see
+  no download warning for blank mail. No bytes where Gmail states a size above
+  zero is a loss.
+- **Files**: both full projections list them in message order. An external one
+  has `AttachmentSource::Blob` in both. For one in `body.data`, `Full` has the
+  decoded size with `AttachmentSource::None`, and `FullWithBlobs` the bytes with
+  `AttachmentSource::Inline`.
+- **Forwarded messages**: a `message/rfc822` part is one file, although Gmail
+  lists the parts inside. If Gmail supplies those without the message itself,
+  they are all listed as files.
+- **Unread containers**: a multipart with content whose parts Gmail does not list
+  stays as a file, whatever version of the message is shown, since it can hold
+  one.
+
+Hydration fetches the external text that the selector shows, one request per
+part. A failure that a retry, a login or an administrator can fix fails the
+read. After any other failure, a 404 included, the user reads the rest, with an
+older version of the lost part if there is one.
+
+`Message::incomplete` is set by a missing payload, a part whose bytes are
+missing or malformed, a forwarded message or a container as above, and any
+selector defect.
 
 ## Blobs
 
