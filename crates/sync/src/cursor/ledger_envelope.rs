@@ -173,7 +173,9 @@ use bifrost_types::{ObligationKey, wire::Reader};
 // after the entry's first sighting. An older row reads both as empty. Acknowledgement
 // tokens nest per-report ledger rows, so a token minted at this version
 // carries its sightings with no token version change.
-pub const LEDGER_ENVELOPE_VERSION: u32 = 34;
+// Version 35 adopts shared vocabulary version 35, which adds the
+// CredentialUnusable authentication error subtag (4). No layout change.
+pub const LEDGER_ENVELOPE_VERSION: u32 = 35;
 const _: () = assert!(LEDGER_ENVELOPE_VERSION >= SIGHTINGS_VERSION);
 const _: () =
     assert!(LEDGER_ENVELOPE_VERSION >= bifrost_types::wire::ledger::VIEWED_UID_RANGE_VERSION);

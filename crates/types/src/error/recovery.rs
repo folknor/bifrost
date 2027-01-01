@@ -775,6 +775,11 @@ pub(crate) fn suggest(
         ) => Some(RemediationAction::Reauthorize {
             challenge: claims_challenge(chain),
         }),
+        // A username or password refused locally: no resource asked for claims,
+        // whatever a secondary cause carries.
+        AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable) => {
+            Some(RemediationAction::Reauthorize { challenge: None })
+        }
         AccountErrorKind::Authentication(AuthErrorKind::RefreshTransient) => None,
         AccountErrorKind::Authorization(AccessErrorKind::AdminConsentRequired) => {
             Some(RemediationAction::RequestAdminConsent {
@@ -867,7 +872,8 @@ fn derive_auth(kind: AuthErrorKind, chain: &CauseChain) -> RecoveryClass {
         }),
         AuthErrorKind::Expired
         | AuthErrorKind::Revoked
-        | AuthErrorKind::ReauthorizationRequired => RecoveryClass::AuthLost,
+        | AuthErrorKind::ReauthorizationRequired
+        | AuthErrorKind::CredentialUnusable => RecoveryClass::AuthLost,
     }
 }
 

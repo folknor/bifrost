@@ -1245,13 +1245,19 @@ mod ladder_tests {
     }
 
     #[tokio::test]
-    async fn plain_refuses_nul_before_driver_submission() {
+    async fn plain_refuses_an_unusable_login_before_driver_submission() {
+        use crate::account::error::{ImapErrorContext, into_account_error};
         use crate::connection::SessionState;
         use crate::connection::test_support::detached;
         use crate::error::Error;
         use std::time::Duration;
 
-        for (user, password) in [("user\0other", "pw"), ("user", "pw\0other")] {
+        for (user, password) in [
+            ("user\0other", "pw"),
+            ("user", "pw\0other"),
+            ("", "pw"),
+            ("user", ""),
+        ] {
             let connection = detached(
                 SessionState::NotAuthenticated,
                 vec![Capability::from_imap_str("AUTH=PLAIN")],
@@ -1260,14 +1266,34 @@ mod ladder_tests {
             let error = connection
                 .authenticate_plain(user, password, Duration::from_secs(5))
                 .await
-                .expect_err("embedded NUL must be a local refusal");
+                .expect_err("an unusable login must be a local refusal");
             assert!(
                 matches!(
                     error,
-                    Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(_))
+                    Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(_))
                 ),
                 "{error:?}"
             );
+            assert!(!error.is_connection_fatal());
+            assert_eq!(
+                error.attempt(),
+                Some(bifrost_types::TransmissionState::Unsent)
+            );
+            let account = into_account_error(
+                error,
+                ImapErrorContext::operation(bifrost_types::AccountOperation::Discover),
+            );
+            assert_eq!(
+                account.kind(),
+                &bifrost_types::AccountErrorKind::Authentication(
+                    bifrost_types::AuthErrorKind::CredentialUnusable
+                )
+            );
+            assert_eq!(account.recovery(), &bifrost_types::RecoveryClass::AuthLost);
+            assert!(matches!(
+                account.suggested_remediation(),
+                Some(bifrost_types::RemediationAction::Reauthorize { challenge: None })
+            ));
         }
     }
 

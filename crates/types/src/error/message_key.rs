@@ -20,6 +20,9 @@ pub(crate) fn derive(kind: &AccountErrorKind) -> &'static str {
         AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired) => {
             "auth.reauthorization-required"
         }
+        AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable) => {
+            "auth.credential-unusable"
+        }
         AccountErrorKind::Authorization(AccessErrorKind::AdminConsentRequired) => {
             "authz.admin-consent-required"
         }
@@ -151,6 +154,10 @@ mod tests {
             (
                 AccountErrorKind::Authentication(AuthErrorKind::ReauthorizationRequired),
                 "auth.reauthorization-required",
+            ),
+            (
+                AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable),
+                "auth.credential-unusable",
             ),
             (
                 AccountErrorKind::Authorization(AccessErrorKind::AdminConsentRequired),

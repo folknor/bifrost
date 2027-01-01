@@ -96,8 +96,8 @@ pub enum SmtpCommandPhase {
     // whoever stamps the phase has to decide about it.
     Auth {
         /// The SASL mechanism in use. `None` for a failure before one was
-        /// chosen: plaintext AUTH refused by local policy, no mechanism in
-        /// common, or a token source that cannot resolve.
+        /// chosen: plaintext AUTH refused by local policy, or no mechanism in
+        /// common.
         mechanism: Option<crate::transport::smtp::authentication::Mechanism>,
     },
     /// MAIL FROM.
@@ -271,6 +271,13 @@ impl Error {
         matches!(self.inner.kind, ErrorKind::InvalidInput)
     }
 
+    /// Returns true if the username or password was refused before AUTH was
+    /// sent, because the selected mechanism cannot use it. Ask the user to
+    /// check the saved login; the message is not at fault.
+    pub fn is_credential_unusable(&self) -> bool {
+        matches!(self.inner.kind, ErrorKind::CredentialUnusable)
+    }
+
     /// Returns true if the error is from a violated client invariant.
     pub fn is_internal(&self) -> bool {
         matches!(self.inner.kind, ErrorKind::Internal)
@@ -346,6 +353,11 @@ pub enum ErrorKind {
     Parse,
     /// The server rejected the credentials in a SASL exchange.
     Authentication,
+    /// The username or password cannot be used by the selected mechanism:
+    /// a value it requires is empty, or it cannot carry the characters.
+    /// Refused before AUTH was sent, so no server judged the login, but it is
+    /// the login that needs repair and not the message.
+    CredentialUnusable,
     /// Invalid caller input, unsupported local configuration, or local protocol state.
     InvalidInput,
     /// A requested SMTP extension feature is not advertised by the
@@ -397,6 +409,7 @@ impl fmt::Display for Error {
         match &self.inner.kind {
             ErrorKind::Parse => f.write_str("SMTP response parse error")?,
             ErrorKind::Authentication => f.write_str("SMTP authentication failed")?,
+            ErrorKind::CredentialUnusable => f.write_str("SMTP credentials cannot be used")?,
             ErrorKind::InvalidInput => f.write_str("invalid SMTP input")?,
             ErrorKind::FeatureUnsupported => {
                 f.write_str("requested SMTP feature not supported by server")?;
@@ -476,6 +489,11 @@ pub(crate) fn parse<E: Into<BoxError>>(e: E) -> Error {
 
 pub(crate) fn invalid_input<E: Into<BoxError>>(e: E) -> Error {
     Error::new(ErrorKind::InvalidInput, Some(e))
+}
+
+/// Refused while preparing AUTH, so nothing of the login or the message left.
+pub(crate) fn credential_unusable<E: Into<BoxError>>(e: E) -> Error {
+    Error::new(ErrorKind::CredentialUnusable, Some(e)).with_attempt(SmtpTransmissionState::Unsent)
 }
 
 pub(crate) fn feature_unsupported<E: Into<BoxError>>(e: E) -> Error {

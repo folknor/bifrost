@@ -122,6 +122,15 @@ pub enum AuthErrorKind {
     RefreshTransient,
     Revoked,
     ReauthorizationRequired,
+    /// The configured username or password cannot be used by the selected
+    /// authentication mechanism: a value it requires is empty, or it cannot
+    /// carry the characters. Refused before anything was sent, so no server
+    /// judged the login, and it may work with another mechanism. Derives
+    /// `AuthLost` with `Reauthorize` as a rejected login does: an enterprise
+    /// user whose saved password is missing expects the password prompt. The
+    /// kind is separate so a client can say that the saved login is unusable
+    /// rather than that the server refused it.
+    CredentialUnusable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

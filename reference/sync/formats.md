@@ -232,6 +232,7 @@ the older per-entry counters, which disagreed for a split lineage.
 | 32 | directive restart intent table | empty |
 | 33 | shared vocabulary version 33 (IMAP UID coverage with its message view, coordinate tag 5) | tag 2 decodes as `LegacyUidRange` with unknown view. Legacy UID proofs cannot discharge debt, and only a full walk can discharge legacy UID coverage debt. |
 | 34 | sighting identities: per observation after its error, and the entry's settled history after its first sighting | none, so each sighting reads as fresh evidence to a later copy |
+| 35 | shared vocabulary version 35 (`CredentialUnusable` authentication subtag 4); no layout change | unchanged |
 
 The payload sections follow the proofs in this order: discharge audits,
 lineage budgets, the backfill then change purge tables, the backfill then

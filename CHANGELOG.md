@@ -76,6 +76,14 @@ them again before editing the attendees, or those guests are removed.
 - Requests waiting for an OAuth token no longer hang when the runtime that ran
   the refresh shuts down or the token source panics. They use the cached token
   until it expires, or fail with a retryable error.
+- An empty username or password is refused before it is sent with PLAIN on IMAP,
+  ManageSieve and SMTP. The error is the new `AuthErrorKind::CredentialUnusable`,
+  message key `auth.credential-unusable`, with the recovery `AuthLost` that a
+  login refused by the server has. Ask the user to check the username and
+  password, and say that the saved ones can't be used rather than that the
+  server refused them. Characters that PLAIN, SCRAM or the IMAP LOGIN command
+  can't carry give the same error, where they were reported as a malformed
+  request.
 - A connection lost while reading an event before an RSVP or a delete, or a
   Graph contact before a delete, is a retry, not a write to reconcile.
 
@@ -533,6 +541,11 @@ them again before editing the attendees, or those guests are removed.
 
 - Ask `Error::phase` which step of the session failed, to tell a refused
   login from a refused message whatever code the server used.
+- A username or password that the login method cannot use is
+  `ErrorKind::CredentialUnusable`, or ask `Error::is_credential_unusable`.
+  Previously, PLAIN sent empty usernames and passwords to the server, and SCRAM
+  sent usernames that were empty after preparation. Other preparation failures
+  returned `InvalidInput`.
 - With `serde`, an `Address` object with `user` and `domain` fields now
   loads from an owned JSON value or a reader.
 
@@ -540,6 +553,9 @@ them again before editing the attendees, or those guests are removed.
 
 - PLAIN rejects an empty authentication identity or password locally. SCRAM
   rejects a username that is empty after SASLprep. Both return `InvalidCredential`.
+- An OAuth identity or token with a character that breaks the framing returns
+  `InvalidOAuthField`, and a bad SCRAM nonce `InvalidNonce`. Both were
+  `InvalidCredential`, which now only covers the fields of a password login.
 - OAUTHBEARER omits the optional authorization identity when you pass an empty
   string, so the server uses the identity associated with the token.
 

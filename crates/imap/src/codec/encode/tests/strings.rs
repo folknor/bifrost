@@ -788,7 +788,7 @@ fn encode_login_rejects_utf8_credentials_even_when_utf8_enabled() {
     let result = encode_command("A001", &cmd, &opts(LiteralMode::Synchronizing, true));
 
     assert!(
-        matches!(result, Err(crate::Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(ref msg))) if msg.contains("RFC 6855 Section 5")),
+        matches!(result, Err(crate::Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(ref msg))) if msg.contains("RFC 6855 Section 5")),
         "LOGIN with non-ASCII credentials must be rejected even when UTF8=ACCEPT is active \
          (RFC 6855 Section 5); got: {result:?}"
     );

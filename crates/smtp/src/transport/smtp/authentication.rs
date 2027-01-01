@@ -173,12 +173,15 @@ impl From<bifrost_sasl::SaslError> for Error {
     fn from(e: bifrost_sasl::SaslError) -> Self {
         match e {
             bifrost_sasl::SaslError::Protocol(m) => error::parse(m),
-            // A caller credential that fails SASLprep, refused while the
-            // exchange is built, before the AUTH line is sent. This remains
-            // caller input, `Request(Malformed)`, independently of any outer
-            // AUTH phase stamp, per the
-            // local-refusal rule in `reference/error-model.md`.
-            bifrost_sasl::SaslError::InvalidCredential(m) => error::invalid_input(m),
+            // A username or password this mechanism cannot use, refused while
+            // the exchange is built, before the AUTH line is sent. The user
+            // has to repair the login, so it is not invalid input of the send
+            // (`reference/error-model.md`, "Local refusals").
+            bifrost_sasl::SaslError::InvalidCredential(m) => error::credential_unusable(m),
+            // The application supplies the OAuth identity and token. A
+            // framing failure is no evidence that the grant is lost.
+            bifrost_sasl::SaslError::InvalidOAuthField(m) => error::invalid_input(m),
+            e @ bifrost_sasl::SaslError::InvalidNonce => error::internal(e.to_string()),
             bifrost_sasl::SaslError::LocalRuntime(m) => error::local_runtime(m),
             bifrost_sasl::SaslError::ServerRejected(refusal) => {
                 use bifrost_sasl::RefusalClass;
@@ -933,6 +936,10 @@ mod test {
         )
         .into();
         assert_eq!(auth_failed.kind(), &ErrorKind::Policy);
+
+        // Our own nonce: a client defect must never ask for a password.
+        let nonce: super::Error = bifrost_sasl::SaslError::InvalidNonce.into();
+        assert_eq!(nonce.kind(), &ErrorKind::Internal);
         assert_eq!(
             auth_failed.phase(),
             Some(SmtpCommandPhase::Auth { mechanism: None })
@@ -940,7 +947,7 @@ mod test {
     }
 
     /// A password that fails `SASLprep` is refused when the exchange is BUILT,
-    /// before the AUTH line is sent, as the caller's invalid input - not a
+    /// before the AUTH line is sent, as an unusable credential - not a
     /// parse fault; AUTH phase decoration cannot change that classification.
     /// It used to surface from `step`, after the server-first
     /// message, as a protocol-class parse error.
@@ -957,7 +964,7 @@ mod test {
         ) else {
             panic!("a prohibited password must not build an exchange");
         };
-        assert_eq!(err.kind(), &ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), &ErrorKind::CredentialUnusable);
         assert_eq!(err.phase(), None);
     }
 

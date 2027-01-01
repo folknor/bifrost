@@ -552,6 +552,37 @@ fn partial_commit_auth_and_permission_legs_stay_barriers() {
     }
 }
 #[test]
+fn an_unusable_credential_never_asks_for_a_claims_sign_in() {
+    let error = AccountErrorBuilder::new(PrimaryCause::Auth(AuthCause::CredentialUnusable))
+        .operation(AccountOperation::Send)
+        .push_cause(Cause::Auth(AuthCause::ReauthorizationRequired {
+            challenge: Some(ClaimsChallenge::new("{}")),
+        }))
+        .try_build()
+        .unwrap();
+    assert!(matches!(
+        error.suggested_remediation(),
+        Some(RemediationAction::Reauthorize { challenge: None })
+    ));
+}
+/// Repairing the login must not become permission to repeat what an earlier
+/// step already committed.
+#[test]
+fn an_unusable_credential_heads_a_partial_commit_without_licensing_replay() {
+    let leaf = classified(PrimaryCause::Auth(AuthCause::CredentialUnusable));
+    assert_eq!(leaf.recovery(), &RecoveryClass::AuthLost);
+    let error = attach(leaf, StepReplay::Blocking, StepEffect::Copied);
+    assert_eq!(error.recovery(), &RecoveryClass::AuthLost);
+    assert!(matches!(
+        error.suggested_remediation(),
+        Some(RemediationAction::Reauthorize { challenge: None })
+    ));
+    assert_eq!(
+        error.partial_commit().unwrap().plan().replay,
+        ReplaySafety::Never
+    );
+}
+#[test]
 fn partial_commit_unreadable_blocking_leg_requires_a_check() {
     let leaf = AccountErrorBuilder::new(PrimaryCause::Protocol {
         kind: ProtocolErrorKind::ParseFailed,

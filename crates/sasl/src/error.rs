@@ -13,12 +13,25 @@ pub enum SaslError {
     /// fault, or a peer-controlled input such as its certificate.
     #[error("SASL protocol error: {0}")]
     Protocol(String),
-    /// A local credential fails SASLprep or a mechanism's field requirements.
-    /// Raised while preparing the exchange, before any byte of it is sent,
-    /// so a protocol crate maps it to its local invalid-input lane - never
-    /// to a provider fault, and never as a reason to retire the connection.
+    /// A field of a password login (the username, the password or PLAIN's
+    /// optional authorization identity) cannot be used by this mechanism: a
+    /// required value is empty, or SASLprep or the framing refuses it. Raised while
+    /// preparing the exchange, before any byte of it is sent. No server judged
+    /// the credential, so this is never a provider fault and never a reason to
+    /// retire the connection, but it is the login that needs repair, not the
+    /// operation: a protocol crate reports it as an unusable credential.
     #[error("SASL credential rejected: {0}")]
     InvalidCredential(String),
+    /// An OAuth identity or access token cannot be framed. Separate from
+    /// [`InvalidCredential`](Self::InvalidCredential) because the application
+    /// and its token source supply these values: the refusal says nothing
+    /// about the grant, so it is invalid input, not a reason to sign in again.
+    #[error("OAuth field rejected: {0}")]
+    InvalidOAuthField(String),
+    /// The caller's SCRAM client nonce breaks the RFC 5802 grammar. The
+    /// adapter generates it, so this is a client defect, not a credential.
+    #[error("invalid SCRAM client nonce")]
+    InvalidNonce,
     /// The server's typed SCRAM server-final `e=` refusal.
     #[error("SCRAM server error: {0}")]
     ServerRejected(ScramServerError),

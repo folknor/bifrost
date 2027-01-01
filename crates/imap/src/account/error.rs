@@ -737,6 +737,13 @@ fn classify(error: &Error, ctx: &ImapErrorContext) -> Translation {
                 detail: DiagnosticText::support_only(msg.clone()),
             }))
         }
+        // The login itself was refused, so the user is asked for it. No server
+        // judged it: this is not `ServerStatus::Auth`.
+        Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(msg)) => {
+            let mut t = Translation::new(PrimaryCause::Auth(AuthCause::CredentialUnusable));
+            t.diagnostic_text = Some(DiagnosticText::support_only(msg.clone()));
+            t
+        }
         // Local refusals, all made before the first byte. None of them is a
         // provider fault (`reference/error-model.md`, "Local refusals").
         Error::LocalRefusal(crate::error::LocalRefusal::InvalidState(msg)) => {

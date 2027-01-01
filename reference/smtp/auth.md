@@ -134,7 +134,9 @@ Credential storage and live token resolution are in
 ## Local refusals before AUTH
 
 OAuth SOH, NUL, CR and LF in either identity or token are refused locally
-before AUTH is written, and PLAIN's NUL validation also runs first. A
+before AUTH is written, and so are the username and password that PLAIN or
+SCRAM cannot use. The latter are [`CredentialUnusable`](errors.md#wire-error-type),
+which asks the user for the login; the former are `InvalidInput`. A
 credential-preparation or token-resolution failure leaves the connection
 usable, so the caller can repair credentials or retry without an unneeded
 disconnect. A SCRAM selection paired with a non-SCRAM mechanism returns
@@ -173,6 +175,8 @@ no optional response to unwrap.
 | Protocol | `Parse` |
 | Unavailable | `ServerUnavailable` (shared Server Unavailable, retryable) |
 | LocalRuntime | `LocalRuntime` |
-| InvalidCredential | `InvalidInput` |
+| InvalidCredential | `CredentialUnusable` |
+| InvalidOAuthField | `InvalidInput` |
+| InvalidNonce | `Internal` |
 
 Mechanism stamps keep the enum until support diagnostic rendering.

@@ -53,10 +53,7 @@ pub(crate) enum Error {
 
 impl From<bifrost_sasl::SaslError> for Error {
     fn from(error: bifrost_sasl::SaslError) -> Self {
-        match error {
-            bifrost_sasl::SaslError::InvalidCredential(message) => Self::InvalidInput(message),
-            error => Self::Sasl(error),
-        }
+        Self::Sasl(error)
     }
 }
 
@@ -1939,7 +1936,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authentication_payloads_use_shared_framing_and_refuse_nul_locally() {
+    async fn authentication_payloads_use_shared_framing_and_refuse_bad_fields_locally() {
         for (credentials, mechanism, expected) in [
             (
                 Credentials::password("user", "pw"),
@@ -1955,6 +1952,8 @@ mod tests {
             (Credentials::oauth2("user", "tok\x01en"), "XOAUTH2", None),
             (Credentials::password("user\0other", "pw"), "PLAIN", None),
             (Credentials::password("user", "pw\0other"), "PLAIN", None),
+            (Credentials::password("", "pw"), "PLAIN", None),
+            (Credentials::password("user", ""), "PLAIN", None),
         ] {
             let (client, mut peer) = tokio::io::duplex(4096);
             let mut stream = SieveStream {
@@ -1986,10 +1985,30 @@ mod tests {
                     format!("AUTHENTICATE \"{mechanism}\" \"{encoded}\"\r\n").as_bytes()
                 );
             } else {
-                assert!(matches!(result, Err(Error::InvalidInput(_))));
                 assert!(
                     written.is_empty(),
                     "local refusal must write no credentials"
+                );
+                // Only the login of a password account is the user's to repair.
+                let expected = if matches!(credentials, CredentialsKind::Password { .. }) {
+                    bifrost_types::AccountErrorKind::Authentication(
+                        bifrost_types::AuthErrorKind::CredentialUnusable,
+                    )
+                } else {
+                    bifrost_types::AccountErrorKind::Request(
+                        bifrost_types::RequestErrorKind::Malformed,
+                    )
+                };
+                let account = crate::account::error::sieve_account_error(
+                    result.unwrap_err(),
+                    crate::account::error::ImapErrorContext::sieve(
+                        bifrost_types::AccountOperation::FilterCreate,
+                    ),
+                );
+                assert_eq!(account.kind(), &expected);
+                assert_eq!(
+                    account.protocol(),
+                    Some(bifrost_types::Protocol::ManageSieve)
                 );
             }
         }

@@ -494,6 +494,67 @@ async fn sasl_oauth_malformed_credentials_write_no_auth_and_keep_connection_usab
     }
 }
 
+/// An enterprise user whose saved login is refused locally expects to be asked
+/// to check it, and not to be told that the server refused it.
+#[tokio::test]
+async fn an_unusable_login_writes_no_auth_and_asks_for_the_credentials() {
+    use bifrost_types::error::{
+        AccountErrorKind, AuthErrorKind, Cause, RecoveryClass, RemediationAction, TransmissionState,
+    };
+    for &adapter in ADAPTERS {
+        for (mechanism, user, password) in [
+            (Mechanism::Plain, "", "pw"),
+            (Mechanism::Plain, "user", ""),
+            (Mechanism::ScramSha256, "", "pw"),
+            (Mechanism::ScramSha256, "user", "bad\u{7}"),
+        ] {
+            let hello = ClientId::Domain("client.example".to_owned());
+            let transcript = Transcript::new("220 smtp.example\r\n")
+                .expect(
+                    HELLO,
+                    format!("250-smtp.example\r\n250 AUTH {mechanism}\r\n"),
+                )
+                .expect("NOOP\r\n", "250 usable\r\n");
+            let mut connection =
+                Connection::from_transcript(adapter, transcript.clone(), &hello, Dialect::Smtp)
+                    .await
+                    .unwrap();
+            let error = connection
+                .auth(&[mechanism], &Credentials::password(user, password))
+                .await
+                .unwrap_err();
+            assert!(error.is_credential_unusable(), "{error:?}");
+            assert_eq!(
+                error.phase(),
+                Some(SmtpCommandPhase::Auth {
+                    mechanism: Some(mechanism)
+                })
+            );
+            assert!(!connection.has_broken());
+            connection
+                .command(crate::transport::smtp::commands::Noop)
+                .await
+                .unwrap();
+            transcript.assert_exhausted();
+
+            let account = into_account_error(error, SmtpErrorContext::send(Dialect::Smtp));
+            assert_eq!(
+                account.kind(),
+                &AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable)
+            );
+            assert_eq!(account.recovery(), &RecoveryClass::AuthLost);
+            assert!(matches!(
+                account.suggested_remediation(),
+                Some(RemediationAction::Reauthorize { challenge: None })
+            ));
+            assert!(account.chain().iter().any(|cause| matches!(
+                cause,
+                Cause::Attempt(attempt) if attempt.transmission_state == TransmissionState::Unsent
+            )));
+        }
+    }
+}
+
 #[tokio::test]
 async fn auth_refreshes_server_info_with_ehlo() {
     for &adapter in ADAPTERS {

@@ -10,8 +10,10 @@ use super::{Consumer, ConsumerContext, ContinuationConsumer, ContinuationReply, 
 /// Map a `bifrost-sasl` computation failure back into the IMAP error model.
 ///
 /// Protocol errors remain protocol errors; typed SCRAM refusals retain the
-/// shared refusal class until account translation. Invalid credentials are
-/// refused locally before AUTHENTICATE and never retire the connection.
+/// shared refusal class until account translation. An unusable username or
+/// password is refused locally before AUTHENTICATE and never retires the
+/// connection. OAuth fields come from the application and its token source, so
+/// one that cannot be framed is invalid input, not evidence of a lost grant.
 impl From<bifrost_sasl::SaslError> for Error {
     fn from(e: bifrost_sasl::SaslError) -> Self {
         match e {
@@ -19,8 +21,15 @@ impl From<bifrost_sasl::SaslError> for Error {
                 Error::Provider(crate::error::ProviderFailure::Protocol(m))
             }
             bifrost_sasl::SaslError::InvalidCredential(m) => {
+                Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(m))
+            }
+            bifrost_sasl::SaslError::InvalidOAuthField(m) => {
                 Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(m.into()))
             }
+            e @ bifrost_sasl::SaslError::InvalidNonce => Error::Internal {
+                kind: crate::error::InternalFailure::Invariant(e.to_string()),
+                mid_exchange: None,
+            },
             bifrost_sasl::SaslError::LocalRuntime(m) => Error::Internal {
                 kind: crate::error::InternalFailure::Runtime(m),
                 mid_exchange: None,
@@ -282,10 +291,6 @@ mod tests {
         }
     }
 
-    /// A password that fails SASLprep is refused when the consumer is BUILT,
-    /// before AUTHENTICATE is submitted, as `InvalidInput`. It used to be
-    /// discovered in `scram_client_final`, after the server-first message,
-    /// as a connection-fatal `Protocol` error blaming the server.
     #[test]
     fn scram_consumer_gs2_and_c_attribute_agree() {
         for (binding, header, c_value) in [
@@ -330,6 +335,10 @@ mod tests {
         }
     }
 
+    /// A password that fails SASLprep is refused when the consumer is BUILT,
+    /// before AUTHENTICATE is submitted, as `CredentialUnusable`. It used to be
+    /// discovered in `scram_client_final`, after the server-first message,
+    /// as a connection-fatal `Protocol` error blaming the server.
     #[test]
     fn a_password_that_fails_saslprep_is_refused_before_authenticate() {
         let Err(err) = AuthenticateScramConsumer::new(
@@ -345,7 +354,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(_))
+                Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(_))
             ),
             "got {err:?}"
         );

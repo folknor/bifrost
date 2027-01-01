@@ -83,6 +83,7 @@ impl PrimaryCause {
                 AuthCause::RefreshTransient => AuthErrorKind::RefreshTransient,
                 AuthCause::Revoked => AuthErrorKind::Revoked,
                 AuthCause::ReauthorizationRequired { .. } => AuthErrorKind::ReauthorizationRequired,
+                AuthCause::CredentialUnusable => AuthErrorKind::CredentialUnusable,
             }),
             Self::Access(c) => AccountErrorKind::Authorization(match c {
                 AccessCause::InsufficientScope { .. } => AccessErrorKind::InsufficientScope,
@@ -521,6 +522,9 @@ pub enum AuthCause {
     ReauthorizationRequired {
         challenge: Option<ClaimsChallenge>,
     },
+    /// The username or password was refused locally, before the
+    /// authentication was sent. See [`AuthErrorKind::CredentialUnusable`].
+    CredentialUnusable,
 }
 
 impl AuthCause {
@@ -545,6 +549,7 @@ impl AuthCause {
             Self::RefreshTransient => Some("refresh_transient"),
             Self::Revoked => Some("revoked"),
             Self::ReauthorizationRequired { .. } => Some("reauthorization_required"),
+            Self::CredentialUnusable => Some("credential_unusable"),
         }
     }
 }

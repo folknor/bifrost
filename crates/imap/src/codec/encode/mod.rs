@@ -337,13 +337,10 @@ pub(crate) fn validate_login_credential_ascii(
 ) -> Result<(), crate::Error> {
     if !value.is_ascii() {
         return Err(crate::Error::LocalRefusal(
-            crate::error::LocalRefusal::InvalidInput(
-                format!(
-                    "LOGIN {field} must be ASCII-only; RFC 6855 Section 5 requires \
+            crate::error::LocalRefusal::CredentialUnusable(format!(
+                "LOGIN {field} must be ASCII-only; RFC 6855 Section 5 requires \
              AUTHENTICATE for non-ASCII credentials"
-                )
-                .into(),
-            ),
+            )),
         ));
     }
     Ok(())

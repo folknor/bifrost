@@ -198,7 +198,9 @@ top-level taxonomy with per-family subkind enums:
   `ProxyAuthentication` (an HTTP proxy refused the client's proxy credentials,
   CONNECT 407; key `transport.proxy-authentication`).
 - `Authentication(AuthErrorKind)` - `Expired` / `RefreshTransient` /
-  `Revoked` / `ReauthorizationRequired`.
+  `Revoked` / `ReauthorizationRequired` / `CredentialUnusable` (the username or
+  password was refused before the authentication was sent; key
+  `auth.credential-unusable`, see [Local refusals](#local-refusals)).
 - `Authorization(AccessErrorKind)` - admin consent, conditional
   access, policy, scope, permission, account-disabled, mailbox
   unavailable (`MailboxUnavailableKind::{Transient,Permanent}`),
@@ -474,7 +476,8 @@ The following rules summarize the mapping.
   so uncertain writes get read back without crashing the client.
 - **Authentication** -> `RefreshTransient` is `Retry(AfterAuthRefresh,
   RefreshTransient)` (carries the chain's server retry hint); `Expired` /
-  `Revoked` / `ReauthorizationRequired` collapse to `AuthLost`.
+  `Revoked` / `ReauthorizationRequired` / `CredentialUnusable` collapse to
+  `AuthLost`.
 - **Authorization** -> `AdminConsentRequired` ->
   `NeedsAdminConsent { needed }`; conditional-access / policy / scope /
   not-licensed -> `NeedsPolicyChange`; `PermissionDenied` ->
@@ -606,6 +609,21 @@ what the refusal is about:
   a state that does not permit it) -> `Request(Malformed)`, so `ClientBug`. A
   state refresh does not make such a request valid, so it must not be
   retryable.
+- **The configured username or password cannot be used by the selected
+  authentication mechanism** (a value it requires is empty, or preparation or
+  framing refuses it) -> `Authentication(CredentialUnusable)`, so `AuthLost`
+  with `Reauthorize`, and an `Unsent` `Attempt` cause. No server judged the
+  login, and it may work with another mechanism. The operation is not at fault
+  either: as `ClientBug` it would hide from the user the one thing they can
+  repair. When bifrost refuses a saved login locally, an enterprise user expects
+  to be asked to check it. The separate kind lets a client distinguish this
+  from a server rejection. Transmission evidence cannot: a rejected
+  prerequisite can also leave the enclosing operation `Unsent`. A password that
+  the mechanism does accept, an empty one included, goes to the server and gets
+  the server's answer. An OAuth authorization
+  identity or access token that cannot be framed stays `Request(Malformed)`.
+  The application and its token source supply those, and a framing failure is no
+  evidence that the grant is lost.
 - **The server lacks a capability the request needs** (an extension it does
   not advertise, a command its protocol revision removed), or the client does
   not implement a variant of a published `#[non_exhaustive]` request type ->

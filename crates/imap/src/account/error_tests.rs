@@ -630,6 +630,28 @@ fn invalid_input_maps_to_request_malformed() {
     ));
 }
 
+/// The application supplies the OAuth identity and token. One that cannot be
+/// framed says nothing about the grant, so it never asks for a sign-in.
+#[test]
+fn an_unframeable_oauth_field_is_not_an_unusable_credential() {
+    for mechanism in [
+        bifrost_sasl::OAuthMechanism::Xoauth2,
+        bifrost_sasl::OAuthMechanism::OAuthBearer,
+    ] {
+        for (identity, token) in [("shared@example.test\n", "token"), ("user", "token\n")] {
+            let refusal = bifrost_sasl::SaslClient::oauth(mechanism, identity, token).unwrap_err();
+            let account = into_account_error(
+                refusal.into(),
+                ImapErrorContext::operation(AccountOperation::Discover),
+            );
+            assert_eq!(
+                account.kind(),
+                &AccountErrorKind::Request(RequestErrorKind::Malformed)
+            );
+        }
+    }
+}
+
 #[test]
 fn missing_capability_with_push_subscribe_maps_to_unsupported() {
     let err = Error::LocalRefusal(crate::error::LocalRefusal::MissingCapability("IDLE".into()));

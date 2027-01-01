@@ -213,6 +213,10 @@ pub(crate) enum LocalRefusal {
     StaleSelection(crate::types::MailboxName),
     #[error("invalid input: {0}")]
     InvalidInput(LocalFailure),
+    /// The username or password cannot be used by the selected mechanism. The
+    /// login needs repair, not the operation that opened the connection.
+    #[error("credentials cannot be used: {0}")]
+    CredentialUnusable(String),
     #[error("command not valid in the current connection state: {0}")]
     InvalidState(LocalFailure),
     #[error("session state changed before the command was sent: {0}")]
@@ -416,7 +420,9 @@ impl Error {
             Self::Transport { attempt, .. } | Self::Bye { attempt, .. } => *attempt,
             Self::Internal { mid_exchange, .. } => *mid_exchange,
             Self::LocalRefusal(
-                LocalRefusal::StateChangedBeforeSend(_) | LocalRefusal::StaleSelection(_),
+                LocalRefusal::StateChangedBeforeSend(_)
+                | LocalRefusal::StaleSelection(_)
+                | LocalRefusal::CredentialUnusable(_),
             ) => Some(TransmissionState::Unsent),
             Self::OAuthToken(_)
             | Self::LocalRefusal(_)

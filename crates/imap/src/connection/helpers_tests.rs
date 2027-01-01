@@ -25,7 +25,7 @@ async fn login_rejects_non_ascii_before_submitting_to_the_driver() {
         .await
         .expect_err("non-ASCII LOGIN credentials must not reach the driver");
     assert!(
-        matches!(error, Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(message)) if message.contains("ASCII-only"))
+        matches!(error, Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(message)) if message.contains("ASCII-only"))
     );
 }
 

@@ -205,6 +205,11 @@ impl Session {
         };
         let selection = password_mechanism(&mechanisms, info, binding.as_ref())?;
         let mechanism = selection.mechanism;
+        // Preparation fails before `self.auth` is set, so `phase` cannot name
+        // the mechanism that refused the credentials yet.
+        let selected = SmtpCommandPhase::Auth {
+            mechanism: Some(mechanism),
+        };
         let (exchange, command, stage) = if let Some(rung) = selection.scram {
             let (username, password) = credentials.password_parts()?;
             let exchange = ScramExchange::new(
@@ -213,14 +218,17 @@ impl Session {
                 rung.binding,
                 username,
                 password.into(),
-            )?;
+            )
+            .map_err(|error| error.or_phase(selected))?;
             (
                 Exchange::Scram(exchange),
                 Auth::Start(mechanism),
                 Stage::ScramFirst,
             )
         } else {
-            let mut client = mechanism.password_client(&credentials)?;
+            let mut client = mechanism
+                .password_client(&credentials)
+                .map_err(|error| error.or_phase(selected))?;
             let command = Auth::new(mechanism, &mut client)?;
             (Exchange::Sasl(client), command, Stage::Sasl)
         };

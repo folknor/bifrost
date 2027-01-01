@@ -92,6 +92,13 @@ pub(crate) fn into_account_error(error: SmtpError, ctx: SmtpErrorContext) -> Acc
             let detail = diagnostic.clone();
             build_basic(&ctx, cause, attempt_state, detail.as_deref(), None)
         }
+        ErrorKind::CredentialUnusable => build_basic(
+            &ctx,
+            PrimaryCause::Auth(AuthCause::CredentialUnusable),
+            attempt_state,
+            diagnostic.as_deref(),
+            None,
+        ),
         ErrorKind::Parse => build_basic(
             &ctx,
             PrimaryCause::Protocol {

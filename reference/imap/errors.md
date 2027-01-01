@@ -146,11 +146,13 @@ driver, IDLE's own reads stamp transport failures `InFlight`.
 
 Refusals before the first byte follow
 [error-model.md "Local refusals"](../error-model.md); none is
-connection-fatal:
+connection-fatal. ManageSieve authentication keeps the `SaslError` and
+translates it here, so both legs classify a refused login alike:
 
 | Variant | Cause | Kind |
 |---|---|---|
 | `InvalidInput` | caller input the encoder or a validator refuses | `Request(Malformed)` |
+| `CredentialUnusable` | a username or password the selected mechanism cannot use: SASL preparation refused it, or the LOGIN command got non-ASCII | `Authentication(CredentialUnusable)`, `Unsent` |
 | `InvalidState` | wrong session state, or UTF8=ONLY before `ENABLE UTF8=ACCEPT` | `Request(Malformed)` |
 | `MissingCapability` | an extension is missing, or the revision removed the command (LSUB, STATUS RECENT or CHECK on rev2; STATUS DELETED without rev2 or `QUOTA=RES-MESSAGE`) | `Unsupported(op)` |
 | `UnsupportedOperation` | a variant of a published `#[non_exhaustive]` request type this crate has not learned | `Unsupported(op)` |
@@ -160,8 +162,9 @@ A session already in Logout is `Closed` with `Unsent` at either check
 (`helpers::state_refusal`). Payloads are typed, with the text kept alongside:
 `MissingCapability` has a `CapabilityFailure` (the capability and a reason:
 not advertised, not enabled, prohibited, removed in rev2, literal too large,
-or a set of alternatives), and the other three have a `LocalFailure` with the
-`ValidationError` rule or `StateRequirement`. `MissingCapability` stays
+or a set of alternatives), and `InvalidInput`, `InvalidState` and
+`StateChangedBeforeSend` have a `LocalFailure` with the `ValidationError` rule
+or `StateRequirement`. `MissingCapability` stays
 distinct from `UnsupportedOperation` because `should_disable_qresync` reads it
 as evidence about the server: it downgrades on a QRESYNC capability failure of
 any reason, a missing ENABLE, or an alternatives gate QRESYNC would satisfy.

@@ -113,9 +113,7 @@ impl SaslClient {
                 .bytes()
                 .all(|b| (0x21..=0x7e).contains(&b) && b != b',')
         {
-            return Err(SaslError::InvalidCredential(
-                "invalid SCRAM client nonce".into(),
-            ));
+            return Err(SaslError::InvalidNonce);
         }
         let first_bare: Secret = format!("n={user},r={nonce}").into();
         let first = format!("{}{}", binding.gs2_header(), first_bare.as_str()).into();
@@ -260,6 +258,22 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_nonce_is_not_a_credential_refusal() {
+        for nonce in ["", "a,b", "a b"] {
+            assert!(matches!(
+                SaslClient::scram(
+                    ScramHash::Sha256,
+                    ScramChannelBinding::None,
+                    "user",
+                    "pw",
+                    nonce.into(),
+                ),
+                Err(SaslError::InvalidNonce)
+            ));
+        }
+    }
+
+    #[test]
     fn empty_fields_oauthbearer_omits_authorization_identity() {
         let mut client = SaslClient::oauth(OAuthMechanism::OAuthBearer, "", "token").unwrap();
         assert_eq!(
@@ -335,7 +349,7 @@ mod tests {
             ] {
                 assert!(matches!(
                     SaslClient::oauth(mechanism, identity, token),
-                    Err(SaslError::InvalidCredential(_))
+                    Err(SaslError::InvalidOAuthField(_))
                 ));
             }
         }

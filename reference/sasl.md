@@ -30,7 +30,7 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
   command builder frames payloads without credential lookup or challenge indices. ManageSieve supports SCRAM (both hashes, bound and
   unbound), PLAIN, XOAUTH2 and OAUTHBEARER using the same client and negotiation.
   OAuth construction refuses SOH, NUL, CR and LF in either field as local
-  `InvalidCredential`. Enterprise users expect saved credentials to be refused
+  `InvalidOAuthField`. Enterprise users expect saved credentials to be refused
   rather than silently rewritten into another identity or token.
 - `Secret` - zeroizing string wrapper (`Zeroizing<String>` newtype),
   constant-time `PartialEq`, redacted `Debug`, `as_str` / `as_bytes` /
@@ -43,8 +43,9 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
   unexpected SASL/SCRAM messages and peer-controlled input (the server's
   certificate); `InvalidCredential(String)` for a caller-supplied username or
   password that fails SASLprep, a SCRAM username empty after preparation,
-  an empty PLAIN authentication identity or password, a PLAIN field containing NUL, or an OAuth
-  field containing SOH, NUL, CR or LF;
+  an empty PLAIN authentication identity or password, or a PLAIN field containing NUL;
+  `InvalidOAuthField(String)` for an OAuth identity or access token containing SOH, NUL, CR or LF;
+  `InvalidNonce` for an adapter's SCRAM nonce outside the RFC 5802 grammar;
   `ServerRejected(ScramServerError)` for a typed SCRAM `e=` refusal;
   `LocalRuntime(String)` for a local cryptographic facility failure.
 - `ScramHash` - `#[non_exhaustive]` `{ Sha1, Sha256 }`. Names the hash, not a
@@ -147,7 +148,7 @@ commands, base64 framing, terminal protocol replies, deadlines and token lookup.
   `escape_username` (same RFC-derived escape table as SCRAM saslname) and the
   optional RFC 7628 `host=` / `port=` attributes are deliberately omitted to
   stay transport-agnostic. Both helpers refuse SOH, NUL, CR and LF in either
-  field as `InvalidCredential`; `SaslClient::oauth` uses these same fallible
+  field as `InvalidOAuthField`; `SaslClient::oauth` uses these same fallible
   helpers. Enterprise users expect malformed saved credentials refused locally,
   never silently rewritten into another identity or token. GS2 escaping uses
   zeroizing intermediate storage.
@@ -175,8 +176,8 @@ protocols. No consumer parses display text to recover a token.
 | no-resources, other-error | Unavailable | No, retry |
 | Unknown extension token | Unavailable | No, retry |
 
-Enterprise users expect replacement credentials only when the server gives
-credential-loss evidence. An unspecified failure or an unknown extension is
+After a server-final refusal, enterprise users expect to be asked for
+replacement credentials only when the server gives credential-loss evidence. An unspecified failure or an unknown extension is
 insufficient evidence; retry retains the original token for support. Binding
 failures require configuration or security repair and never justify descending
 to a weaker mechanism.
@@ -185,16 +186,23 @@ Both protocols map Credential to reauthorization, Policy to policy blocked,
 Protocol to protocol/parse failure, and Unavailable to server unavailable.
 IMAP retains the typed refusal on `Error::Auth` through cancellation completion,
 without inventing an IMAP response code; SMTP uses `ErrorKind::ServerUnavailable`
-for the retryable case. `Protocol` remains protocol/parse-class,
-`InvalidCredential` remains local invalid input, and `LocalRuntime` maps to each
-protocol's local-runtime error. HMAC key construction failures use that local
+for the retryable case. `Protocol` remains protocol/parse-class, and
+`LocalRuntime` maps to each protocol's local-runtime error. HMAC key construction failures use that local
 lane rather than blaming peer input. Signature mismatch remains `Protocol`.
 
 Both protocol crates prepare the username AND password while building the
 exchange, before the first byte of AUTHENTICATE / AUTH is sent, so an
 `InvalidCredential` is always a local refusal: it follows the cross-crate
 rule in `reference/error-model.md` ("Local refusals") - never a provider
-fault, and never a reason to retire the connection. Everything a protocol
+fault, and never a reason to retire the connection. IMAP, ManageSieve and SMTP
+report it as `Authentication(CredentialUnusable)`, which asks the user for the
+login. `InvalidOAuthField` is local invalid input, `Request(Malformed)`, because
+the application supplies those values and a sign-in need not change them.
+`InvalidNonce` is an internal invariant of the adapter.
+
+Only PLAIN refuses an empty password, because RFC 4616 section 2 requires one.
+SCRAM and CRAM-MD5 compute their proof from it and LOGIN sends it, as HTTP Basic
+does, so the server judges it: an account can have an empty password there. Everything a protocol
 crate still maps from `Protocol` is either the peer's fault or raised
 mid-exchange, where retiring the connection is required.
 

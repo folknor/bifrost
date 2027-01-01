@@ -69,6 +69,18 @@ fn proxy_authentication_transport_tag_is_versioned() {
 }
 
 #[test]
+fn credential_unusable_authentication_tag_is_versioned() {
+    let kind = AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable);
+    let mut encoded = Vec::new();
+    ledger::encode_error_kind(&mut encoded, &kind);
+    assert_eq!(encoded, vec![1, 4]);
+    // Literal versions: no ledger before 35 was written with the tag.
+    let mut reader = Reader::new(&encoded, 35);
+    assert_eq!(ledger::decode_error_kind(&mut reader).unwrap(), kind);
+    assert!(ledger::decode_error_kind(&mut Reader::new(&encoded, 34)).is_err());
+}
+
+#[test]
 fn historical_scope_bytes_and_schema_classification_are_stable() {
     let folder = CursorScope::FolderType {
         folder: crate::FolderId("a".into()),

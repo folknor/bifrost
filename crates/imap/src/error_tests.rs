@@ -404,6 +404,7 @@ fn all_variants_are_distinguishable() {
             crate::types::MailboxName::new("INBOX").expect("valid mailbox name"),
         )),
         Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput("i".into())),
+        Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable("c".into())),
         Error::LocalRefusal(crate::error::LocalRefusal::InvalidState("s".into())),
         Error::LocalRefusal(crate::error::LocalRefusal::StateChangedBeforeSend(
             "m".into(),
@@ -468,6 +469,9 @@ fn all_variants_are_distinguishable() {
             Error::Provider(crate::error::ProviderFailure::Parse(_)) => "parse",
             Error::LocalRefusal(crate::error::LocalRefusal::StaleSelection(_)) => "staleselection",
             Error::LocalRefusal(crate::error::LocalRefusal::InvalidInput(_)) => "invalidinput",
+            Error::LocalRefusal(crate::error::LocalRefusal::CredentialUnusable(_)) => {
+                "credentialunusable"
+            }
             Error::LocalRefusal(crate::error::LocalRefusal::InvalidState(_)) => "invalidstate",
             Error::LocalRefusal(crate::error::LocalRefusal::StateChangedBeforeSend(_)) => {
                 "statechangedbeforesend"

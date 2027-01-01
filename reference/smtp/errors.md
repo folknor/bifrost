@@ -30,6 +30,8 @@ or `Permanent(Response)`, so callers can read the full server reply through
   violations
 - **`Authentication`**, **`Connection`**, **`Network`**, **`Timeout`**,
   **`Tls`**, **`TransportShutdown`**, **`ServerUnavailable`**
+- **`CredentialUnusable`**: a username or password the selected mechanism
+  cannot use, refused before AUTH is written; `is_credential_unusable()`
 - **`InvalidInput`**: local configuration and input faults
 - **`FeatureUnsupported`** / **`ParameterOverLimit`**: missing extension
   support versus an exceeded advertised limit (missing FUTURERELEASE versus
@@ -93,9 +95,10 @@ lives on the value rather than on `SmtpErrorContext`. `Some` comes from the
 session's selected authentication, bound once per exchange, so a `-PLUS`
 rung cannot desync from the AUTH line that framed it; OAuth token
 resolution happens after selection, so token-source failures name the
-mechanism too. `None` is for refusals before a mechanism is chosen:
-declining to pick one, refusing plaintext AUTH, or nonce generation during
-SCRAM preparation.
+mechanism too. Password preparation runs before the session stores that
+authentication, so `start_auth` stamps the selected mechanism itself. `None`
+is for refusals before a mechanism is chosen: declining to pick one or
+refusing plaintext AUTH.
 
 `or_phase` is set-if-absent with one exception: an unnamed `Auth` stamp
 accepts the mechanism from a named one. Otherwise the inner
@@ -209,7 +212,8 @@ boundary into `AccountError`. It funnels through
 |---|---|
 | `Policy` (negotiation, channel-binding policy) | `Authorization(PolicyBlocked)` |
 | `Parse` (unusable peer certificate, unexpected PLAIN or extra LOGIN challenge, exhausted challenge budget) | `Protocol(ParseFailed)` |
-| `InvalidInput` (unsupported blocking token resolution, invalid credentials), any phase | `Request(Malformed)` |
+| `CredentialUnusable` (empty PLAIN field, SASLprep refusal) | `Authentication(CredentialUnusable)`, `Unsent` |
+| `InvalidInput` (unsupported blocking token resolution, unframeable OAuth identity or token), any phase | `Request(Malformed)` |
 | `LocalRuntime` (nonce entropy) | `Internal(RuntimeFailure)`, on the AUTH lane too |
 | `FeatureUnsupported` | `Unsupported(AccountOperation::Send)` |
 | `ParameterOverLimit` | `Request(Malformed)` |

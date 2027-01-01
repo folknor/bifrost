@@ -1426,6 +1426,64 @@ async fn bulk_stop_during_move(capabilities: &str, fallback: bool) {
     );
 }
 
+/// A bulk write that has to open a connection with a login that cannot be
+/// used ends at the first folder. An enterprise user expects one password
+/// prompt, not a failure per folder.
+#[tokio::test]
+async fn bulk_with_an_unusable_login_stops_before_the_next_folder() {
+    use bifrost_types::{
+        Account, AccountErrorKind, AuthErrorKind, BulkMutationOutcome, BulkStop, FlagOp, FlagSet,
+        ItemOutcome, SyncEvent,
+    };
+    use futures::StreamExt;
+    use tokio::io::AsyncReadExt;
+
+    let (conn, _server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
+    let (connector, mut dials) = crate::account::test_support::scripted_connector(vec![
+        b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR] ready\r\n".to_vec(),
+    ]);
+    let mut config = crate::account::test_support::scripted_account_config(2);
+    config.credentials = crate::types::Credentials::password("user", "");
+    let account = crate::account::ImapAccount::new(
+        crate::account::test_support::scripted_account_parts_from(conn, config, connector),
+    );
+    let _held = account.pool.checkout_any().await.unwrap();
+    let epoch = crate::types::UidValidity::new(5).unwrap();
+    let uid = crate::types::Uid::new(3).unwrap();
+    let first = crate::account::encode_object_id(&inbox(), epoch, uid);
+    let second = crate::account::encode_object_id(
+        &crate::types::MailboxName::new("Later").unwrap(),
+        epoch,
+        uid,
+    );
+    let events = account
+        .bulk_set_flags(
+            Box::pin(futures::stream::iter([first.clone(), second.clone()])),
+            BulkStop::default(),
+            FlagOp::Add(FlagSet::from(["$flagged".into()])),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    let unusable = AccountErrorKind::Authentication(AuthErrorKind::CredentialUnusable);
+    assert!(
+        matches!(events.as_slice(),
+            [SyncEvent::Batch(failed), SyncEvent::Batch(stopped), SyncEvent::Terminated(error)]
+                if matches!(failed.items.as_slice(),
+                    [BulkMutationOutcome::Outcome(ItemOutcome::Failed(failure))]
+                        if failure.item == first && failure.error.kind() == &unusable)
+                && matches!(stopped.items.as_slice(),
+                    [BulkMutationOutcome::StoppedBeforeDispatch(id)] if id == &second)
+                && error.kind() == &unusable
+        ),
+        "{events:?}"
+    );
+    assert_eq!(dials.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let mut peer = dials.servers.recv().await.unwrap();
+    let mut written = String::new();
+    peer.read_to_string(&mut written).await.unwrap();
+    assert!(!written.contains("AUTHENTICATE"), "{written}");
+}
+
 #[tokio::test]
 async fn bulk_close_stops_a_partial_window_parked_on_input() {
     use bifrost_types::{Account, BulkMutationOutcome, BulkStop, FlagOp, FlagSet, SyncEvent};

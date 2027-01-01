@@ -16,7 +16,7 @@ use crate::{
 
 /// Latest ledger version that introduced a shared vocabulary tag.
 /// Advance beyond the current sync ledger version when adding new tags.
-pub const VOCABULARY_VERSION: u32 = 33;
+pub const VOCABULARY_VERSION: u32 = 35;
 
 /// First ledger version whose UID coverage coordinates carry the IMAP message
 /// view (coordinate tag 5). Tag 2, the viewless form, stays readable as
@@ -39,6 +39,10 @@ pub const SCHEDULED_SENDS_LIST_OPERATION_VERSION: u32 = 23;
 /// First ledger version that knows `TransportErrorKind::ProxyAuthentication`
 /// (transport subtag 3).
 pub const PROXY_AUTHENTICATION_VERSION: u32 = 18;
+
+/// First ledger version that knows `AuthErrorKind::CredentialUnusable`
+/// (authentication subtag 4).
+pub const CREDENTIAL_UNUSABLE_VERSION: u32 = 35;
 
 /// First ledger version that knows `Protocol::ManageSieve` (tag 13).
 pub const MANAGE_SIEVE_PROTOCOL_VERSION: u32 = 16;
@@ -279,6 +283,7 @@ pub fn encode_error_kind(out: &mut Vec<u8>, kind: &AccountErrorKind) {
                 AuthErrorKind::RefreshTransient => 1,
                 AuthErrorKind::Revoked => 2,
                 AuthErrorKind::ReauthorizationRequired => 3,
+                AuthErrorKind::CredentialUnusable => 4,
             });
         }
         AccountErrorKind::Authorization(kind) => {
@@ -384,6 +389,7 @@ pub fn decode_error_kind(reader: &mut Reader<'_>) -> Result<AccountErrorKind, Er
             1 => AuthErrorKind::RefreshTransient,
             2 => AuthErrorKind::Revoked,
             3 => AuthErrorKind::ReauthorizationRequired,
+            4 if reader.version >= CREDENTIAL_UNUSABLE_VERSION => AuthErrorKind::CredentialUnusable,
             other => return Err(unknown_tag("auth error kind", other)),
         }),
         2 => AccountErrorKind::Authorization(match reader.u8()? {

@@ -44,10 +44,12 @@ impl OAuthMechanism {
 fn validate_fields(identity: &str, token: &str) -> Result<(), SaslError> {
     // Enterprise users expect saved credentials refused locally rather than
     // silently rewritten into another identity or token, through every API.
-    if identity.contains(['\x01', '\0', '\r', '\n']) || token.contains(['\x01', '\0', '\r', '\n']) {
-        return Err(SaslError::InvalidCredential(
-            "OAuth fields contain a frame delimiter".into(),
-        ));
+    for (name, value) in [("identity", identity), ("access token", token)] {
+        if value.contains(['\x01', '\0', '\r', '\n']) {
+            return Err(SaslError::InvalidOAuthField(format!(
+                "OAuth {name} contains a frame delimiter"
+            )));
+        }
     }
     Ok(())
 }
@@ -55,7 +57,7 @@ fn validate_fields(identity: &str, token: &str) -> Result<(), SaslError> {
 /// XOAUTH2 client payload: `user=<user>\x01auth=Bearer <token>\x01\x01`.
 ///
 /// XOAUTH2 has no GS2 framing, so neither field is GS2-escaped.
-/// SOH, NUL, CR and LF in either field return `InvalidCredential`.
+/// SOH, NUL, CR and LF in either field return `InvalidOAuthField`.
 pub fn xoauth2_payload(user: &str, access_token: &str) -> Result<Secret, SaslError> {
     validate_fields(user, access_token)?;
     Ok(Secret::from(format!(
@@ -71,7 +73,7 @@ pub fn xoauth2_payload(user: &str, access_token: &str) -> Result<Secret, SaslErr
 /// (`,` -> `=2C`, `=` -> `=3D`). The optional RFC 7628 `host=` / `port=`
 /// attributes are deliberately omitted: bearer auth does not require them and
 /// omitting them keeps the builder transport-agnostic.
-/// SOH, NUL, CR and LF in either field return `InvalidCredential`.
+/// SOH, NUL, CR and LF in either field return `InvalidOAuthField`.
 pub fn oauthbearer_payload(identity: &str, access_token: &str) -> Result<Secret, SaslError> {
     validate_fields(identity, access_token)?;
     if identity.is_empty() {
@@ -137,11 +139,11 @@ mod tests {
             for (identity, token) in [(invalid.as_str(), "token"), ("user", invalid.as_str())] {
                 assert!(matches!(
                     xoauth2_payload(identity, token),
-                    Err(SaslError::InvalidCredential(_))
+                    Err(SaslError::InvalidOAuthField(_))
                 ));
                 assert!(matches!(
                     oauthbearer_payload(identity, token),
-                    Err(SaslError::InvalidCredential(_))
+                    Err(SaslError::InvalidOAuthField(_))
                 ));
             }
         }
