@@ -5,7 +5,7 @@ use jiff::tz::Offset;
 
 use bifrost_types::compose::Address;
 
-use super::address::{parse_address_list, parse_addresses};
+use super::address::{ReadAddresses, parse_address_list, parse_addresses, read_address_list};
 use super::limits::{Defect, MimeLimits};
 use super::words::decode_encoded_words;
 
@@ -21,7 +21,80 @@ struct HeaderEntry {
     name: String,
     lower: String,
     value: String,
-    non_utf8: bool,
+    /// Where `value` has a character guessed from an octet that is not UTF-8.
+    guessed: Vec<usize>,
+    /// A skipped line follows. It can be the rest of the value.
+    interrupted: bool,
+    /// The value reaches the size limit of the header, so its end is missing.
+    cut: bool,
+}
+
+impl HeaderEntry {
+    fn non_utf8(&self) -> bool {
+        !self.guessed.is_empty()
+    }
+
+    fn read_addresses(&self) -> ReadAddresses {
+        let value = if self.cut {
+            // The last address can be a part of one, and the part can be
+            // somebody else's address. A comma inside a quoted string, a comment
+            // or an angle address leaves that open, and the grammar rejects it.
+            &self.value[..self.value.rfind(',').unwrap_or(0)]
+        } else {
+            &self.value
+        };
+        let mut read = if self.non_utf8() {
+            read_guessed(value, &self.guessed)
+        } else {
+            read_address_list(value)
+        };
+        read.incomplete |= self.cut || self.interrupted;
+        read
+    }
+}
+
+/// Reads addresses from a value with guessed characters. A guess is good enough
+/// for a name. In an address it would name a mailbox the sender did not write,
+/// so that mailbox counts as unreadable.
+///
+/// The parser sees private characters that the value does not use in place of
+/// the guesses, and the ones that end up in an address give it away.
+fn read_guessed(value: &str, guessed: &[usize]) -> ReadAddresses {
+    const BLOCK: u32 = 0x100;
+    let used: std::collections::HashSet<u32> = value.chars().map(|ch| ch as u32 / BLOCK).collect();
+    // The private planes 15 and 16.
+    let Some(block) = (0xF00..0x1100).find(|block| !used.contains(block)) else {
+        return ReadAddresses {
+            addresses: Vec::new(),
+            incomplete: true,
+        };
+    };
+    let marked: String = value
+        .char_indices()
+        .map(|(index, ch)| {
+            if guessed.binary_search(&index).is_ok() {
+                char::from_u32(block * BLOCK + ch as u32).unwrap_or(char::REPLACEMENT_CHARACTER)
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let is_guess = |ch: char| ch as u32 / BLOCK == block;
+    let mut read = read_address_list(&marked);
+    let all = read.addresses.len();
+    read.addresses
+        .retain(|address| !address.address.contains(is_guess));
+    read.incomplete |= read.addresses.len() < all;
+    for name in read.addresses.iter_mut().filter_map(|a| a.name.as_mut()) {
+        *name = name
+            .chars()
+            .map(|ch| match u8::try_from(ch as u32 % BLOCK) {
+                Ok(octet) if is_guess(ch) => char::from(octet),
+                _ => ch,
+            })
+            .collect();
+    }
+    read
 }
 
 impl HeaderMap {
@@ -73,6 +146,21 @@ impl HeaderMap {
         self.get_all(name).flat_map(parse_address_list).collect()
     }
 
+    /// The mailboxes of every occurrence of a field that can be read, for
+    /// showing them, and whether the field names somebody else. A name in an
+    /// unknown charset is no loss. An address with such octets is one.
+    pub fn read_addresses(&self, name: &str) -> ReadAddresses {
+        let mut all = ReadAddresses::default();
+        for entry in &self.entries {
+            if entry.lower.eq_ignore_ascii_case(name) {
+                let read = entry.read_addresses();
+                all.addresses.extend(read.addresses);
+                all.incomplete |= read.incomplete;
+            }
+        }
+        all
+    }
+
     /// Parse every occurrence of a field without silently losing recipients.
     pub fn addresses_checked(&self, name: &str) -> Result<Vec<Address>, Vec<String>> {
         let mut addresses = Vec::new();
@@ -82,7 +170,7 @@ impl HeaderMap {
             .iter()
             .filter(|entry| entry.lower.eq_ignore_ascii_case(name))
         {
-            if entry.non_utf8 {
+            if entry.non_utf8() {
                 rejected.push(entry.value.clone());
                 continue;
             }
@@ -241,7 +329,7 @@ impl HeaderMap {
         let addresses = |name: &str| -> Result<Vec<Address>, ()> {
             match field(name) {
                 None => Ok(Vec::new()),
-                Some(entry) if entry.non_utf8 => Err(()),
+                Some(entry) if entry.non_utf8() => Err(()),
                 Some(entry) => {
                     let (accepted, rejected) = parse_addresses(&entry.value);
                     if rejected.is_empty() {
@@ -392,7 +480,7 @@ impl HeaderMap {
             .iter()
             .filter(|entry| entry.lower == "message-id")
         {
-            if entry.non_utf8 {
+            if entry.non_utf8() {
                 return Err("invalid UTF-8 in Message-ID");
             }
             let mut ids = structural_angle_tokens(&entry.value).peekable();
@@ -423,7 +511,7 @@ impl HeaderMap {
             .iter()
             .filter(|entry| entry.lower == "message-id");
         let field = fields.next()?;
-        if fields.next().is_some() || field.non_utf8 {
+        if fields.next().is_some() || field.non_utf8() {
             return None;
         }
         bare_dot_atom_message_id(&field.value)
@@ -571,13 +659,12 @@ pub(super) fn split_headers<'a>(
             (&[][..], raw)
         }
     };
-    let header_bytes = if header_bytes.len() > limits.max_header_bytes {
+    let headers = if header_bytes.len() > limits.max_header_bytes {
         defects.push(Defect::HeaderBlockTooLarge);
-        &header_bytes[..limits.max_header_bytes]
+        parse_start_of_header(header_bytes, limits.max_header_bytes)
     } else {
-        header_bytes
+        parse_header_block(header_bytes)
     };
-    let headers = parse_header_block(header_bytes);
     if headers.malformed_lines {
         defects.push(Defect::MalformedHeaderLine);
     }
@@ -663,6 +750,33 @@ fn looks_like_header(raw: &[u8]) -> bool {
         .is_some_and(|colon| !line[..colon].iter().any(u8::is_ascii_whitespace))
 }
 
+/// The fields in the first `limit` bytes of a longer header.
+fn parse_start_of_header(raw: &[u8], limit: usize) -> HeaderMap {
+    let (kept, rest) = raw.split_at(limit);
+    let line = kept
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |at| at + 1);
+    let partial = &kept[line..];
+    let continues = |line: &[u8]| matches!(line.first(), Some(b' ' | b'\t'));
+    if partial.is_empty() {
+        let mut map = parse_header_block(kept);
+        if let Some(last) = map.entries.last_mut() {
+            last.cut = continues(rest);
+        }
+        return map;
+    }
+    // The start of a name is no field yet, and ends the field before it.
+    if !continues(partial) && !partial.contains(&b':') {
+        return parse_header_block(&kept[..line]);
+    }
+    let mut map = parse_header_block(kept);
+    if let Some(last) = map.entries.last_mut() {
+        last.cut = true;
+    }
+    map
+}
+
 fn parse_header_block(raw: &[u8]) -> HeaderMap {
     let mut map = HeaderMap::default();
     let mut can_continue = false;
@@ -693,9 +807,9 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
             }
             continue;
         }
-        can_continue = false;
+        let follows_field = std::mem::replace(&mut can_continue, false);
         let Some(colon) = line.iter().position(|byte| *byte == b':') else {
-            map.malformed_lines = true;
+            skip_line(&mut map, follows_field);
             continue;
         };
         let name = std::str::from_utf8(&line[..colon])
@@ -705,14 +819,16 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
                 !name.is_empty() && name.bytes().all(|byte| matches!(byte, 33..=57 | 59..=126))
             });
         let Some(name) = name else {
-            map.malformed_lines = true;
+            skip_line(&mut map, follows_field);
             continue;
         };
         let mut entry = HeaderEntry {
             lower: name.to_ascii_lowercase(),
             name: name.to_owned(),
             value: String::new(),
-            non_utf8: false,
+            guessed: Vec::new(),
+            interrupted: false,
+            cut: false,
         };
         let value = &line[colon + 1..];
         let leading = value
@@ -724,6 +840,13 @@ fn parse_header_block(raw: &[u8]) -> HeaderMap {
         can_continue = true;
     }
     map
+}
+
+fn skip_line(map: &mut HeaderMap, follows_field: bool) {
+    map.malformed_lines = true;
+    if follows_field && let Some(previous) = map.entries.last_mut() {
+        previous.interrupted = true;
+    }
 }
 
 /// Whether the next line of `entry` starts at a field name in the `h=` list of a
@@ -741,13 +864,12 @@ fn lists_signed_fields(entry: &HeaderEntry) -> bool {
 fn append_header_text(entry: &mut HeaderEntry, bytes: &[u8]) {
     for chunk in bytes.utf8_chunks() {
         entry.value.push_str(chunk.valid());
-        let invalid = chunk.invalid();
-        if !invalid.is_empty() {
-            // Keep a display character for each legacy byte. An enterprise
-            // sender needs a local error if routing would depend on guessing
-            // how an address field's octets should be decoded.
-            entry.non_utf8 = true;
-            entry.value.extend(invalid.iter().copied().map(char::from));
+        // Keep a display character for each legacy byte. An enterprise
+        // sender needs a local error if routing would depend on guessing
+        // how an address field's octets should be decoded.
+        for octet in chunk.invalid() {
+            entry.guessed.push(entry.value.len());
+            entry.value.push(char::from(*octet));
         }
     }
 }

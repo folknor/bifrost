@@ -125,6 +125,21 @@ Damage to the text of a version that is not shown does not count, and neither
 does damage inside a forwarded message. The forward is a file, and it reports its
 own damage when the user opens it.
 
+### Excerpts
+
+`select_excerpt` returns the start of the message as text, for a list of
+messages. It takes the sections in order, each as its plain version. If that is
+missing or blank, as in much advertising, it takes the text of the HTML. A part
+of the message is fine here, because nobody takes an excerpt for all of it. It is
+`None` only if the message has no section, as with `multipart/encrypted`.
+
+`excerpt.rs` reads the HTML with the tokenizer that [inline parts](#inline-parts)
+use. It gives words and line breaks, and no content of styles, scripts, titles
+and templates. Hidden text stays, since senders put a summary for the list
+there. The characters without a width that pad such a summary are dropped. A single
+one inside a word stays, since Persian and compound emoji need it. Alternative texts of images are left out: most mail with images
+starts with a logo.
+
 ### What an editor gets
 
 `select_sections` returns the same selection as `BodySection` values, without a
@@ -256,10 +271,18 @@ with quote context: a quoted string is unescaped and never RFC 2047 decoded
 (RFC 2047 section 5); runs of unquoted words are. The addr-spec is kept as
 written: quoted local parts retain their quotes, spaces, tabs, colons and
 quoted-pairs. Whitespace between local part, `@` and domain is a rejection.
-Three policies apply to that one parse:
+These policies apply to that one parse:
 
 - **Tolerant** (`parse_address_list`, `HeaderMap::addresses`): accepted
   mailboxes only.
+- **Reading** (`read_address_list`, `HeaderMap::read_addresses`): the same, and
+  whether the field names somebody else, so that a client can warn the user. IMAP
+  and Gmail show the addresses of a message this way. The `HeaderMap` form also
+  counts what the grammar cannot see: a skipped line right after the field, which
+  can be the rest of the list, a field cut at the header limit, whose last
+  address is dropped because a part of an address can be somebody else's, and an
+  address with octets that are not UTF-8. Such an octet in a name is no loss.
+  Never submit to these addresses.
 - **Checked** (`parse_address_list_checked`, `HeaderMap::addresses_checked`,
   `submission_envelope`): `Result<Vec<Address>, Vec<String>>`; any rejected
   mailbox makes the whole result an error holding the original rejected
@@ -841,6 +864,7 @@ crates/mime/src/
   cid.rs        which Content-IDs an HTML document shows
   edit.rs       edits of a stored raw message: header splice, files, body
   entity.rs     outbound transfer encoding, framing and boundaries
+  excerpt.rs    the text of an HTML document, for an excerpt
   header.rs     HeaderMap, address-list parsing, submission envelope, dates
   limits.rs     MimeLimits and Defect hostile-input bounds
   media_type.rs strict outbound Content-Type grammar and canonical writer

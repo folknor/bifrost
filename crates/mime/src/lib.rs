@@ -19,6 +19,7 @@ mod charset;
 mod cid;
 mod edit;
 pub mod entity;
+mod excerpt;
 mod header;
 mod limits;
 pub mod media_type;
@@ -32,8 +33,8 @@ mod words;
 mod writer;
 
 pub use address::{
-    AddrSpec, parse_addr_spec, parse_address_list, parse_address_list_checked,
-    parse_mailbox_list_strict,
+    AddrSpec, ReadAddresses, parse_addr_spec, parse_address_list, parse_address_list_checked,
+    parse_mailbox_list_strict, read_address_list,
 };
 pub use body::BodySection;
 pub use edit::{
@@ -56,7 +57,8 @@ pub use render::{
 };
 pub use select::{
     AttachmentContent, DecodedAttachment, DecodedBody, DecodedSections, SelectOptions,
-    missing_body_mut, missing_sections_mut, select_body, select_body_with, select_sections,
+    missing_body_mut, missing_sections_mut, select_body, select_body_with, select_excerpt,
+    select_sections,
 };
 pub use transfer::TransferEncoding;
 pub use wire::{

@@ -10,7 +10,6 @@
 #![warn(dead_code)]
 
 mod acl;
-mod address;
 mod auth;
 pub(crate) mod body;
 mod capability;
@@ -34,11 +33,10 @@ mod uid_range;
 pub(crate) mod validated;
 
 pub(crate) use acl::MailboxRights;
-pub(crate) use address::Address;
 pub(crate) use auth::{AuthMechanism, AuthOutcome, CredentialsKind};
 pub use auth::{AuthPolicy, Credentials};
 pub(crate) use body::BodyStructure;
-pub(crate) use envelope::{Envelope, EnvelopeAddress};
+pub(crate) use envelope::Envelope;
 pub(crate) use fetch::{AppendMessage, FetchAttr, FetchResponse, StoreOperation, StoreResult};
 pub(crate) use flag::Flag;
 pub(crate) use ids::{AppendUid, GmailMessageId, GmailThreadId, Seq};

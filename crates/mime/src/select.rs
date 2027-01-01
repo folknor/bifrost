@@ -6,6 +6,7 @@ use bytes::Bytes;
 
 use super::body::{BodySection, needs_line_break};
 use super::cid;
+use super::excerpt::html_text;
 use super::limits::{Defect, MimeLimits};
 use super::parse::{MimePart, ParsedMessage, PartBody};
 
@@ -317,6 +318,60 @@ pub fn select_body_with(message: &ParsedMessage, options: SelectOptions) -> Deco
         incomplete,
         defects: decoder.defects,
     }
+}
+
+/// The start of the message as text, at most `limit` bytes, for a list of
+/// messages. `None` if the message has no text and no HTML.
+///
+/// Each section counts as its plain version. Where that is missing or blank, as
+/// in much advertising, it is the text of the HTML: an Outlook user expects
+/// every mail in the list to show how it begins. A part of the message is fine
+/// here, since nobody takes an excerpt for all of it.
+pub fn select_excerpt(message: &ParsedMessage, limit: usize) -> Option<String> {
+    let content = root_content(message);
+    if content.sections.is_empty() {
+        return None;
+    }
+    let mut decoder = Decoder::new(&MimeLimits::default());
+    let mut excerpt = String::new();
+    // Returns whether the excerpt is full. Once something did not fit, nothing
+    // behind it may follow: that would read as if nothing were between them.
+    let mut add = |text: &str| {
+        let line_break = usize::from(needs_line_break(&excerpt));
+        let Some(room) = limit.checked_sub(excerpt.len() + line_break) else {
+            return true;
+        };
+        let kept = prefix(text, room);
+        if !kept.is_empty() {
+            excerpt.push_str(&"\n"[..line_break]);
+            excerpt.push_str(kept);
+        }
+        kept.len() < text.len()
+    };
+    for section in &content.sections {
+        let plain = section
+            .text
+            .as_ref()
+            .and_then(|version| decoder.joined(&version.parts, usize::MAX))
+            .filter(|text| !text.trim().is_empty());
+        let full = match (plain, &section.html) {
+            (Some(text), _) => add(&text),
+            (None, Some(version)) => decoder
+                .documents(&version.parts, usize::MAX)
+                .unwrap_or_default()
+                .iter()
+                .any(|part| match part {
+                    BodyPart::Html(html) => add(&html_text(html, limit)),
+                    BodyPart::Plain(text) => add(text),
+                    _ => false,
+                }),
+            (None, None) => false,
+        };
+        if full {
+            break;
+        }
+    }
+    Some(excerpt)
 }
 
 /// The same selection for an editor that writes the message back. It keeps

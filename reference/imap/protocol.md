@@ -239,8 +239,9 @@ expects every reported deletion reconciled.
 FETCH provider ids keep RFC 8474 `ObjectId`, `GmailMessageId` and
 `GmailThreadId` through projection; observations keep the parser's tolerance
 for nonconforming atoms while caller-supplied object ids are strict. Writable
-custom flag observations keep a validated `ImapAtom`. ENVELOPE projection uses
-the shared address conversion.
+custom flag observations keep a validated `ImapAtom`. Message reads take
+addresses from the header and not from ENVELOPE
+([mail.md](mail.md#what-a-parsed-read-returns)).
 
 ### Addressing
 

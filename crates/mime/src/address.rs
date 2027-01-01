@@ -1,10 +1,12 @@
 //! The one RFC 5322 address-list grammar in the workspace.
 //!
 //! A tokenizer feeds a structural parser that knows phrases, quoted strings,
-//! comments, angle addresses, domain literals and groups. Three entry points
-//! apply three policies to that single parse:
+//! comments, angle addresses, domain literals and groups. Its entry points
+//! apply their policies to that single parse:
 //!
 //! - tolerant ([`parse_address_list`]): accepted mailboxes only;
+//! - reading ([`read_address_list`]): accepted mailboxes, and whether any was
+//!   rejected, so that a client can warn the user;
 //! - checked ([`parse_address_list_checked`]): fails, with the original
 //!   rejected items, as soon as any mailbox cannot be represented. Structural
 //!   recovery from a missing comma after a closed group, a stray semicolon,
@@ -33,6 +35,25 @@ use super::words::decode_encoded_words;
 /// recipients.
 pub fn parse_address_list(value: &str) -> Vec<Address> {
     parse(value, Mode::Lenient).mailboxes
+}
+
+/// The addresses of a stored message, for showing them. Never submit to these:
+/// with `incomplete` set, somebody is missing.
+#[derive(Debug, Clone, Default)]
+pub struct ReadAddresses {
+    pub addresses: Vec<Address>,
+    /// The field names somebody who is not in `addresses`, or may do so.
+    pub incomplete: bool,
+}
+
+/// The mailboxes of an unfolded address-list header value that can be read. A
+/// malformed one does not hide the others.
+pub fn read_address_list(value: &str) -> ReadAddresses {
+    let parsed = parse(value, Mode::Lenient);
+    ReadAddresses {
+        addresses: parsed.mailboxes,
+        incomplete: !parsed.rejected.is_empty(),
+    }
 }
 
 /// Parse an address list, failing with the original rejected items if any

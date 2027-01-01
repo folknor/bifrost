@@ -6,9 +6,9 @@ use super::message_targets::{ThreadScope, group_by_folder, pim_operand, resolve_
 use super::{DecodedObjectId, ImapAccount, decode_object_id, selected_uidvalidity};
 use crate::types::{FetchAttr, MailboxName};
 use bifrost_mime::{
-    AttachmentContent, MimeLimits, SelectOptions, parse_message_with_limits, select_body_with,
+    AttachmentContent, DecodedBody, Defect, MimeLimits, SelectOptions, first_message_id,
+    parse_message_with_limits, select_body_with, select_excerpt,
 };
-use bifrost_types::compose::Address;
 use bifrost_types::hydration::{
     AttachmentSource, HydrationProjection, Importance, Message, MessageAttachment, ThreadHydration,
 };
@@ -206,21 +206,22 @@ fn valid_uids(
 fn body_for_hydration(projection: HydrationProjection) -> super::hydration::BodySelection {
     use super::hydration::BodySelection;
     match projection {
-        HydrationProjection::Headers => BodySelection::None,
-        HydrationProjection::Preview(limit) => BodySelection::Preview(limit),
+        HydrationProjection::Headers => BodySelection::Start { text: None },
+        HydrationProjection::Preview(limit) => BodySelection::Start { text: Some(limit) },
         HydrationProjection::Full | HydrationProjection::FullWithBlobs => BodySelection::Whole,
         // Not dead code: `HydrationProjection` is `#[non_exhaustive]` and that
         // attribute is scoped per crate, so a match in bifrost-imap on an enum
         // defined in bifrost-types needs a wildcard even when the named arms
         // are exhaustive in practice.
-        _ => BodySelection::None,
+        _ => BodySelection::Start { text: None },
     }
 }
 
 fn attrs_for_hydration(projection: HydrationProjection) -> Vec<FetchAttr> {
     super::hydration::FetchSelection {
         flags: true,
-        envelope: true,
+        // The header says the same, and more. See `fetch_to_message_in`.
+        envelope: false,
         size: true,
         modseq: false,
         body: body_for_hydration(projection),
@@ -258,45 +259,50 @@ fn fetch_to_message_in(
             "FETCH response lacked a nonzero UID".into(),
         ))
     })?;
-    let envelope = fetch.envelope.clone();
     // A user opening a message or conversation expects to see a failure
     // when the server omitted the requested content, since an empty message
     // would make the missing body and attachments look real.
-    let selection = body_for_hydration(projection);
-    let raw_body = if selection == super::hydration::BodySelection::None {
-        None
-    } else {
-        Some(super::hydration::require_selected_body(
-            &mut fetch, selection,
-        )?)
-    };
+    let raw = super::hydration::require_selected_body(&mut fetch, body_for_hydration(projection))?;
     // A forwarded message is one file here. Reading it would spend the part
     // limit of the message around it, and a file behind it could go missing.
     let limits = MimeLimits {
         opaque_rfc822: true,
         ..MimeLimits::default()
     };
-    let parsed = raw_body
-        .as_deref()
-        .map(|raw| parse_message_with_limits(raw, limits));
-    let decoded = parsed.as_ref().map(|message| {
-        select_body_with(
-            message,
+    let parsed = parse_message_with_limits(&raw, limits);
+    let body = match projection {
+        // The excerpt says nothing about damage: most of it would be the cut of
+        // the fetch. The full read tells what is wrong with the text.
+        HydrationProjection::Preview(limit) => DecodedBody {
+            text: select_excerpt(&parsed, limit),
+            ..DecodedBody::default()
+        },
+        HydrationProjection::Full | HydrationProjection::FullWithBlobs => select_body_with(
+            &parsed,
             SelectOptions {
                 include_attachment_bytes: matches!(projection, HydrationProjection::FullWithBlobs),
-                max_body_bytes: match projection {
-                    HydrationProjection::Preview(limit) => Some(limit),
-                    _ => None,
-                },
+                max_body_bytes: None,
                 limits,
             },
-        )
-    });
-    // A preview parses the start of the message, so the damage it finds is its
-    // own cut, and depends on the structure of the mail. The user sees an excerpt
-    // either way, and the full read tells what is wrong.
-    let incomplete = !matches!(projection, HydrationProjection::Preview(_))
-        && decoded.as_ref().is_some_and(|body| body.incomplete);
+        ),
+        // The wildcard is required because the enum is `#[non_exhaustive]`
+        // outside its defining crate.
+        _ => DecodedBody::default(),
+    };
+    // Addresses come from the header and not from ENVELOPE. A server has to put
+    // a malformed mailbox into ENVELOPE somehow. Dovecot makes up an address
+    // such as `bob@MISSING_DOMAIN`, others send what looks like a group. The
+    // user would reply to all without learning that somebody is left out, so the
+    // shared reader of addresses decides, as for Gmail.
+    let headers = &parsed.headers;
+    let mut incomplete =
+        body.incomplete || parsed.root.defects.contains(&Defect::HeaderBlockTooLarge);
+    let mut addresses = |name| {
+        let read = headers.read_addresses(name);
+        incomplete |= read.incomplete;
+        read.addresses
+    };
+    let [from, to, cc, bcc, reply_to] = ["From", "To", "Cc", "Bcc", "Reply-To"].map(&mut addresses);
     // Unlike inventory and hydration, a PIM read is a one-off display answer
     // that writes no cached flag state, so a reply missing FLAGS still shows
     // the message (with no flags) rather than hiding it: an enterprise user
@@ -314,85 +320,47 @@ fn fetch_to_message_in(
             fetch.thread_id.as_deref(),
             fetch.gmail_thread_id,
         ),
-        from: envelope
-            .as_ref()
-            .map(|env| addresses(&env.from))
-            .unwrap_or_default(),
-        to: envelope
-            .as_ref()
-            .map(|env| addresses(&env.to))
-            .unwrap_or_default(),
-        cc: envelope
-            .as_ref()
-            .map(|env| addresses(&env.cc))
-            .unwrap_or_default(),
-        bcc: envelope
-            .as_ref()
-            .map(|env| addresses(&env.bcc))
-            .unwrap_or_default(),
-        reply_to: envelope
-            .as_ref()
-            .map(|env| addresses(&env.reply_to))
-            .unwrap_or_default(),
-        subject: envelope.as_ref().and_then(|env| env.subject.clone()),
-        date: parsed
-            .as_ref()
-            .and_then(|message| message.headers.date("Date")),
+        from,
+        to,
+        cc,
+        bcc,
+        reply_to,
+        // Encoded words are decoded in every mode of the connection: these are
+        // the bytes of the stored message, which the mode does not change.
+        subject: headers
+            .get_decoded("Subject")
+            .map(|subject| subject.trim_end().to_owned()),
+        date: headers.date("Date"),
         memberships: vec![super::membership_scope(folder)],
         importance,
         flags,
-        body_text: decoded.as_ref().and_then(|body| body.text.clone()),
-        body_html: decoded.as_ref().and_then(|body| body.html.clone()),
-        attachments: match projection {
-            HydrationProjection::Full | HydrationProjection::FullWithBlobs => decoded
-                .as_ref()
-                .map(|body| {
-                    body.attachments
-                        .iter()
-                        .map(|attachment| MessageAttachment {
-                            filename: attachment.filename.clone(),
-                            content_type: Some(attachment.content_type.clone()),
-                            content_id: attachment.content_id.clone(),
-                            inline: attachment.inline,
-                            size: attachment.size,
-                            source: match &attachment.content {
-                                AttachmentContent::Bytes(bytes) => {
-                                    AttachmentSource::Inline(bytes.clone())
-                                }
-                                _ => AttachmentSource::None,
-                            },
-                            damaged: attachment.damaged,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            // `Headers` and `Preview` carry no attachment list, and the
-            // wildcard is required because the enum is `#[non_exhaustive]`
-            // outside its defining crate.
-            _ => Vec::new(),
-        },
+        body_text: body.text,
+        body_html: body.html,
+        attachments: body
+            .attachments
+            .into_iter()
+            .map(|file| MessageAttachment {
+                filename: file.filename,
+                content_type: Some(file.content_type),
+                content_id: file.content_id,
+                inline: file.inline,
+                size: file.size,
+                source: match file.content {
+                    AttachmentContent::Bytes(bytes) => AttachmentSource::Inline(bytes),
+                    _ => AttachmentSource::None,
+                },
+                damaged: file.damaged,
+            })
+            .collect(),
         size_bytes: fetch.rfc822_size,
-        in_reply_to: envelope
-            .as_ref()
-            .and_then(|env| env.first_in_reply_to().map(str::to_owned)),
-        references: parsed
-            .as_ref()
-            .map(|message| message.headers.references())
-            .unwrap_or_default(),
+        in_reply_to: headers
+            .get("In-Reply-To")
+            .and_then(first_message_id)
+            .map(str::to_owned),
+        references: headers.references(),
         draft_parts: Vec::new(),
         incomplete,
     })
-}
-
-fn addresses(addresses: &[crate::types::EnvelopeAddress]) -> Vec<Address> {
-    addresses
-        .iter()
-        .filter_map(crate::types::EnvelopeAddress::to_message_address)
-        .map(|addr| Address {
-            name: addr.name,
-            address: addr.email,
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use crate::types::{FetchAttr, FetchResponse};
+use bifrost_mime::MimeLimits;
 
 /// A preview fetch needs enough source to reach past MIME framing in ordinary mail.
 pub(crate) const PREVIEW_FETCH_BYTES: u64 = 64 * 1024;
@@ -8,7 +9,27 @@ pub(super) enum BodySelection {
     None,
     Headers,
     Preview(usize),
+    /// The start of the message for a parsed read: the header, and that many
+    /// bytes of the text at least. The header is asked for by itself, so that a
+    /// long list of recipients or of relays takes nothing from the text, and is
+    /// not cut by the limit of the text.
+    Start {
+        text: Option<usize>,
+    },
     Whole,
+}
+
+/// One byte more than the parser reads, so that it notices a longer header.
+fn header_fetch_bytes() -> u64 {
+    u64::try_from(MimeLimits::default().max_header_bytes)
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
+
+fn preview_fetch_bytes(limit: usize) -> u64 {
+    u64::try_from(limit)
+        .unwrap_or(u64::MAX)
+        .max(PREVIEW_FETCH_BYTES)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,13 +62,17 @@ impl FetchSelection {
             BodySelection::Preview(limit) => attrs.push(FetchAttr::BodySection {
                 peek: true,
                 section: None,
-                partial: Some((
-                    0,
-                    u64::try_from(limit)
-                        .unwrap_or(u64::MAX)
-                        .max(PREVIEW_FETCH_BYTES),
-                )),
+                partial: Some((0, preview_fetch_bytes(limit))),
             }),
+            BodySelection::Start { text } => {
+                let start = |section: &str, bytes| FetchAttr::BodySection {
+                    peek: true,
+                    section: Some(section.to_owned()),
+                    partial: Some((0, bytes)),
+                };
+                attrs.push(start("HEADER", header_fetch_bytes()));
+                attrs.extend(text.map(|limit| start("TEXT", preview_fetch_bytes(limit))));
+            }
             BodySelection::Whole => attrs.push(FetchAttr::BodySection {
                 peek: true,
                 section: None,
@@ -58,7 +83,10 @@ impl FetchSelection {
     }
 
     pub(super) fn needs_body_budget(self) -> bool {
-        matches!(self.body, BodySelection::Preview(_) | BodySelection::Whole)
+        matches!(
+            self.body,
+            BodySelection::Preview(_) | BodySelection::Start { .. } | BodySelection::Whole
+        )
     }
 }
 
@@ -100,8 +128,23 @@ pub(super) fn decode_selected_body(
         BodySelection::None => return None,
         BodySelection::Headers => ("HEADER", None),
         BodySelection::Preview(_) => ("", Some(0)),
+        BodySelection::Start { text } => {
+            let header = take_section(fetch, "HEADER", Some(0))?;
+            return match text {
+                None => Some(header),
+                Some(_) => Some(join_start(header, &take_section(fetch, "TEXT", Some(0))?)),
+            };
+        }
         BodySelection::Whole => ("", None),
     };
+    take_section(fetch, section, origin)
+}
+
+fn take_section(
+    fetch: &mut FetchResponse,
+    section: &str,
+    origin: Option<u64>,
+) -> Option<bytes::Bytes> {
     let requested = crate::types::fetch::BodySection {
         section: section.to_owned(),
         origin,
@@ -112,6 +155,32 @@ pub(super) fn decode_selected_body(
         .iter_mut()
         .filter(|section| section.same_fetch_key(&requested))
         .find_map(|section| section.data.take())
+}
+
+/// The start of the message again. HEADER ends with the blank line, and TEXT is
+/// what follows it (RFC 9051 section 6.4.5.1). A header that was cut, or comes
+/// from a server that leaves the blank line out, has none. The text would then
+/// read as more of the header.
+fn join_start(header: bytes::Bytes, text: &[u8]) -> bytes::Bytes {
+    if text.is_empty() {
+        return header;
+    }
+    let mut message = header.to_vec();
+    if bifrost_mime::split_header_block(&header)
+        .separator
+        .is_empty()
+    {
+        // Cut in the middle of a line break.
+        if message.last() == Some(&b'\r') {
+            message.pop();
+        }
+        if !message.is_empty() && !message.ends_with(b"\n") {
+            message.extend_from_slice(b"\r\n");
+        }
+        message.extend_from_slice(b"\r\n");
+    }
+    message.extend_from_slice(text);
+    message.into()
 }
 
 pub(super) fn require_selected_body(
@@ -160,7 +229,7 @@ mod tests {
     // included - the FETCH attribute order is what the encoder puts on the
     // wire.
     #[test]
-    fn pim_hydration_keeps_its_mandatory_metadata_prefix() {
+    fn metadata_attributes_keep_their_order() {
         let selection = FetchSelection {
             flags: true,
             envelope: true,
@@ -176,7 +245,7 @@ mod tests {
                 FetchAttr::Envelope,
                 FetchAttr::Rfc822Size,
             ],
-            "PIM `Headers` hydration reads headers out of ENVELOPE, not RFC822.HEADER"
+            "the generic metadata projection takes no body"
         );
         assert!(!selection.needs_body_budget());
     }

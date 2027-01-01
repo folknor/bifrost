@@ -223,8 +223,7 @@ order with the shared address parser, including quoted pairs and RFC 2047
 display names. Accepted addresses survive malformed siblings, and any
 rejection marks `Message.incomplete` in every projection, so users keep
 readable mail and see that the recipient list is incomplete before relying on
-reply-all. The checked parser exposes no siblings on failure, so a rejected
-field gets a second, tolerant parse. Inventory and hydration share References
+reply-all. Inventory and hydration share References
 parsing, the shared reader `parse_references_allowing_bare`: bare ids, a
 quoted local part kept whole, empty and malformed candidates dropped, and
 bare `a@b` words outside brackets still yielded.

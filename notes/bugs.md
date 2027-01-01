@@ -759,29 +759,6 @@ file. A legal empty multipart with a notice for old readers in its preamble
 looks alike, so a fix has to settle what to do with that. It takes a sender or a
 gateway that rewrites the boundary in some places only.
 
-## BUG-1317 - An IMAP preview returns HTML cut at the byte limit and no text for HTML-only mail
-
-**Reported by:** the MIME damage warning work (scout and lateral). Read from
-code.
-
-On `HydrationProjection::Preview`, `fetch_to_message_in`
-(`crates/imap/src/account/message.rs`) returns `body_html`, cut at the byte
-limit and possibly inside a tag, and `body_text` is `None` for a mail with HTML
-only. Gmail, JMAP and Graph give an excerpt as text and no HTML, so a list that
-shows `body_text` is blank for such mail on IMAP alone. Any HTML-only mail does
-it.
-
-## BUG-1318 - IMAP drops unusable envelope addresses without marking the message incomplete
-
-**Reported by:** the MIME damage warning work (scout). Read from code; JMAP and
-Graph were not checked.
-
-`addresses` (`crates/imap/src/account/message.rs`) filters out what
-`to_message_address` refuses and leaves `Message::incomplete` alone. Gmail sets
-it for a rejected address in every projection, so that the user sees that the
-recipient list is incomplete before replying to all. It takes a mail with a
-malformed address in From, To, Cc, Bcc or Reply-To.
-
 ## BUG-1319 - An empty file with contradictory transfer labels is reported as lost
 
 **Reported by:** the MIME damage warning work (lateral). Read from code.

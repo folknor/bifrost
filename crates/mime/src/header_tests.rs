@@ -461,3 +461,85 @@ fn a_signature_that_lists_the_transfer_encoding_hides_no_label() {
         assert_eq!(reported, hidden, "{header}");
     }
 }
+
+#[test]
+fn reading_addresses_reports_what_is_lost() {
+    let read = |raw: &[u8]| {
+        let read = HeaderMap::parse(raw).read_addresses("to");
+        let addresses: Vec<_> = read.addresses.into_iter().map(|a| a.address).collect();
+        (addresses.join(" "), read.incomplete)
+    };
+    for (raw, addresses, lost) in [
+        (
+            &b"To: a@x.org, bob\r\nTO: c@x.org\r\n"[..],
+            "a@x.org c@x.org",
+            true,
+        ),
+        (b"To: a@x.org\r\nSubject: bob\r\n", "a@x.org", false),
+        // The rest of a list that the sender wrapped without an indent.
+        (b"To: a@x.org,\r\nb@x.org\r\n", "a@x.org", true),
+        (
+            b"From mbox\r\nTo: a@x.org\r\nX: y\r\nbroken\r\n",
+            "a@x.org",
+            false,
+        ),
+        (b"To: a@x.org, jos\xe9@x.org\r\n", "a@x.org", true),
+    ] {
+        assert_eq!(read(raw), (addresses.to_owned(), lost), "{raw:?}");
+    }
+}
+
+#[test]
+fn an_octet_in_an_unknown_charset_is_guessed_in_a_name_only() {
+    // The field also has characters of the kind that marks a guess.
+    let raw = "To: \u{f0001} X <a@x.org>, \u{f00e9}@x.org, \u{674e} <\u{674e}@x.org>, Jos?\r\n\t<d@x.org>";
+    let raw: Vec<u8> = raw
+        .bytes()
+        .map(|byte| if byte == b'?' { 0xe9 } else { byte })
+        .collect();
+    let read = HeaderMap::parse(&raw).read_addresses("To");
+    assert!(!read.incomplete);
+    let read: Vec<_> = read
+        .addresses
+        .iter()
+        .map(|a| (a.name.as_deref().unwrap_or_default(), a.address.as_str()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("\u{f0001} X", "a@x.org"),
+            ("", "\u{f00e9}@x.org"),
+            ("\u{674e}", "\u{674e}@x.org"),
+            ("Jos\u{e9}", "d@x.org"),
+        ]
+    );
+}
+
+/// The end of a header over the limit must not turn one address into another.
+#[test]
+fn a_cut_header_never_makes_up_an_address() {
+    let field = "To: a@x.org, b@example.com\r\n , \"q@x.org, r@x.org\"@example.net,\r\n \
+                 d@example.co(note, s@x.org)m, Team \"t@x.org, u\" <@v.org,@w.org:e@x.org>,\r\n \
+                 f@x.org\r\n";
+    let raw = format!("{field}X-Trace: 1\r\n\r\n");
+    let (raw, whole) = (raw.as_bytes(), field.len());
+    let known = HeaderMap::parse(raw).read_addresses("To").addresses;
+    assert_eq!(known.len(), 4);
+    for limit in 1..raw.len() - 2 {
+        let limits = MimeLimits {
+            max_header_bytes: limit,
+            ..MimeLimits::default()
+        };
+        let (map, _) = split_headers(raw, &limits, &mut Vec::new());
+        let read = map.read_addresses("To");
+        assert!(read.addresses.len() <= known.len(), "{limit}");
+        for (read, known) in read.addresses.iter().zip(&known) {
+            assert_eq!(read.address, known.address, "{limit}");
+        }
+        if limit >= whole {
+            assert_eq!(read.addresses.len(), known.len(), "{limit}");
+        } else if map.get("To").is_some() {
+            assert!(read.incomplete, "{limit}");
+        }
+    }
+}

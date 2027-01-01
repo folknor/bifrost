@@ -42,7 +42,7 @@ pub enum Importance {
 pub enum HydrationProjection {
     /// Headers + memberships only. Cheapest projection.
     Headers,
-    /// Headers + N bytes of preview text.
+    /// Headers + N bytes of preview text, in [`Message::body_text`]. No HTML.
     Preview(usize),
     /// All parts decoded, no attachment bytes.
     Full,
@@ -269,7 +269,8 @@ pub struct Message {
     /// must not get a part of the message that looks like all of it. Take
     /// the text from `body_html` then, as for any HTML-only mail.
     ///
-    /// [`HydrationProjection::Preview`] puts an excerpt here instead.
+    /// [`HydrationProjection::Preview`] puts an excerpt here instead, which can
+    /// be the text of the HTML.
     pub body_text: Option<String>,
     /// The whole message for an HTML reader, in reading order. `None` when
     /// not requested, and when nothing in the message is HTML.

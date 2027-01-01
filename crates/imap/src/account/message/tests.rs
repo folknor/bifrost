@@ -8,6 +8,47 @@ use crate::types::Flag;
 use bifrost_types::container::MutationTarget;
 use bifrost_types::{ContainerId, FolderId, MembershipScope};
 
+/// What the server answers for a message when its start is asked for.
+fn start_of(raw: &[u8]) -> crate::types::FetchResponse {
+    let split = bifrost_mime::split_header_block(raw);
+    let header = [split.header, split.separator].concat();
+    let section = |name: &str, data: Vec<u8>| crate::types::fetch::BodySection {
+        section: name.to_owned(),
+        origin: Some(0),
+        data: Some(data.into()),
+    };
+    crate::types::FetchResponse {
+        uid: Some(2),
+        body_sections: vec![
+            section("HEADER", header),
+            section("TEXT", split.body.to_vec()),
+        ],
+        ..Default::default()
+    }
+}
+
+fn whole(raw: &[u8]) -> crate::types::FetchResponse {
+    crate::types::FetchResponse {
+        uid: Some(2),
+        body_sections: vec![crate::types::fetch::BodySection {
+            section: String::new(),
+            origin: None,
+            data: Some(raw.to_vec().into()),
+        }],
+        ..Default::default()
+    }
+}
+
+fn hydrated(fetch: crate::types::FetchResponse, projection: HydrationProjection) -> Message {
+    fetch_to_message(
+        &MailboxName::new("INBOX").expect("valid mailbox"),
+        crate::types::UidValidity::new(9).expect("valid protocol test value"),
+        fetch,
+        projection,
+    )
+    .expect("the answer has all that was asked for")
+}
+
 #[tokio::test]
 async fn hydrate_preserves_shared_inventory_memberships() {
     let (conn, mut server) = driver_pair(&preauth_greeting("IMAP4rev1")).await;
@@ -50,7 +91,7 @@ async fn hydrate_preserves_shared_inventory_memberships() {
         respond(
             &mut server,
             &format!(
-                "* 1 FETCH (UID 1 FLAGS ())\r\n{} OK fetched\r\n",
+                "* 1 FETCH (UID 1 FLAGS () BODY[HEADER]<0> {{2}}\r\n\r\n)\r\n{} OK fetched\r\n",
                 tag_of(&fetch),
             ),
         )
@@ -179,26 +220,34 @@ fn hydration_attrs_track_the_projection() {
         HydrationProjection::FullWithBlobs,
     ] {
         let attrs = attrs_for_hydration(projection);
-        assert!(attrs.iter().any(|attr| matches!(attr, FetchAttr::Envelope)));
-        assert!(attrs.iter().any(|attr| matches!(attr, FetchAttr::Uid)));
+        assert!(!attrs.contains(&FetchAttr::Envelope));
+        assert!(attrs.contains(&FetchAttr::Uid));
     }
 
-    assert!(
-        attrs_for_hydration(HydrationProjection::Headers)
-            .iter()
-            .all(|attr| !matches!(attr, FetchAttr::BodySection { .. })),
-        "a headers-only hydration must not pull a body",
+    let start = |section: &str, bytes| FetchAttr::BodySection {
+        peek: true,
+        section: Some(section.to_owned()),
+        partial: Some((0, bytes)),
+    };
+    let sections = |projection| -> Vec<FetchAttr> {
+        attrs_for_hydration(projection)
+            .into_iter()
+            .filter(|attr| matches!(attr, FetchAttr::BodySection { .. }))
+            .collect()
+    };
+    let header = start("HEADER", 1024 * 1024 + 1);
+    assert_eq!(
+        sections(HydrationProjection::Headers),
+        std::slice::from_ref(&header)
     );
-
-    let preview = attrs_for_hydration(HydrationProjection::Preview(64));
-    assert!(preview.iter().any(|attr| matches!(
-        attr,
-        FetchAttr::BodySection {
-            peek: true,
-            section: None,
-            partial: Some((0, PREVIEW_FETCH_BYTES)),
-        }
-    )));
+    assert_eq!(
+        sections(HydrationProjection::Preview(64)),
+        [header.clone(), start("TEXT", PREVIEW_FETCH_BYTES)]
+    );
+    assert_eq!(
+        sections(HydrationProjection::Preview(256 * 1024)),
+        [header, start("TEXT", 256 * 1024)]
+    );
 
     let full = attrs_for_hydration(HydrationProjection::Full);
     assert!(full.iter().any(|attr| matches!(
@@ -214,9 +263,8 @@ fn hydration_attrs_track_the_projection() {
 #[test]
 fn hydrated_message_maps_importance_from_the_important_keyword() {
     let with = crate::types::FetchResponse {
-        uid: Some(2),
         flags: Some(vec![Flag::from_imap_str("$Important")]),
-        ..Default::default()
+        ..start_of(b"\r\n")
     };
     let folder = MailboxName::new("INBOX").expect("valid mailbox");
     let message = fetch_to_message(
@@ -236,10 +284,7 @@ fn hydrated_message_maps_importance_from_the_important_keyword() {
         "a headers projection carries no body"
     );
 
-    let without = crate::types::FetchResponse {
-        uid: Some(2),
-        ..Default::default()
-    };
+    let without = start_of(b"\r\n");
     let message = fetch_to_message(
         &folder,
         crate::types::UidValidity::new(9).expect("valid protocol test value"),
@@ -287,7 +332,7 @@ fn full_hydration_decodes_multipart_into_text_html_and_attachments() {
 
 #[test]
 fn preview_projection_extracts_text_from_a_multipart_prefix() {
-    let fetch = crate::types::FetchResponse { uid: Some(2), body_sections: vec![crate::types::fetch::BodySection { section: String::new(), origin: Some(0), data: Some(b"Content-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\npreview prose\r\n--x--\r\n".to_vec().into()) }], ..Default::default() };
+    let fetch = start_of(b"Content-Type: multipart/alternative; boundary=x\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\npreview prose\r\n--x--\r\n");
     let folder = MailboxName::new("INBOX").expect("valid mailbox");
     let message = fetch_to_message(
         &folder,
@@ -304,21 +349,6 @@ fn preview_projection_extracts_text_from_a_multipart_prefix() {
             .is_none_or(|body| !body.contains("--x"))
     );
     assert!(message.attachments.is_empty());
-}
-
-#[test]
-fn preview_projection_requests_at_least_the_caller_limit() {
-    assert!(
-        attrs_for_hydration(HydrationProjection::Preview(256 * 1024))
-            .iter()
-            .any(|attr| matches!(
-                attr,
-                FetchAttr::BodySection {
-                    partial: Some((0, 262_144)),
-                    ..
-                }
-            ))
-    );
 }
 
 #[test]
@@ -348,14 +378,10 @@ fn a_preview_is_not_reported_as_an_incomplete_message() {
         (cut, HydrationProjection::Full, true),
     ] {
         let preview = matches!(projection, HydrationProjection::Preview(_));
-        let fetch = crate::types::FetchResponse {
-            uid: Some(2),
-            body_sections: vec![crate::types::fetch::BodySection {
-                section: String::new(),
-                origin: preview.then_some(0),
-                data: Some(raw.as_bytes().to_vec().into()),
-            }],
-            ..Default::default()
+        let fetch = if preview {
+            start_of(raw.as_bytes())
+        } else {
+            whole(raw.as_bytes())
         };
         let message = fetch_to_message(
             &MailboxName::new("INBOX").expect("valid mailbox"),
@@ -367,6 +393,100 @@ fn a_preview_is_not_reported_as_an_incomplete_message() {
         let text = if preview { "long" } else { "long text" };
         assert_eq!(message.body_text.as_deref(), Some(text));
         assert_eq!(message.incomplete, incomplete, "{raw}");
+    }
+}
+
+#[test]
+fn a_preview_is_text_for_every_kind_of_mail() {
+    let html = b"Content-Type: text/html\r\n\r\n<style>p {}</style><p>Hello <b>you</b>, and more";
+    let message = hydrated(start_of(html), HydrationProjection::Preview(9));
+    assert_eq!(message.body_text.as_deref(), Some("Hello you"));
+    assert_eq!(message.body_html, None);
+    assert!(!message.incomplete);
+
+    // A mail to a big distribution list: the header takes more than the text
+    // of a preview may, and neither cuts the other.
+    let people: Vec<String> = (0..3000)
+        .map(|index| format!("person{index}@example.org"))
+        .collect();
+    let raw = format!("To: {}\r\n\r\nHello", people.join(",\r\n "));
+    assert!(raw.len() as u64 > PREVIEW_FETCH_BYTES);
+    let message = hydrated(start_of(raw.as_bytes()), HydrationProjection::Preview(64));
+    assert_eq!(message.to.len(), people.len());
+    assert_eq!(message.body_text.as_deref(), Some("Hello"));
+    assert!(!message.incomplete);
+}
+
+/// Every projection reads the same header, and says when somebody is missing.
+#[test]
+fn a_recipient_that_cannot_be_read_marks_the_message() {
+    let header = "From: shop@example.org\r\nSubject: =?utf-8?q?S=C3=A6le?= \r\n\
+                  In-Reply-To: parent@example.org\r\nReferences: <root@example.org>\r\n\
+                  Date: Fri, 21 Nov 1997 09:55:06 -0600\r\n";
+    for (fields, to, lost) in [
+        ("To: ann@example.org, bob\r\n", 1, true),
+        ("To: undisclosed-recipients:;\r\n", 0, false),
+        ("To: team: ann@example.org, bob@example.org;\r\n", 2, false),
+        ("To: ann@example.org\r\nReply-To: payroll\r\n", 1, true),
+        ("Bcc: bob\r\n", 0, true),
+    ] {
+        let raw = format!("{header}{fields}\r\ntext");
+        for projection in [
+            HydrationProjection::Headers,
+            HydrationProjection::Preview(9),
+            HydrationProjection::Full,
+        ] {
+            let fetch = if projection == HydrationProjection::Full {
+                whole(raw.as_bytes())
+            } else {
+                start_of(raw.as_bytes())
+            };
+            let message = hydrated(fetch, projection);
+            assert_eq!(message.to.len(), to, "{fields}");
+            assert_eq!(message.incomplete, lost, "{fields}");
+            assert!(message.reply_to.is_empty());
+            assert_eq!(message.subject.as_deref(), Some("S\u{e6}le"));
+            assert_eq!(message.in_reply_to.as_deref(), Some("parent@example.org"));
+            assert_eq!(message.references, ["root@example.org"]);
+            assert!(message.date.is_some());
+        }
+    }
+}
+
+/// The header is asked for up to a limit, and the cut can fall anywhere around
+/// its end. The text shows behind all of them.
+#[test]
+fn only_a_header_over_the_limit_marks_the_message() {
+    let limit = MimeLimits::default().max_header_bytes;
+    let last = "\r\nTo: ann@example.org\r\n";
+    for size in [
+        limit - 2,
+        limit - 1,
+        limit,
+        limit + 1,
+        limit + 2,
+        limit + 99,
+    ] {
+        let long = "x".repeat(size - last.len() - "X-Long: ".len());
+        let header = format!("X-Long: {long}{last}\r\n");
+        for text in ["", "Hello"] {
+            let mut fetch = start_of(format!("{header}{text}").as_bytes());
+            let sent = header.len().min(limit + 1);
+            fetch.body_sections[0].data = Some(header.as_bytes()[..sent].to_vec().into());
+            for projection in [
+                HydrationProjection::Headers,
+                HydrationProjection::Preview(9),
+            ] {
+                let message = hydrated(fetch.clone(), projection);
+                assert_eq!(message.incomplete, size > limit, "{size}");
+                if size <= limit {
+                    assert_eq!(message.to.len(), 1, "{size}");
+                }
+                if projection != HydrationProjection::Headers {
+                    assert_eq!(message.body_text.as_deref(), Some(text), "{size}");
+                }
+            }
+        }
     }
 }
 
@@ -448,7 +568,10 @@ async fn fetched_server_thread_handles_resolve_current_members() {
         let message = fetch_to_message(
             &folder,
             crate::types::UidValidity::new(7).expect("valid protocol test value"),
-            fetch,
+            crate::types::FetchResponse {
+                body_sections: start_of(b"\r\n").body_sections,
+                ..fetch
+            },
             HydrationProjection::Headers,
         )
         .unwrap();

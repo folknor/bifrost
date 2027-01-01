@@ -169,14 +169,9 @@ fn hydrated_address_list(
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(name))
     {
-        match bifrost_mime::parse_address_list_checked(&header.value) {
-            Ok(parsed) => addresses.extend(parsed),
-            Err(_) => {
-                *incomplete = true;
-                // The checked API does not expose accepted siblings on failure.
-                addresses.extend(bifrost_mime::parse_address_list(&header.value));
-            }
-        }
+        let read = bifrost_mime::read_address_list(&header.value);
+        *incomplete |= read.incomplete;
+        addresses.extend(read.addresses);
     }
     addresses
 }

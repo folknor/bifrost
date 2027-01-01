@@ -54,8 +54,8 @@ impl Envelope {
 
 /// A single address entry from an ENVELOPE (RFC 3501 Section 7.4.2 / RFC 9051 Section 7.5.2).
 ///
-/// Named `EnvelopeAddress` to distinguish from `crate::types::Address` (RFC 5322 Section 3.4),
-/// which is a simpler name+email pair. This type carries the full IMAP 4-tuple.
+/// Message reads take addresses from the header instead. A server has no way to
+/// say here that a mailbox is malformed, and some make up an address for it.
 ///
 /// Group syntax is represented as:
 /// - **Group start**: `host` is `None`, `mailbox` holds the group name.
@@ -86,6 +86,7 @@ impl EnvelopeAddress {
     ///
     /// RFC 5322 Section 3.4.1: `addr-spec = local-part "@" domain`  -  both local-part
     /// and domain are required to be non-empty.
+    #[cfg(test)]
     pub fn email(&self) -> Option<String> {
         match (&self.mailbox, &self.host) {
             (Some(m), Some(h)) if !m.is_empty() && !h.is_empty() => Some(format!("{m}@{h}")),
@@ -113,48 +114,6 @@ impl EnvelopeAddress {
     #[cfg(test)]
     pub fn is_address(&self) -> bool {
         self.host.is_some()
-    }
-
-    /// Converts this IMAP address to a `crate::types::Address`.
-    ///
-    /// Returns `None` for group markers (where both mailbox and host
-    /// are not present). For real addresses, combines `mailbox@host`
-    /// into the `email` field.
-    ///
-    /// This eliminates the boilerplate conversion that consumers otherwise
-    /// need at every IMAP->message boundary.
-    ///
-    /// # References
-    /// - RFC 3501 Section 7.4.2 (ENVELOPE address structure)
-    /// - RFC 5322 Section 3.4 (address specification)
-    pub fn to_message_address(&self) -> Option<crate::types::Address> {
-        let email = self.email()?;
-        Some(crate::types::Address::new_unchecked(
-            self.name.clone(),
-            email,
-        ))
-    }
-}
-
-/// Converts an IMAP ENVELOPE address to a `crate::types::Address`.
-///
-/// Group markers (where `email()` returns `None`) produce an `Address`
-/// with an empty `email` field. Use [`EnvelopeAddress::to_message_address`] if
-/// you need to filter those out.
-///
-/// # References
-/// - RFC 3501 Section 7.4.2 (ENVELOPE address structure)
-impl From<&EnvelopeAddress> for crate::types::Address {
-    fn from(addr: &EnvelopeAddress) -> Self {
-        Self::new_unchecked(addr.name.clone(), addr.email().unwrap_or_default())
-    }
-}
-
-/// Owned conversion from IMAP envelope address to message address.
-impl From<EnvelopeAddress> for crate::types::Address {
-    fn from(addr: EnvelopeAddress) -> Self {
-        let email = addr.email().unwrap_or_default();
-        Self::new_unchecked(addr.name, email)
     }
 }
 

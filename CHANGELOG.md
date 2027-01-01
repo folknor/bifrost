@@ -123,6 +123,15 @@ the state once 0.3.0 has written it, and syncs each account from the start.
   the other two do.
 - A `Preview` read no longer sets `Message::incomplete` for its excerpt. IMAP did
   for a message with several parts, and JMAP when the text was cut.
+- A `Preview` read on IMAP has an excerpt for HTML mail too, and no longer returns
+  HTML that is cut somewhere. Lists showed nothing for such mail. A long header
+  takes nothing from the excerpt any more.
+- IMAP sets `Message::incomplete` when an address in From, To, Cc, Bcc or Reply-To
+  can't be read, as Gmail does. The address was left out without a word, or showed
+  as one that the server made up, such as `bob@MISSING_DOMAIN`.
+- On IMAP, `Message::reply_to` is empty for a message without a Reply-To, as on
+  the other providers. It repeated From. Reply to From then. A `Headers` read has
+  `date` and `references`.
 - Images that a JMAP server counts as part of the body are listed as
   attachments.
 - `MessageAttachment::damaged`, which was `truncated`, is set on IMAP for the file

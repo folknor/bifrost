@@ -90,9 +90,9 @@ Per folder:
 Generic `Projection` hydration and PIM `HydrationProjection` share
 `account/hydration.rs` for attribute selection and body decoding. Generic
 hydration can return raw MIME and has flags-only, metadata and text-only
-modes; PIM hydration always has message metadata and parses selected bytes
+modes; PIM hydration always has the header and parses selected bytes
 through `bifrost-mime`, with each forwarded message as one file, so that its
-parts use none of the outer part limit. `Projection::Preview` and `TextOnly` both request
+parts use none of the outer part limit ([below](#what-a-parsed-read-returns)). `Projection::Preview` and `TextOnly` both request
 `BODY.PEEK[]` (preview bounded to a prefix of at least 64 KiB,
 `hydration::PREVIEW_FETCH_BYTES`, or the caller's limit when larger), never
 `BODY[TEXT]`, whose multipart content is boundaries and base64 with no headers
@@ -133,17 +133,46 @@ exists fails the whole `hydrate_decoded` call (single message and thread)
 with `Protocol(MissingField)`, since neither result has a lane for one
 unhydratable member.
 
-PIM `Preview`, `Full` and `FullWithBlobs` require the requested body bytes
-after rows merge: omitted or NIL payloads fail the message or thread call
+PIM hydration requires every section it requested after rows merge: omitted or NIL payloads fail the message or thread call
 with folder-scoped `Protocol(MissingField)`, and a thread fails if any member
 lacks its body. An empty body and attachment list would look like the real
-message, so an enterprise user expects an error instead. PIM `Headers`
-requests no body, and missing FLAGS stay tolerated for PIM reads. `Full`
-exposes text, HTML and attachment metadata; `FullWithBlobs` has decoded
-attachment bytes inline because IMAP has no redeemable per-part handle. Both set
-`Message::incomplete` from the shared selector (`reference/mime.md`, "What a
-reader gets"). `Preview` leaves it unset: the parser sees the start of the
-message only, and the damage it finds there is the cut of the fetch.
+message, so an enterprise user expects an error instead. Missing FLAGS stay
+tolerated for PIM reads.
+
+### What a parsed read returns
+
+| Projection | Sections | Text, HTML and files |
+|---|---|---|
+| `Headers` | `BODY.PEEK[HEADER]<0.n>` | none |
+| `Preview` | the same and `BODY.PEEK[TEXT]<0.n>` | an excerpt in `body_text` |
+| `Full` | `BODY.PEEK[]` | all, files as metadata |
+| `FullWithBlobs` | `BODY.PEEK[]` | all, files with their bytes inline, since IMAP has no redeemable handle for a part |
+
+Addresses, subject, date, `in_reply_to` and `references` come from the header in
+each of them, read by `bifrost-mime`. ENVELOPE is not requested. It has no way to say that a
+mailbox is malformed: Dovecot makes up an address such as `bob@MISSING_DOMAIN`,
+and an entry without a host looks like the start of a group. Encoded words are
+decoded in every mode of the connection, since the mode does not change the
+stored bytes. `reply_to` is empty if the message has no Reply-To, where ENVELOPE
+repeats From.
+
+The header is requested up to one byte more than the parser's limit of 1 MiB,
+so a longer one is noticed. In a preview it does not share the limit of the
+text: a mail to a big distribution list shows its text and its recipients. HEADER
+and TEXT together are the start of the message, which is parsed as one.
+
+`Message::incomplete` is set in these cases:
+
+- An address field names somebody who cannot be read. This applies to every
+  projection, as on Gmail: the user has to see that the list is incomplete before
+  replying to all. An empty group such as
+  `undisclosed-recipients:;` is no loss.
+- The header is over the limit, on every projection too.
+- On the full projections, the shared selector reports damage
+  ([What a reader gets](../mime.md#what-a-reader-gets)). A preview leaves that
+  out, since most of what it finds is the cut of the fetch.
+
+[Excerpts](../mime.md#excerpts) states what a preview shows.
 
 ### Merging FETCH rows
 

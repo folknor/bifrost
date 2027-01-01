@@ -207,7 +207,7 @@ async fn message_hydrate_of_an_expunged_uid_is_not_found() {
     // Present alongside an unsolicited FETCH for a higher uid: the requested
     // message is the answer, not the one that sorts last.
     let message =
-        hydrate_uid_3_against("* 3 FETCH (UID 3 FLAGS ())\r\n* 9 FETCH (UID 9 FLAGS (\\Seen))\r\n")
+        hydrate_uid_3_against("* 3 FETCH (UID 3 FLAGS () BODY[HEADER]<0> {2}\r\n\r\n)\r\n* 9 FETCH (UID 9 FLAGS (\\Seen))\r\n")
             .await
             .expect("uid 3 was returned");
     assert_eq!(message.id, wanted);
@@ -300,8 +300,16 @@ async fn pim_hydration_rejects_a_missing_requested_body() {
             "* 3 FETCH (UID 3 FLAGS (\\Seen))\r\n* 3 FETCH (BODY[] {4}\r\nbody)\r\n",
         ),
         (
+            HydrationProjection::Headers,
+            "* 3 FETCH (UID 3 FLAGS (\\Seen))\r\n",
+        ),
+        (
             HydrationProjection::Preview(64),
-            "* 3 FETCH (UID 3 BODY[] {4}\r\nbody)\r\n",
+            "* 3 FETCH (UID 3 BODY[TEXT]<0> {4}\r\nbody)\r\n",
+        ),
+        (
+            HydrationProjection::Preview(64),
+            "* 3 FETCH (UID 3 BODY[HEADER]<0> {2}\r\n\r\n BODY[TEXT]<0> NIL)\r\n",
         ),
         (
             HydrationProjection::FullWithBlobs,

@@ -221,7 +221,7 @@ only the start of the message:
 
 On a full read, never fill `body_text` with the server's excerpt: an Outlook
 user would read it as the whole message. The preview projection puts an excerpt
-there by request.
+there by request, for HTML-only mail too, and leaves `body_html` `None`.
 
 Render each HTML part as a document of its own, one below the other. A gateway
 notice and the original message below it have different authors, and in one
